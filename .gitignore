@@ -34,17 +34,14 @@ Desktop.ini
 omo/
 .playwright-mcp/
 AUDIT-REPORT.md
-DESIGN.md
 security_recheck_poc_engineer_a.json
 
 # AI / tooling artifacts
 .codegraph/
 .impeccable/
 .opencode/
+.commitshow/
 .claude/
-AGENTS.md
-CONTEXT.md
-PRODUCT.md
 TODO_BACKEND.md
 boneyard.config.json
 
@@ -64,6 +61,10 @@ tests/keypair/
 src-tauri/tests/keypair/
 
 # v0.1.38 plugin-updater migration
-src-tauri/installer/                    # NSIS hook templates extracted by Tauri CLI during build
-minisign.key                            # production Minisign private key (NEVER commit)
-minisign.pub                            # production Minisign public key (embedded via build.rs)
+# NOTE: gitignore has no trailing-comment syntax — comments must be on their own
+# line, or the whole line (spaces + '#...') is treated as the literal pattern.
+# NSIS hook templates extracted by Tauri CLI during build
+src-tauri/installer/
+# production Minisign private key (NEVER commit)
+minisign.key
+minisign.pub
