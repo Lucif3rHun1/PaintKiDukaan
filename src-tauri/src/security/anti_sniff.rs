@@ -408,7 +408,7 @@ fn parse_netstat_output(output: &str) -> Vec<LoopbackListener> {
         if !is_loopback_addr(local) {
             continue;
         }
-        if let Some(port_str) = local.split(':').last() {
+        if let Some(port_str) = local.split(':').next_back() {
             if let Ok(port) = port_str.parse::<u16>() {
                 listeners.push(LoopbackListener {
                     port,
@@ -437,7 +437,7 @@ fn parse_ss_output(output: &str) -> Vec<LoopbackListener> {
         if !is_loopback_addr(local) {
             continue;
         }
-        if let Some(port_str) = local.split(':').last() {
+        if let Some(port_str) = local.split(':').next_back() {
             if let Ok(port) = port_str.parse::<u16>() {
                 listeners.push(LoopbackListener {
                     port,

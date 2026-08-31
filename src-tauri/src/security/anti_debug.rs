@@ -1151,7 +1151,7 @@ mod tests {
     #[test]
     fn check_self_patch_hash_detects_modification() {
         let code_a = vec![0x90u8; 64];
-        let code_b = vec![0xCCu8; 64]; // int3 instead of NOP
+        let code_b = [0xCCu8; 64]; // int3 instead of NOP
         let ptr_b = code_b.as_ptr();
         let hash_a = sha2::Sha256::digest(&code_a);
         let mut expected = [0u8; 32];

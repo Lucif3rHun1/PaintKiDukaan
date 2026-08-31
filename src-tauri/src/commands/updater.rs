@@ -168,7 +168,7 @@ async fn do_check_with_retry(app: &AppHandle) -> Result<UpdatePromptKind, String
         }
         let result = match app.updater() {
             Ok(u) => u.check().await,
-            Err(e) => Err(tauri_plugin_updater::Error::from(e)),
+            Err(e) => Err(e),
         };
         match result {
             Ok(Some(u)) => {
@@ -246,6 +246,11 @@ pub fn cmd_update_pending(
     Ok(state.inner().updater.current())
 }
 
+/// ACL note: commands.toml lists this as `owner` but the return type is a
+/// bare `&'static str`, so there is no channel to report a denial without a
+/// breaking signature change. The value is the compile-time target triple
+/// (e.g. "windows-x86_64") — a build constant, not user or session data — so
+/// the over-strict ACL entry is left as-is rather than churning the frontend.
 #[tauri::command]
 pub fn cmd_current_target() -> &'static str {
     static CACHE: OnceLock<String> = OnceLock::new();

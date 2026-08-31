@@ -591,60 +591,6 @@ pub unsafe fn nt_close(handle: usize) -> i64 {
     direct_syscall_4(ssn, handle, 0, 0, 0)
 }
 
-// ─── Injectable test helpers ──────────────────────────────────────────────
-
-/// Trait for abstracting syscall execution in tests.
-pub trait SyscallProvider: Send + Sync {
-    fn query_information_process(
-        &self,
-        handle: usize,
-        info_class: u32,
-        info: *mut u8,
-        info_len: u32,
-        ret_len: *mut u32,
-    ) -> i64;
-
-    fn query_system_information(
-        &self,
-        info_class: u32,
-        info: *mut u8,
-        info_len: u32,
-        ret_len: *mut u32,
-    ) -> i64;
-
-    fn close(&self, handle: usize) -> i64;
-}
-
-/// Real syscall provider (uses direct syscalls on Windows, stub elsewhere).
-pub struct RealSyscallProvider;
-
-impl SyscallProvider for RealSyscallProvider {
-    fn query_information_process(
-        &self,
-        handle: usize,
-        info_class: u32,
-        info: *mut u8,
-        info_len: u32,
-        ret_len: *mut u32,
-    ) -> i64 {
-        unsafe { nt_query_information_process(handle, info_class, info, info_len, ret_len) }
-    }
-
-    fn query_system_information(
-        &self,
-        info_class: u32,
-        info: *mut u8,
-        info_len: u32,
-        ret_len: *mut u32,
-    ) -> i64 {
-        unsafe { nt_query_system_information(info_class, info, info_len, ret_len) }
-    }
-
-    fn close(&self, handle: usize) -> i64 {
-        unsafe { nt_close(handle) }
-    }
-}
-
 // ─── Tests ─────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -670,6 +616,8 @@ mod tests {
         assert_eq!(get_fallback_ssn("NtBogusFunction"), None);
     }
 
+    // Asserts live ntdll SSN resolution; the non-Windows path has its own test.
+    #[cfg(target_os = "windows")]
     #[test]
     fn resolve_ssn_uses_fallback_chain() {
         clear_ssn_cache();
@@ -691,6 +639,8 @@ mod tests {
         assert_eq!(ssn1, ssn2);
     }
 
+    // Asserts live ntdll SSN resolution; the non-Windows path has its own test.
+    #[cfg(target_os = "windows")]
     #[test]
     fn clear_ssn_cache_resets() {
         clear_ssn_cache();
@@ -719,11 +669,6 @@ mod tests {
             let ret = unsafe { direct_syscall_4(0x19, 0, 0, 0, 0) };
             assert_eq!(ret, -1);
         }
-    }
-
-    #[test]
-    fn real_syscall_provider_compiles() {
-        let _provider: Box<dyn SyscallProvider> = Box::new(RealSyscallProvider);
     }
 
     #[test]

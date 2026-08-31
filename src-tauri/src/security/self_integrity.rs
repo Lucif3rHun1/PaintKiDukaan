@@ -403,7 +403,7 @@ fn verify_authenticode_inner(path: &std::path::Path) -> Result<AuthenticodeRepor
             None
         };
 
-        return Ok(AuthenticodeReport { signed, signer, trusted: signed });
+        Ok(AuthenticodeReport { signed, signer, trusted: signed })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -442,13 +442,28 @@ mod tests {
         assert_ne!(h, [0u8; 32], "hash should not be all zeros");
     }
 
-    #[cfg(not(target_os = "windows"))]
+    // macOS has a real `codesign` implementation (see verify_authenticode_inner),
+    // so only the platforms that fall through to the stub assert `signed: false`.
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     #[test]
-    fn signature_check_on_non_windows_returns_signed_false() {
+    fn signature_check_on_stub_platforms_returns_signed_false() {
         let report = verify_authenticode().unwrap();
         assert!(!report.signed);
         assert!(!report.trusted);
         assert!(report.signer.is_none());
+    }
+
+    /// macOS returns a real codesign verdict, so assert the report is coherent
+    /// rather than a fixed value: an unsigned binary names no signer, and
+    /// `trusted` tracks `signed`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn signature_check_on_macos_is_self_consistent() {
+        let report = verify_authenticode().unwrap();
+        assert_eq!(report.trusted, report.signed);
+        if !report.signed {
+            assert!(report.signer.is_none());
+        }
     }
 
     #[test]

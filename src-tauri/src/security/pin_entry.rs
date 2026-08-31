@@ -88,7 +88,7 @@ pub fn try_unlock(
                 let new_salt = random_salt();
                 if let Ok(mut new_kek) = derive_pin_kek(pin, &new_salt, &target) {
                     let verifier = keywrap::pin_verifier_for_kek(&new_kek).to_vec();
-                    let wrap_result = crate::crypto::wrap::wrap_dek(&*result.dek, &new_kek);
+                    let wrap_result = crate::crypto::wrap::wrap_dek(&result.dek, &new_kek);
                     kdf::zeroize_key(&mut new_kek);
                     if let Ok(wrapped) = wrap_result {
                         let ts = std::time::SystemTime::now()
@@ -101,7 +101,7 @@ pub fn try_unlock(
                         updated.pin_wrapped_dek = wrapped;
                         updated.pin_verifier = verifier;
                         updated.updated_at = ts;
-                        if keywrap::update(&*conn, &updated).is_ok() {
+                        if keywrap::update(&conn, &updated).is_ok() {
                             log::info!(
                                 "pin_entry: KDF params migrated to 64MiB/t=3 for {:?}",
                                 result.role
@@ -217,6 +217,8 @@ mod tests {
         keystore_path
     }
 
+    // Requires the DPAPI-backed encrypted keystore, which only exists on Windows.
+    #[cfg(target_os = "windows")]
     #[test]
     fn try_unlock_real_pin() {
         let dir = tempfile::tempdir().unwrap();
@@ -231,6 +233,8 @@ mod tests {
         assert_eq!(result.db_path, real_db);
     }
 
+    // Requires the DPAPI-backed encrypted keystore, which only exists on Windows.
+    #[cfg(target_os = "windows")]
     #[test]
     fn try_unlock_decoy_pin() {
         let dir = tempfile::tempdir().unwrap();
@@ -245,6 +249,8 @@ mod tests {
         assert_eq!(result.db_path, decoy_db);
     }
 
+    // Requires the DPAPI-backed encrypted keystore, which only exists on Windows.
+    #[cfg(target_os = "windows")]
     #[test]
     fn try_unlock_wrong_pin() {
         let dir = tempfile::tempdir().unwrap();

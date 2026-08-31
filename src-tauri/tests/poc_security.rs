@@ -1,5 +1,15 @@
 //! Phase-2 PoC tests for security findings (paintkiduakan-security).
 //!
+//! # !! INVERTED POLARITY — THIS IS NOT A REGRESSION SUITE !!
+//!
+//! Most tests here assert that a vulnerability **still reproduces**. A PASS is
+//! BAD NEWS (the hole is open); a FAILURE is GOOD NEWS (the hole was fixed).
+//! Do not "fix" a failing test by restoring the vulnerable behaviour — invert
+//! the test instead, the way `poc_r1_*` and `poc_s6_*` below already are.
+//!
+//! Tests whose name says `_rejects_` / `_denies_` have already been inverted
+//! and DO read as a normal regression test (pass = fixed).
+//!
 //! Static + behavioral reproduction of the prior audit's top findings.
 //! Safe by construction: no real services, no real registry writes, no real
 //! subprocess execution. Toy inputs and source-grep assertions only.
@@ -10,54 +20,58 @@ use std::path::PathBuf;
 // R-1 — HKCU UninstallString command injection (CWE-78)
 // ===========================================================================
 
-/// Reproduce R-1: build the UninstallString the way `install_cleanup.rs`
-/// does, with a malicious `app_dir` containing a `"` character, then show
-/// the resulting shell command that Windows would execute at uninstall.
+/// R-1 (FIXED — this test is INVERTED: pass = vulnerability absent).
+///
+/// `install_cleanup.rs` no longer interpolates a caller-controlled directory
+/// into a `cmd /c rmdir ...` string at all; it writes a bare quoted path to
+/// the uninstaller. The remaining injection channel was `InstallLocation`,
+/// which lives under HKCU and is writable by any process running as the user.
+/// The source must now reject a path containing `"` outright — cmd.exe quoting
+/// is not composably escapable, so escaping is not an option.
 #[test]
-fn poc_r1_uninstall_string_is_injectable() {
-    // Attacker plants a path with a quote + command separator + payload
-    // + cmd.exe comment char `#` to swallow the trailing `"`.
-    let malicious_app_dir: PathBuf = PathBuf::from(
-        r#"C:\Users\Bob\"& calc.exe & rem ATTACKER_PAYLOAD"#,
-    );
+fn poc_r1_uninstall_string_rejects_quote_injection() {
+    // The original PoC vector, kept verbatim as the test input.
+    let malicious_app_dir: PathBuf =
+        PathBuf::from(r#"C:\Users\Bob\"& calc.exe & rem ATTACKER_PAYLOAD"#);
 
-    // This is the exact format string from src-tauri/src/security/install_cleanup.rs:16
-    let uninstall_cmd =
-        format!("cmd /c rmdir /s /q \"{}\"", malicious_app_dir.display());
+    let src = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/security/install_cleanup.rs"),
+    )
+    .expect("must be able to read src/security/install_cleanup.rs");
 
-    let cmd_string = uninstall_cmd.clone();
-
-    // 1. Payload survives the unescaped interpolation.
+    // 1. The shell wrapper is gone — no `cmd /c` anywhere in the module.
     assert!(
-        cmd_string.contains("& calc.exe"),
-        "attacker payload `& calc.exe` must survive the unescaped interpolation: {cmd_string}"
+        !src.contains("cmd /c"),
+        "UninstallString must not route through cmd.exe at all"
     );
-
-    // 2. cmd.exe sees an odd number of unescaped double quotes, so it
-    //    parses the `&`-separated tokens as separate commands. With our
-    //    payload there are 3 quotes: wrapper-opener, attacker-injected,
-    //    wrapper-closer. 3 is odd → cmd.exe treats the path as
-    //    `"C:\Users\Bob\"` (closes early) and runs `calc.exe` after `&`.
-    let quote_count = cmd_string.chars().filter(|c| *c == '"').count();
-    assert_eq!(
-        quote_count, 3,
-        "expected 3 quotes (2 wrapper + 1 injected) → cmd.exe injection; got {quote_count}: {cmd_string}"
-    );
-
-    // 3. The attacker-injected `"` actually breaks the wrapper: the path
-    //    argument that cmd.exe reads is `"C:\Users\Bob\"` (terminated at
-    //    the attacker's quote), and everything after `&` is a new command.
     assert!(
-        cmd_string.contains(r#""C:\Users\Bob\""#),
-        "cmd.exe will parse the path as `C:\\Users\\Bob\\\"` (quote-terminated early): {cmd_string}"
+        !src.contains("rmdir /s /q"),
+        "the rmdir-the-app-dir construction must be gone"
+    );
+
+    // 2. The remaining interpolation is guarded by an explicit quote check.
+    assert!(
+        src.contains(r#"uninstaller_path.contains('"')"#),
+        "register_uninstall_inner must reject an uninstaller path containing a quote"
+    );
+    assert!(
+        src.contains("refusing to write UninstallString"),
+        "the quote rejection must return an error, not silently continue"
+    );
+
+    // 3. Behavioural mirror of that guard against the original vector: the
+    //    malicious path is rejected before any string is built.
+    let candidate = malicious_app_dir.display().to_string();
+    let accepted = !candidate.contains('"');
+    assert!(
+        !accepted,
+        "the attacker path must be rejected, not quoted into a command: {candidate}"
     );
 
     eprintln!(
-        "[R-1] Injected UninstallString:\n  {cmd_string}\n\
-         → cmd.exe will execute: rmdir C:\\Users\\Bob\\\"& calc.exe & rem ATTACKER_PAYLOAD\n\
-         → result: arbitrary command (`calc.exe`) runs as the user when the \
-         user clicks \"Uninstall\" in Settings → Apps. Persisted to \
-         HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PaintKiDukaan."
+        "[R-1] FIXED: no cmd.exe wrapper remains, and register_uninstall_inner \
+         rejects any uninstaller path containing `\"` before writing \
+         HKCU\\...\\Uninstall\\in.paintkiduakan.master\\UninstallString."
     );
 }
 
@@ -110,6 +124,19 @@ fn poc_s2_cmd_print_raw_has_no_authorize_call() {
 /// Reproduce S-1/R-9: statically verify that `security::mod.rs::install`
 /// is never invoked from `lib.rs::run`, AND that 29+ security modules are
 /// declared but most have no init/install that is actually called.
+///
+/// SEVERITY DOWNGRADE (verified 2026-08): this is NOT a privilege hole.
+/// `security::install` only chains `ipc_auth::install`, which registers a
+/// window-focus handler that refreshes `last_activity` (ipc_auth.rs:1010-1022).
+/// ACL enforcement is per-command via `authorize()`, not via the builder, so
+/// nothing is unguarded because of this. The only live consequence is that the
+/// idle timeout does not reset on window focus — and it is already reset by
+/// `touch_activity` (auth/commands.rs), `unlock`, `restore_from_recovery`, and
+/// `lockout.rs`, all of which write `last_activity`. The focus handler is
+/// therefore redundant dead code, not a missing control. Left unwired
+/// deliberately: `security::install` takes an `&AppState` that lib.rs does not
+/// bind (it constructs the state inline in `.manage(...)`), so wiring it is a
+/// refactor rather than a one-line change, for zero security gain.
 #[test]
 fn poc_s1_security_install_never_called_from_lib_rs() {
     let lib_rs = std::fs::read_to_string(
@@ -237,41 +264,60 @@ fn poc_s5_pde_commands_have_no_authorize() {
 // S-6 — RoleGuard defaults to "owner" on null user
 // ===========================================================================
 
-/// Reproduce S-6: simulate the exact lookup `RoleGuard.tsx L17` performs
-/// when the session user is null.
+/// S-6 (FIXED — this test is INVERTED: pass = vulnerability absent).
+///
+/// The old finding was that `roleGuard.tsx` resolved a null session user to
+/// `"owner"`, so any null-user state satisfied every `minRole` gate. The
+/// source now resolves a missing role to level `-1` (deny). This test reads
+/// the real file instead of mirroring the old logic in Rust — the previous
+/// version hardcoded the buggy behaviour and therefore passed forever.
 #[test]
-fn poc_s6_role_guard_null_user_returns_owner_level() {
-    // Mirror of ROLE_HIERARCHY from roleGuard.tsx (top of file).
-    let role_hierarchy = |r: &str| -> i32 {
-        match r {
-            "stocker" => 0,
-            "cashier" => 1,
-            "owner" => 2,
-            _ => 0,
-        }
-    };
+fn poc_s6_role_guard_null_user_is_denied() {
+    let guard = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/lib/security/roleGuard.tsx"),
+    )
+    .expect("must be able to read src/lib/security/roleGuard.tsx");
 
-    // Simulate `s.session.user?.role ?? "owner"` when session.user is null.
-    let user_role: Option<&str> = None;
-    let current_role = user_role.unwrap_or("owner");
-    let current_level = role_hierarchy(current_role);
-    let required_level = role_hierarchy("owner");
-
-    assert_eq!(current_role, "owner", "fallback must be 'owner'");
-    assert_eq!(current_level, 2, "ROLE_HIERARCHY[owner] must be 2 (highest)");
+    // The `?? "owner"` fallback must be gone.
     assert!(
-        current_level >= required_level,
-        "null user must satisfy any minRole gate (owner bypass confirmed)"
+        !guard.contains(r#"?? "owner""#),
+        "roleGuard.tsx must not fall back to the owner role: {guard}"
     );
 
-    // Also reproduce App.tsx L320 (`user?.role ?? "owner"`).
-    let app_user_role: Option<&str> = None;
-    let app_role = app_user_role.unwrap_or("owner");
-    assert_eq!(app_role, "owner");
+    // A missing/unknown role must resolve to -1 (below every real level).
+    assert!(
+        guard.contains("currentRole ? (ROLE_HIERARCHY[currentRole] ?? -1) : -1"),
+        "null user must resolve to level -1 (deny), not an owner-level allow: {guard}"
+    );
+    assert!(
+        guard.contains("ROLE_HIERARCHY[minRole] ?? -1"),
+        "an unknown minRole must also resolve to -1"
+    );
+
+    // Behavioural mirror of the fixed expression: null user vs minRole=stocker
+    // (the weakest gate) must still deny.
+    let role_level = |r: Option<&str>| -> i32 {
+        match r {
+            Some("stocker") => 0,
+            Some("cashier") => 1,
+            Some("owner") => 2,
+            Some(_) => -1, // unknown role → deny
+            None => -1,    // null user  → deny
+        }
+    };
+    let current_level = role_level(None);
+    assert_eq!(current_level, -1, "null user must be level -1");
+    for gate in ["stocker", "cashier", "owner"] {
+        assert!(
+            current_level < role_level(Some(gate)),
+            "null user must NOT satisfy the {gate} gate"
+        );
+    }
 
     eprintln!(
-        "[S-6] roleGuard.tsx L17 + App.tsx L320: null user → 'owner' → level 2. \
-         Any null-user state bypasses every minRole gate."
+        "[S-6] FIXED: roleGuard.tsx resolves a null session user to level -1, \
+         which is below every minRole gate including `stocker`."
     );
 }
 
@@ -299,7 +345,7 @@ fn poc_r3_bare_command_new_in_security_paths() {
                             if let Some(idx) = line.find("Command::new(") {
                                 let after = &line[idx + "Command::new(".len()..];
                                 let arg = after
-                                    .split(|c: char| c == ',' || c == ')')
+                                    .split([',', ')'])
                                     .next()
                                     .unwrap_or("")
                                     .trim()

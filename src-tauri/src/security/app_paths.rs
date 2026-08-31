@@ -73,7 +73,7 @@ fn derive(purpose: &str) -> String {
     let entropy = crate::obfstr!("paintkiduakan-master.keystore.v1");
     let mid = platform_machine_id();
     let mut sha = Sha256::new();
-    sha.update(&entropy);
+    sha.update(entropy);
     sha.update(mid.as_bytes());
     sha.update(purpose.as_bytes());
     let d = sha.finalize();

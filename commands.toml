@@ -4,6 +4,14 @@
 
 # Roles: public < stocker < cashier < owner
 # Public commands have no session requirement
+#
+# Two entries are stricter than they are reachable: `unlock` and
+# `wipe_and_reset` are marked "owner" but are only callable when no
+# session exists, so authorize() would deny every legitimate caller.
+# Neither calls it. `unlock` is gated by PIN + lockout, `wipe_and_reset`
+# denies when a session IS present. The rows are kept at "owner" because
+# they double as the owner-level fixture in the ipc_auth tests, and
+# because "owner" fails safe if enforcement is ever wired up.
 
 [commands]
 log_frontend = "public"

@@ -36,7 +36,7 @@ impl ProtectedDek {
 
     /// Return the key as a fixed-size array reference.
     pub fn as_array(&self) -> &[u8; 32] {
-        &*self.inner
+        &self.inner
     }
 
     /// Consume self and return the raw key. **Caller is responsible for

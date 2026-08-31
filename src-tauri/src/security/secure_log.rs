@@ -100,7 +100,7 @@ impl SecureLog {
 
         // Hash chain: SHA-256(prev_hash || canonical_json)
         let mut hasher = Sha256::new();
-        hasher.update(&self.prev_hash);
+        hasher.update(self.prev_hash);
         hasher.update(canonical.as_bytes());
         let hash = hasher.finalize();
         let mut entry_hash = [0u8; 32];
@@ -180,7 +180,7 @@ impl SecureLog {
 
             // Recompute hash.
             let mut hasher = Sha256::new();
-            hasher.update(&prev_hash);
+            hasher.update(prev_hash);
             hasher.update(&plaintext);
             let computed = hasher.finalize();
             let mut computed_hash = [0u8; 32];

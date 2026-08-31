@@ -27,6 +27,9 @@ use super::types::{AppState, Bootstrap, Session, UnlockResult, User, now_unix};
 // ---------------------------------------------------------------------------
 
 /// Returns the current bootstrap state of the app.
+///
+/// ACL: `public` per commands.toml — intentionally unauthenticated (it is what
+/// the frontend calls to decide whether to show setup, unlock, or the app).
 #[tauri::command(rename_all = "snake_case")]
 pub fn app_bootstrap(app: AppHandle, state: State<AppState>) -> Result<Bootstrap, AppError> {
     let app_dir = app
@@ -94,6 +97,12 @@ pub fn app_bootstrap(app: AppHandle, state: State<AppState>) -> Result<Bootstrap
 
 /// Explicit user-confirmed wipe called from the `keystore_error` recovery screen.
 /// Requires the user to actively choose this path — never triggered automatically.
+///
+/// ACL note: commands.toml lists this as `owner`, but that is unsatisfiable
+/// here by construction — the command is only reachable *before* the DB is
+/// unlocked, and the body below hard-denies when a session exists. Calling
+/// `authorize("wipe_and_reset")` would make it permanently unreachable.
+/// The no-session guard is the enforcement.
 #[tauri::command(rename_all = "snake_case")]
 pub fn wipe_and_reset(app: AppHandle, state: State<AppState>) -> Result<(), AppError> {
     let session = state.session.lock().map_err(|e| AppError::Internal(e.to_string()))?;
@@ -115,6 +124,10 @@ pub fn wipe_and_reset(app: AppHandle, state: State<AppState>) -> Result<(), AppE
 // ---------------------------------------------------------------------------
 
 /// Unlock the database with the owner's PIN.
+///
+/// ACL note: commands.toml lists this as `owner`, but `unlock` is the command
+/// that *creates* the session — calling `authorize` here would deny every
+/// caller and brick login. The PIN check plus `lockout` is the enforcement.
 #[tauri::command(rename_all = "snake_case")]
 pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppError> {
     let db_path = {
@@ -246,6 +259,10 @@ pub fn lock(state: State<AppState>) -> Result<(), AppError> {
 /// Update the last-activity timestamp (called by frontend on user interaction).
 #[tauri::command(rename_all = "snake_case")]
 pub fn touch_activity(state: State<AppState>) -> Result<(), AppError> {
+    // ACL: `stocker` per commands.toml. Without this an unauthenticated IPC
+    // caller could keep an idle session alive forever, defeating the 30-minute
+    // timeout. `authorize` also does the idle-expiry check itself.
+    crate::security::ipc_auth::authorize("touch_activity", state.inner())?;
     state
         .last_activity
         .store(now_unix(), std::sync::atomic::Ordering::SeqCst);

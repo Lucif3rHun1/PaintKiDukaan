@@ -99,7 +99,17 @@ fn register_uninstall_inner() -> Result<(), AppError> {
         fallback.to_string_lossy().to_string()
     });
 
-    // Quoted path — no user-controlled interpolation, safe from injection.
+    // R-1: `InstallLocation` lives under HKCU and is therefore writable by
+    // any process running as the user. A `"` in the path would terminate our
+    // wrapper quotes early and let the rest of the value run as a separate
+    // cmd.exe command at uninstall time. cmd.exe quoting is not composably
+    // escapable, so reject rather than escape. A legitimate Windows path can
+    // never contain `"`.
+    if uninstaller_path.contains('"') {
+        return Err(AppError::Internal(
+            "refusing to write UninstallString: uninstaller path contains a quote".into(),
+        ));
+    }
     let uninstall_cmd = format!("\"{}\"", uninstaller_path);
     // Encode as UTF-16 with NUL terminator for the wide registry API.
     // REG_SZ requires the terminating null in cbData.

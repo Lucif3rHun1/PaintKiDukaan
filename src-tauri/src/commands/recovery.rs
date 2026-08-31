@@ -200,6 +200,10 @@ pub(crate) fn first_launch_setup_at_path(
 /// wrap the DEK, and store the keywrap metadata.
 /// If decoy_pin + duress_pin + fake_shop_name are all provided, provisions a
 /// decoy DB with plausible fake data (PDE feature).
+///
+/// ACL: `public` per commands.toml — intentionally unauthenticated; this is the
+/// bootstrap path that creates the very first owner. It refuses to run once a
+/// DB already exists.
 #[tauri::command(rename_all = "snake_case")]
 pub fn first_launch_setup<R: tauri::Runtime>(
     state: State<AppState>,
@@ -279,6 +283,10 @@ pub fn set_recovery_passphrase(
 }
 
 /// Restore access using the recovery passphrase, then set a new PIN.
+///
+/// ACL: `public` per commands.toml — intentionally unauthenticated; it runs
+/// when the owner has lost their PIN and therefore cannot hold a session.
+/// Knowledge of the recovery passphrase is the credential.
 #[tauri::command(rename_all = "snake_case")]
 pub fn restore_from_recovery(
     state: State<AppState>,
@@ -342,7 +350,7 @@ pub fn restore_from_recovery(
 pub async fn cmd_pick_backup_file(state: State<'_, AppState>) -> Result<Option<String>, AppError> {
     ipc_auth::authorize_err("cmd_pick_backup_file", state.inner())?;
     let file = native_dialog::DialogBuilder::file()
-        .add_filter("PaintKiDukaan Backup", &["pkb1"])
+        .add_filter("PaintKiDukaan Backup", ["pkb1"])
         .open_single_file()
         .show()
         .map_err(|e| AppError::Internal(format!("backup-file dialog error: {e}")))?;
@@ -421,7 +429,7 @@ mod tests {
         let db_path = dir.join("paintkiduakan.db");
 
         std::fs::write(&db_path, b"db").unwrap();
-        std::fs::write(&db_path.with_extension("keystore"), b"ks").unwrap();
+        std::fs::write(db_path.with_extension("keystore"), b"ks").unwrap();
 
         wipe_existing_setup(&db_path).expect("partial wipe should succeed");
         assert!(!db_path.exists());

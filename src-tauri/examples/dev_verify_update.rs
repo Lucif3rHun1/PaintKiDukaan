@@ -61,7 +61,7 @@ fn make_fixture(path: &Path) -> io::Result<()> {
         .status()?;
     fs::remove_dir_all(&app)?;
     if !s.success() {
-        return Err(io::Error::new(io::ErrorKind::Other, "tar failed"));
+        return Err(io::Error::other("tar failed"));
     }
     Ok(())
 }
@@ -89,7 +89,7 @@ fn sign(path: &Path, key: &Path, sig: &Path) -> io::Result<()> {
     child.stdin.take().unwrap().write_all(format!("{}\n", DEV_PASSWORD).as_bytes())?;
     let status = child.wait()?;
     if !status.success() {
-        return Err(io::Error::new(io::ErrorKind::Other, "minisign sign failed"));
+        return Err(io::Error::other("minisign sign failed"));
     }
     Ok(())
 }

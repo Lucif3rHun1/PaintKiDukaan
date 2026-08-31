@@ -20,12 +20,10 @@ pub mod pde;
 pub mod pde_seed;
 pub mod pin_entry;
 pub mod priv_strip;
-pub mod raw_input;
 pub mod registry_watch;
 pub mod roles;
 pub mod secrets_compat;
 pub mod secure_delete;
-pub mod secure_desktop;
 pub mod secure_log;
 pub mod self_integrity;
 pub mod string_obfusc;
@@ -46,15 +44,15 @@ pub use secrets_compat::*;
 pub use secure_delete::*;
 pub use secure_log::*;
 pub use self_integrity::*;
-pub use syscall::{clear_ssn_cache, resolve_ssn_with_fallback, SyscallProvider};
+pub use syscall::{clear_ssn_cache, resolve_ssn_with_fallback};
 pub use usb_watch::*;
 
 pub fn install<R: tauri::Runtime>(
     builder: tauri::Builder<R>,
     state: &crate::commands::auth::AppState,
 ) -> tauri::Builder<R> {
-    let builder = ipc_auth::install(builder, state);
-    builder
+    
+    ipc_auth::install(builder, state)
 }
 
 /// Run all security module startup checks. Called from the Tauri setup hook.

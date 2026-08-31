@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(AppError::Forbidden("admin only".into()).user_message(), "Something went wrong.");
         assert_eq!(AppError::PathTraversal("../etc".into()).user_message(), "Something went wrong.");
         assert_eq!(AppError::LogInjection("\\nINJECTED".into()).user_message(), "Something went wrong.");
-        let io_err = std::io::Error::new(std::io::ErrorKind::Other, "disk full at /dev/sda1");
+        let io_err = std::io::Error::other("disk full at /dev/sda1");
         assert_eq!(AppError::Io(io_err).user_message(), "Something went wrong.");
     }
 }

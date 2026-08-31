@@ -57,7 +57,7 @@ pub fn provision_decoy_db_impl(
                  VALUES ('PR004', 'Primer 4L', 'L', 'Litre', 120000, 80000, 1, ?1, ?1)",
                 params![now],
             )?;
-            seed_decoy_data(&conn, fake_shop_name, now)?;
+            seed_decoy_data(conn, fake_shop_name, now)?;
             Ok::<_, rusqlite::Error>(())
         })?;
     }
@@ -321,7 +321,7 @@ pub fn change_duress_pin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::keywrap::{PinRole, KEYSTORE_SCHEMA};
+    
 
     #[test]
     fn decoy_db_path_is_sibling() {
@@ -333,6 +333,8 @@ mod tests {
         );
     }
 
+    // Requires the DPAPI-backed encrypted keystore, which only exists on Windows.
+    #[cfg(target_os = "windows")]
     #[test]
     fn provision_decoy_db_creates_rows() {
         let dir = tempfile::tempdir().unwrap();
@@ -385,6 +387,8 @@ mod tests {
         assert!(decoy_path.exists(), "decoy DB file must exist");
     }
 
+    // Requires the DPAPI-backed encrypted keystore, which only exists on Windows.
+    #[cfg(target_os = "windows")]
     #[test]
     fn migrate_single_to_pde_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();

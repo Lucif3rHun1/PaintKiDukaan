@@ -1029,7 +1029,7 @@ pub fn install<R: tauri::Runtime>(
 mod tests {
     use super::*;
     use crate::commands::auth::{BoundedSettings, User};
-    use std::collections::HashMap;
+    
     use std::sync::{Arc, Mutex};
 
     /// Build an `AppState` with the session set to `role` (or `None` for no session).
@@ -1049,6 +1049,7 @@ mod tests {
             settings: BoundedSettings::new(),
             scan_target: parking_lot::RwLock::new(String::new()),
             last_backup_unix_ms: Mutex::new(None),
+            last_backup_portable: Mutex::new(None),
             recovery_passphrase: Mutex::new(None),
             last_test_restore_unix_ms: Mutex::new(None),
             tray_status: Mutex::new("uninitialized"),

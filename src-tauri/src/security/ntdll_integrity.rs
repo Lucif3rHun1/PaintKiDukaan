@@ -390,8 +390,8 @@ mod tests {
             + file_header_size
             + optional_header_size
             + section_header_size;
-        let raw_size = ((headers_size as u32 + file_align - 1) / file_align) * file_align;
-        let text_raw_size = ((text_data.len() as u32 + file_align - 1) / file_align) * file_align;
+        let raw_size = (headers_size as u32).div_ceil(file_align) * file_align;
+        let text_raw_size = (text_data.len() as u32).div_ceil(file_align) * file_align;
         let total_size = (raw_size + text_raw_size) as usize;
 
         let mut pe = vec![0u8; total_size];

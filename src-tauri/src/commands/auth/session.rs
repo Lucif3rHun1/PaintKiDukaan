@@ -17,6 +17,9 @@ use super::lockout::{
 use super::types::{AppState, Session, User, now_unix};
 
 /// Return the current session (spec-shaped: `{ user, locked }`).
+///
+/// ACL: `public` per commands.toml — intentionally unauthenticated; it reports
+/// whether a session exists and never returns privileged data.
 #[tauri::command(rename_all = "snake_case")]
 pub fn current_session(state: State<AppState>) -> Result<Session, AppError> {
     super::lockout::build_session(&state)

@@ -160,6 +160,9 @@ pub struct AppState {
     pub scan_target: parking_lot::RwLock<String>,
     /// Timestamp of last successful backup (unix ms).
     pub last_backup_unix_ms: Mutex<Option<i64>>,
+    /// Whether the last backup taken this session was keyed with the recovery
+    /// passphrase (portable) rather than the SQLCipher DEK (machine-bound).
+    pub last_backup_portable: Mutex<Option<bool>>,
     pub recovery_passphrase: Mutex<Option<Zeroizing<String>>>,
     /// Timestamp of last successful test-restore (unix ms).
     pub last_test_restore_unix_ms: Mutex<Option<i64>>,
@@ -186,6 +189,7 @@ impl Default for AppState {
             settings: BoundedSettings::default(),
             scan_target: RwLock::new(String::new()),
             last_backup_unix_ms: Mutex::new(None),
+            last_backup_portable: Mutex::new(None),
             last_test_restore_unix_ms: Mutex::new(None),
             recovery_passphrase: Mutex::new(None),
             tray_status: Mutex::new("uninitialized"),

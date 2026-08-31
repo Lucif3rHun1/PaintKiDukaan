@@ -135,8 +135,8 @@ mod tests {
 
     #[test]
     fn multiple_literals_have_different_keys() {
-        let a = obfstr_encoded!("ab");
-        let b = obfstr_encoded!("xyz");
+        let _a = obfstr_encoded!("ab");
+        let _b = obfstr_encoded!("xyz");
         // Different lengths → different key base
         let key_a = 2u8.wrapping_add(0x5A);
         let key_b = 3u8.wrapping_add(0x5A);
