@@ -85,7 +85,13 @@ export function Cart({
         const uLabel = unitLabel(l.unit_type);
         return (
           <div
-            key={`${l.item_id}-${i}`}
+            key={
+              l.item_id != null
+                ? `i-${l.item_id}`
+                : l.formula_id != null
+                  ? `f-${l.formula_id}`
+                  : `c-${i}`
+            }
             className="border-t border-border px-3 py-2"
           >
             <div className="grid grid-cols-[2rem_1fr_auto_8rem_2rem] items-center gap-2 sm:grid-cols-[2.5rem_1fr_auto_auto_8rem_2.5rem]">
@@ -166,15 +172,21 @@ export function Cart({
                 title="Remove line"
               />
             </div>
-            {l.line_discount > 0 ? (
-              <div className="mt-1 flex items-center justify-end gap-2 text-xs">
-                <span className="text-muted-foreground">Discount</span>
-                <span className="text-destructive">-{formatRupeesFromPaise(l.line_discount)}</span>
+            <div className="mt-1 flex items-center justify-end gap-2 text-xs">
+              <span className="text-muted-foreground">Discount</span>
+              <MoneyInput
+                value={l.line_discount}
+                onChange={(v) => onUpdateLine(i, { line_discount: Math.max(0, v) })}
+                min={0}
+                disabled={!canOwner && kind === "final"}
+                className="w-24"
+              />
+              {l.line_discount > 0 ? (
                 <span className="font-medium text-foreground">
                   = {formatRupeesFromPaise(computeLineValue(l.qty, l.price, l.line_discount))}
                 </span>
-              </div>
-            ) : null}
+              ) : null}
+            </div>
           </div>
         );
       })}

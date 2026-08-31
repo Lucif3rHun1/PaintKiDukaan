@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle2,
-  PackagePlus,
   Paintbrush,
   Search,
   ScanBarcode,
@@ -39,6 +38,12 @@ interface Props {
   onCreateItem?: () => void;
   onCreateFormula?: () => void;
   acceptFormula?: boolean;
+  /**
+   * False parks the barcode listener. Exactly one mounted ItemSearchInput may
+   * listen at a time — a page-level input must pass `false` while a dialog that
+   * contains its own item search is open, or one scan fires both handlers.
+   */
+  scanEnabled?: boolean;
   display?: SearchDisplayConfig;
   /**
    * Optional scope that restricts which items appear in the search dropdown
@@ -70,6 +75,8 @@ type SearchHit = ItemSearchHit | FormulaSearchHit;
 function isFormula(hit: SearchHit): hit is FormulaSearchHit {
   return "kind" in hit && hit.kind === "formula";
 }
+
+const OPTION_ID_PREFIX = "item-search-option-";
 
 type StockStatus = "in-stock" | "low" | "out";
 
@@ -129,6 +136,7 @@ export function ItemSearchInput({
   acceptFormula = true,
   display,
   scope,
+  scanEnabled = true,
 }: Props) {
   const allowRow = (itemId: number): boolean => {
     const info = scope?.itemsByItemId.get(itemId);
@@ -142,6 +150,7 @@ export function ItemSearchInput({
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchHit[]>([]);
   const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
   const [scanHint, setScanHint] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [quickName, setQuickName] = useState("");
@@ -329,6 +338,7 @@ export function ItemSearchInput({
   }
 
   useBarcodeScan({
+    enabled: scanEnabled,
     onScan: (barcode) => {
       const trimmed = barcode.trim();
       if (trimmed.length === 0) return;
@@ -359,14 +369,29 @@ export function ItemSearchInput({
     },
   });
 
-  const activeIndex = useMemo(() => {
-    if (results.length === 0) return -1;
-    if (allowOutOfStock) return 0;
+  // Reset to the first selectable row whenever the result set changes (which
+  // includes every query change, since a new query replaces `results`).
+  useEffect(() => {
+    if (results.length === 0) {
+      setActiveIndex(-1);
+      return;
+    }
+    if (allowOutOfStock) {
+      setActiveIndex(0);
+      return;
+    }
     const firstInStock = results.findIndex((r) =>
       isFormula(r) ? true : stockStatus(r) !== "out",
     );
-    return firstInStock === -1 ? 0 : firstInStock;
+    setActiveIndex(firstInStock === -1 ? 0 : firstInStock);
   }, [results, allowOutOfStock]);
+
+  useEffect(() => {
+    if (activeIndex < 0) return;
+    listboxRef.current
+      ?.querySelector<HTMLElement>(`#${OPTION_ID_PREFIX}${activeIndex}`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex]);
 
   useEffect(() => {
     if (!open) return;
@@ -384,11 +409,13 @@ export function ItemSearchInput({
 
   function handlePick(hit: SearchHit) {
     onPick(hit);
+    // Focus first: any onFocus→setOpen(true) it triggers is overwritten by the
+    // setOpen(false) below in the same batch, and `onFocus` is now gated on a
+    // non-empty query anyway.
+    inputRef.current?.focus();
     setQuery("");
     setOpen(false);
     setQuickSuggestions([]);
-    // ponytail: removed focus() — it re-triggered onFocus→setOpen(true), causing the
-    // double-click/enter bug where the dropdown stayed open after picking an item.
   }
 
   async function handleQuickSave() {
@@ -451,6 +478,11 @@ export function ItemSearchInput({
             aria-expanded={open && query.trim().length > 0}
             aria-controls="item-search-listbox"
             aria-autocomplete="list"
+            aria-activedescendant={
+              open && activeIndex >= 0 && results.length > 0
+                ? `${OPTION_ID_PREFIX}${activeIndex}`
+                : undefined
+            }
             placeholder={acceptFormula ? "Scan barcode or search item / shade ID…" : "Scan barcode or search item…"}
             value={query}
             onChange={(event) => {
@@ -458,24 +490,37 @@ export function ItemSearchInput({
               setOpen(true);
               if (scanHint) setScanHint(null);
             }}
-            onFocus={() => setOpen(true)}
+            onFocus={(event) => {
+              if (event.currentTarget.value.trim()) setOpen(true);
+            }}
             autoComplete="off"
             autoCorrect="off"
             autoCapitalize="none"
             spellCheck={false}
             onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                if (results.length === 1) {
-                  const r0 = results[0];
-                  if (!allowOutOfStock && !isFormula(r0) && stockStatus(r0) === "out") return;
-                  event.preventDefault();
-                  handlePick(r0);
-                } else if (activeIndex >= 0 && results[activeIndex]) {
-                  const r = results[activeIndex];
-                  if (!allowOutOfStock && !isFormula(r) && stockStatus(r) === "out") return;
-                  event.preventDefault();
-                  handlePick(r);
-                }
+              if (event.key === "ArrowDown") {
+                if (results.length === 0) return;
+                event.preventDefault();
+                setOpen(true);
+                setActiveIndex((i) => Math.min(i + 1, results.length - 1));
+              } else if (event.key === "ArrowUp") {
+                if (results.length === 0) return;
+                event.preventDefault();
+                setActiveIndex((i) => Math.max(i - 1, 0));
+              } else if (event.key === "Home") {
+                if (results.length === 0) return;
+                event.preventDefault();
+                setActiveIndex(0);
+              } else if (event.key === "End") {
+                if (results.length === 0) return;
+                event.preventDefault();
+                setActiveIndex(results.length - 1);
+              } else if (event.key === "Enter") {
+                const r = activeIndex >= 0 ? results[activeIndex] : undefined;
+                if (!r) return;
+                if (!allowOutOfStock && !isFormula(r) && stockStatus(r) === "out") return;
+                event.preventDefault();
+                handlePick(r);
               } else if (event.key === "Escape") {
                 setOpen(false);
               }
@@ -494,32 +539,6 @@ export function ItemSearchInput({
             Scan
           </Button>
         </div>
-        {onCreateItem ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            icon={PackagePlus}
-            onClick={onCreateItem}
-            title="Create a new item"
-            className="hidden"
-          >
-            New item
-          </Button>
-        ) : null}
-        {onCreateFormula && acceptFormula ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            icon={Paintbrush}
-            onClick={onCreateFormula}
-            title="Create a new shade formula"
-            className="hidden"
-          >
-            New formula
-          </Button>
-        ) : null}
       </div>
       {scanHint ? (
         <div
@@ -548,6 +567,7 @@ export function ItemSearchInput({
                 return (
                   <button
                     key={`f-${hit.id}`}
+                    id={`${OPTION_ID_PREFIX}${index}`}
                     type="button"
                     role="option"
                     aria-selected={isActive}
@@ -585,6 +605,7 @@ export function ItemSearchInput({
               return (
                 <button
                   key={`i-${hit.id}`}
+                  id={`${OPTION_ID_PREFIX}${index}`}
                   type="button"
                   role="option"
                   aria-selected={isActive}
@@ -720,16 +741,30 @@ export function ItemSearchInput({
               {quickError ? (
                 <p className="mt-2 text-xs text-destructive">{quickError}</p>
               ) : null}
-              <button
-                type="button"
-                onClick={() => {
-                  setOpen(false);
-                  onCreateItem();
-                }}
-                className="mt-2 text-xs text-primary hover:underline"
-              >
-                Add item
-              </button>
+              <div className="mt-2 flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    onCreateItem();
+                  }}
+                  className="text-xs text-primary hover:underline"
+                >
+                  Add item
+                </button>
+                {onCreateFormula && acceptFormula ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpen(false);
+                      onCreateFormula();
+                    }}
+                    className="text-xs text-primary hover:underline"
+                  >
+                    New shade formula
+                  </button>
+                ) : null}
+              </div>
             </div>
           ) : (
             <div className="p-3 text-xs text-muted-foreground">No items found</div>

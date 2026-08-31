@@ -51,6 +51,15 @@ function ToastItem({ toast: t }: { toast: Toast }) {
     >
       {icons[t.variant]}
       <span className="text-foreground">{t.message}</span>
+      {t.href ? (
+        <a
+          href={t.href}
+          onClick={() => toast.dismiss(t.id)}
+          className="shrink-0 font-medium text-primary underline underline-offset-2"
+        >
+          Open
+        </a>
+      ) : null}
       <button
         onClick={() => toast.dismiss(t.id)}
         aria-label="Dismiss"

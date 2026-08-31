@@ -44,7 +44,7 @@ import {
 import type { ColumnDef } from "../../components/ui";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { toast } from "../../lib/feedback/toast";
-import { invalidateList, invalidateListMetrics } from "../../lib/query";
+import { invalidateList, invalidateListMetrics, invalidateStockViews } from "../../lib/query";
 import { adjustStock, getSetting, listBrands, listItemsPaged, listStockHealthSummary, normalizeItemNames, updateItem } from "./api";
 import { formatItemName } from "./display";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -493,8 +493,7 @@ export function ItemList({ role }: Props) {
       setStockAdjustQty("");
       setStockAdjustDir("add");
       void stockHealth.refetch();
-      void invalidateList(queryClient, "cmd_list_items_paged");
-      void invalidateListMetrics(queryClient, "stock_health_summary");
+      void invalidateStockViews(queryClient);
     } catch (e) {
       toast.error(extractError(e));
     } finally {

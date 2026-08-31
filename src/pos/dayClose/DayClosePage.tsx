@@ -8,7 +8,7 @@
 
 const VARIANCE_TOLERANCE_PAISE = 500; // ₹5
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, CheckCircle2 } from "lucide-react";
 import { invalidateList } from "@/lib/query/invalidateList";
@@ -45,6 +45,7 @@ import type {
 } from "../types";
 import { todayLocalYyyymmdd, formatDateForDisplay } from "../../lib/date";
 import { extractError } from "../../lib/extractError";
+import { useAutosave } from "../hooks/useAutosave";
 import { useDirtyForm } from "../hooks/useDirtyForm";
 
 const DENOMINATIONS = [2000, 500, 200, 100, 50, 20, 10, 5, 2, 1] as const;
@@ -118,6 +119,51 @@ export default function DayClosePage({ user }: Props) {
   const [confirming, setConfirming] = useState(false);
   const [alreadyClosed, setAlreadyClosed] = useState(false);
   const [todayCloses, setTodayCloses] = useState<DayClose[]>([]);
+  // Once the user types an opening balance it is theirs — the date-change
+  // effect must never overwrite it with the server's last-opening figure.
+  const openingEditedRef = useRef(false);
+  const denomGridRef = useRef<HTMLDivElement>(null);
+  const confirmActionsRef = useRef<HTMLDivElement>(null);
+
+  const autosaveData = useMemo(
+    () =>
+      view === "form"
+        ? { date, openingRupees, cashInRupees, cashOutRupees, countedRupees, notes, denom, useDenom }
+        : null,
+    [view, date, openingRupees, cashInRupees, cashOutRupees, countedRupees, notes, denom, useDenom],
+  );
+  const { draft, loading: draftLoading, resetDraft } = useAutosave("day_close", autosaveData);
+  const draftRestored = useRef(false);
+
+  useEffect(() => {
+    if (view !== "form" || draftLoading || draftRestored.current || !draft) return;
+    draftRestored.current = true;
+    try {
+      const d = JSON.parse(draft.data_json) as Partial<{
+        date: string;
+        openingRupees: string;
+        cashInRupees: string;
+        cashOutRupees: string;
+        countedRupees: string;
+        notes: string;
+        denom: Record<number, number>;
+        useDenom: boolean;
+      }>;
+      if (d.openingRupees != null) {
+        openingEditedRef.current = true;
+        setOpeningRupees(d.openingRupees);
+      }
+      if (d.date) setDate(d.date);
+      if (d.cashInRupees != null) setCashInRupees(d.cashInRupees);
+      if (d.cashOutRupees != null) setCashOutRupees(d.cashOutRupees);
+      if (d.countedRupees != null) setCountedRupees(d.countedRupees);
+      if (d.notes != null) setNotes(d.notes);
+      if (d.denom) setDenom(d.denom);
+      if (d.useDenom != null) setUseDenom(d.useDenom);
+    } catch {
+      void resetDraft();
+    }
+  }, [view, draft, draftLoading, resetDraft]);
 
   const dirty = useMemo(() => {
     if (view !== "form") return false;
@@ -165,7 +211,7 @@ export default function DayClosePage({ user }: Props) {
       backupGateCheck().then((d) => { if (!cancelled) setGate(d ?? null); }),
       cashSalesFor(user.id, date).then((d) => { if (!cancelled) setSummary(d ?? null); }),
       lastOpeningFor(user.id, date).then((n) => {
-        if (!cancelled) setOpeningRupees(String((n ?? 0) / 100));
+        if (!cancelled && !openingEditedRef.current) setOpeningRupees(String((n ?? 0) / 100));
       }),
       listDayClose(365).then((closes) => {
         if (!cancelled) setAlreadyClosed(closes.some((c) => c.day === date));
@@ -177,6 +223,11 @@ export default function DayClosePage({ user }: Props) {
     });
     return () => { cancelled = true; };
   }, [view, user.id, date, queryClient]);
+
+  useEffect(() => {
+    if (!confirming) return;
+    confirmActionsRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+  }, [confirming]);
 
   const denomTotal = useMemo(
     () => DENOMINATIONS.reduce((sum, d) => sum + d * (denom[d] || 0), 0),
@@ -247,6 +298,8 @@ export default function DayClosePage({ user }: Props) {
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void invalidateList(queryClient, "cmd_list_day_close_paged");
       setPreview(pv);
+      void resetDraft();
+      draftRestored.current = true;
       resetDirty();
       setView("summary");
       resetFormState();
@@ -258,6 +311,7 @@ export default function DayClosePage({ user }: Props) {
   }
 
   function resetFormState() {
+    openingEditedRef.current = false;
     setDate(todayLocalYyyymmdd());
     setOpeningRupees("0");
     setCashInRupees("0");
@@ -342,7 +396,10 @@ export default function DayClosePage({ user }: Props) {
               <div data-testid="opening-cash">
                 <MoneyInput
                   value={openingPaise}
-                  onChange={(paise) => setOpeningRupees(String(paise / 100))}
+                  onChange={(paise) => {
+                    openingEditedRef.current = true;
+                    setOpeningRupees(String(paise / 100));
+                  }}
                   min={0}
                   className="w-full"
                 />
@@ -380,11 +437,13 @@ export default function DayClosePage({ user }: Props) {
 
           {useDenom ? (
             <>
-              <div className="grid grid-cols-5 gap-2 lg:grid-cols-10">
-                {DENOMINATIONS.map((d) => (
+              <div ref={denomGridRef} className="grid grid-cols-5 gap-2 lg:grid-cols-10">
+                {DENOMINATIONS.map((d, i) => (
                   <label key={d} className="space-y-0.5 text-center">
                     <span className="text-xs text-muted-foreground">₹{d}</span>
                     <input
+                      autoFocus={i === 0}
+                      aria-label={`Count of ₹${d} notes`}
                       type="number"
                       min="0"
                       step="1"
@@ -392,6 +451,14 @@ export default function DayClosePage({ user }: Props) {
                       onChange={(e) =>
                         setDenom({ ...denom, [d]: Math.max(0, Number(e.target.value) || 0) })
                       }
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter") return;
+                        e.preventDefault();
+                        const inputs = Array.from(
+                          denomGridRef.current?.querySelectorAll<HTMLInputElement>("input") ?? [],
+                        );
+                        inputs[inputs.indexOf(e.currentTarget) + 1]?.focus();
+                      }}
                       className="input w-full text-center text-xs"
                     />
                   </label>
@@ -506,7 +573,7 @@ export default function DayClosePage({ user }: Props) {
                 }
               />
             </div>
-            <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-4">
+            <div ref={confirmActionsRef} className="flex flex-wrap justify-end gap-2 border-t border-border pt-4">
               {gate?.needs_prompt ? (
                 <>
                   <Button onClick={() => submit("back_up")} loading={submitting}>

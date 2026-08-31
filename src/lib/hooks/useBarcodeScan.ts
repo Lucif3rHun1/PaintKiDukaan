@@ -44,12 +44,10 @@ export function useBarcodeScan({ onScan, enabled = true }: UseBarcodeScanOptions
 
   useEffect(() => {
     if (!enabled) return;
-    let cancelled = false;
     const unlistenPromise = listen<ScanEventPayload>("barcode:scan", (e) => {
       cbRef.current(e.payload.barcode);
     });
     return () => {
-      cancelled = true;
       void unlistenPromise.then((fn) => fn());
     };
   }, [enabled]);

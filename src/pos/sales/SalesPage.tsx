@@ -40,7 +40,7 @@ import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { saleStatus } from "./saleStatus";
 import { useQueryClient } from "@tanstack/react-query";
-import { invalidateList } from "@/lib/query/invalidateList";
+import { invalidateList, invalidateStockViews } from "@/lib/query/invalidateList";
 import { useSecurity } from "../../lib/security/state";
 import { useFormShortcuts } from "../../lib/shortcuts/useFormShortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
@@ -190,7 +190,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
         }))
       );
       setBillDiscount(sale.bill_discount);
-      setSplits(sale.payment_modes ?? []);
+      setSplits((sale.payment_modes ?? []) as PaymentSplit[]);
       if (sale.customer_id) {
         getCustomer(sale.customer_id).then((c) => {
           if (cancelled) return;
@@ -558,7 +558,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
           setSplits([]);
           setAckFlag(false);
           void refreshRecent();
-          void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+          void invalidateStockViews(queryClient);
           void invalidateList(queryClient, "cmd_list_sales_paged");
           void resetDraft();
           resetDirty();
@@ -566,9 +566,17 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
             shouldPrintAfterSaveRef.current = false;
             void tryPrintReceipt(id);
           }
-          // Navigate to detail page so the saved sale is visible
-          setHash(`#/sales/${id}`);
-          return kind === "final" ? `Bill #${id} saved` : kind === "fbill" ? `FBill #${id} saved` : `Quotation #${id} saved`;
+          // Stay on the page — the cashier's next customer is already waiting.
+          // The toast carries a link to the saved bill instead of navigating.
+          return {
+            message:
+              kind === "final"
+                ? `Bill #${id} saved`
+                : kind === "fbill"
+                  ? `FBill #${id} saved`
+                  : `Quotation #${id} saved`,
+            href: `#/sales/${id}`,
+          };
         },
         error: (e: unknown) => extractError(e),
       })
@@ -895,8 +903,10 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
                     <ItemSearchInput
                       onPick={handleItemPick}
                       onCreateItem={canOwner ? () => setCreateItemOpen(true) : undefined}
-                      onCreateFormula={canOwner ? () => setCreateFormulaOpen(true) : undefined}
                       display={{ showBrand: true }}
+                      scanEnabled={
+                        !createFormulaOpen && !createItemOpen && !createCustomerOpen
+                      }
                     />
                   </div>
                   {kind === "fbill" && (

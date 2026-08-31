@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, CheckCircle2, Save, Search, Trash2 } from "lucide-react";
-import { invalidateList } from "@/lib/query/invalidateList";
+import { invalidateList, invalidateStockViews } from "@/lib/query/invalidateList";
 
 import { Alert, Button, Card, KbdHint, Money, MoneyInput, PageHeader, QtyInput } from "../../components/ui";
 import { UnsavedChangesModal } from "../../components/ui/UnsavedChangesModal";
@@ -72,6 +72,7 @@ export default function ReturnPage({ user, onBack }: Props) {
   const [ownerPin, setOwnerPin] = useState("");
   const [status, setStatus] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [preLinkError, setPreLinkError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const [showExitModal, setShowExitModal] = useState(false);
@@ -149,10 +150,18 @@ export default function ReturnPage({ user, onBack }: Props) {
         if (sale) {
           setLinkedInvoices((prev) => (prev.some((s) => s.id === sale.id) ? prev : [...prev, sale]));
           markDirty();
+          return;
         }
+        setPreLinkError(
+          `Bill #${id} could not be found. This return is NOT linked to it — link the invoice before saving, or the refund will be recorded unscoped.`,
+        );
       })
-      .catch(() => {
-        // Silently fall back to empty linked list — user can add invoices manually.
+      .catch((e: unknown) => {
+        // Never fail silently: an unlinked return skips sold-qty validation, so
+        // the cashier must know the deep link did not take.
+        setPreLinkError(
+          `Bill #${id} could not be loaded (${extractError(e)}). This return is NOT linked to it — link the invoice before saving, or the refund will be recorded unscoped.`,
+        );
       });
   }, [markDirty]);
 
@@ -178,6 +187,15 @@ export default function ReturnPage({ user, onBack }: Props) {
     }
     const item = hit as ItemSearchHit;
     const source = scopeItemsByItemId.has(item.id) ? findSourceSaleItem(linkedInvoices, item.id) : null;
+    // A return is scoped to exactly one bill (the backend rejects sale_id <= 0).
+    // Refuse the second invoice here rather than after the whole cart is built.
+    const activeSaleId = lines.find((l) => l.sale_id != null && l.sale_id > 0)?.sale_id ?? null;
+    if (activeSaleId != null && source != null && source.sale_id !== activeSaleId) {
+      setFormError(
+        `${formatHitName(item)} was sold on bill #${source.sale_id}, but this return is already for bill #${activeSaleId}. Process bill #${source.sale_id} as a separate return.`,
+      );
+      return;
+    }
     setLines((prev) => {
       const existing = prev.find((line) => line.item_id === item.id);
       if (existing) {
@@ -284,6 +302,12 @@ export default function ReturnPage({ user, onBack }: Props) {
     }
     const saleIds = returnLines.map((l) => l.sale_id);
     const derivedSaleId = deriveSaleIdForReturn(saleIds);
+    if (derivedSaleId <= 0) {
+      setFormError(
+        "Link the bill this return belongs to — standalone returns are not supported. Search the invoice above, then re-pick the items.",
+      );
+      return;
+    }
     setSubmitting(true);
     const payload: CreateSaleReturnPayload = {
       sale_id: derivedSaleId,
@@ -309,8 +333,7 @@ export default function ReturnPage({ user, onBack }: Props) {
       clearAll();
       void resetDraft();
       resetDirty();
-      void invalidateList(queryClient, "cmd_list_items_paged");
-      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void invalidateStockViews(queryClient);
       void invalidateList(queryClient, "cmd_list_sale_returns_paged");
       void invalidateList(queryClient, "cmd_list_sales_paged");
       setStatus(`Return #${saved} saved`);
@@ -324,7 +347,12 @@ export default function ReturnPage({ user, onBack }: Props) {
 
   useFormShortcuts({
     onSubmit: () => void submit(),
-    onCancel: clearAll,
+    // Esc wipes the whole draft — no-op on an empty one so a stray keypress
+    // can't silently discard nothing-in-particular (matches InwardPage).
+    onCancel: () => {
+      if (lines.length === 0) return;
+      clearAll();
+    },
   });
   useFocusShortcut({
     key: "F2",
@@ -376,6 +404,12 @@ export default function ReturnPage({ user, onBack }: Props) {
             </span>
           </div>
         </PageHeader>
+
+        {preLinkError ? (
+          <Alert variant="destructive" title="Bill not linked" onDismiss={() => setPreLinkError(null)}>
+            {preLinkError}
+          </Alert>
+        ) : null}
 
         <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_24rem]">
           <div className="space-y-4">

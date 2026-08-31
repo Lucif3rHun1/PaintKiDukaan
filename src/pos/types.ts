@@ -9,7 +9,13 @@ export type {
 } from "../domain/types.generated.ts";
 
 export type PaymentMode = "cash" | "upi" | "card" | "bank" | "cheque" | "balance";
-export type PaymentSplit = import("../domain/types.generated.ts").PaymentSplit;
+// The codegen type declares `mode: string` because the Rust side stores it
+// as TEXT. Narrow it to the real union so lookups keyed by PaymentMode
+// typecheck instead of needing a cast at every use site.
+export type PaymentSplit = Omit<
+  import("../domain/types.generated.ts").PaymentSplit,
+  "mode"
+> & { mode: PaymentMode };
 export type SaleItem = import("../domain/types.generated.ts").SaleItem;
 
 // ---- Reports — handwritten until Rust reports types land in C6. ----

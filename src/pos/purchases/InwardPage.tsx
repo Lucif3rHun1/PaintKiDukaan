@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, PackagePlus, Printer, Truck, X } from "lucide-react";
-import { invalidateList } from "@/lib/query/invalidateList";
+import { invalidateList, invalidateStockViews } from "@/lib/query/invalidateList";
 import { Alert, Badge, EmptyState, Select, Skeleton } from "../../components/ui";
 
 import { Button, InlineDialog, Money, MoneyInput, PageHeader, QtyInput } from "../../components/ui";
@@ -402,6 +402,9 @@ export default function InwardPage({ user: _user, onExit }: Props) {
     void selectItemForEntry(hit.id);
   }, [selectItemForEntry]);
 
+  // Local-only. The default packaging is persisted in `commitEntry`, so
+  // arrowing through the <Select> no longer writes server state (and fires a
+  // toast) on every keystroke.
   function handleEntryPkgChange(purchaseUnitId: number) {
     const option = entryPkgOptions.find((o) => o.purchase_unit_id === purchaseUnitId);
     const newQtyPerPkg = option?.qty_per_purchase_unit ?? 1;
@@ -410,23 +413,22 @@ export default function InwardPage({ user: _user, onExit }: Props) {
       purchase_unit_id: purchaseUnitId,
       qty_per_purchase_unit: newQtyPerPkg,
     }));
-    // Capture item_id before async to avoid stale closure
-    const itemId = entry.item_id;
-    if (itemId > 0) {
-      const foundItem = items.find((i) => i.id === itemId);
-      const itemNameVal = foundItem ? formatItemName(foundItem, brands) : "item";
-      void setItemPackaging(itemId, purchaseUnitId, newQtyPerPkg)
-        .then(() => {
-          toast.success(`Updated default packaging for ${itemNameVal}`);
-          return getItemPackaging(itemId);
-        })
-        .then((pkgs) => {
-          setItemPackagingMap((prev) => new Map(prev).set(itemId, pkgs));
-        })
-        .catch((e: unknown) => {
-          toast.error(`Failed to save packaging: ${extractError(e)}`);
-        });
-    }
+  }
+
+  function persistEntryPackaging(entryToSave: typeof entry) {
+    const itemId = entryToSave.item_id;
+    const pkgId = entryToSave.purchase_unit_id;
+    if (itemId <= 0 || !pkgId) return;
+    const foundItem = items.find((i) => i.id === itemId);
+    const itemNameVal = foundItem ? formatItemName(foundItem, brands) : "item";
+    void setItemPackaging(itemId, pkgId, entryToSave.qty_per_purchase_unit)
+      .then(() => getItemPackaging(itemId))
+      .then((pkgs) => {
+        setItemPackagingMap((prev) => new Map(prev).set(itemId, pkgs));
+      })
+      .catch((e: unknown) => {
+        toast.error(`Failed to save packaging for ${itemNameVal}: ${extractError(e)}`);
+      });
   }
 
   function commitEntry() {
@@ -454,7 +456,10 @@ export default function InwardPage({ user: _user, onExit }: Props) {
       setDraft((p) => [...p, { ...entry, row_id: rowId, item_query: "" }]);
       setHighlightedRowId(rowId);
     }
+    persistEntryPackaging(entry);
     setEntry(emptyEntry(defaultLocationId));
+    // Back to the scanner so the next line needs no mouse and no F2.
+    document.querySelector<HTMLInputElement>('[data-shortcut="scan"]')?.focus();
   }
 
   function startEdit(index: number) {
@@ -542,8 +547,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
       resetDirty();
       setRecent(await listPurchases());
       void invalidateList(queryClient, "cmd_list_purchases_paged");
-      void invalidateList(queryClient, "cmd_list_items_paged");
-      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void invalidateStockViews(queryClient);
       setHash('#/inward');
       return res;
     } catch (e) {
@@ -868,6 +872,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
               display={{ priceField: "cost", showBrand: true }}
               onCreateItem={() => setAddItemOpen(true)}
               acceptFormula={false}
+              scanEnabled={!addItemOpen && !addVendorOpen}
             />
           </div>
         )}
@@ -918,6 +923,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
               <div>
                 <label className="mb-1 block text-xs font-medium text-muted-foreground">Quantity</label>
                 <input
+                  autoFocus
                   type="number"
                   min={0}
                   step={entry.unit_type === "pcs" ? 1 : 0.001}
@@ -937,11 +943,6 @@ export default function InwardPage({ user: _user, onExit }: Props) {
                   onChange={(e) => {
                     const v = Math.max(1, Number(e.target.value) || 1);
                     setEntry((p) => ({ ...p, qty_per_purchase_unit: v }));
-                  }}
-                  onBlur={() => {
-                    if (entry.item_id > 0 && entry.purchase_unit_id) {
-                      void setItemPackaging(entry.item_id, entry.purchase_unit_id, entry.qty_per_purchase_unit).catch(() => { /* packaging save failed; non-critical */ });
-                    }
                   }}
                   className="h-9 w-full rounded border border-border bg-card px-2 text-right text-sm tabular-nums outline-none transition-colors duration-fast focus:border-primary focus:ring-2 focus:ring-primary/20 motion-reduce:transition-none"
                 />
