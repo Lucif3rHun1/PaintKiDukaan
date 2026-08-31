@@ -40,7 +40,7 @@ pub struct ListPage<T: Serialize> {
 /// `"created_at"`).
 pub fn sanitize_sort(sort_field: Option<&str>, whitelist: &[&str], default: &str) -> String {
     match sort_field {
-        Some(f) if whitelist.iter().any(|w| *w == f) => f.to_string(),
+        Some(f) if whitelist.contains(&f) => f.to_string(),
         _ => default.to_string(),
     }
 }

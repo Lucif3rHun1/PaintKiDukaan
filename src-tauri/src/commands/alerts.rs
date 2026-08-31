@@ -237,7 +237,7 @@ ORDER BY a.created_at DESC
 fn list_alerts_for_role(conn: &rusqlite::Connection, role: &str) -> Result<Vec<Alert>, AppError> {
     let mut stmt = conn.prepare(ALERT_LIST_SELECT)?;
     let alerts: Result<Vec<Alert>, rusqlite::Error> = stmt
-        .query_map(params![role], |row| map_alert(row))?
+        .query_map(params![role], map_alert)?
         .collect();
     alerts.map_err(AppError::from)
 }
@@ -655,7 +655,7 @@ mod tests {
         .unwrap();
         db.with_conn(|conn| {
             resolve_alerts_by_entity(conn, AlertKind::LowStock, "item-x").unwrap();
-            let owner_alerts = list_alerts_for_role(conn, "owner").unwrap();
+            let _owner_alerts = list_alerts_for_role(conn, "owner").unwrap();
             let owner_alerts = list_alerts_for_role(conn, "owner").unwrap();
             assert!(owner_alerts.is_empty());
             Ok::<(), AppError>(())

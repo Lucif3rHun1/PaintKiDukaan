@@ -178,8 +178,8 @@ pub fn deactivate_unit(state: tauri::State<'_, AppState>, id: i64) -> AppResult<
 mod tests {
     #[test]
     fn unit_conversion_factor_must_be_positive() {
-        assert!((0.0_f64 > 0.0) == false);
-        assert!((1.0_f64 > 0.0) == true);
+        assert!(0.0_f64 <= 0.0);
+        assert!(1.0_f64 > 0.0);
     }
 
     #[test]

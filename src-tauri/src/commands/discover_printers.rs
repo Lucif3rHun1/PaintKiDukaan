@@ -393,7 +393,7 @@ pub fn discover_system_printers(
 
     #[cfg(target_os = "macos")]
     {
-        return discover_macos_printers();
+        discover_macos_printers()
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]

@@ -44,6 +44,9 @@ fn sanitize_log_input(level: &str, message: &str) -> Result<String, String> {
     Ok(sanitized)
 }
 
+/// ACL: `public` per commands.toml — intentionally unauthenticated so the
+/// frontend can report errors that happen before (or because of) a failed
+/// unlock. Input is length-capped and control-character-stripped above.
 #[tauri::command(rename_all = "snake_case")]
 fn log_frontend(level: String, message: String) -> Result<(), String> {
     if !cfg!(debug_assertions) && !matches!(level.as_str(), "error" | "warn") {
@@ -233,7 +236,7 @@ pub fn run() {
                 // so Settings → Master Health surfaces "Tray: unavailable" instead
                 // of the silent drop. Must precede the warn log so the user sees
                 // the status even if log streaming is buffered.
-                hardening::tray::set_tray_status(&app.handle(), "unavailable");
+                hardening::tray::set_tray_status(app.handle(), "unavailable");
                 log::warn!("Tray init failed (non-fatal): {}", e);
             }
 
@@ -258,17 +261,17 @@ pub fn run() {
 
             let handle = app.handle();
             let app_state = handle.state::<commands::auth::AppState>();
-            if let Err(e) = security::anti_forensic::install(&handle, &app_state) {
+            if let Err(e) = security::anti_forensic::install(handle, &app_state) {
                 log::warn!("Anti-forensic install failed (non-fatal): {e}");
             }
 
-            if let Err(e) = security::install_cleanup::register_uninstall_hook(&handle) {
+            if let Err(e) = security::install_cleanup::register_uninstall_hook(handle) {
                 log::warn!(
                     "Uninstall hook registration failed (data will NOT be wiped on uninstall): {e}"
                 );
             }
 
-            security::run_security_init(&handle, &app_state);
+            security::run_security_init(handle, &app_state);
 
             let app_title = concat!("PaintKiDukaan v", env!("CARGO_PKG_VERSION"));
             if let Some(main) = app.get_webview_window("main") {
@@ -344,6 +347,10 @@ pub fn run() {
             let app_state = handle.state::<commands::auth::AppState>();
             let updater = app_state.inner().updater.clone();
             updater.start_auto_check(handle.clone());
+
+            // Scheduled local backups. Spawns and returns immediately; the
+            // first evaluation is one tick away, so startup is untouched.
+            backup::scheduler::start(handle.clone());
 
             Ok(())
         })

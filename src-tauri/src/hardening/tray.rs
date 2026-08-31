@@ -60,13 +60,10 @@ pub fn init<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Erro
         .on_tray_icon_event(|tray, event| {
             // audit(F3): drop the Enter → refresh branch. Refresh is now
             // driven by window Show/Hide events (see `wire_window_visibility`).
-            match event {
-                TrayIconEvent::Click {
+            if let TrayIconEvent::Click {
                     button: MouseButton::Left,
                     ..
-                } => show_main_window(tray.app_handle()),
-                _ => {}
-            }
+                } = event { show_main_window(tray.app_handle()) }
         })
         .build(app)?;
 

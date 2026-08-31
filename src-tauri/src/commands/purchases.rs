@@ -912,7 +912,7 @@ mod tests {
         })
         .unwrap();
 
-        let res = create_inward(
+        let _res = create_inward(
             &db,
             1,
             NewPurchase {

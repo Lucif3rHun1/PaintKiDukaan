@@ -94,8 +94,8 @@ pub fn add_customer_type(
             id,
             name,
             is_active: true,
-            created_at: created_at,
-            updated_at: updated_at,
+            created_at,
+            updated_at,
         })
     })
 }
@@ -135,8 +135,8 @@ pub fn rename_customer_type(
             id,
             name,
             is_active: true,
-            created_at: created_at,
-            updated_at: updated_at,
+            created_at,
+            updated_at,
         })
     })
 }

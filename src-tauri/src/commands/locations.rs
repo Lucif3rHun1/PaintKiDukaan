@@ -157,7 +157,7 @@ pub fn deactivate_location(state: State<'_, AppState>, id: i64) -> AppResult<()>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    
     use crate::db::Db;
 
     #[test]

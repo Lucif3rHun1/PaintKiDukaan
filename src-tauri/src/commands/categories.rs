@@ -71,7 +71,7 @@ pub fn create_category(state: State<'_, AppState>, name: String) -> AppResult<Ca
             "INSERT INTO categories (name, is_active, created_at, updated_at) VALUES (?1, 1, (unixepoch('now') * 1000), (unixepoch('now') * 1000))",
             params![name],
         )?;
-        let id = tx.last_insert_rowid() as i64;
+        let id = tx.last_insert_rowid();
         Ok(Category {
             id,
             name,
