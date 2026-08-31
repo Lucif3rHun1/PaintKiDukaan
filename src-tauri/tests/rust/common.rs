@@ -207,7 +207,8 @@ fn seed_customer(db: &Db) {
             "INSERT INTO customers \
                 (name, phone, customer_type_id, is_flagged, opening_balance_paise, notes, is_active, created_at, updated_at) \
              VALUES ('Walk-in Customer', '9876543210', NULL, 0, 0, NULL, 1, \
-                     datetime('now','localtime'), datetime('now','localtime'))",
+                     (CAST(strftime('%s','now') AS INTEGER) * 1000), \
+                     (CAST(strftime('%s','now') AS INTEGER) * 1000))",
             [],
         )
         .expect("seed customer");
@@ -409,8 +410,8 @@ pub fn day_close_for(db: &Db, day: &str, location_id: i64) -> Option<paintkiduak
                     actual_cash_paise: r.get(10)?,
                     variance_paise: r.get(11)?,
                     note: r.get(12)?,
-                    created_at: r.get::<_, i64>(13)?.to_string(),
-                    updated_at: r.get::<_, i64>(14)?.to_string(),
+                    created_at: r.get::<_, i64>(13)?,
+                    updated_at: r.get::<_, i64>(14)?,
                     cash_in_paise: r.get(15)?,
                     cash_out_paise: r.get(16)?,
                 })

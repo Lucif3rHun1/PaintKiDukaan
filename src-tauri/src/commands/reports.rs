@@ -1311,6 +1311,16 @@ mod tests {
         // E53, E54, E55.
         let db = crate::db::Db::open_in_memory().expect("mem db");
         seed(&db);
+        // Sales deduct stock; without a balance every `sell` fails InsufficientStock.
+        db.with_conn(|c| -> anyhow::Result<()> {
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, last_movement_id, updated_at)
+                 VALUES (1, 1, 10, NULL, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
         let _ = sell(&db, "2026-06-19", 100, "cash");
         let _ = sell(&db, "2026-06-19", 200, "upi");
         let _ = sell(&db, "2026-06-20", 50, "cash");

@@ -109,8 +109,8 @@ fn blank_item() -> Item {
         barcode_format: Some("CODE128".into()),
         is_active: true,
         current_qty: 0.0,
-        created_at: "0".into(),
-        updated_at: "0".into(),
+        created_at: 0,
+        updated_at: 0,
         brand_id: None,
     }
 }

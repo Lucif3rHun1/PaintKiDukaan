@@ -53,3 +53,10 @@ HTMLDialogElement.prototype.close = function close() {
 // Silence console noise in tests
 vi.spyOn(console, "warn").mockImplementation(() => {});
 vi.spyOn(console, "error").mockImplementation(() => {});
+
+// jsdom implements no scrolling, so Element.scrollIntoView is absent. The
+// combobox calls it to keep the active option visible during arrow-key
+// navigation; without this the effect throws and unrelated assertions fail.
+if (!Element.prototype.scrollIntoView) {
+  Element.prototype.scrollIntoView = function scrollIntoView() {};
+}

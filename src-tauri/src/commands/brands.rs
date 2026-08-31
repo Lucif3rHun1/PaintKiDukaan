@@ -149,7 +149,7 @@ pub fn create_brand(state: State<'_, AppState>, name: String, prefix: String) ->
             "INSERT INTO brands (name, prefix, created_at, updated_at) VALUES (?1, ?2, (unixepoch('now') * 1000), (unixepoch('now') * 1000))",
             params![name, prefix],
         )?;
-        let id = tx.last_insert_rowid() as i64;
+        let id = tx.last_insert_rowid();
         tx.execute(
             "INSERT INTO brand_sequences (brand_id, prefix, next_seq, padding, updated_at) VALUES (?1, ?2, 1, 4, (unixepoch('now') * 1000))",
             params![id, prefix],
@@ -245,7 +245,7 @@ pub fn generate_brand_barcode(
         |r| r.get(0),
     )?;
     let seq = next_seq - 1;
-    if seq < 0 || seq > 9999 {
+    if !(0..=9999).contains(&seq) {
         return Err(AppError::Conflict(format!(
             "Sequence exhausted for brand {} (max 9999 codes per brand)",
             brand.name
@@ -321,27 +321,23 @@ mod tests {
     fn generate_brand_barcode_returns_code128_compatible() {
         let db = Db::open_in_memory().unwrap();
         db.with_raw(|c| {
+            // SCHEMA_FINAL already seeds default brands, so let AUTOINCREMENT
+            // pick the id rather than colliding on 1.
+            let brand_id: i64 = c
+                .query_row(
+                    "INSERT INTO brands (name, prefix, is_active, created_at, updated_at) \
+                     VALUES ('Test Brand', 'TE', 1, 0, 0) RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
             c.execute(
-                "CREATE TABLE brands (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, prefix TEXT NOT NULL)",
-                [],
+                "INSERT OR REPLACE INTO brand_sequences (brand_id, prefix, next_seq, padding, updated_at) \
+                 VALUES (?1, 'TE', 1, 4, 0)",
+                [brand_id],
             )
             .unwrap();
-            c.execute(
-                "CREATE TABLE brand_sequences (brand_id INTEGER PRIMARY KEY, next_seq INTEGER NOT NULL DEFAULT 1)",
-                [],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO brands (id, name, prefix) VALUES (1, 'Test', 'TE')",
-                [],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO brand_sequences (brand_id, next_seq) VALUES (1, 1)",
-                [],
-            )
-            .unwrap();
-            let code = super::generate_brand_barcode(c, 1, "item").unwrap();
+            let code = super::generate_brand_barcode(c, brand_id, "item").unwrap();
             assert!(code.starts_with("BR"));
             assert!(code.chars().all(|c| c.is_ascii_alphanumeric()));
         });

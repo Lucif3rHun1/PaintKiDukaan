@@ -131,14 +131,25 @@ fn record_payment_rejects_empty_mode() {
 // ============================================================================
 
 fn create_sale_for_customer(f: &Fixture, no: &str, total: i64, paid: i64) {
+    // Each call stamps a later created_at than the last so the ledger's
+    // newest-first ordering is deterministic; a fixed literal would tie.
+    static TICK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let at = now_ms() + TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Direct SQL insert — no CartLine needed for ledger tests.
     f.db.with_raw(|c| {
         c.execute(
-            "INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at) VALUES (?1, ?2, 'final', ?3, ?4, 0, ?4, ?5, '2026-07-24', '2026-07-24 10:00:00', '2026-07-24 10:00:00')",
-            rusqlite::params![no, CUSTOMER_ID, OWNER_ID, total, paid],
+            "INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at) VALUES (?1, ?2, 'final', ?3, ?4, 0, ?4, ?5, '2026-07-24', ?6, ?6)",
+            rusqlite::params![no, CUSTOMER_ID, OWNER_ID, total, paid, at],
         )
         .unwrap();
     });
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }
 
 fn record_payment(f: &Fixture, customer_id: i64, amount: i64, mode: &str) {

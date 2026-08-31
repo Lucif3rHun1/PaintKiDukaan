@@ -11,6 +11,9 @@ mod common;
 #[path = "rust/sales.rs"]
 mod sales;
 
+#[path = "rust/returns.rs"]
+mod returns;
+
 #[path = "rust/day_close.rs"]
 mod day_close;
 
@@ -31,3 +34,12 @@ mod customer_ledger;
 
 #[path = "rust/vendor_ledger.rs"]
 mod vendor_ledger;
+
+#[path = "rust/db_timestamp_migration.rs"]
+mod db_timestamp_migration;
+
+#[path = "rust/import_validation.rs"]
+mod import_validation;
+
+#[path = "rust/backup_scheduler.rs"]
+mod backup_scheduler;

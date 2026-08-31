@@ -245,7 +245,7 @@ fn receipt_print_generates_esc_pos_bytes() {
         terms: None,
         paper_size: Some("thermal-80mm".into()),
         sale_number: "INV-0001".into(),
-        created_at: "2026-07-14T10:00:00Z".into(),
+        created_at: 1_784_023_200_000, // 2026-07-14T10:00:00Z in epoch ms
         customer_name: Some("Walk-in".into()),
         items: vec![ReceiptItem {
             name: "Sample Paint 1L".into(),

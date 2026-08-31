@@ -186,6 +186,7 @@ mod tests {
         db.with_raw(|c| {
             c.execute("INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, is_active, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 1, 0, 0)", []).unwrap();
             c.execute("INSERT INTO vendors (name, opening_balance_paise, is_active, created_at, updated_at) VALUES ('V', 0, 1, 0, 0)", []).unwrap();
+            c.execute("INSERT INTO locations (id, name, zone, is_default, is_active, created_at, updated_at) VALUES (1, 'Main', NULL, 1, 1, 0, 0)", []).unwrap();
             c.execute("INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, created_at, updated_at) VALUES ('PINV-0001', 1, 1, 5000, 1, 0, 0)", []).unwrap();
             c.execute("INSERT INTO vendor_payments (vendor_id, purchase_id, mode, amount_paise, reference, note, created_at, created_by) VALUES (1, NULL, 'upi', 2000, NULL, NULL, 0, 1)", []).unwrap();
         });

@@ -26,10 +26,6 @@ describe("useUpdater", () => {
     vi.mocked(updaterIpc.cmdQuitApp).mockResolvedValue(undefined);
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
   it("checks once when the unlocked flow becomes enabled", async () => {
     // Given: the updater hook mounts while the app is locked.
     const { result, rerender } = renderHook(({ enabled }) => useUpdater(enabled), {
@@ -69,7 +65,7 @@ describe("useUpdater", () => {
 
   it("does not overwrite updateAvailable with checkFailed when a manual recheck fails", async () => {
     // Given: the automatic check has established that an update is required.
-    const checkSpy = vi.spyOn(updaterIpc, "cmdUpdateCheck")
+    const checkSpy = vi.mocked(updaterIpc.cmdUpdateCheck)
       .mockResolvedValueOnce({ kind: "updateAvailable", version: "0.3.3", notes: null })
       .mockRejectedValueOnce(new Error("network unavailable"));
     const { result } = renderHook(() => useUpdater(true));
@@ -80,12 +76,11 @@ describe("useUpdater", () => {
 
     // Then: the known required update remains blocking.
     expect(result.current.pending).toEqual({ kind: "updateAvailable", version: "0.3.3", notes: null });
-    checkSpy.mockRestore();
   });
 
   it("does not overwrite checkFailed with upToDate", async () => {
     // Given: the automatic check failed.
-    const checkSpy = vi.spyOn(updaterIpc, "cmdUpdateCheck")
+    const checkSpy = vi.mocked(updaterIpc.cmdUpdateCheck)
       .mockRejectedValueOnce(new Error("network unavailable"))
       .mockResolvedValueOnce({ kind: "upToDate" });
     const { result } = renderHook(() => useUpdater(true));
@@ -96,6 +91,5 @@ describe("useUpdater", () => {
 
     // Then: the unresolved failure remains visible.
     expect(result.current.pending).toEqual({ kind: "checkFailed", reason: "network unavailable" });
-    checkSpy.mockRestore();
   });
 });
