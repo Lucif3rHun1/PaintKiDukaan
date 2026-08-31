@@ -14,7 +14,7 @@ const api = vi.hoisted(() => ({
 vi.mock("../api", () => api);
 
 import { SalesListPage } from "./SalesListPage";
-import { hasMeaningfulDraftContent } from "./SalesPage";
+import { hasMeaningfulDraftContent } from "./useSaleDraft";
 
 function draft(formType: string, lines: readonly unknown[]): Draft {
   return {

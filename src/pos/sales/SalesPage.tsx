@@ -1,13 +1,8 @@
 // Production sales page — quotation vs final bill, customer picker, item
 // search + cart, split payments, recent sales, role-gated pricing.
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type FormEvent,
-} from "react";
+// The cart state machine lives in `useSaleDraft`; the create-on-the-fly
+// dialogs live in `SaleDialogs`. This file is layout + save/print wiring.
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ArrowLeft,
   Lock,
@@ -24,7 +19,6 @@ import {
   Button,
   Card,
   EmptyState,
-  InlineDialog,
   Money,
   MoneyInput,
   MoneyStatic,
@@ -36,6 +30,8 @@ import { CustomerAutocomplete } from "./CustomerAutocomplete";
 import { ItemSearchInput } from "@/components/ui/ItemSearchInput";
 import { Cart } from "./Cart";
 import { PaymentStrip } from "./PaymentStrip";
+import { SaleDialogs, useSaleDialogs } from "./SaleDialogs";
+import { useSaleDraft, type SaleKind } from "./useSaleDraft";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { saleStatus } from "./saleStatus";
@@ -45,13 +41,8 @@ import { useSecurity } from "../../lib/security/state";
 import { useFormShortcuts } from "../../lib/shortcuts/useFormShortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
 import { toTitleCase } from "../../lib/format/titleCase";
-import { formatHitName } from "../../domain/items/display";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
-import { CustomerForm } from "../../domain/customers/CustomerForm";
-import { getCustomer, editSale } from "../../domain/ipc";
-import { ItemForm } from "../../domain/items/ItemForm";
-import { listCustomerTypes } from "../../domain/customerTypes/api";
-import { FormulaForm } from "../../domain/formulas/FormulaForm";
+import { editSale } from "../../domain/ipc";
 import {
   convertQuotation,
   createSale,
@@ -59,7 +50,7 @@ import {
   getSale,
   listSales,
 } from "../api";
-import { PageBadgeCtx, useAutosave, useDirtyForm } from "../hooks";
+import { PageBadgeCtx } from "../hooks";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { formatDateForDisplay, todayLocalYyyymmdd } from "../../lib/date";
 import { ipc } from "../../shell/lib/ipc";
@@ -68,19 +59,10 @@ import {
   type ReceiptPrintSettings,
 } from "./printReceipt";
 import { loadString } from "../../shell/routes/settings/components/SettingsFields";
-import type {
-  CartLine,
-  ItemSearchHit,
-  NewSale,
-  PaymentSplit,
-  Sale,
-} from "../types";
-import type { Customer, CustomerType, Formula, FormulaSearchHit, SaleUnit } from "../../domain/types";
+import type { NewSale, Sale } from "../types";
+import type { Customer, SaleUnit } from "../../domain/types";
 import { listSaleUnits } from "../../domain/units/api";
 import { setHash } from "../../lib/navigate";
-import { computeLineValue } from "@/lib/cartMath";
-
-type Kind = "quotation" | "final" | "fbill";
 
 interface Props {
   user: { id: number; name: string; role: "owner" | "cashier" | "stocker" };
@@ -92,325 +74,43 @@ function isFlagged(c: Customer | null): boolean {
   return !!c && (c.is_flagged === true || c.is_active === false);
 }
 
-// ---- Unit-aware helpers ----
-function isDecimalUnit(unitType: string): boolean {
-  return unitType === "mtr" || unitType === "kg";
-}
-
-function unitLabel(unitType: string): string {
-  switch (unitType) {
-    case "mtr":
-      return "mtr";
-    case "kg":
-      return "kg";
-    default:
-      return "unit";
-  }
-}
-
-function qtyStep(unitType: string): number {
-  return isDecimalUnit(unitType) ? 0.001 : 1;
-}
-
-function clampQty(unitType: string, raw: number): number {
-  if (isDecimalUnit(unitType)) {
-    return Math.max(0.001, Math.round(raw * 1000) / 1000);
-  }
-  return Math.max(1, Math.round(raw));
-}
-
-export function hasMeaningfulDraftContent(lines: readonly CartLine[]): boolean {
-  return lines.some(
-    (l) =>
-      l.item_id != null ||
-      l.formula_id != null ||
-      (l.item_name ?? l.display_name ?? "").trim().length > 0,
-  );
-}
-
-function formatQty(qty: number, unitType: string): string {
-  if (isDecimalUnit(unitType)) {
-    return qty.toFixed(3).replace(/\.?0+$/, "") || "0";
-  }
-  return String(Math.round(qty));
-}
-
 export default function SalesPage({ user, onExit, editSaleId }: Props) {
   // ponytail: selector avoids re-render on unrelated session/phase changes
   const canOwner = useSecurity((s) => s.session.user?.role === "owner");
   const queryClient = useQueryClient();
 
-  const [kind, setKind] = useState<Kind>("final");
-  const [customer, setCustomer] = useState<Customer | null>(null);
-  const [lines, setLines] = useState<CartLine[]>([]);
-  const [billDiscount, setBillDiscount] = useState(0);
-  const [splits, setSplits] = useState<PaymentSplit[]>([]);
-  const [validityDays, setValidityDays] = useState(7);
-  const [walkIn, setWalkIn] = useState(true);
-  const [ackFlag, setAckFlag] = useState(false);
+  const draft = useSaleDraft({ editSaleId, onLoadFailed: onExit });
+  const {
+    kind, setKind,
+    customer, setCustomer,
+    lines,
+    billDiscount, setBillDiscount,
+    splits, setSplits,
+    validityDays, setValidityDays,
+    walkIn, setWalkIn,
+    ackFlag, setAckFlag,
+    subtotal, lineDiscountTotal, total, paid, balance,
+    isDirty, resetDirty, resetDraft,
+  } = draft;
+
+  const dialogs = useSaleDialogs();
+
   const [recent, setRecent] = useState<Sale[]>([]);
   const [loadingRecent, setLoadingRecent] = useState(false);
   const shouldPrintAfterSaveRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
   const [saleUnits, setSaleUnits] = useState<SaleUnit[]>([]);
-  const [lastUsedUnit, setLastUsedUnit] = useState("pcs");
-
-  const [createCustomerOpen, setCreateCustomerOpen] = useState(false);
-  const [createItemOpen, setCreateItemOpen] = useState(false);
-  const [createFormulaOpen, setCreateFormulaOpen] = useState(false);
-  const [customerTypes, setCustomerTypes] = useState<CustomerType[]>([]);
 
   const [showExitModal, setShowExitModal] = useState(false);
   const [pendingExit, setPendingExit] = useState<(() => void) | null>(null);
-  const [pendingTabSwitch, setPendingTabSwitch] = useState<Kind | null>(null);
-  const [editMode, setEditMode] = useState(false);
+  const [pendingTabSwitch, setPendingTabSwitch] = useState<SaleKind | null>(null);
+  const editMode = editSaleId != null;
 
-  // Load sale data when in edit mode
-  useEffect(() => {
-    if (!editSaleId) return;
-    let cancelled = false;
-    setEditMode(true);
-    getSale(editSaleId).then((sale) => {
-      if (cancelled || !sale) return;
-      setKind(sale.status as Kind);
-      setLines(
-        sale.items.map((item) => ({
-          kind: item.kind as "item" | "formula",
-          item_id: item.item_id,
-          formula_id: item.formula_id,
-          item_name: item.display_name,
-          display_name: item.display_name,
-          qty: item.qty,
-          price: item.price,
-          unit_type: item.unit_type,
-          line_discount: item.line_discount,
-          shade_note: item.shade_note ?? null,
-        }))
-      );
-      setBillDiscount(sale.bill_discount);
-      setSplits((sale.payment_modes ?? []) as PaymentSplit[]);
-      if (sale.customer_id) {
-        getCustomer(sale.customer_id).then((c) => {
-          if (cancelled) return;
-          if (c) {
-            setCustomer(c);
-            setWalkIn(false);
-          }
-        }).catch(() => { /* customer fetch failed; non-critical on detail */ });
-      }
-    }).catch((e: unknown) => {
-      if (cancelled) return;
-      toast.error(extractError(e));
-      onExit();
-    });
-    return () => { cancelled = true; };
-  }, [editSaleId]);
-
-  const draftData = useMemo(() => ({
-    kind,
-    customerId: customer?.id ?? null,
-    lines,
-    billDiscount,
-    splits,
-    validityDays,
-    ackFlag,
-  }), [kind, customer, lines, billDiscount, splits, validityDays, ackFlag]);
-
-  const { isDirty, markDirty, resetDirty } = useDirtyForm();
-  const { draft, loading: draftLoading, status: draftStatus, resetDraft } = useAutosave(`sale-${kind}`, draftData);
-
-  const restoringRef = useRef(false);
-  useEffect(() => {
-    if (restoringRef.current) return;
-    if (!draftLoading && draftData.lines.length > 0) markDirty();
-  }, [draftData, draftLoading, markDirty]);
-
-  const draftRestored = useRef(false);
-  useEffect(() => {
-    if (draftRestored.current) return;
-    const inHash = window.location.hash;
-    if (!inHash.includes("restore=1") || !draft || draftLoading || lines.length > 0) return;
-    draftRestored.current = true;
-    restoringRef.current = true;
-    window.history.replaceState(null, "", window.location.pathname + "#" + inHash.split("?")[0]);
-    try {
-      const data = JSON.parse(draft.data_json);
-      if (data.kind) setKind(data.kind);
-      if (data.lines) setLines(data.lines);
-      if (data.billDiscount != null) setBillDiscount(data.billDiscount);
-      if (data.splits) setSplits(data.splits);
-      if (data.validityDays != null) setValidityDays(data.validityDays);
-      if (data.ackFlag != null) setAckFlag(data.ackFlag);
-      if (data.customerId != null) {
-        setWalkIn(false);
-        getCustomer(data.customerId)
-          .then((c) => { if (c) setCustomer(c); })
-          .catch(() => { /* customer fetch failed; non-critical on restore */ });
-      }
-      setTimeout(() => { restoringRef.current = false; }, 0);
-    } catch {
-      restoringRef.current = false;
-      void resetDraft();
-    }
-  }, [draft, draftLoading]);
-
-  useEffect(() => {
-    window.dispatchEvent(new CustomEvent("paintkiduakan:page-badge", {
-      detail: { status: draftStatus, draft },
-    }));
-    return () => {
-      window.dispatchEvent(new CustomEvent("paintkiduakan:page-badge", {
-        detail: { status: "idle", draft: null },
-      }));
-    };
-  }, [draftStatus, draft]);
-
-  // ---- Computed totals ----
-  const subtotal = useMemo(
-    () =>
-      lines.reduce((s, l) => s + computeLineValue(l.qty, l.price, l.line_discount), 0),
-    [lines],
-  );
-  const lineDiscountTotal = useMemo(
-    () => lines.reduce((s, l) => s + l.line_discount, 0),
-    [lines],
-  );
-  const total = useMemo(
-    () => Math.max(0, subtotal - billDiscount),
-    [subtotal, billDiscount],
-  );
-  const paid = useMemo(() => splits.reduce((s, p) => s + p.amount, 0), [splits]);
-  const balance = total - paid;
-
-  // ---- Per-line mutations ----
-  const updateLine = useCallback(
-    (index: number, patch: Partial<CartLine>) => {
-      setLines((prev) => prev.map((l, i) => (i === index ? { ...l, ...patch } : l)));
-    },
-    [],
-  );
-  const removeLine = useCallback((index: number) => {
-    setLines((prev) => prev.filter((_, i) => i !== index));
-  }, []);
-
-  const addCustomLine = useCallback(() => {
-    setLines((prev) => [
-      ...prev,
-      {
-        kind: "item" as const,
-        item_id: null,
-        formula_id: null,
-        item_name: "",
-        display_name: "",
-        qty: 1,
-        price: 0,
-        unit_type: lastUsedUnit,
-        line_discount: 0,
-        shade_note: null,
-      },
-    ]);
-  }, [lastUsedUnit]);
-
-  const handleQtyChange = useCallback(
-    (index: number, rawQty: number) => {
-      setLines((prev) =>
-        prev.map((l, i) => {
-          if (i !== index) return l;
-          return { ...l, qty: clampQty(l.unit_type, rawQty) };
-        }),
-      );
-    },
-    [],
-  );
-
-  const handleAmountChange = useCallback(
-    (index: number, amountPaise: number) => {
-      setLines((prev) =>
-        prev.map((l, i) => {
-          if (i !== index) return l;
-          if (!isDecimalUnit(l.unit_type) || l.price <= 0) return l;
-          const newQty = clampQty(l.unit_type, amountPaise / l.price);
-          return { ...l, qty: newQty };
-        }),
-      );
-    },
-    [],
-  );
-
-  // ponytail: uses functional setLines to avoid stale closure on rapid picks
-  const handleItemPick = useCallback(
-    (hit: ItemSearchHit | FormulaSearchHit) => {
-      if ("kind" in hit && hit.kind === "formula") {
-        if (kind === "fbill" && hit.retail_price_paise <= 0) {
-          toast.warning("Price must be greater than zero");
-          return;
-        }
-        const formulaLabel = hit.name
-          ? `${hit.id_code} — ${hit.name}`
-          : hit.id_code;
-        const newLine: CartLine = {
-          kind: "formula",
-          item_id: null,
-          formula_id: hit.id,
-          item_name: formulaLabel,
-          display_name: formulaLabel,
-          qty: 1,
-          price: hit.retail_price_paise,
-          unit_type: "pcs",
-          line_discount: 0,
-          shade_note: null,
-        };
-        setLines((prev) => [...prev, newLine]);
-        return;
-      }
-      const item = hit as ItemSearchHit;
-      if (kind === "fbill" && item.retail_price_paise <= 0) {
-        toast.warning("Price must be greater than zero");
-        return;
-      }
-      setLines((prev) => {
-        const existing = prev.findIndex(
-          (l) => l.kind === "item" && l.item_id === item.id,
-        );
-        if (existing !== -1) {
-          return prev.map((l, i) =>
-            i === existing ? { ...l, qty: l.qty + 1 } : l,
-          );
-        }
-        return [
-          ...prev,
-          {
-            kind: "item" as const,
-            item_id: item.id,
-            formula_id: null,
-            item_name: formatHitName(item),
-            display_name: formatHitName(item),
-            in_stock_at_add: item.current_qty > 0,
-            current_qty_at_add: item.current_qty,
-            qty: 1,
-            price: item.retail_price_paise,
-            unit_type: item.sell_unit || "pcs",
-            line_discount: 0,
-            shade_note: null,
-          },
-        ];
-      });
-    },
-    [kind],
-  );
-
-  // ---- Draft reset (Esc / post-save) ----
   const clearDraft = useCallback(() => {
-    setCustomer(null);
-    setWalkIn(true);
-    setLines([]);
-    setBillDiscount(0);
-    setSplits([]);
-    setAckFlag(false);
+    draft.resetCart();
     setError(null);
-  }, []);
+  }, [draft.resetCart]);
 
   // ---- Shortcuts ----
   // Form already has native <form onSubmit>, so Enter is handled by the browser —
@@ -429,16 +129,6 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
     onSave: () => handleSubmit({ preventDefault: () => {} } as FormEvent),
   });
 
-  // ---- Customer types (needed by inline <CustomerForm>) ----
-  useEffect(() => {
-    listCustomerTypes()
-      .then((rows) => setCustomerTypes(rows ?? []))
-      .catch((e: unknown) => {
-        console.error("[SalesPage] failed to load customer types", e);
-        setCustomerTypes([]);
-      });
-  }, []);
-
   // ---- Sale units (for FBill custom lines) ----
   useEffect(() => {
     listSaleUnits()
@@ -446,50 +136,18 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
       .catch(() => setSaleUnits([]));
   }, []);
 
-  function handleCustomerCreated(c: Customer) {
-    setCustomer(c);
-    setCreateCustomerOpen(false);
-    toast.success(`Customer "${c.name}" created`);
-  }
-
-  function handleItemCreated(item: { id: number; name: string }) {
-    setCreateItemOpen(false);
-    toast.success(`Item "${item.name}" created`);
-  }
-
-  function handleFormulaCreated(f: Formula) {
-    setCreateFormulaOpen(false);
-    toast.success(`Formula "${f.id_code}" created`);
-    const newLine: CartLine = {
-      kind: "formula",
-      item_id: null,
-      formula_id: f.id,
-      item_name: f.name ? `${f.id_code} — ${f.name}` : f.id_code,
-      display_name: f.name ? `${f.id_code} — ${f.name}` : f.id_code,
-      qty: 1,
-      price: f.retail_price_paise,
-      unit_type: "pcs",
-      line_discount: 0,
-      shade_note: null,
-    };
-    setLines((prev) => [...prev, newLine]);
-  }
-
   // ---- Save sale / quotation ----
-  const walkInUnpaid =
-    kind !== "quotation" && customer === null && balance > 0;
-  const canSave = useMemo(() => {
-    if (lines.length === 0) return false;
-    if (lines.every((l) => l.qty <= 0)) return false;
-    if (isFlagged(customer) && !ackFlag) return false;
+  const walkInUnpaid = kind !== "quotation" && customer === null && balance > 0;
+  const canSave =
+    lines.length > 0 &&
+    !lines.every((l) => l.qty <= 0) &&
+    !(isFlagged(customer) && !ackFlag) &&
     // Walk-in final bills must be paid in full — no credit allowed.
-    if (walkInUnpaid) return false;
+    !walkInUnpaid &&
     // FBill lines must have a positive price.
-    if (kind === "fbill" && lines.some((l) => l.price <= 0)) return false;
+    !(kind === "fbill" && lines.some((l) => l.price <= 0)) &&
     // Bill total must be positive.
-    if (total <= 0) return false;
-    return true;
-  }, [lines, customer, ackFlag, walkInUnpaid, kind, total]);
+    total > 0;
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -522,7 +180,6 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
       })
         .then(() => {
           toast.success("FBill updated");
-          setEditMode(false);
           resetDraft();
           resetDirty();
           onExit();
@@ -534,12 +191,10 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
       return;
     }
 
-    const saleDate = todayLocalYyyymmdd();
-
     const payload: NewSale = {
       customer_id: customer?.id ?? null,
       kind,
-      date: saleDate,
+      date: todayLocalYyyymmdd(),
       bill_discount: billDiscount,
       paid_amount: finalPaid,
       payment_modes: finalSplits,
@@ -551,12 +206,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
       .promise(createSale(payload), {
         loading: kind === "final" ? "Saving bill…" : kind === "fbill" ? "Saving FBill…" : "Saving quotation…",
         success: (id) => {
-          setCustomer(null);
-          setWalkIn(true);
-          setLines([]);
-          setBillDiscount(0);
-          setSplits([]);
-          setAckFlag(false);
+          draft.resetCart();
           void refreshRecent();
           void invalidateStockViews(queryClient);
           void invalidateList(queryClient, "cmd_list_sales_paged");
@@ -628,8 +278,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
         toast.success(`Receipt sent to ${printer?.name ?? "thermal printer"}`);
       }
     } catch (e: unknown) {
-      const msg = extractError(e);
-      toast.warning(`Receipt not printed: ${msg}`);
+      toast.warning(`Receipt not printed: ${extractError(e)}`);
     }
   }
 
@@ -666,34 +315,29 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
   }, [refreshRecent]);
 
   function handleSaveDraftAndExit() {
+    resetDirty();
+    setShowExitModal(false);
     if (pendingTabSwitch) {
-      resetDirty();
-      setShowExitModal(false);
-      setLines((prev) => prev.filter((l) => l.item_id !== null || l.formula_id !== null));
+      draft.dropCustomLines();
       setKind(pendingTabSwitch);
       setPendingTabSwitch(null);
       return;
     }
     const exit = pendingExit ?? onExit;
-    resetDirty();
-    setShowExitModal(false);
     setPendingExit(null);
     exit();
   }
 
   function handleDiscardAndExit() {
+    resetDirty();
+    setShowExitModal(false);
     if (pendingTabSwitch) {
-      resetDirty();
-      setShowExitModal(false);
-      setLines([]);
-      setSplits([]);
+      draft.clearLines();
       setKind(pendingTabSwitch);
       setPendingTabSwitch(null);
       return;
     }
     const exit = pendingExit ?? onExit;
-    resetDirty();
-    setShowExitModal(false);
     setPendingExit(null);
     void deleteDraft(`sale-${kind}`);
     setValidityDays(7);
@@ -708,7 +352,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
 
   // ---- Render ----
   return (
-    <PageBadgeCtx.Provider value={{ status: draftStatus, draft }}>
+    <PageBadgeCtx.Provider value={{ status: draft.draftStatus, draft: draft.draft }}>
     <div className="space-y-4">
       {/* Header */}
       <div className="flex flex-wrap items-center gap-3">
@@ -773,7 +417,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
             variant="secondary"
             size="sm"
             icon={PackagePlus}
-            onClick={() => setCreateItemOpen(true)}
+            onClick={() => dialogs.setOpen("item")}
             disabled={!canOwner}
             title="New item"
           >
@@ -784,7 +428,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
             variant="secondary"
             size="sm"
             icon={Paintbrush}
-            onClick={() => setCreateFormulaOpen(true)}
+            onClick={() => dialogs.setOpen("formula")}
             disabled={!canOwner}
             title="New formula"
           >
@@ -870,7 +514,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
                     selectedCustomer={null}
                     onChange={(_id, c) => setCustomer(c)}
                     onWalkIn={() => setWalkIn(true)}
-                    onCreate={() => setCreateCustomerOpen(true)}
+                    onCreate={() => dialogs.setOpen("customer")}
                     display={{ showBalance: true, showType: true }}
                   />
                 )}
@@ -901,19 +545,17 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
                 <div className="flex gap-2">
                   <div className="flex-1">
                     <ItemSearchInput
-                      onPick={handleItemPick}
-                      onCreateItem={canOwner ? () => setCreateItemOpen(true) : undefined}
+                      onPick={draft.handleItemPick}
+                      onCreateItem={canOwner ? () => dialogs.setOpen("item") : undefined}
                       display={{ showBrand: true }}
-                      scanEnabled={
-                        !createFormulaOpen && !createItemOpen && !createCustomerOpen
-                      }
+                      scanEnabled={!dialogs.anyOpen}
                     />
                   </div>
                   {kind === "fbill" && (
                     <Button
                       type="button"
                       variant="secondary"
-                      onClick={addCustomLine}
+                      onClick={draft.addCustomLine}
                       className="shrink-0 h-10 px-3 text-sm"
                     >
                       <PackagePlus className="mr-1 h-3.5 w-3.5" />
@@ -927,11 +569,11 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
                   kind={kind}
                   canOwner={canOwner}
                   saleUnits={saleUnits}
-                  onUpdateLine={updateLine}
-                  onRemoveLine={removeLine}
-                  onQtyChange={handleQtyChange}
-                  onAmountChange={handleAmountChange}
-                  onSetLastUsedUnit={setLastUsedUnit}
+                  onUpdateLine={draft.updateLine}
+                  onRemoveLine={draft.removeLine}
+                  onQtyChange={draft.handleQtyChange}
+                  onAmountChange={draft.handleAmountChange}
+                  onSetLastUsedUnit={draft.setLastUsedUnit}
                 />
               </Card.Body>
             </Card>
@@ -986,15 +628,13 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
                     />
                   </label>
                 ) : (
-                  <>
-                    <PaymentStrip
-                      total={total}
-                      splits={splits}
-                      onChange={setSplits}
-                      paid={paid}
-                      balance={balance}
-                    />
-                  </>
+                  <PaymentStrip
+                    total={total}
+                    splits={splits}
+                    onChange={setSplits}
+                    paid={paid}
+                    balance={balance}
+                  />
                 )}
               </Card.Body>
               <Card.Footer className="flex flex-col gap-2">
@@ -1118,51 +758,13 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
         </div>
       </form>
 
-      {/* Create customer dialog — uses the same full CustomerForm as CustomerDetail */}
-      <InlineDialog
-        open={createCustomerOpen}
-        onClose={() => setCreateCustomerOpen(false)}
-        title="New customer"
-        description="Capture walk-in customers without leaving the bill."
-        size="md"
-      >
-        <CustomerForm
-          mode="create"
-          types={customerTypes}
-          onSaved={handleCustomerCreated}
-          onCancel={() => setCreateCustomerOpen(false)}
-          role={user.role}
-        />
-      </InlineDialog>
-
-      {/* Create item dialog — owner-only, uses the same full ItemForm as ItemDetail */}
-      <InlineDialog
-        open={createItemOpen}
-        onClose={() => setCreateItemOpen(false)}
-        title="New item"
-        description="Add a SKU with full fields."
-        size="lg"
-      >
-        <ItemForm
-          mode="create"
-          onSaved={handleItemCreated}
-          onCancel={() => setCreateItemOpen(false)}
-        />
-      </InlineDialog>
-
-      <InlineDialog
-        open={createFormulaOpen}
-        onClose={() => setCreateFormulaOpen(false)}
-        title="New formula"
-        description="Add a shade mix with an ID the cashier can search."
-        size="md"
-      >
-        <FormulaForm
-          mode="create"
-          onSaved={handleFormulaCreated}
-          onCancel={() => setCreateFormulaOpen(false)}
-        />
-      </InlineDialog>
+      <SaleDialogs
+        open={dialogs.open}
+        onClose={() => dialogs.setOpen(null)}
+        role={user.role}
+        onCustomerCreated={setCustomer}
+        onFormulaCreated={draft.addFormulaLine}
+      />
 
       <UnsavedChangesModal
         open={showExitModal}

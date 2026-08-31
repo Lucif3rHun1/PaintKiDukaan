@@ -1,0 +1,342 @@
+// The sale cart state machine: lines, discounts, totals, autosave and draft
+// restore. Extracted from SalesPage so the money math is testable without
+// mounting the page. Money is authoritative in Rust
+// (`src-tauri/src/commands/sales/helpers.rs`); the mirror lives in
+// `src/lib/cartMath.ts` and is composed here, never reimplemented.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { cartSubtotal, cartTotal, type CartMathLine } from "@/lib/cartMath";
+import { useAutosave, useDirtyForm } from "../hooks";
+import { getSale } from "../api";
+import { getCustomer } from "../../domain/ipc";
+import { toast } from "../../lib/feedback/toast";
+import { extractError } from "../../lib/extractError";
+import { formatHitName } from "../../domain/items/display";
+import type { CartLine, ItemSearchHit, PaymentSplit } from "../types";
+import type { Customer, Formula, FormulaSearchHit } from "../../domain/types";
+
+export type SaleKind = "quotation" | "final" | "fbill";
+
+// ---- Unit-aware helpers ----
+export function isDecimalUnit(unitType: string): boolean {
+  return unitType === "mtr" || unitType === "kg";
+}
+
+export function clampQty(unitType: string, raw: number): number {
+  if (isDecimalUnit(unitType)) {
+    return Math.max(0.001, Math.round(raw * 1000) / 1000);
+  }
+  return Math.max(1, Math.round(raw));
+}
+
+export function hasMeaningfulDraftContent(lines: readonly CartLine[]): boolean {
+  return lines.some(
+    (l) =>
+      l.item_id != null ||
+      l.formula_id != null ||
+      (l.item_name ?? l.display_name ?? "").trim().length > 0,
+  );
+}
+
+function toMathLine(l: CartLine): CartMathLine {
+  return {
+    qty: l.qty,
+    unitPricePaise: l.price,
+    lineDiscountPaise: l.line_discount,
+  };
+}
+
+function formulaLabel(f: { id_code: string; name: string | null }): string {
+  return f.name ? `${f.id_code} — ${f.name}` : f.id_code;
+}
+
+interface UseSaleDraftOptions {
+  /** When set, hydrate the cart from an existing sale (edit mode). */
+  editSaleId?: number;
+  /** Called when the sale to edit could not be loaded. */
+  onLoadFailed: () => void;
+}
+
+export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) {
+  const [kind, setKind] = useState<SaleKind>("final");
+  const [customer, setCustomer] = useState<Customer | null>(null);
+  const [lines, setLines] = useState<CartLine[]>([]);
+  const [billDiscount, setBillDiscount] = useState(0);
+  const [splits, setSplits] = useState<PaymentSplit[]>([]);
+  const [validityDays, setValidityDays] = useState(7);
+  const [walkIn, setWalkIn] = useState(true);
+  const [ackFlag, setAckFlag] = useState(false);
+  const [lastUsedUnit, setLastUsedUnit] = useState("pcs");
+
+  // ---- Edit mode hydration ----
+  useEffect(() => {
+    if (!editSaleId) return;
+    let cancelled = false;
+    getSale(editSaleId).then((sale) => {
+      if (cancelled || !sale) return;
+      setKind(sale.status as SaleKind);
+      setLines(
+        sale.items.map((item) => ({
+          kind: item.kind as "item" | "formula",
+          item_id: item.item_id,
+          formula_id: item.formula_id,
+          item_name: item.display_name,
+          display_name: item.display_name,
+          qty: item.qty,
+          price: item.price,
+          unit_type: item.unit_type,
+          line_discount: item.line_discount,
+          shade_note: item.shade_note ?? null,
+        })),
+      );
+      setBillDiscount(sale.bill_discount);
+      setSplits((sale.payment_modes ?? []) as PaymentSplit[]);
+      if (sale.customer_id) {
+        getCustomer(sale.customer_id).then((c) => {
+          if (cancelled) return;
+          if (c) {
+            setCustomer(c);
+            setWalkIn(false);
+          }
+        }).catch(() => { /* customer fetch failed; non-critical on detail */ });
+      }
+    }).catch((e: unknown) => {
+      if (cancelled) return;
+      toast.error(extractError(e));
+      onLoadFailed();
+    });
+    return () => { cancelled = true; };
+  }, [editSaleId]);
+
+  // ---- Autosave ----
+  const draftData = useMemo(() => ({
+    kind,
+    customerId: customer?.id ?? null,
+    lines,
+    billDiscount,
+    splits,
+    validityDays,
+    ackFlag,
+  }), [kind, customer, lines, billDiscount, splits, validityDays, ackFlag]);
+
+  const { isDirty, markDirty, resetDirty } = useDirtyForm();
+  const { draft, loading: draftLoading, status: draftStatus, resetDraft } =
+    useAutosave(`sale-${kind}`, draftData);
+
+  const restoringRef = useRef(false);
+  useEffect(() => {
+    if (restoringRef.current) return;
+    if (!draftLoading && draftData.lines.length > 0) markDirty();
+  }, [draftData, draftLoading, markDirty]);
+
+  const draftRestored = useRef(false);
+  useEffect(() => {
+    if (draftRestored.current) return;
+    const inHash = window.location.hash;
+    if (!inHash.includes("restore=1") || !draft || draftLoading || lines.length > 0) return;
+    draftRestored.current = true;
+    restoringRef.current = true;
+    window.history.replaceState(null, "", window.location.pathname + "#" + inHash.split("?")[0]);
+    try {
+      const data = JSON.parse(draft.data_json);
+      if (data.kind) setKind(data.kind);
+      if (data.lines) setLines(data.lines);
+      if (data.billDiscount != null) setBillDiscount(data.billDiscount);
+      if (data.splits) setSplits(data.splits);
+      if (data.validityDays != null) setValidityDays(data.validityDays);
+      if (data.ackFlag != null) setAckFlag(data.ackFlag);
+      if (data.customerId != null) {
+        setWalkIn(false);
+        getCustomer(data.customerId)
+          .then((c) => { if (c) setCustomer(c); })
+          .catch(() => { /* customer fetch failed; non-critical on restore */ });
+      }
+      setTimeout(() => { restoringRef.current = false; }, 0);
+    } catch {
+      restoringRef.current = false;
+      void resetDraft();
+    }
+  }, [draft, draftLoading]);
+
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent("paintkiduakan:page-badge", {
+      detail: { status: draftStatus, draft },
+    }));
+    return () => {
+      window.dispatchEvent(new CustomEvent("paintkiduakan:page-badge", {
+        detail: { status: "idle", draft: null },
+      }));
+    };
+  }, [draftStatus, draft]);
+
+  // ---- Computed totals ----
+  const mathLines = useMemo(() => lines.map(toMathLine), [lines]);
+  const subtotal = useMemo(() => cartSubtotal(mathLines), [mathLines]);
+  const total = useMemo(() => cartTotal(mathLines, billDiscount), [mathLines, billDiscount]);
+  const lineDiscountTotal = useMemo(
+    () => lines.reduce((s, l) => s + l.line_discount, 0),
+    [lines],
+  );
+  const paid = useMemo(() => splits.reduce((s, p) => s + p.amount, 0), [splits]);
+  const balance = total - paid;
+
+  // ---- Per-line mutations ----
+  const updateLine = useCallback((index: number, patch: Partial<CartLine>) => {
+    setLines((prev) => prev.map((l, i) => (i === index ? { ...l, ...patch } : l)));
+  }, []);
+
+  const removeLine = useCallback((index: number) => {
+    setLines((prev) => prev.filter((_, i) => i !== index));
+  }, []);
+
+  const addCustomLine = useCallback(() => {
+    setLines((prev) => [
+      ...prev,
+      {
+        kind: "item" as const,
+        item_id: null,
+        formula_id: null,
+        item_name: "",
+        display_name: "",
+        qty: 1,
+        price: 0,
+        unit_type: lastUsedUnit,
+        line_discount: 0,
+        shade_note: null,
+      },
+    ]);
+  }, [lastUsedUnit]);
+
+  const handleQtyChange = useCallback((index: number, rawQty: number) => {
+    setLines((prev) =>
+      prev.map((l, i) => (i === index ? { ...l, qty: clampQty(l.unit_type, rawQty) } : l)),
+    );
+  }, []);
+
+  const handleAmountChange = useCallback((index: number, amountPaise: number) => {
+    setLines((prev) =>
+      prev.map((l, i) => {
+        if (i !== index) return l;
+        if (!isDecimalUnit(l.unit_type) || l.price <= 0) return l;
+        return { ...l, qty: clampQty(l.unit_type, amountPaise / l.price) };
+      }),
+    );
+  }, []);
+
+  const addFormulaLine = useCallback((f: Formula) => {
+    setLines((prev) => [
+      ...prev,
+      {
+        kind: "formula" as const,
+        item_id: null,
+        formula_id: f.id,
+        item_name: formulaLabel(f),
+        display_name: formulaLabel(f),
+        qty: 1,
+        price: f.retail_price_paise,
+        unit_type: "pcs",
+        line_discount: 0,
+        shade_note: null,
+      },
+    ]);
+  }, []);
+
+  // ponytail: uses functional setLines to avoid stale closure on rapid picks
+  const handleItemPick = useCallback(
+    (hit: ItemSearchHit | FormulaSearchHit) => {
+      if (kind === "fbill" && hit.retail_price_paise <= 0) {
+        toast.warning("Price must be greater than zero");
+        return;
+      }
+      if ("kind" in hit && hit.kind === "formula") {
+        const label = formulaLabel(hit);
+        setLines((prev) => [
+          ...prev,
+          {
+            kind: "formula" as const,
+            item_id: null,
+            formula_id: hit.id,
+            item_name: label,
+            display_name: label,
+            qty: 1,
+            price: hit.retail_price_paise,
+            unit_type: "pcs",
+            line_discount: 0,
+            shade_note: null,
+          },
+        ]);
+        return;
+      }
+      const item = hit as ItemSearchHit;
+      setLines((prev) => {
+        const existing = prev.findIndex(
+          (l) => l.kind === "item" && l.item_id === item.id,
+        );
+        if (existing !== -1) {
+          return prev.map((l, i) => (i === existing ? { ...l, qty: l.qty + 1 } : l));
+        }
+        return [
+          ...prev,
+          {
+            kind: "item" as const,
+            item_id: item.id,
+            formula_id: null,
+            item_name: formatHitName(item),
+            display_name: formatHitName(item),
+            in_stock_at_add: item.current_qty > 0,
+            current_qty_at_add: item.current_qty,
+            qty: 1,
+            price: item.retail_price_paise,
+            unit_type: item.sell_unit || "pcs",
+            line_discount: 0,
+            shade_note: null,
+          },
+        ];
+      });
+    },
+    [kind],
+  );
+
+  // ---- Bulk resets ----
+  /** Esc / post-save: back to an empty walk-in cart, customer cleared. */
+  const resetCart = useCallback(() => {
+    setCustomer(null);
+    setWalkIn(true);
+    setLines([]);
+    setBillDiscount(0);
+    setSplits([]);
+    setAckFlag(false);
+  }, []);
+
+  /** Tab-switch discard: drop the cart, keep the customer. */
+  const clearLines = useCallback(() => {
+    setLines([]);
+    setSplits([]);
+  }, []);
+
+  /** Tab-switch save: custom (unlinked) lines can't transfer to a Bill. */
+  const dropCustomLines = useCallback(() => {
+    setLines((prev) => prev.filter((l) => l.item_id !== null || l.formula_id !== null));
+  }, []);
+
+  return {
+    // state
+    kind, setKind,
+    customer, setCustomer,
+    lines,
+    billDiscount, setBillDiscount,
+    splits, setSplits,
+    validityDays, setValidityDays,
+    walkIn, setWalkIn,
+    ackFlag, setAckFlag,
+    lastUsedUnit, setLastUsedUnit,
+    // totals
+    subtotal, lineDiscountTotal, total, paid, balance,
+    // line ops
+    updateLine, removeLine, addCustomLine, addFormulaLine,
+    handleQtyChange, handleAmountChange, handleItemPick,
+    resetCart, clearLines, dropCustomLines,
+    // draft / dirty
+    draft, draftStatus, resetDraft,
+    isDirty, resetDirty,
+  };
+}
