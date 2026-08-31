@@ -210,6 +210,11 @@ pub struct CartPreview {
 /// Pure cart math exposed as a Tauri command so the frontend can render
 /// authoritative totals without duplicating the formula. No DB access; safe
 /// to call as often as the UI needs.
+///
+/// ACL note: commands.toml lists this as `cashier`, but the return type is a
+/// bare `CartPreview`, leaving no channel to report a denial. It is pure
+/// arithmetic over caller-supplied input with no DB or session access, so an
+/// unauthorized caller learns nothing it did not already send.
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_preview_cart_total(lines: Vec<CartLine>, bill_discount: i64) -> CartPreview {
     let preview_lines = lines
@@ -418,9 +423,16 @@ pub fn deduct_stock_for_line(
             StockMovementKind::Sale, Some(sale_id), None, now_epoch_ms(), user_id)?;
     } else if line.kind == "formula" {
         if let Some(fid) = line.formula_id {
+            // `base_item_id` is NULL for every without-base formula. Reading it
+            // as `i64` and leaning on `.optional()` only maps "no such row" to
+            // None — a NULL in an existing row raised InvalidColumnType and
+            // failed the whole sale. Read the column as nullable, then flatten.
             let base_item_id: Option<i64> = tx
-                .query_row("SELECT base_item_id FROM formulas WHERE id = ?1", params![fid], |r| r.get(0))
-                .optional()?;
+                .query_row("SELECT base_item_id FROM formulas WHERE id = ?1", params![fid], |r| {
+                    r.get::<_, Option<i64>>(0)
+                })
+                .optional()?
+                .flatten();
             if let Some(base_id) = base_item_id {
                 let requested = line.qty;
                 let available: f64 = tx

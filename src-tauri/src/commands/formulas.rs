@@ -681,7 +681,7 @@ pub fn cmd_formula_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::customers;
+    
     use crate::commands::sales;
     use crate::commands::sales::{CartLine, NewSale, PaymentSplit};
 
@@ -720,6 +720,14 @@ mod tests {
                  VALUES (?1, ?2, ?3, 'pc', 'piece', 'pc', 'pcs', 100, 50, 1, 0, 1, 0, 0)",
                 rusqlite::params![id, sku, name],
             )?;
+            // Sales deduct stock (directly for item lines, via `base_item_id`
+            // for with_base formula lines); without a balance they fail
+            // InsufficientStock.
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, last_movement_id, updated_at) \
+                 VALUES (?1, 1, 100, NULL, 0)",
+                rusqlite::params![id],
+            )?;
             Ok(())
         })
         .expect("seed item");
@@ -730,7 +738,9 @@ mod tests {
             id_code: code.into(),
             name: Some("Rose Beige".into()),
             with_base,
-            base_item_id: None,
+            // schema CHECK(with_base = 0 OR base_item_id IS NOT NULL): a
+            // with-base formula must name the item whose stock it consumes.
+            base_item_id: with_base.then_some(1),
             retail_price_paise: price,
         }
     }
@@ -739,6 +749,7 @@ mod tests {
     fn create_persists_and_round_trips() {
         let db = open_db();
         seed_user(&db, 1, "Owner");
+        seed_item(&db, 1, "SKU1", "Base");
         let id = create(&db, 1, new_formula("8827", 25000, true)).expect("create");
         let f = get_by_id(&db, id).expect("get").expect("row exists");
         assert_eq!(f.id_code, "8827");
@@ -788,6 +799,7 @@ mod tests {
     fn update_changes_fields_but_keeps_id_code() {
         let db = open_db();
         seed_user(&db, 1, "Owner");
+        seed_item(&db, 1, "SKU1", "Base");
         let id = create(&db, 1, new_formula("8827", 100, false)).expect("create");
         update(
             &db,
@@ -796,7 +808,7 @@ mod tests {
                 id,
                 name: Some("Updated Name".into()),
                 with_base: true,
-                base_item_id: None,
+                base_item_id: Some(1),
                 retail_price_paise: 999,
             },
         )
@@ -845,6 +857,7 @@ mod tests {
     fn list_filter_active_and_query() {
         let db = open_db();
         seed_user(&db, 1, "Owner");
+        seed_item(&db, 1, "SKU1", "Base");
         let a = create(&db, 1, new_formula("8827", 100, false)).expect("a");
         let b = create(&db, 1, new_formula("1293", 200, true)).expect("b");
         create(&db, 1, new_formula("R-204", 300, false)).expect("c");
@@ -1024,6 +1037,8 @@ mod tests {
             msg.contains("FormulaNotReturnable"),
             "expected FormulaNotReturnable variant, got {msg}"
         );
+        // ADR-013 fixes the wire message the command must return.
+        assert_eq!(err.to_string(), "formula lines are not returnable");
     }
 
     #[test]
