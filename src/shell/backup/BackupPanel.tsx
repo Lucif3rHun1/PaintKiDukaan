@@ -63,9 +63,20 @@ export function BackupPanel() {
                   ? new Date(st.last_backup_unix_ms).toLocaleString("en-IN")
                   : "Never"}
               </p>
-              <Badge variant={st.last_backup_unix_ms ? "success" : "warning"}>
-                {st.last_backup_unix_ms ? `${st.backup_age_hours.toFixed(1)} h old` : "Backup required"}
+              <Badge variant={st.is_due ? "warning" : "success"}>
+                {!st.last_backup_unix_ms
+                  ? "Backup required"
+                  : st.is_due
+                    ? `Overdue — ${st.backup_age_hours.toFixed(1)} h old`
+                    : `${st.backup_age_hours.toFixed(1)} h old`}
               </Badge>
+              {st.last_backup_portable === null ? null : (
+                <p className="text-xs text-muted-foreground">
+                  {st.last_backup_portable
+                    ? "Protected by the recovery password — restores on any computer."
+                    : "Locked to this computer — no recovery password was in memory, so this backup will not open after a machine or drive replacement."}
+                </p>
+              )}
             </div>
             <div className="space-y-1">
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -101,15 +112,17 @@ export function BackupPanel() {
         </div>
       )}
 
-      {st && (!st.last_backup_unix_ms || targets.length === 0) ? (
+      {!st ? null : st.is_due || targets.length === 0 ? (
         <Alert variant="warning" title="Backup protection needs attention">
-          {!st.last_backup_unix_ms
-            ? "No completed backup is recorded. Create one now to protect shop data."
-            : "No backup target is available. Check the configured destination before relying on recovery."}
+          {targets.length === 0
+            ? "No backup target is available. Check the configured destination before relying on recovery."
+            : !st.last_backup_unix_ms
+              ? `No completed backup is recorded. Automatic backups run every ${st.interval_hours} hours while the app is unlocked — create one now to protect shop data.`
+              : `Last backup was ${st.backup_age_hours.toFixed(1)} hours ago, past the ${st.interval_hours}-hour schedule. Automatic backups only run while the app is unlocked and the recovery password is in memory — back up now.`}
         </Alert>
       ) : (
         <Alert variant="success" title="Backup protection is ready">
-          A backup destination is available. Run a fresh backup after material shop changes.
+          {`Automatic backups run every ${st.interval_hours} hours and the last ${st.retention_count} are kept.`}
         </Alert>
       )}
 

@@ -37,6 +37,8 @@ fn sql_col_for(key: &str) -> Option<&'static str> {
         "failed_attempts_lockout" => Some("failed_attempts_lockout"),
         "alerts_retention_days" => Some("alerts_retention_days"),
         "gstin" => Some("gstin"),
+        "backup_interval_hours" => Some("backup_interval_hours"),
+        "backup_retention_count" => Some("backup_retention_count"),
         _ => None,
     }
 }
@@ -53,9 +55,11 @@ enum SqlColKind {
 
 fn sql_col_kind(col: &str) -> SqlColKind {
     match col {
-        "currency_decimal_places" | "failed_attempts_lockout" | "alerts_retention_days" => {
-            SqlColKind::Integer
-        }
+        "currency_decimal_places"
+        | "failed_attempts_lockout"
+        | "alerts_retention_days"
+        | "backup_interval_hours"
+        | "backup_retention_count" => SqlColKind::Integer,
         _ => SqlColKind::Text,
     }
 }
@@ -209,7 +213,7 @@ fn row_to_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Value>> {
         rusqlite::types::Value::Integer(i) => Some(Value::Number(i.into())),
         rusqlite::types::Value::Real(f) => serde_json::Number::from_f64(f)
             .map(Value::Number)
-            .or_else(|| Some(Value::Null)),
+            .or(Some(Value::Null)),
         rusqlite::types::Value::Text(t) => Some(Value::String(t)),
         rusqlite::types::Value::Blob(_) => None,
     })

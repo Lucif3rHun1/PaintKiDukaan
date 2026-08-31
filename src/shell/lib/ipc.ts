@@ -119,6 +119,10 @@ export interface BackupStatus {
   last_test_restore_unix_ms: number | null;
   backup_age_hours: number;
   targets: BackupTarget[];
+  interval_hours: number;
+  retention_count: number;
+  is_due: boolean;
+  last_backup_portable: boolean | null;
 }
 
 export const cmdUpdateCheck = () => invoke<UpdatePromptKind>("cmd_update_check");

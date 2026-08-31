@@ -12,6 +12,7 @@ use tempfile::NamedTempFile;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backup::{
+    scheduler,
     atomic_swap, decrypt_and_verify, encrypt_snapshot, list_backup_targets, snapshot, BackupError,
     BackupMetadata, BackupTarget, TestRestoreResult,
 };
@@ -96,6 +97,85 @@ pub struct BackupStatus {
     pub backup_age_hours: f64,
     /// Currently available backup targets.
     pub targets: Vec<BackupTarget>,
+    /// Configured gap between automatic backups, in hours.
+    pub interval_hours: i64,
+    /// Number of envelopes retention keeps.
+    pub retention_count: i64,
+    /// True when no backup has ever run, or the last one is older than
+    /// `interval_hours`. The scheduler cannot run while the app is locked or
+    /// the recovery passphrase is not in memory, so this is how an overdue
+    /// backup reaches the shop owner.
+    pub is_due: bool,
+    /// Whether the last backup this session was keyed with the recovery
+    /// passphrase (`Some(true)` — portable, opens anywhere) or with the
+    /// SQLCipher DEK fallback (`Some(false)` — machine-bound). `None` when
+    /// no backup has run since the app started.
+    pub last_backup_portable: Option<bool>,
+}
+
+/// Backup knobs read from the `settings` singleton row.
+pub struct BackupSettings {
+    pub interval_hours: i64,
+    pub retention_count: i64,
+    pub last_backup_unix_ms: Option<i64>,
+}
+
+/// Read the backup knobs from SQL. Falls back to defaults when the database
+/// is locked (app not unlocked yet) so callers never have to handle that.
+pub fn read_backup_settings(state: &AppState) -> BackupSettings {
+    let mut cfg = BackupSettings {
+        interval_hours: scheduler::DEFAULT_INTERVAL_HOURS,
+        retention_count: scheduler::DEFAULT_RETENTION_COUNT,
+        last_backup_unix_ms: None,
+    };
+    let Ok(guard) = state.db.lock() else {
+        return cfg;
+    };
+    let Some(db) = guard.as_ref() else {
+        return cfg;
+    };
+    let _ = db.with_conn(|c| {
+        c.query_row(
+            "SELECT backup_interval_hours, backup_retention_count, last_backup_unix_ms \
+             FROM settings WHERE id = 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )
+        .map(|(interval, retention, last)| {
+            if let Some(v) = interval.filter(|v| *v > 0) {
+                cfg.interval_hours = v;
+            }
+            if let Some(v) = retention.filter(|v| *v > 0) {
+                cfg.retention_count = v;
+            }
+            cfg.last_backup_unix_ms = last;
+        })
+    });
+    cfg
+}
+
+/// Persist a successful backup timestamp to both the in-memory cache and the
+/// `settings` row that the day-close backup gate reads.
+pub fn record_backup(state: &AppState, created_at_unix_ms: i64) {
+    if let Ok(mut g) = state.last_backup_unix_ms.lock() {
+        *g = Some(created_at_unix_ms);
+    }
+    if let Ok(guard) = state.db.lock() {
+        if let Some(db) = guard.as_ref() {
+            let _ = db.with_conn(|c| {
+                c.execute(
+                    "UPDATE settings SET last_backup_unix_ms = ?1 WHERE id = 1",
+                    [created_at_unix_ms],
+                )
+            });
+        }
+    }
 }
 
 impl From<BackupError> for String {
@@ -125,6 +205,7 @@ pub(crate) fn do_backup<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     passphrase_override: Option<String>,
 ) -> Result<BackupMetadata, String> {
+    let mut keyed_with_passphrase = true;
     let mut passphrase = match passphrase_override
         .filter(|p| !p.is_empty())
         .map(Zeroizing::new)
@@ -141,6 +222,7 @@ pub(crate) fn do_backup<R: tauri::Runtime>(
             match from_state {
                 Some(p) => p,
                 None => {
+                    keyed_with_passphrase = false;
                     // Fallback: the passphrase is an in-memory-only field that
                     // isn't persisted to disk. After an app restart it's None
                     // unless the user re-enters it. Use the DEK (available after
@@ -205,7 +287,59 @@ pub(crate) fn do_backup<R: tauri::Runtime>(
     })();
 
     passphrase.zeroize();
+    if result.is_ok() {
+        if let Ok(mut g) = state.last_backup_portable.lock() {
+            *g = Some(keyed_with_passphrase);
+        }
+    }
     result
+}
+
+/// Candidate envelope keys for a restore, in the same order `do_backup`
+/// picks one: the in-memory recovery passphrase first, then the SQLCipher
+/// DEK hex it falls back to when the passphrase is not in memory (which is
+/// every day-close backup after an app restart).
+///
+/// RESIDUAL RISK: a DEK-keyed envelope is machine-bound. The DEK only exists
+/// on this machine, so such a backup will NOT open after a drive or machine
+/// replacement — exactly the disaster backups exist for. Only a
+/// passphrase-keyed backup is portable; `BackupStatus.last_backup_portable`
+/// surfaces which kind the last backup was.
+fn restore_key_candidates(state: &AppState) -> Vec<Zeroizing<String>> {
+    let mut keys: Vec<Zeroizing<String>> = Vec::new();
+    if let Ok(g) = state.recovery_passphrase.lock() {
+        if let Some(p) = g.clone() {
+            keys.push(p);
+        }
+    }
+    if let Ok(g) = state.db.lock() {
+        if let Some(db) = g.as_ref() {
+            keys.push(Zeroizing::new(
+                db.dek().iter().map(|b| format!("{:02x}", b)).collect::<String>(),
+            ));
+        }
+    }
+    keys
+}
+
+/// Run `op` against each candidate key until one opens the envelope.
+fn with_restore_keys<T>(
+    state: &AppState,
+    what: &str,
+    mut op: impl FnMut(&str) -> Result<T, BackupError>,
+) -> Result<T, String> {
+    let keys = restore_key_candidates(state);
+    let mut last: Option<BackupError> = None;
+    for key in &keys {
+        match op(key) {
+            Ok(v) => return Ok(v),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(match last {
+        Some(e) => err_str(e),
+        None => format!("{what} failed: no recovery passphrase on file"),
+    })
 }
 
 /// Create a new `.pkb1` backup of the live database.
@@ -219,17 +353,15 @@ pub fn backup_now<R: tauri::Runtime>(
         return Err(e.to_string());
     }
     let metadata = do_backup(state.inner(), &app, passphrase)?;
+    record_backup(state.inner(), metadata.created_at_unix_ms);
 
-    *state.last_backup_unix_ms.lock().map_err(|e| format!("lock poisoned: {e}"))? = Some(metadata.created_at_unix_ms);
-
-    // Persist to SQL so day_close backup gate (which reads from the DB) stays in sync.
-    if let Some(ref db) = *state.db.lock().map_err(|e| format!("lock poisoned: {e}"))? {
-        let _ = db.with_conn(|c| {
-            c.execute(
-                "UPDATE settings SET last_backup_unix_ms = ?1 WHERE id = 1",
-                [metadata.created_at_unix_ms],
-            )
-        });
+    // Same retention sweep the scheduler runs, so manual backups can't grow
+    // the folder without bound either.
+    let cfg = read_backup_settings(state.inner());
+    if let Some(dir) = std::path::Path::new(&metadata.envelope_path).parent() {
+        if let Err(e) = scheduler::prune(dir, cfg.retention_count.max(1) as usize) {
+            log::warn!("[backup] retention sweep failed: {e}");
+        }
     }
 
     Ok(metadata)
@@ -245,13 +377,6 @@ pub fn restore<R: tauri::Runtime>(
     if let Err(e) = ipc_auth::authorize_err("restore", state.inner()) {
         return Err(e.to_string());
     }
-    let mut passphrase = state
-        .recovery_passphrase
-        .lock()
-        .map_err(|e| format!("restore failed: recovery-passphrase mutex poisoned: {e}"))?
-        .clone()
-        .ok_or_else(|| "restore failed: no recovery passphrase on file".to_string())?;
-
     let canonical = canonicalize_and_validate_path(&path, &app)?;
     validate_envelope_magic(&canonical)?;
 
@@ -260,12 +385,13 @@ pub fn restore<R: tauri::Runtime>(
     let temp_plaintext = NamedTempFile::new().map_err(|e| err_str(BackupError::Io(e)))?;
     let temp_path = temp_plaintext.path().to_path_buf();
 
-    decrypt_and_verify(&canonical, &passphrase, &temp_path).map_err(err_str)?;
+    with_restore_keys(state.inner(), "restore", |key| {
+        decrypt_and_verify(&canonical, key, &temp_path)
+    })?;
 
     atomic_swap(&live_db, &temp_path).map_err(err_str)?;
 
     drop(temp_plaintext);
-    passphrase.zeroize();
 
     // ponytail: intentionally do NOT update last_backup_unix_ms here —
     // this is a restore, not a backup. Touching the timestamp would make
@@ -285,13 +411,6 @@ pub fn restore_into_first_launch<R: tauri::Runtime>(
     if let Err(e) = ipc_auth::authorize_err("restore_into_first_launch", state.inner()) {
         return Err(e.to_string());
     }
-    let mut passphrase = state
-        .recovery_passphrase
-        .lock()
-        .map_err(|e| format!("restore failed: recovery-passphrase mutex poisoned: {e}"))?
-        .clone()
-        .ok_or_else(|| "restore failed: no recovery passphrase on file".to_string())?;
-
     let canonical = canonicalize_and_validate_path(&path, &app)?;
     validate_envelope_magic(&canonical)?;
 
@@ -301,18 +420,16 @@ pub fn restore_into_first_launch<R: tauri::Runtime>(
         .map(|d| d.join(obs!("paintkiduakan.db")))
         .unwrap_or_else(|_| PathBuf::from(obs!("paintkiduakan.db")));
 
-    if let Err(e) = wipe_existing_setup(&target_db) {
-        passphrase.zeroize();
-        return Err(e.to_string());
-    }
+    wipe_existing_setup(&target_db).map_err(|e| e.to_string())?;
 
     let temp_plaintext = NamedTempFile::new().map_err(|e| err_str(BackupError::Io(e)))?;
     let temp_path = temp_plaintext.path().to_path_buf();
 
-    if let Err(e) = decrypt_and_verify(&canonical, &passphrase, &temp_path) {
-        passphrase.zeroize();
-        return Err(err_str(e));
-    }
+    // On first launch there is usually no open DB, so this degrades to the
+    // recovery passphrase alone — a DEK-keyed envelope cannot be opened here.
+    with_restore_keys(state.inner(), "restore", |key| {
+        decrypt_and_verify(&canonical, key, &temp_path)
+    })?;
 
     if let Err(e) = std::fs::rename(&temp_path, &target_db) {
         log::warn!("rename failed ({e}), falling back to copy+remove");
@@ -321,7 +438,6 @@ pub fn restore_into_first_launch<R: tauri::Runtime>(
     }
 
     drop(temp_plaintext);
-    passphrase.zeroize();
 
     Ok(())
 }
@@ -336,18 +452,12 @@ pub fn test_restore<R: tauri::Runtime>(
     if let Err(e) = ipc_auth::authorize_err("test_restore", state.inner()) {
         return Err(e.to_string());
     }
-    let mut passphrase = state
-        .recovery_passphrase
-        .lock()
-        .map_err(|e| format!("test-restore failed: recovery-passphrase mutex poisoned: {e}"))?
-        .clone()
-        .ok_or_else(|| "test-restore failed: no recovery passphrase on file".to_string())?;
-
     let canonical = canonicalize_and_validate_path(&path, &app)?;
     validate_envelope_magic(&canonical)?;
 
-    let result = crate::backup::test_restore(&canonical, &passphrase).map_err(err_str)?;
-    passphrase.zeroize();
+    let result = with_restore_keys(state.inner(), "test-restore", |key| {
+        crate::backup::test_restore(&canonical, key)
+    })?;
 
     if result.ok {
         *state.last_test_restore_unix_ms.lock().map_err(|e| format!("lock poisoned: {e}"))? = Some(Utc::now().timestamp_millis());
@@ -361,7 +471,13 @@ pub fn test_restore<R: tauri::Runtime>(
 pub fn backup_status(state: State<'_, AppState>) -> Result<BackupStatus, String> {
     ipc_auth::authorize_err("backup_status", state.inner())?;
     let now = Utc::now().timestamp_millis();
-    let last_backup = *state.last_backup_unix_ms.lock().map_err(|e| format!("lock poisoned: {e}"))?;
+    let cfg = read_backup_settings(state.inner());
+    // The in-memory cache is empty after a restart; `settings` survives it.
+    let last_backup = (*state
+        .last_backup_unix_ms
+        .lock()
+        .map_err(|e| format!("lock poisoned: {e}"))?)
+    .or(cfg.last_backup_unix_ms);
     let last_test_restore = *state.last_test_restore_unix_ms.lock().map_err(|e| format!("lock poisoned: {e}"))?;
 
     let backup_age_hours = last_backup
@@ -376,6 +492,13 @@ pub fn backup_status(state: State<'_, AppState>) -> Result<BackupStatus, String>
         last_test_restore_unix_ms: last_test_restore,
         backup_age_hours,
         targets,
+        interval_hours: cfg.interval_hours,
+        retention_count: cfg.retention_count,
+        is_due: scheduler::is_due(last_backup, now, cfg.interval_hours),
+        last_backup_portable: *state
+            .last_backup_portable
+            .lock()
+            .map_err(|e| format!("lock poisoned: {e}"))?,
     })
 }
 
@@ -399,6 +522,43 @@ mod tests {
         let e = BackupError::Integrity;
         let s: String = e.into();
         assert!(s.contains("integrity check failed"));
+    }
+
+    /// Regression: with no recovery passphrase in memory (every day-close
+    /// backup after a restart) `do_backup` keys the envelope with the DEK
+    /// hex. The restore paths must be able to open that envelope again.
+    #[test]
+    fn dek_keyed_envelope_reopens_without_passphrase() {
+        let state = AppState::default();
+        *state.db.lock().unwrap() = Some(crate::db::Db::open_in_memory().expect("db"));
+        assert!(state.recovery_passphrase.lock().unwrap().is_none());
+
+        let dek_hex: String = {
+            let guard = state.db.lock().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .dek()
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("snapshot.db");
+        std::fs::write(&plain, b"SQLite format 3\0 plausible snapshot bytes").unwrap();
+        let envelope = dir.path().join("backup.pkb1");
+        encrypt_snapshot(&plain, &envelope, &dek_hex).expect("encrypt");
+
+        let restored = dir.path().join("restored.db");
+        with_restore_keys(&state, "restore", |key| {
+            decrypt_and_verify(&envelope, key, &restored)
+        })
+        .expect("DEK-keyed envelope must reopen on the machine that wrote it");
+        assert_eq!(
+            std::fs::read(&restored).unwrap(),
+            std::fs::read(&plain).unwrap()
+        );
     }
 
     #[test]

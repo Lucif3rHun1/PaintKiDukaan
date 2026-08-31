@@ -48,6 +48,7 @@ pub mod chunked;
 pub mod envelope;
 pub mod kdf;
 pub mod restore;
+pub mod scheduler;
 pub mod snapshot;
 
 use envelope::Pkb1Header;
@@ -187,21 +188,35 @@ struct BackupManifest {
 
 /// Discover local backup targets.
 ///
-/// In M1 only the local default target exists. Cloud drive, USB and scheduled
-/// targets are planned for M2.
+/// Both targets write to the same folder: `local` is the manual "Back up now"
+/// destination, `scheduled` is the same folder driven by
+/// [`scheduler`]. USB and cloud targets are deliberately not implemented —
+/// this build is local-only, offline by design.
 pub fn list_backup_targets() -> BackupResult<Vec<BackupTarget>> {
     let data_dir = dirs::data_local_dir()
         .ok_or_else(|| BackupError::Other("unable to resolve data local dir".into()))?;
     let path = data_dir.join("paintkiduakan").join("backups");
     fs::create_dir_all(&path)?;
     let available = path.exists() && path.is_dir();
-    Ok(vec![BackupTarget {
-        id: "local-default".into(),
-        label: "Local (default)".into(),
-        kind: "local".into(),
-        path: path.to_string_lossy().into_owned(),
-        available,
-    }])
+    let path = path.to_string_lossy().into_owned();
+    Ok(vec![
+        // Keep `local-default` first: `do_backup` writes to the first
+        // available target.
+        BackupTarget {
+            id: "local-default".into(),
+            label: "Local (default)".into(),
+            kind: "local".into(),
+            path: path.clone(),
+            available,
+        },
+        BackupTarget {
+            id: "scheduled-local".into(),
+            label: "Automatic (scheduled)".into(),
+            kind: "scheduled".into(),
+            path,
+            available,
+        },
+    ])
 }
 
 /// Snapshot the live DB to a temporary file using `rusqlite::Connection::backup`.
@@ -354,7 +369,7 @@ pub fn decrypt_and_verify(
         &header_bytes,
     ) {
         Ok(p) => p,
-        Err(e) => { key.zeroize(); return Err(e.into()); }
+        Err(e) => { key.zeroize(); return Err(e); }
     };
 
     let manifest: BackupManifest =
@@ -375,7 +390,7 @@ pub fn decrypt_and_verify(
         1,
     ) {
         Ok(p) => p,
-        Err(e) => { key.zeroize(); return Err(e.into()); }
+        Err(e) => { key.zeroize(); return Err(e); }
     };
 
     let mut full_plaintext = Vec::with_capacity(total_plaintext_len);
