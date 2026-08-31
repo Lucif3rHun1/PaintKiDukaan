@@ -1,28 +1,22 @@
 #!/usr/bin/env bash
 # PaintKiDukaan pre-commit hook
-# Auto-stages the current worktree so the commit matches the state the user sees.
-# Hard-blocks commits that would overwrite uncommitted .opencode/scratch files.
+# Checks only what is already staged. Deliberately fast: junk-path and
+# secret-leak guards only. A hook that runs the test suite just gets --no-verify'd.
 
 set -u
 
-# 0. Auto-stage the current state so nothing gets silently left out.
-git add -A
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
 
-# 1. Scratch-file guard
-# Refuse to commit anything under .opencode/scratch/ — that's where agents
-# should put disposable notes, not actual project state.
-if git diff --cached --name-only --diff-filter=ACMR | grep -q '^\.opencode/scratch/'; then
-    echo "pre-commit: refusing to commit files under .opencode/scratch/"
-    echo "pre-commit: move them elsewhere or git restore --staged <files>"
+# 1. Junk / agent-scratch / secret paths must never be committed.
+blocked=$(echo "$staged" | grep -E '^(\.opencode/scratch/|\.omc/|\.omo/|\.commitshow/|\.codegraph/|\.impeccable/|\.playwright-mcp/|minisign\.key$)') || true
+if [ -n "$blocked" ]; then
+    echo "pre-commit: refusing to commit these paths:"
+    echo "$blocked"
+    echo "pre-commit: git restore --staged <files>  (or add them to .gitignore)"
     exit 1
 fi
 
-# 2. .omo/run-continuation noise guard
-# These are session-bookkeeping JSONs. If the user committed them, the agent
-# probably should have .gitignored them. Warn (do not block).
-if git diff --cached --name-only | grep -q '^\.omo/run-continuation/'; then
-    echo "pre-commit: note — .omo/run-continuation/ files staged."
-    echo "pre-commit: consider adding them to .gitignore."
-fi
+# 2. Secret-leak grep over the source tree (errors block, warnings are advisory).
+bash scripts/leak-check.sh || exit 1
 
 exit 0
