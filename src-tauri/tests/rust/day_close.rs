@@ -12,7 +12,10 @@ use paintkiduakan_lib::commands::day_close::{
     self, cash_sales_for, count_active_cashiers, trigger_day_close, trigger_day_close_auto_mode,
     trigger_day_close_shop, DayCloseError, DayCloseMode,
 };
-use paintkiduakan_lib::commands::sales::{create_final_bill, create_quotation, NewSale};
+use paintkiduakan_lib::commands::sales::{
+    create_final_bill, create_quotation, create_sale_return, CreateSaleReturnLine,
+    CreateSaleReturnPayload, NewSale, PaymentSplit,
+};
 use paintkiduakan_lib::security::ipc_auth::Role;
 
 // ---- cmd_cash_sales_for (cmd_get_day_summary) -----------------------------
@@ -605,4 +608,127 @@ fn day_close_acl_keeps_trigger_owner_only() {
         .find(|e| e.name == "cmd_trigger_day_close")
         .expect("cmd_trigger_day_close in ACL");
     assert_eq!(entry.min_role, Role::Owner);
+}
+
+// ---- refunds and multi-user drawers ---------------------------------------
+
+/// Cash handed back over the counter leaves the same drawer the day's cash
+/// sales went into. Before the fix `cash_sales_for` only summed
+/// `sale_payments`, so every day with a cash return reported a false shortage.
+#[test]
+fn cash_sales_subtracts_cash_refunds_for_the_same_day() {
+    let fx = setup();
+    let sale_id = create_final_bill(
+        &fx.db,
+        CASHIER_ID,
+        final_sale(
+            None,
+            TEST_DAY,
+            1_000,
+            vec![pay("cash", 1_000)],
+            vec![item_line(ITEM_RED_ID, 10.0, 100)],
+        ),
+    )
+    .expect("sale");
+
+    create_sale_return(
+        &fx.db,
+        CASHIER_ID,
+        CreateSaleReturnPayload {
+            sale_id,
+            customer_id: None,
+            date: Some(TEST_DAY.into()),
+            reason: Some("cash refund".into()),
+            payment_modes: vec![PaymentSplit {
+                mode: "cash".into(),
+                amount: 300,
+            }],
+            owner_pin: String::new(),
+            lines: vec![CreateSaleReturnLine {
+                sale_item_id: 1,
+                item_id: Some(ITEM_RED_ID),
+                qty: 3.0,
+                refund_paise: 100,
+                shade_note: None,
+            }],
+        },
+    )
+    .expect("return");
+
+    let sum = cash_sales_for(&fx.db, CASHIER_ID, TEST_DAY).expect("summary");
+    assert_eq!(sum.cash_sales_paise, 700, "1000 taken in, 300 handed back");
+    assert_eq!(sum.total_sales_paise, 700);
+}
+
+/// One shop, one drawer: shop-mode close must cover every user's cash, not
+/// just the lowest-id active cashier's.
+#[test]
+fn shop_mode_counts_cash_from_every_user() {
+    let fx = setup();
+    let _ = create_final_bill(
+        &fx.db,
+        CASHIER_ID,
+        final_sale(
+            None,
+            TEST_DAY,
+            100,
+            vec![pay("cash", 100)],
+            vec![item_line(ITEM_RED_ID, 1.0, 100)],
+        ),
+    )
+    .expect("cashier sale");
+    let _ = create_final_bill(
+        &fx.db,
+        OWNER_ID,
+        final_sale(
+            None,
+            TEST_DAY,
+            250,
+            vec![pay("cash", 250)],
+            vec![item_line(ITEM_BLUE_ID, 1.0, 250)],
+        ),
+    )
+    .expect("owner sale");
+
+    let _ = trigger_day_close_shop(&fx.db, close_day(TEST_DAY, 0, 350)).expect("shop close");
+    let row = day_close_for(&fx.db, TEST_DAY, LOCATION_ID).expect("shop close row");
+    assert_eq!(row.user_id, None);
+    assert_eq!(
+        row.cash_sales_paise, 350,
+        "the owner's cash is in the same drawer as the cashier's"
+    );
+    assert_eq!(row.variance_paise, 0);
+}
+
+/// An owner-only shop has no active cashier to seed from; before the fix it
+/// hard-failed with "no active cashier" and could never close a day.
+#[test]
+fn shop_mode_closes_with_no_active_cashier() {
+    let fx = setup();
+    fx.db.with_raw(|c| {
+        c.execute(
+            "UPDATE users SET is_active = 0 WHERE role = 'cashier'",
+            [],
+        )
+        .expect("deactivate cashiers");
+    });
+    assert_eq!(count_active_cashiers(&fx.db).unwrap(), 0);
+
+    let _ = create_final_bill(
+        &fx.db,
+        OWNER_ID,
+        final_sale(
+            None,
+            TEST_DAY,
+            400,
+            vec![pay("cash", 400)],
+            vec![item_line(ITEM_RED_ID, 1.0, 400)],
+        ),
+    )
+    .expect("owner sale");
+
+    let _ = trigger_day_close_shop(&fx.db, close_day(TEST_DAY, 0, 400)).expect("owner-only close");
+    let row = day_close_for(&fx.db, TEST_DAY, LOCATION_ID).expect("shop close row");
+    assert_eq!(row.cash_sales_paise, 400);
+    assert_eq!(row.variance_paise, 0);
 }

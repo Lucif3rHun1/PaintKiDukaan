@@ -51,8 +51,28 @@ pub fn edit_fbill(db: &Db, user_id: i64, payload: EditFbillPayload) -> Result<i6
     }
     let subtotal = cart_subtotal(&payload.lines);
     let total = cart_total(&payload.lines, payload.bill_discount);
+    // An edit must satisfy the same money invariants as creation. Without
+    // these, `sales.paid_amount` could exceed `total`, or disagree with the
+    // `sale_payments` rows written below — permanently, and silently.
+    let customer = match payload.customer_id {
+        Some(id) => Some(
+            db.with_raw(|c| crate::commands::customers::get_by_id(c, id))
+                .map_err(|e| SaleError::Other(anyhow::anyhow!("{e}")))?
+                .ok_or_else(|| SaleError::Other(anyhow::anyhow!("customer {} not found", id)))?,
+        ),
+        None => None,
+    };
+    validate_paid(payload.paid_amount, total, customer.as_ref())?;
+    let paid_sum = modes_sum(&payload.payment_modes);
+    if paid_sum != payload.paid_amount {
+        return Err(SaleError::ModesSumMismatch {
+            got: paid_sum,
+            want: payload.paid_amount,
+        });
+    }
 
     let id = db.with_conn_immediate(|c| -> Result<i64, SaleError> {
+        let now_epoch = chrono::Utc::now().timestamp_millis();
         let status: String = c
             .query_row(
                 "SELECT status FROM sales WHERE id = ?1",
@@ -75,8 +95,8 @@ pub fn edit_fbill(db: &Db, user_id: i64, payload: EditFbillPayload) -> Result<i6
         c.execute(
             "UPDATE sales SET subtotal = ?1, bill_discount = ?2, total = ?3, \
              customer_id = ?4, paid_amount = ?5, payment_modes_json = ?6, updated_by = ?7, \
-             updated_at = datetime('now','localtime') \
-             WHERE id = ?8",
+             updated_at = ?8 \
+             WHERE id = ?9",
             params![
                 subtotal,
                 payload.bill_discount,
@@ -85,6 +105,7 @@ pub fn edit_fbill(db: &Db, user_id: i64, payload: EditFbillPayload) -> Result<i6
                 payload.paid_amount,
                 payment_json,
                 user_id,
+                now_epoch,
                 payload.sale_id
             ],
         )?;
@@ -116,7 +137,6 @@ pub fn edit_fbill(db: &Db, user_id: i64, payload: EditFbillPayload) -> Result<i6
                 ],
             )?;
         }
-        let now_epoch = chrono::Utc::now().timestamp_millis();
         for m in &payload.payment_modes {
             c.execute(
                 "INSERT INTO sale_payments (sale_id, mode, amount_paise, created_at, created_by) \

@@ -45,7 +45,7 @@ fn seed_final_sale(db: &Db, sale_id: i64, total: i64, paid: i64, customer_id: Op
         ).unwrap();
         c.execute(
             "INSERT INTO sale_items (sale_id, item_id, qty, price, unit_type, line_discount, line_order) \
-             VALUES (?1, 1, 10, 10, 'pcs', 0, 0)",
+             VALUES (?1, 1, 10, 100, 'pcs', 0, 0)",
             rusqlite::params![sale_id],
         ).unwrap();
     });
@@ -92,7 +92,7 @@ fn sale_return_balance_tender_does_not_decrement_paid_amount() {
 }
 
 #[test]
-fn sale_return_balance_tender_writes_customer_payments_row() {
+fn sale_return_balance_tender_shrinks_sale_total_not_customer_payments() {
     let db = Db::open_in_memory().unwrap();
     seed_env(&db);
     seed_customer(&db, 11, "phone-balance-writes");
@@ -118,21 +118,24 @@ fn sale_return_balance_tender_writes_customer_payments_row() {
     };
     let _ = sales_mod::create_sale_return(&db, 1, payload).unwrap();
 
-    let (cnt, sum): (i64, i64) = db.with_raw(|c| {
+    // B2: customer_payments is SUBTRACTED from outstanding, so a positive row
+    // here would clear the customer's arrears on top of taking the goods back.
+    // The balance share shrinks the sale's `total` instead.
+    let (cnt, total): (i64, i64) = db.with_raw(|c| {
         let cnt: i64 = c.query_row(
-            "SELECT COUNT(*) FROM customer_payments WHERE customer_id = 11 AND mode = 'balance'",
+            "SELECT COUNT(*) FROM customer_payments WHERE customer_id = 11",
             [],
             |r| r.get(0),
         ).unwrap();
-        let sum: i64 = c.query_row(
-            "SELECT COALESCE(SUM(amount_paise), 0) FROM customer_payments WHERE customer_id = 11 AND mode = 'balance'",
+        let total: i64 = c.query_row(
+            "SELECT total FROM sales WHERE id = 1",
             [],
             |r| r.get(0),
         ).unwrap();
-        (cnt, sum)
+        (cnt, total)
     });
-    assert_eq!(cnt, 1, "exactly one customer_payments row written for the balance tender");
-    assert_eq!(sum, 300, "balance tender amount must equal refund_total");
+    assert_eq!(cnt, 0, "a refund must never write a positive customer_payments row");
+    assert_eq!(total, 700, "balance share shrinks the sale total by the refund");
 }
 
 #[test]
@@ -168,14 +171,10 @@ fn sale_return_mixed_cash_and_balance_only_decrements_paid_by_cash_share() {
     });
     assert_eq!(paid_after, 800, "paid_amount drops by the cash share only");
 
-    let balance_total: i64 = db.with_raw(|c| {
-        c.query_row(
-            "SELECT COALESCE(SUM(amount_paise), 0) FROM customer_payments WHERE customer_id = 12 AND mode = 'balance'",
-            [],
-            |r| r.get(0),
-        ).unwrap()
+    let total_after: i64 = db.with_raw(|c| {
+        c.query_row("SELECT total FROM sales WHERE id = 1", [], |r| r.get(0)).unwrap()
     });
-    assert_eq!(balance_total, 100);
+    assert_eq!(total_after, 700, "total drops by the whole refund (cash + balance)");
 }
 
 #[test]

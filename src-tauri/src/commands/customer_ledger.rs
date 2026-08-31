@@ -342,7 +342,7 @@ fn ms_to_date(ms: i64) -> String {
         .timestamp_millis_opt(ms)
         .single()
         .map(|dt| dt.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| String::new())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

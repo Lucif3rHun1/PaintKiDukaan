@@ -14,13 +14,6 @@ use super::helpers::*;
 // Sale returns (RET/...) — owner-PIN-gated, atomic.
 // -----------------------------------------------------------------------------
 
-struct FkGuard<'a>(&'a rusqlite::Connection);
-impl Drop for FkGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.execute_batch("PRAGMA foreign_keys = ON");
-    }
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateSaleReturnPayload {
     pub sale_id: i64,
@@ -87,8 +80,17 @@ pub enum ReturnError {
     ModesSumMismatch { got: i64, want: i64 },
     #[error("payment split {0}: amount must be > 0")]
     BadPaymentAmount(usize),
-    #[error("refund total ({refund}) exceeds paid amount ({paid})")]
+    #[error("refund total ({refund}) exceeds refundable amount ({paid})")]
     OverRefund { refund: i64, paid: i64 },
+    #[error("returns must reference a final bill (sale_id and every sale_item_id must be > 0)")]
+    StandaloneNotSupported,
+    /// ADR-013. A formula line's `sale_items.item_id` is NULL, so a return
+    /// refunds money and restocks nothing — the `with_base` base item that
+    /// was deducted at sale time never comes back. Reject, don't restock.
+    #[error("formula lines are not returnable")]
+    FormulaNotReturnable,
+    #[error("line {line}: refund {refund} per unit exceeds the price charged on the bill ({price})")]
+    RefundExceedsPrice { line: usize, refund: i64, price: i64 },
     #[error("sale {0} not found")]
     SaleNotFound(i64),
     #[error("sale {0} is not a final bill (status: {1})")]
@@ -110,6 +112,9 @@ impl From<ReturnError> for AppError {
             | ReturnError::ModesSumMismatch { .. }
             | ReturnError::NotAFinalSale(..)
             | ReturnError::OverRefund { .. }
+            | ReturnError::StandaloneNotSupported
+            | ReturnError::FormulaNotReturnable
+            | ReturnError::RefundExceedsPrice { .. }
             | ReturnError::BadPaymentAmount(_) => AppError::Validation(e.to_string()),
             ReturnError::SaleNotFound(_) => AppError::NotFound("Sale not found".into()),
             ReturnError::Db(inner) => AppError::from(inner),
@@ -126,6 +131,12 @@ pub fn create_sale_return(
     if payload.lines.is_empty() {
         return Err(ReturnError::EmptyLines);
     }
+    // B5: standalone returns (sale_id <= 0 / sale_item_id <= 0) skipped every
+    // qty and price check while still incrementing stock, and their rows are
+    // dangling FK references. Every return must come from a final bill.
+    if payload.sale_id <= 0 {
+        return Err(ReturnError::StandaloneNotSupported);
+    }
     for (i, l) in payload.lines.iter().enumerate() {
         if l.qty <= 0.0 || !l.qty.is_finite() {
             return Err(ReturnError::BadLineQty(i));
@@ -133,9 +144,33 @@ pub fn create_sale_return(
         if l.refund_paise < 0 {
             return Err(ReturnError::BadRefund(i));
         }
+        if l.sale_item_id <= 0 {
+            return Err(ReturnError::StandaloneNotSupported);
+        }
     }
     if let Err(i) = validate_payment_modes(&payload.payment_modes) {
         return Err(ReturnError::BadPaymentAmount(i));
+    }
+    // ADR-013: every returned line must resolve to a kind='item' sale line.
+    // Checked here, before the sequence is minted and before any stock or
+    // money mutation.
+    let has_formula_line = db.with_raw(|c| -> Result<bool, rusqlite::Error> {
+        for l in &payload.lines {
+            let kind: Option<String> = c
+                .query_row(
+                    "SELECT kind FROM sale_items WHERE id = ?1",
+                    params![l.sale_item_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if kind.as_deref() == Some("formula") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })?;
+    if has_formula_line {
+        return Err(ReturnError::FormulaNotReturnable);
     }
 
     // Mint return number BEFORE transaction to avoid reentrant mutex deadlock.
@@ -144,67 +179,65 @@ pub fn create_sale_return(
     let logical_date = payload.date.unwrap_or_else(today);
 
     let new_id = db.with_conn_immediate(|c| -> Result<i64, ReturnError> {
-        let is_standalone = payload.sale_id <= 0;
-
-        // Linked return: validate the sale exists and is final.
-        if !is_standalone {
-            let row = c
-                .query_row(
-                    "SELECT status FROM sales WHERE id = ?1",
-                    params![payload.sale_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?;
-            let status = match row {
-                Some(s) => s,
-                None => return Err(ReturnError::SaleNotFound(payload.sale_id)),
-            };
-            if status != "final" {
-                return Err(ReturnError::NotAFinalSale(payload.sale_id, status));
-            }
+        // Validate the sale exists and is final.
+        let row = c
+            .query_row(
+                "SELECT status FROM sales WHERE id = ?1",
+                params![payload.sale_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let status = match row {
+            Some(s) => s,
+            None => return Err(ReturnError::SaleNotFound(payload.sale_id)),
+        };
+        if status != "final" {
+            return Err(ReturnError::NotAFinalSale(payload.sale_id, status));
         }
 
         // Per-line validation: each sale_item_id must belong to the original
-        // sale AND requested qty must not exceed (sold - already_returned).
-        // Skipped for standalone returns (sale_item_id == 0).
-        if !is_standalone {
-            for (i, l) in payload.lines.iter().enumerate() {
-                if l.sale_item_id <= 0 {
-                    continue;
-                }
-                let (sale_id_of_item, sold_qty): (i64, f64) = c
-                    .query_row(
-                        "SELECT sale_id, qty FROM sale_items WHERE id = ?1",
-                        params![l.sale_item_id],
-                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)),
-                    )
-                    .optional()?
-                    .ok_or(ReturnError::SaleItemMismatch(
-                        i,
-                        l.sale_item_id,
-                        payload.sale_id,
-                    ))?;
-                if sale_id_of_item != payload.sale_id {
-                    return Err(ReturnError::SaleItemMismatch(
-                        i,
-                        l.sale_item_id,
-                        payload.sale_id,
-                    ));
-                }
-                let already: f64 = c.query_row(
-                    "SELECT COALESCE(SUM(qty), 0.0) FROM sale_return_lines
-                         WHERE sale_item_id = ?1",
+        // sale, requested qty must not exceed (sold - already_returned), and
+        // the per-unit refund must not exceed the per-unit price charged (B4).
+        for (i, l) in payload.lines.iter().enumerate() {
+            let (sale_id_of_item, sold_qty, price): (i64, f64, i64) = c
+                .query_row(
+                    "SELECT sale_id, qty, price FROM sale_items WHERE id = ?1",
                     params![l.sale_item_id],
-                    |r| r.get(0),
-                )?;
-                if l.qty + already > sold_qty {
-                    return Err(ReturnError::QtyExceedsSold {
-                        line: i,
-                        requested: l.qty,
-                        already,
-                        sold: sold_qty,
-                    });
-                }
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?)),
+                )
+                .optional()?
+                .ok_or(ReturnError::SaleItemMismatch(
+                    i,
+                    l.sale_item_id,
+                    payload.sale_id,
+                ))?;
+            if sale_id_of_item != payload.sale_id {
+                return Err(ReturnError::SaleItemMismatch(
+                    i,
+                    l.sale_item_id,
+                    payload.sale_id,
+                ));
+            }
+            if l.refund_paise > price {
+                return Err(ReturnError::RefundExceedsPrice {
+                    line: i,
+                    refund: l.refund_paise,
+                    price,
+                });
+            }
+            let already: f64 = c.query_row(
+                "SELECT COALESCE(SUM(qty), 0.0) FROM sale_return_lines
+                     WHERE sale_item_id = ?1",
+                params![l.sale_item_id],
+                |r| r.get(0),
+            )?;
+            if l.qty + already > sold_qty {
+                return Err(ReturnError::QtyExceedsSold {
+                    line: i,
+                    requested: l.qty,
+                    already,
+                    sold: sold_qty,
+                });
             }
         }
 
@@ -225,9 +258,9 @@ pub fn create_sale_return(
         }
 
         // Partition tenders: only the cash-equivalent portion reduces the
-        // sale's paid_amount. `balance` tender adjusts the customer's
-        // outstanding via a customer_payments row instead (below).
-        let (cash_share_paise, balance_share_paise): (i64, i64) = payload
+        // sale's paid_amount. The `balance` share shrinks the sale's `total`
+        // only — see the money model at the UPDATE below.
+        let (cash_share_paise, _balance_share_paise): (i64, i64) = payload
             .payment_modes
             .iter()
             .fold((0i64, 0i64), |(cash, bal), m| {
@@ -238,18 +271,27 @@ pub fn create_sale_return(
                 }
             });
 
-        if !is_standalone {
-            let paid_amount: i64 = c.query_row(
-                "SELECT paid_amount FROM sales WHERE id = ?1",
-                params![payload.sale_id],
-                |r| r.get(0),
-            )?;
-            if cash_share_paise > paid_amount {
-                return Err(ReturnError::OverRefund {
-                    refund: cash_share_paise,
-                    paid: paid_amount,
-                });
-            }
+        let (sale_total, paid_amount): (i64, i64) = c.query_row(
+            "SELECT total, paid_amount FROM sales WHERE id = ?1",
+            params![payload.sale_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        // Cash can only be handed back out of cash actually received.
+        if cash_share_paise > paid_amount {
+            return Err(ReturnError::OverRefund {
+                refund: cash_share_paise,
+                paid: paid_amount,
+            });
+        }
+        // B3: the whole refund (cash + balance) shrinks the sale, so it can
+        // never exceed what is left of the sale's value. Without this the
+        // balance share was unbounded and could zero out any customer's
+        // arrears in one call.
+        if refund_total > sale_total {
+            return Err(ReturnError::OverRefund {
+                refund: refund_total,
+                paid: sale_total,
+            });
         }
 
         let default_location: i64 = c
@@ -264,27 +306,17 @@ pub fn create_sale_return(
                     "No active location. Create one under Settings → Locations first."
                 ))
             })?;
-        let sale_location: i64 = if is_standalone {
-            default_location
-        } else {
-            c.query_row(
+        let sale_location: i64 = c
+            .query_row(
                 "SELECT location_id FROM stock_movements \
                  WHERE ref_kind = 'sale' AND ref_id = ?1 LIMIT 1",
                 params![payload.sale_id],
                 |r| r.get(0),
             )
-            .unwrap_or(default_location)
-        };
+            .unwrap_or(default_location);
 
         let created_at = now_epoch_ms();
         let reason = payload.reason.clone();
-
-        let _fk_guard = if is_standalone {
-            c.execute_batch("PRAGMA foreign_keys = OFF")?;
-            Some(FkGuard(c))
-        } else {
-            None
-        };
 
         let return_id: i64 = c.query_row(
             "INSERT INTO sale_returns
@@ -319,11 +351,7 @@ pub fn create_sale_return(
                     user_id,
                 ],
             )?;
-            let resolved_item_id = if l.sale_item_id > 0 {
-                sale_item_id_to_item_id(c, l.sale_item_id)?
-            } else {
-                l.item_id
-            };
+            let resolved_item_id = sale_item_id_to_item_id(c, l.sale_item_id)?;
             if let Some(item_id) = resolved_item_id {
                 insert_stock_movement(
                     c,
@@ -338,8 +366,6 @@ pub fn create_sale_return(
                 )?;
             }
         }
-
-        drop(_fk_guard);
 
         for m in &payload.payment_modes {
             c.execute(
@@ -357,49 +383,31 @@ pub fn create_sale_return(
             )?;
         }
 
-        if is_standalone {
-            // Standalone return: no original sale to update paid_amount.
-            // TODO: adjust customer opening_balance_paise if refund > paid.
-        } else {
-            // Refund reduces the customer's paid amount on the original sale so
-            // the outstanding ledger stays correct. Only the cash-equivalent
-            // share affects paid_amount; `balance` tenders settle via
-            // customer_payments below and leave paid_amount untouched.
-            c.execute(
-                "UPDATE sales
-                 SET paid_amount = MAX(0, paid_amount - ?1)
-                 WHERE id = ?2",
-                params![cash_share_paise, payload.sale_id],
-            )?;
-
-            // Balance tenders credit/debit the customer's outstanding ledger
-            // by writing a customer_payments row linked to this sale.
-            if balance_share_paise > 0 {
-                let cust_id: Option<i64> = c
-                    .query_row(
-                        "SELECT customer_id FROM sales WHERE id = ?1",
-                        params![payload.sale_id],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                if let Some(cid) = cust_id {
-                    c.execute(
-                        "INSERT INTO customer_payments
-                            (customer_id, sale_id, mode, amount_paise, reference, note, created_at, created_by)
-                         VALUES (?1, ?2, 'balance', ?3, ?4, ?5, ?6, ?7)",
-                        params![
-                            cid,
-                            payload.sale_id,
-                            balance_share_paise,
-                            no.as_str(),
-                            format!("Refund via balance"),
-                            created_at,
-                            user_id,
-                        ],
-                    )?;
-                }
-            }
-        }
+        // MONEY MODEL (B1 + B2). Outstanding is DERIVED as
+        //   opening + SUM(sales.total - sales.paid_amount) - SUM(customer_payments)
+        // so a refund must shrink the SALE, not just its paid_amount:
+        //
+        //   total       -= refund_total       (cash share + balance share)
+        //   paid_amount -= cash_share_paise   (only cash left the drawer)
+        //
+        // Checked against every case:
+        //   (a) ₹1000 fully paid, ₹300 cash refund → 700/700, owes 0.        ✓
+        //   (b) ₹1000 unpaid credit, ₹300 balance refund → 700/0, owes 700.  ✓
+        //       (a cash refund here is rejected above: nothing was received)
+        //   (c) ₹1000 paid ₹600, ₹300 cash refund → 700/300, owes 400.       ✓
+        //   (d) refund larger than the balance / the sale → rejected above.  ✓
+        //
+        // `balance` deliberately writes NO customer_payments row: that table
+        // CHECKs amount_paise > 0 and the ledger SUBTRACTS SUM(amount_paise),
+        // so a positive row would clear the customer's arrears on top of
+        // giving the goods back — the shop paying twice.
+        c.execute(
+            "UPDATE sales
+             SET total = MAX(0, total - ?1),
+                 paid_amount = MAX(0, paid_amount - ?2)
+             WHERE id = ?3",
+            params![refund_total, cash_share_paise, payload.sale_id],
+        )?;
 
         Ok(return_id)
     })?;
@@ -465,7 +473,7 @@ pub(crate) fn row_to_sale_return(
         refund_total: header.refund_total,
         payment_modes,
         lines,
-        created_at: header.created_at.clone(),
+        created_at: header.created_at,
         created_by: header.created_by,
     })
 }
@@ -487,7 +495,7 @@ fn fetch_return_header(c: &rusqlite::Connection, id: i64) -> AppResult<Option<Sa
             "SELECT id, COALESCE(no, ''), sale_id,
                     COALESCE(date, CAST(created_at AS TEXT)) AS date,
                     reason, refund_total_paise,
-                    CAST(created_at AS TEXT) AS created_at, created_by
+                    created_at, created_by
              FROM sale_returns WHERE id = ?1",
             params![id],
             |r| {
@@ -529,7 +537,7 @@ pub fn list_returns(
             "SELECT sr.id, COALESCE(sr.no, ''), sr.sale_id,
                     COALESCE(sr.date, CAST(sr.created_at AS TEXT)) AS date,
                     sr.reason, sr.refund_total_paise,
-                    CAST(sr.created_at AS TEXT) AS created_at, sr.created_by
+                    sr.created_at AS created_at, sr.created_by
              FROM sale_returns sr
              JOIN sales s ON s.id = sr.sale_id
              WHERE 1=1",

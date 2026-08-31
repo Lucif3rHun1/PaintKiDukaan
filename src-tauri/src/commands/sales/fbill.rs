@@ -37,8 +37,23 @@ pub fn create_fbill(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, SaleErr
             "bill_discount cannot be negative"
         )));
     }
-    // Validate payments (same as final bill).
-    validate_paid(sale.paid_amount, cart_total(&sale.lines, sale.bill_discount), None)?;
+    // Validate payments (same as final bill). The `customer` argument is what
+    // `validate_paid` uses to decide whether credit is allowed, so passing
+    // `None` unconditionally forced every fbill to be paid in full even with a
+    // customer attached. Load the customer exactly like `create_final_bill`.
+    let customer = match sale.customer_id {
+        Some(id) => Some(
+            db.with_raw(|c| crate::commands::customers::get_by_id(c, id))
+                .map_err(|e| SaleError::Other(anyhow::anyhow!("{e}")))?
+                .ok_or_else(|| SaleError::Other(anyhow::anyhow!("customer {} not found", id)))?,
+        ),
+        None => None,
+    };
+    validate_paid(
+        sale.paid_amount,
+        cart_total(&sale.lines, sale.bill_discount),
+        customer.as_ref(),
+    )?;
     let paid_sum = modes_sum(&sale.payment_modes);
     if paid_sum != sale.paid_amount {
         return Err(SaleError::ModesSumMismatch {
