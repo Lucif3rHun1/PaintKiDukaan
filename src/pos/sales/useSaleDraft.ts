@@ -311,6 +311,9 @@ export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) 
   const clearLines = useCallback(() => {
     setLines([]);
     setSplits([]);
+    // The bill discount belongs to the cart it was entered on. Leaving it set
+    // carried a discount from a discarded bill onto the next customer's.
+    setBillDiscount(0);
   }, []);
 
   /** Tab-switch save: custom (unlinked) lines can't transfer to a Bill. */

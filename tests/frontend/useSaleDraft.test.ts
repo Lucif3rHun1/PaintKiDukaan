@@ -281,4 +281,17 @@ describe("useSaleDraft — removing and resetting", () => {
     expect(result.current.splits).toEqual([]);
     expect(result.current.walkIn).toBe(false);
   });
+
+  it("clearLines drops the bill discount so it cannot reach the next cart", () => {
+    const { result } = setup();
+    act(() => result.current.handleItemPick(hit()));
+    act(() => result.current.setBillDiscount(50000));
+    expect(result.current.billDiscount).toBe(50000);
+
+    act(() => result.current.clearLines());
+
+    expect(result.current.billDiscount).toBe(0);
+    act(() => result.current.handleItemPick(hit()));
+    expect(result.current.total).toBe(result.current.subtotal);
+  });
 });
