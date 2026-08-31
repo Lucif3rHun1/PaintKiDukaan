@@ -317,6 +317,9 @@ pub fn cmd_list_brands_paged(
 mod tests {
     use crate::db::Db;
 
+    // The test exists to pin the behaviour of the deprecated function while
+    // it still has a caller (commands/items.rs).
+    #[allow(deprecated)]
     #[test]
     fn generate_brand_barcode_returns_code128_compatible() {
         let db = Db::open_in_memory().unwrap();

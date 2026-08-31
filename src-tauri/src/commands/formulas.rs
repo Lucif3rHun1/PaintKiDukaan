@@ -570,7 +570,7 @@ pub fn cmd_list_formula_sales_paged(
         "qty" => "si.qty",
         "price" => "si.price",
         "line_total" => "(si.qty * si.price - si.line_discount)",
-        "sold_at" | _ => "s.created_at",
+        _ => "s.created_at",
     };
 
     db.with_raw(|c| {

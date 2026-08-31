@@ -60,6 +60,12 @@ pub struct MonotonicClock {
 
 // ─── Public API ─────────────────────────────────────────────────────────────
 
+impl Default for MonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MonotonicClock {
     /// Create a new clock with the current time as baseline.
     pub fn new() -> Self {

@@ -176,16 +176,4 @@ pub fn deactivate_unit(state: tauri::State<'_, AppState>, id: i64) -> AppResult<
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn unit_conversion_factor_must_be_positive() {
-        assert!(0.0_f64 <= 0.0);
-        assert!(1.0_f64 > 0.0);
-    }
-
-    #[test]
-    fn unit_dimension_must_be_valid() {
-        for d in ["volume", "mass", "area", "count"] {
-            assert!(matches!(d, "volume" | "mass" | "area" | "count"));
-        }
-    }
 }

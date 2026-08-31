@@ -10,15 +10,21 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(target_os = "windows")]
+use std::time::Duration;
+use std::time::Instant;
 
 use parking_lot::Mutex;
+#[cfg(target_os = "windows")]
 use rdev::{Event, EventType, Key};
 use serde::Serialize;
-use tauri::{Emitter, Manager};
+#[cfg(target_os = "windows")]
+use tauri::Emitter;
+use tauri::Manager;
 
 use crate::commands::auth::AppState;
 use crate::security::ipc_auth::authorize_err;
+#[cfg(target_os = "windows")]
 use crate::AppError;
 
 #[derive(Clone, Debug, Serialize)]
@@ -94,6 +100,7 @@ fn is_our_process_foreground() -> bool {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn run_hook<R: tauri::Runtime>(buffer: Arc<Mutex<WedgeBuffer>>, app: tauri::AppHandle<R>) {
     let callback = move |event: Event| {
         if SHUTDOWN.load(Ordering::SeqCst) {
@@ -192,6 +199,7 @@ fn run_hook<R: tauri::Runtime>(buffer: Arc<Mutex<WedgeBuffer>>, app: tauri::AppH
     }
 }
 
+#[cfg(target_os = "windows")]
 fn key_to_char(key: Key) -> Option<char> {
     match key {
         Key::KeyA => Some('a'),
@@ -234,6 +242,7 @@ fn key_to_char(key: Key) -> Option<char> {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

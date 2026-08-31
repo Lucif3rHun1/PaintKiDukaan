@@ -157,7 +157,9 @@ pub(crate) fn spawn_duress_wipe(
         .ok();
 }
 
-#[cfg(test)]
+// Every test here needs the DPAPI-backed encrypted keystore, which only
+// exists on Windows.
+#[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
     use crate::crypto::kdf;
@@ -217,8 +219,6 @@ mod tests {
         keystore_path
     }
 
-    // Requires the DPAPI-backed encrypted keystore, which only exists on Windows.
-    #[cfg(target_os = "windows")]
     #[test]
     fn try_unlock_real_pin() {
         let dir = tempfile::tempdir().unwrap();
@@ -233,8 +233,6 @@ mod tests {
         assert_eq!(result.db_path, real_db);
     }
 
-    // Requires the DPAPI-backed encrypted keystore, which only exists on Windows.
-    #[cfg(target_os = "windows")]
     #[test]
     fn try_unlock_decoy_pin() {
         let dir = tempfile::tempdir().unwrap();
@@ -249,8 +247,6 @@ mod tests {
         assert_eq!(result.db_path, decoy_db);
     }
 
-    // Requires the DPAPI-backed encrypted keystore, which only exists on Windows.
-    #[cfg(target_os = "windows")]
     #[test]
     fn try_unlock_wrong_pin() {
         let dir = tempfile::tempdir().unwrap();

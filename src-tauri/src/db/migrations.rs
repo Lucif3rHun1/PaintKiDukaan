@@ -43,7 +43,7 @@ mod tests {
     /// file and the actual DB shape (typos, accidental drops, etc.).
     ///
     /// Fresh DBs bypass the migration chain entirely (see `Db::is_fresh_database`
-    /// + `SCHEMA_FINAL` in `db/mod.rs`), so this test validates the fresh-DB
+    /// and `SCHEMA_FINAL` in `db/mod.rs`), so this test validates the fresh-DB
     /// path rather than the old `schema.sql` → 009 chain (which has a pre-existing
     /// bug in M009 that references `notes` before it was added).
     #[test]

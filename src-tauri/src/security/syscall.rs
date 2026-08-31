@@ -499,11 +499,21 @@ pub unsafe fn direct_syscall_6(
 }
 
 // Non-Windows stubs (return -1 = STATUS_UNSUCCESSFUL)
+/// Non-Windows stub for the direct syscall (4 arguments) — always returns -1.
+///
+/// # Safety
+/// Never dereferences its arguments; safe to call, `unsafe` only to match
+/// the Windows signature.
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 pub unsafe fn direct_syscall_4(_ssn: u32, _a1: usize, _a2: usize, _a3: usize, _a4: usize) -> i64 {
     -1
 }
 
+/// Non-Windows stub for the direct syscall (5 arguments) — always returns -1.
+///
+/// # Safety
+/// Never dereferences its arguments; safe to call, `unsafe` only to match
+/// the Windows signature.
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 pub unsafe fn direct_syscall_5(
     _ssn: u32,
@@ -516,6 +526,11 @@ pub unsafe fn direct_syscall_5(
     -1
 }
 
+/// Non-Windows stub for the direct syscall (6 arguments) — always returns -1.
+///
+/// # Safety
+/// Never dereferences its arguments; safe to call, `unsafe` only to match
+/// the Windows signature.
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 pub unsafe fn direct_syscall_6(
     _ssn: u32,

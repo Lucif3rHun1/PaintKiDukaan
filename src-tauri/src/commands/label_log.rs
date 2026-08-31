@@ -45,6 +45,8 @@ fn row_to_label_print_record(r: &rusqlite::Row) -> rusqlite::Result<LabelPrintRe
     })
 }
 
+// Argument list is the Tauri IPC wire contract with the frontend.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub fn record_label_print(
     state: State<'_, AppState>,

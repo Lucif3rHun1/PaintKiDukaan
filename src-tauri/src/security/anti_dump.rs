@@ -476,6 +476,9 @@ mod tests {
         drop(guard);
     }
 
+    // PageGuardGuard only implements Drop on Windows; the explicit drop is
+    // exactly what this test exercises, so keep it on every platform.
+    #[allow(clippy::drop_non_drop)]
     #[test]
     fn page_guard_guard_restores_on_drop() {
         // Allocate and verify the guard RAII semantics.

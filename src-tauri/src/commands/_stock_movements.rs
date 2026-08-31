@@ -49,6 +49,9 @@ impl StockMovementKind {
 /// Column ordering matches the `stock_movements` schema
 /// (`db/schema_final.sql:1106-1118`). The two subqueries resolve `kind_id`
 /// and `sale_unit_id` so callers never compute either.
+// One argument per `stock_movements` column; a struct would just restate the
+// table schema.
+#[allow(clippy::too_many_arguments)]
 pub fn insert_stock_movement(
     tx: &Connection,
     item_id: i64,

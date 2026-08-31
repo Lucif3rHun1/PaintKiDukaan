@@ -52,6 +52,9 @@ pub(crate) fn wipe_existing_setup(db_path: &Path) -> std::io::Result<()> {
 
 /// Core first-launch setup logic, parameterized by the database path so it
 /// can be exercised in tests without a Tauri `AppHandle`.
+// Mirrors the `first_launch_setup` IPC signature one-for-one; bundling the
+// fields into a struct would only move the same list one layer up.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn first_launch_setup_at_path(
     state: &AppState,
     db_path: &Path,
@@ -204,6 +207,8 @@ pub(crate) fn first_launch_setup_at_path(
 /// ACL: `public` per commands.toml — intentionally unauthenticated; this is the
 /// bootstrap path that creates the very first owner. It refuses to run once a
 /// DB already exists.
+// Argument list is the Tauri IPC wire contract with the frontend.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub fn first_launch_setup<R: tauri::Runtime>(
     state: State<AppState>,

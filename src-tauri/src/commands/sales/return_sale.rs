@@ -648,7 +648,7 @@ pub fn cmd_list_sale_returns(
         customer_id,
         from_date.as_deref(),
         to_date.as_deref(),
-        limit.unwrap_or(100).max(1).min(500),
+        limit.unwrap_or(100).clamp(1, 500),
     )
 }
 

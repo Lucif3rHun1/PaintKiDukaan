@@ -127,9 +127,9 @@ impl SecureLog {
         self.append_count += 1;
 
         // Enforce ring buffer cap.
-        if self.ring_buffer.len() > MAX_RING_BUFFER {
-            self.flush()?;
-        } else if self.append_count % FLUSH_INTERVAL == 0 {
+        if self.ring_buffer.len() > MAX_RING_BUFFER
+            || self.append_count % FLUSH_INTERVAL == 0
+        {
             self.flush()?;
         }
 

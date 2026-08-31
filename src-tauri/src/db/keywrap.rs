@@ -36,7 +36,7 @@ impl PinRole {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn from_code(s: &str) -> Option<Self> {
         match s {
             "real" => Some(PinRole::Real),
             "decoy" => Some(PinRole::Decoy),
@@ -184,7 +184,7 @@ pub struct LockoutRow {
 
 fn row_from_stmt(r: &rusqlite::Row) -> Result<KeywrapRow, rusqlite::Error> {
     let role_str: String = r.get(1)?;
-    let role = PinRole::from_str(&role_str).ok_or_else(|| {
+    let role = PinRole::from_code(&role_str).ok_or_else(|| {
         rusqlite::Error::InvalidParameterName(format!("unknown pin role: {role_str}"))
     })?;
     Ok(KeywrapRow {

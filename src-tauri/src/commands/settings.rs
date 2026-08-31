@@ -69,12 +69,12 @@ fn sql_col_kind(col: &str) -> SqlColKind {
 /// rather than silently coercing (the previous implementation's `_ => Null`
 /// drop in `write_sql_setting`). `Null` always passes through.
 pub fn validate_sql_value_type(col: &str, value: &Value) -> Result<(), String> {
-    let ok = match (sql_col_kind(col), value) {
-        (_, Value::Null) => true,
-        (SqlColKind::Text, Value::String(_)) => true,
-        (SqlColKind::Integer, Value::Number(_)) => true,
-        _ => false,
-    };
+    let ok = matches!(
+        (sql_col_kind(col), value),
+        (_, Value::Null)
+            | (SqlColKind::Text, Value::String(_))
+            | (SqlColKind::Integer, Value::Number(_))
+    );
     if ok {
         Ok(())
     } else {

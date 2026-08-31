@@ -118,7 +118,7 @@ pub fn cmd_list_sale_returns_paged(
         "refund_total" => "sr.refund_total_paise",
         "date" => "COALESCE(sr.date, sr.created_at)",
         "created_at" => "sr.created_at",
-        "id" | _ => "sr.id",
+        _ => "sr.id",
     };
 
     db.with_raw(|c| {

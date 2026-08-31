@@ -1156,7 +1156,7 @@ pub fn cmd_list_sales_report_subgroups_paged(
     let sort_col = match sort_field.as_str() {
         "customer_name" => "COALESCE(c.name, '')",
         "total" => "SUM(s.total)",
-        "sale_date" | _ => "MAX(s.date)",
+        _ => "MAX(s.date)",
     };
 
     db.with_raw(|c| {

@@ -82,9 +82,9 @@ fn parse_csv_line(line: &str) -> Vec<String> {
 fn parse_csv(raw: &str) -> (Vec<String>, Vec<Vec<String>>) {
     let mut lines: Vec<&str> = raw.lines().collect();
     // Strip BOM
-    if let Some(first) = lines.first() {
-        if first.starts_with('\u{feff}') {
-            lines[0] = &first[3..];
+    if let Some(&first) = lines.first() {
+        if let Some(stripped) = first.strip_prefix('\u{feff}') {
+            lines[0] = stripped;
         }
     }
     if lines.is_empty() {

@@ -160,10 +160,7 @@ where
     F: Fn() -> Option<u64>,
 {
     const SIXTY_GB: u64 = 60 * 1024 * 1024 * 1024;
-    match free_bytes_fn() {
-        Some(bytes) if bytes > 0 && bytes < SIXTY_GB => true,
-        _ => false,
-    }
+    matches!(free_bytes_fn(), Some(bytes) if bytes > 0 && bytes < SIXTY_GB)
 }
 
 /// Real disk size probe using fs2.

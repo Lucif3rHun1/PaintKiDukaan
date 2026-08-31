@@ -156,11 +156,10 @@ fn lock_workstation<R: Runtime>(app: &AppHandle<R>) -> Result<(), AppError> {
 // Health can surface "Tray: unavailable" instead of a silent failure.
 pub(crate) fn set_tray_status<R: Runtime>(app: &AppHandle<R>, status: &'static str) {
     let state = app.state::<crate::commands::auth::AppState>();
-    if let Ok(mut s) = state.tray_status.lock() {
-        *s = status;
-        drop(s);
-    }
-    drop(state);
+    let Ok(mut s) = state.tray_status.lock() else {
+        return;
+    };
+    *s = status;
 }
 
 #[cfg(test)]

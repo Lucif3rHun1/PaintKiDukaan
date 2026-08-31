@@ -82,13 +82,7 @@ jobs:
         continue-on-error: true
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
-      # TODO: change to `cargo clippy --all-targets -- -D warnings` and drop
-      # continue-on-error once the backlog is cleared. As of 0.3.3: 55 lib
-      # warnings (76 incl. tests). The 4 deny-by-default
-      # `not_unsafe_ptr_arg_deref` errors are gone — the single-impl
-      # SyscallProvider trait that caused them was deleted.
-      - run: cargo clippy --all-targets
-        continue-on-error: true
+      - run: cargo clippy --all-targets -- -D warnings
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
 
