@@ -168,7 +168,7 @@ pub fn update_sale_unit(
                 label = COALESCE(?1, label), \
                 quantity_precision = COALESCE(?2, quantity_precision), \
                 is_active = COALESCE(?3, is_active), \
-                updated_at = datetime('now') \
+                updated_at = (CAST(strftime('%s','now') AS INTEGER) * 1000) \
             WHERE id = ?4",
             rusqlite::params![new_label, new_precision, new_active, id],
         )?;
@@ -193,7 +193,7 @@ pub fn deactivate_sale_unit(state: tauri::State<'_, AppState>, id: i64) -> AppRe
             )));
         }
         let n = conn.execute(
-            "UPDATE sale_units SET is_active = 0, updated_at = datetime('now') WHERE id = ?1",
+            "UPDATE sale_units SET is_active = 0, updated_at = (CAST(strftime('%s','now') AS INTEGER) * 1000) WHERE id = ?1",
             rusqlite::params![id],
         )?;
         if n == 0 {
@@ -284,7 +284,7 @@ pub fn update_purchase_unit(
             "UPDATE purchase_units SET \
                 label = COALESCE(?1, label), \
                 is_active = COALESCE(?2, is_active), \
-                updated_at = datetime('now') \
+                updated_at = (CAST(strftime('%s','now') AS INTEGER) * 1000) \
             WHERE id = ?3",
             rusqlite::params![new_label, new_active, id],
         )?;
@@ -358,10 +358,10 @@ pub fn set_item_packaging(
         }
         conn.execute(
             "INSERT INTO item_purchase_packaging (item_id, purchase_unit_id, qty_per_purchase_unit, updated_at) \
-             VALUES (?1, ?2, ?3, datetime('now')) \
+             VALUES (?1, ?2, ?3, (CAST(strftime('%s','now') AS INTEGER) * 1000)) \
              ON CONFLICT(item_id, purchase_unit_id) DO UPDATE SET \
                 qty_per_purchase_unit = excluded.qty_per_purchase_unit, \
-                updated_at = datetime('now')",
+                updated_at = (CAST(strftime('%s','now') AS INTEGER) * 1000)",
             rusqlite::params![item_id, purchase_unit_id, qty],
         )?;
         Ok(())

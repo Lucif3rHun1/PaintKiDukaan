@@ -151,7 +151,7 @@ pub fn cmd_list_sale_returns_paged(
             "SELECT sr.id, COALESCE(sr.no, ''), sr.sale_id, \
                     COALESCE(sr.date, CAST(sr.created_at AS TEXT)) AS date, sr.reason, \
                     sr.refund_total_paise, \
-                    CAST(sr.created_at AS TEXT) AS created_at, sr.created_by \
+                    sr.created_at AS created_at, sr.created_by \
              FROM sale_returns sr \
              JOIN sales s ON s.id = sr.sale_id";
         let count_select =

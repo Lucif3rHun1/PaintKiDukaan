@@ -4,7 +4,7 @@ mod tests {
 
     #[test]
     fn test_migrations_idempotent() {
-        let mut conn = Connection::open_in_memory().unwrap();
+        let conn = Connection::open_in_memory().unwrap();
         // SQLCipher in-memory still needs a key pragma.
         conn.execute_batch("PRAGMA key = 'test';").unwrap();
 
@@ -223,7 +223,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            delta < 1500 && delta >= 0,
+            (0..1500).contains(&delta),
             "delta between two calls ({delta}) should be < 1500ms"
         );
     }

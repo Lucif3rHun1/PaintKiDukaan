@@ -100,6 +100,8 @@ CREATE TABLE settings (
   failed_attempts_lockout  INTEGER NOT NULL DEFAULT 5,
   alerts_retention_days    INTEGER NOT NULL DEFAULT 30,
   last_backup_unix_ms      INTEGER,
+  backup_interval_hours    INTEGER NOT NULL DEFAULT 6,
+  backup_retention_count   INTEGER NOT NULL DEFAULT 7,
   gstin                    TEXT,
   created_at               INTEGER NOT NULL,
   updated_at               INTEGER NOT NULL,

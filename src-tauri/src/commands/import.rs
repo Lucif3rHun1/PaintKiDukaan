@@ -136,7 +136,7 @@ fn get_field(
 }
 
 /// Parse a rupee amount string (e.g. "250", "250.50", "₹1,250", "Rs. 500/-") into paise.
-fn parse_paise(s: &str) -> Option<i64> {
+pub fn parse_paise(s: &str) -> Option<i64> {
     let cleaned = s.trim()
         .replace(',', "")
         .replace("₹", "")
@@ -157,11 +157,33 @@ fn parse_paise(s: &str) -> Option<i64> {
         }
         let rupees: i64 = int_part.parse().ok()?;
         let paise: i64 = frac_part.parse().ok()?;
-        Some(rupees * 100 + if rupees < 0 { -paise } else { paise })
+        // Checked: `overflow-checks = false` in the release profile, so a long
+        // numeric cell would silently wrap instead of panicking.
+        rupees
+            .checked_mul(100)?
+            .checked_add(if rupees < 0 { -paise } else { paise })
     } else {
         let rupees: i64 = cleaned.parse().ok()?;
-        Some(rupees * 100)
+        rupees.checked_mul(100)
     }
+}
+
+/// Upper bound for any imported quantity. Past this it is a typo or an
+/// overflow probe, not a paint shop's stock.
+pub const MAX_IMPORT_QTY: f64 = 1_000_000_000.0;
+
+/// `true` when `q` is a usable quantity. `"inf"` parses to `f64::INFINITY`,
+/// which slips past a naive `> 0.0 && !is_nan()` check and then poisons
+/// `stock_balances`: every later `available < requested` comparison against
+/// `Inf`/`NaN` is false, so stock checks silently stop working.
+pub fn finite_qty(q: f64) -> bool {
+    q.is_finite() && q.abs() <= MAX_IMPORT_QTY
+}
+
+/// Parse a CSV quantity cell, rejecting non-positive and non-finite values.
+pub fn parse_qty(s: &str) -> Option<f64> {
+    let q: f64 = s.trim().replace(',', "").parse().ok()?;
+    (finite_qty(q) && q > 0.0).then_some(q)
 }
 
 // ── Items import ───────────────────────────────────────────────────────────
@@ -315,6 +337,16 @@ pub fn cmd_import_items_csv(
                 .and_then(|s| s.parse::<f64>().ok());
 
             // Validate
+            // `stock` may legitimately be 0 or negative (a correction), so only
+            // the finiteness / magnitude bound applies here.
+            if stock_qty.is_some_and(|q| !finite_qty(q)) {
+                result.errors.push(ImportRowError {
+                    row: row_num,
+                    message: "stock must be a finite number".into(),
+                });
+                result.skipped += 1;
+                continue;
+            }
             if retail_price_paise < 0 || cost_price_paise < 0 {
                 result.errors.push(ImportRowError {
                     row: row_num,
@@ -732,18 +764,17 @@ pub fn cmd_import_inward_csv(
 
             // Qty
             let qty_str = get_field(row, &hmap, &["qty", "quantity"]);
-            let qty: f64 = match qty_str.as_deref() {
-                Some(s) => s.trim().replace(',', "").parse().unwrap_or(0.0),
-                None => 0.0,
+            let qty: f64 = match qty_str.as_deref().and_then(parse_qty) {
+                Some(q) => q,
+                None => {
+                    result.errors.push(ImportRowError {
+                        row: row_num,
+                        message: "qty must be a finite number > 0".into(),
+                    });
+                    result.skipped += 1;
+                    continue;
+                }
             };
-            if qty <= 0.0 || qty.is_nan() {
-                result.errors.push(ImportRowError {
-                    row: row_num,
-                    message: "qty must be > 0".into(),
-                });
-                result.skipped += 1;
-                continue;
-            }
 
             // Cost price
             let cost_paise = match get_field(row, &hmap, &["cost_price", "cost", "price", "unit_price"]) {

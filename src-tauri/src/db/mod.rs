@@ -68,6 +68,7 @@ impl Db {
         if Self::is_fresh_database(&conn)? {
             conn.execute_batch(SCHEMA_FINAL)?;
         } else if !Self::has_final_schema(&conn)? {
+            Self::backup_before_wipe(&conn, path)?;
             Self::wipe_schema(&conn)?;
             conn.execute_batch(SCHEMA_FINAL)?;
         }
@@ -1234,6 +1235,32 @@ impl Db {
             }
         }
 
+        // M-INLINE-039: TEXT -> INTEGER epoch-ms timestamp columns.
+        Self::migrate_text_timestamps_to_ms(&conn)?;
+
+        // M-INLINE-040: scheduled-backup knobs on `settings`.
+        for (col, ddl) in [
+            (
+                "backup_interval_hours",
+                "ALTER TABLE settings ADD COLUMN backup_interval_hours INTEGER NOT NULL DEFAULT 6;",
+            ),
+            (
+                "backup_retention_count",
+                "ALTER TABLE settings ADD COLUMN backup_retention_count INTEGER NOT NULL DEFAULT 7;",
+            ),
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM pragma_table_info('settings') WHERE name = ?1",
+                    [col],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !exists {
+                conn.execute_batch(ddl)?;
+            }
+        }
+
         // -- Performance / safety (AFTER schema, outside txn) ------------
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;\
@@ -1292,6 +1319,297 @@ impl Db {
             [],
             |r| r.get(0),
         )
+    }
+
+    /// Copy the database file aside before `wipe_schema` destroys every user
+    /// table. The file on disk is SQLCipher-encrypted — the key only ever
+    /// exists as a `PRAGMA key` on an open connection, never inside the file —
+    /// so the copy is safe to leave next to the original. A failed copy aborts
+    /// the wipe: losing a shop's whole ledger silently is worse than not
+    /// starting.
+    fn backup_before_wipe(conn: &Connection, path: &Path) -> Result<(), rusqlite::Error> {
+        // Fold any WAL content into the main file so the copy is complete.
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut bak = path.as_os_str().to_owned();
+        bak.push(format!(".pre-wipe-{epoch}.bak"));
+        let bak = std::path::PathBuf::from(bak);
+        if let Err(e) = std::fs::copy(path, &bak) {
+            log::error!(
+                "[DB] pre-wipe backup FAILED ({} -> {}): {e} — refusing to wipe",
+                path.display(),
+                bak.display()
+            );
+            return Err(rusqlite::Error::InvalidPath(bak));
+        }
+        log::error!(
+            "[DB] `_schema_final_applied` marker missing — wiping all user tables. \
+             Encrypted pre-wipe backup written to {}",
+            bak.display()
+        );
+        Ok(())
+    }
+
+    /// M-INLINE-039: convert the legacy `TEXT` timestamp columns to `INTEGER`
+    /// epoch-ms. Commit b130465 flipped these 12 columns to INTEGER in
+    /// `schema_final.sql` and switched every Rust consumer to
+    /// `r.get::<_, i64>(..)`, but shipped no conversion for databases created
+    /// before that, so those still hit `InvalidColumnType` at runtime.
+    ///
+    /// Idempotent: each table's timestamp columns are probed via
+    /// `pragma_table_info` and the table is skipped when they already declare
+    /// INTEGER — fresh, fully-migrated and half-migrated databases all
+    /// converge. Each rebuild runs inside a `SAVEPOINT` so a crash between the
+    /// `DROP` and the `RENAME` cannot lose the table.
+    ///
+    /// ponytail: stored text is read as UTC — plain `strftime('%s', col)`, no
+    /// `'localtime'` modifier. Rows written before 7dcebea in `customers` /
+    /// `formulas` / `sales` / `sale_items` used `datetime('now','localtime')`
+    /// and are indistinguishable per-row from the UTC ones written after, so
+    /// their converted `created_at` can be off by the local UTC offset. That is
+    /// display-only drift: day-close and every report group by the separate
+    /// logical `sales.date` / `day_close.day` column, never by these
+    /// `created_at` values (verified in commands/reports.rs and
+    /// commands/day_close.rs). Unparseable or NULL text collapses to 0 (epoch)
+    /// because the target column is `NOT NULL`.
+    pub fn migrate_text_timestamps_to_ms(conn: &Connection) -> Result<(), rusqlite::Error> {
+        const MS: &str = "INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER) * 1000)";
+        // (table, timestamp columns, full column list, CREATE body).
+        // The column list is named on BOTH sides of the copy because the live
+        // column *order* differs between schema_final and the M-INLINE-018/020
+        // rebuilds (display_name moved) — `SELECT *` would silently misalign.
+        let tables: &[(&str, &[&str], &[&str], String)] = &[
+            (
+                "customers",
+                &["created_at", "updated_at"],
+                &["id", "name", "phone", "customer_type_id", "is_flagged",
+                  "opening_balance_paise", "notes", "is_active", "created_at",
+                  "updated_at", "created_by", "updated_by"],
+                format!(
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT,\
+                     name TEXT NOT NULL,\
+                     phone TEXT,\
+                     customer_type_id INTEGER REFERENCES customer_types(id) ON DELETE NO ACTION,\
+                     is_flagged INTEGER NOT NULL DEFAULT 0 CHECK(is_flagged IN (0,1)),\
+                     opening_balance_paise INTEGER NOT NULL DEFAULT 0 CHECK(opening_balance_paise >= 0),\
+                     notes TEXT,\
+                     is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1)),\
+                     created_at {MS},\
+                     updated_at {MS},\
+                     created_by INTEGER REFERENCES users(id) ON DELETE NO ACTION,\
+                     updated_by INTEGER REFERENCES users(id) ON DELETE NO ACTION"
+                ),
+            ),
+            (
+                "formulas",
+                &["created_at"],
+                &["id", "id_code", "name", "with_base", "base_item_id",
+                  "retail_price_paise", "is_active", "created_at", "created_by"],
+                format!(
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT,\
+                     id_code TEXT NOT NULL UNIQUE,\
+                     name TEXT,\
+                     with_base INTEGER NOT NULL DEFAULT 0 CHECK(with_base IN (0,1)),\
+                     base_item_id INTEGER REFERENCES items(id) ON DELETE SET NULL,\
+                     retail_price_paise INTEGER NOT NULL CHECK(retail_price_paise >= 0),\
+                     is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1)),\
+                     created_at {MS},\
+                     created_by INTEGER REFERENCES users(id) ON DELETE NO ACTION"
+                ),
+            ),
+            (
+                "sales",
+                &["created_at", "updated_at"],
+                &["id", "no", "customer_id", "date", "status", "subtotal",
+                  "bill_discount", "total", "paid_amount", "payment_modes_json",
+                  "validity_days", "converted_from_id", "user_id", "created_at",
+                  "updated_at", "created_by", "updated_by"],
+                format!(
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT,\
+                     no TEXT NOT NULL UNIQUE,\
+                     customer_id INTEGER REFERENCES customers(id) ON DELETE NO ACTION,\
+                     date TEXT NOT NULL DEFAULT '',\
+                     status TEXT NOT NULL DEFAULT 'quotation' CHECK(status IN ('quotation','final','fbill')),\
+                     subtotal INTEGER NOT NULL DEFAULT 0,\
+                     bill_discount INTEGER NOT NULL DEFAULT 0,\
+                     total INTEGER NOT NULL DEFAULT 0,\
+                     paid_amount INTEGER NOT NULL DEFAULT 0,\
+                     payment_modes_json TEXT NOT NULL DEFAULT '[]',\
+                     validity_days INTEGER,\
+                     converted_from_id INTEGER REFERENCES sales(id) ON DELETE NO ACTION,\
+                     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE NO ACTION,\
+                     created_at {MS},\
+                     updated_at {MS},\
+                     created_by INTEGER REFERENCES users(id) ON DELETE NO ACTION,\
+                     updated_by INTEGER REFERENCES users(id) ON DELETE NO ACTION"
+                ),
+            ),
+            (
+                "sale_items",
+                &["created_at"],
+                &["id", "sale_id", "kind", "item_id", "formula_id", "display_name",
+                  "qty", "price", "unit_type", "line_discount", "shade_note",
+                  "line_order", "created_at", "created_by"],
+                format!(
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT,\
+                     sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE NO ACTION,\
+                     kind TEXT NOT NULL DEFAULT 'item' CHECK(kind IN ('item','formula')),\
+                     item_id INTEGER REFERENCES items(id) ON DELETE NO ACTION,\
+                     formula_id INTEGER REFERENCES formulas(id) ON DELETE NO ACTION,\
+                     display_name TEXT,\
+                     qty REAL NOT NULL CHECK(qty > 0),\
+                     price INTEGER NOT NULL CHECK(price >= 0),\
+                     unit_type TEXT NOT NULL DEFAULT 'pcs' CHECK(unit_type IN ('pcs','mtr','kg')),\
+                     line_discount INTEGER NOT NULL DEFAULT 0,\
+                     shade_note TEXT,\
+                     line_order INTEGER NOT NULL DEFAULT 0,\
+                     created_at {MS},\
+                     created_by INTEGER REFERENCES users(id) ON DELETE NO ACTION"
+                ),
+            ),
+            (
+                "sale_units",
+                &["created_at", "updated_at"],
+                &["id", "code", "label", "quantity_precision", "is_active",
+                  "created_at", "updated_at"],
+                format!(
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT,\
+                     code TEXT NOT NULL UNIQUE,\
+                     label TEXT NOT NULL,\
+                     quantity_precision INTEGER NOT NULL DEFAULT 0,\
+                     is_active INTEGER NOT NULL DEFAULT 1,\
+                     created_at {MS},\
+                     updated_at {MS}"
+                ),
+            ),
+            (
+                "purchase_units",
+                &["created_at", "updated_at"],
+                &["id", "label", "is_active", "created_at", "updated_at"],
+                format!(
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT,\
+                     label TEXT NOT NULL UNIQUE,\
+                     is_active INTEGER NOT NULL DEFAULT 1,\
+                     created_at {MS},\
+                     updated_at {MS}"
+                ),
+            ),
+            (
+                "item_purchase_packaging",
+                &["created_at", "updated_at"],
+                &["id", "item_id", "purchase_unit_id", "qty_per_purchase_unit",
+                  "created_at", "updated_at"],
+                format!(
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT,\
+                     item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,\
+                     purchase_unit_id INTEGER NOT NULL REFERENCES purchase_units(id),\
+                     qty_per_purchase_unit REAL NOT NULL DEFAULT 1.0,\
+                     created_at {MS},\
+                     updated_at {MS},\
+                     UNIQUE(item_id, purchase_unit_id)"
+                ),
+            ),
+        ];
+
+        for (table, ts_cols, cols, ddl) in tables {
+            // Idempotency probe: nothing to do when the table is absent or its
+            // timestamp columns are already INTEGER.
+            let stale: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') \
+                         WHERE name IN ('created_at','updated_at') AND UPPER(type) <> 'INTEGER'"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !stale {
+                continue;
+            }
+
+            // The copy list is hardcoded, so a column added to this table by a
+            // later migration would be silently dropped here. Refuse instead.
+            let live: Vec<String> = {
+                let mut stmt =
+                    conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
+                let v = stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                v
+            };
+            if let Some(missing) = live.iter().find(|c| !cols.contains(&c.as_str())) {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "M-039: {table}.{missing} is not in the copy list;                      add it before this migration can run"
+                )));
+            }
+
+            // `DROP TABLE` takes the table's indexes with it — snapshot them.
+            let indexes: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT sql FROM sqlite_master \
+                     WHERE type='index' AND tbl_name=?1 AND sql IS NOT NULL",
+                )?;
+                let v = stmt
+                    .query_map([*table], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                v
+            };
+
+            let select = cols
+                .iter()
+                .map(|c| {
+                    if ts_cols.contains(c) {
+                        // Already-numeric values pass straight through (a
+                        // half-migrated table, or ms stored as text); datetime
+                        // text becomes epoch-ms; NULL / garbage collapses to 0
+                        // because the target column is NOT NULL. The typeof
+                        // guard matters: `strftime('%s', 0)` reads 0 as a
+                        // Julian day and would return -210866760000.
+                        format!(
+                            "CASE WHEN typeof({c}) IN ('integer','real') THEN CAST({c} AS INTEGER) \
+                             ELSE COALESCE(CAST(strftime('%s', {c}) AS INTEGER) * 1000, \
+                                           CAST({c} AS INTEGER), 0) END"
+                        )
+                    } else {
+                        (*c).to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let collist = cols.join(", ");
+
+            // `PRAGMA foreign_keys` is a no-op inside a transaction, so it must
+            // be set before the SAVEPOINT opens one.
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            conn.execute_batch("SAVEPOINT m039;")?;
+            let rebuilt = (|| -> Result<(), rusqlite::Error> {
+                conn.execute_batch(&format!(
+                    "DROP TABLE IF EXISTS {table}_m039;\
+                     CREATE TABLE {table}_m039 ({ddl});\
+                     INSERT INTO {table}_m039 ({collist}) SELECT {select} FROM {table};\
+                     DROP TABLE {table};\
+                     ALTER TABLE {table}_m039 RENAME TO {table};"
+                ))?;
+                for sql in &indexes {
+                    conn.execute_batch(&format!("{sql};"))?;
+                }
+                Ok(())
+            })();
+            match rebuilt {
+                Ok(()) => conn.execute_batch("RELEASE m039;")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK TO m039; RELEASE m039;");
+                    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+                    return Err(e);
+                }
+            }
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        }
+        Ok(())
     }
 
     /// Drop every user-created table so `SCHEMA_FINAL` can be applied cleanly.
