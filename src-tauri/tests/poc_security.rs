@@ -193,9 +193,10 @@ fn poc_s1_security_install_never_called_from_lib_rs() {
     }
 
     eprintln!(
-        "[S-1] security/ has {pub_mods} submodules declared; security::install \
-         is never called from lib.rs. Modules without init/install (or with \
-         init that is never wired): {} → {without_init:?}",
+        "[S-1] security/ has {pub_mods} submodules declared ({with_init} with \
+         init/install); security::install is never called from lib.rs. Modules \
+         without init/install (or with init that is never wired): {} → \
+         {without_init:?}",
         without_init.len()
     );
 

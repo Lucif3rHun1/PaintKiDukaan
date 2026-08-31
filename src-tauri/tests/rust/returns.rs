@@ -4,9 +4,8 @@
 //! - SUM(customer_payments)`), so a refund must shrink the SALE — see the
 //! money model comment in `commands/sales/return_sale.rs`.
 
-mod common;
 
-use common::*;
+use crate::common::*;
 use paintkiduakan_lib::commands::sales::{
     self, create_final_bill, create_sale_return, CreateSaleReturnLine, CreateSaleReturnPayload,
     NewSale, PaymentSplit,

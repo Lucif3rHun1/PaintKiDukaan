@@ -7,9 +7,8 @@
 //! All tests run against a real SQLCipher database with the production
 //! `schema_final` applied — see `common.rs` for the shared fixture.
 
-mod common;
 
-use common::*;
+use crate::common::*;
 use paintkiduakan_lib::commands::customer_ledger::{
     customer_ledger_impl, record_customer_payment_impl, RecordCustomerPayment,
 };

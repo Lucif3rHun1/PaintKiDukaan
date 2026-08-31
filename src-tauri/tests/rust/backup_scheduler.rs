@@ -10,7 +10,6 @@ use paintkiduakan_lib::backup::scheduler::{self, Decision};
 use paintkiduakan_lib::commands::auth::AppState;
 use paintkiduakan_lib::commands::backup::read_backup_settings;
 
-mod common;
 
 const HOUR_MS: i64 = 3_600_000;
 
@@ -159,7 +158,7 @@ fn state_with(db: paintkiduakan_lib::db::Db) -> AppState {
 
 #[test]
 fn backup_settings_default_to_six_hours_and_seven_copies() {
-    let f = common::setup();
+    let f = crate::common::setup();
     seed_settings(&f.db);
     let state = state_with(f.db);
 
@@ -175,7 +174,7 @@ fn backup_settings_default_to_six_hours_and_seven_copies() {
 
 #[test]
 fn backup_status_reports_a_stale_age_and_flags_it_due() {
-    let f = common::setup();
+    let f = crate::common::setup();
     seed_settings(&f.db);
     let now = 1_800_000_000_000i64;
     let thirty_hours_ago = now - 30 * HOUR_MS;
@@ -204,7 +203,7 @@ fn backup_status_reports_a_stale_age_and_flags_it_due() {
 
 #[test]
 fn backup_status_is_not_due_within_the_interval() {
-    let f = common::setup();
+    let f = crate::common::setup();
     seed_settings(&f.db);
     let now = 1_800_000_000_000i64;
     f.db
@@ -227,7 +226,7 @@ fn backup_status_is_not_due_within_the_interval() {
 
 #[test]
 fn custom_interval_and_retention_are_read_from_settings() {
-    let f = common::setup();
+    let f = crate::common::setup();
     seed_settings(&f.db);
     f.db
         .with_conn(|c| {

@@ -6,9 +6,8 @@
 //! `customer_credit_sales`. Tests drive the `_impl` functions directly
 //! against a real SQLCipher in-memory DB (same production schema).
 
-mod common;
 
-use common::*;
+use crate::common::*;
 use paintkiduakan_lib::commands::customer_ledger::{
     customer_ledger_impl, customer_outstanding_impl, record_customer_payment_impl,
     RecordCustomerPayment,

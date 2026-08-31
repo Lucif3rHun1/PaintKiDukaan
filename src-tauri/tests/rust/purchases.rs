@@ -6,9 +6,8 @@
 //! tests run against a real SQLCipher database with the production
 //! `schema_final` applied — see `common.rs` for the shared fixture.
 
-mod common;
 
-use common::*;
+use crate::common::*;
 use paintkiduakan_lib::commands::purchases::{self, create_inward, InwardLine, NewPurchase, PurchaseError};
 
 // ---- cmd_create_inward (happy) -------------------------------------------

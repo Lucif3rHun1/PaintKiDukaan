@@ -17,6 +17,10 @@
 use paintkiduakan_lib::commands::sales as sales_mod;
 use paintkiduakan_lib::db::Db;
 
+/// (id, sale_no, sale_id, no, date, refund_total_paise, created_at, created_by)
+/// as returned by the production SELECT under test.
+type ReturnRow = (i64, String, i64, String, Option<String>, i64, String, i64);
+
 fn seed_minimum(db: &Db) {
     db.with_raw(|c| {
         c.execute(
@@ -76,7 +80,7 @@ fn raw_select_handles_null_date_row() {
             )
             .unwrap();
 
-        let rows: Vec<(i64, String, i64, String, Option<String>, i64, String, i64)> = stmt
+        let rows: Vec<ReturnRow> = stmt
             .query_map([], |r| {
                 Ok((
                     r.get(0)?,

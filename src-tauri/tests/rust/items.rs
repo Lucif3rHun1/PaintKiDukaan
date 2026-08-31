@@ -7,7 +7,7 @@
 //!
 //! Approach: the items module has no `*_impl` shim, so each test calls the
 //! public Tauri command directly with a `State<'_, AppState>` built via
-//! `tauri::test::mock_app()`. The seeded fixture (from `common::setup()`)
+//! `tauri::test::mock_app()`. The seeded fixture (from `crate::common::setup()`)
 //! supplies a real in-memory SQLCipher DB with the production schema
 //! applied. No mocks. The role-bearer lives in `AppState.session`;
 //! `require_auth` reads it exactly the same way the binary does.
@@ -29,11 +29,10 @@
 //! |                          |       |         |         | limit clamp, offset out of range    |
 //! | normalize_item_names     | ok    | reject  | reject  | —                                   |
 
-mod common;
 
 use std::collections::HashMap;
 
-use common::*;
+use crate::common::*;
 use paintkiduakan_lib::commands::auth::{AppState, User as AuthUser};
 use paintkiduakan_lib::commands::items::{
     self, Item, ItemFilter, ItemLookup, ItemUpdate, NewItem,
@@ -49,7 +48,7 @@ use tauri::Manager;
 /// over to a mock Tauri app whose `AppState.session` is set to `role`.
 /// Dropping the returned App drops the state and (transitively) the Db.
 fn app_with_role(role: &str) -> tauri::App<tauri::test::MockRuntime> {
-    let fx = common::setup();
+    let fx = crate::common::setup();
     let db = fx.db; // moves out of the fixture; the rest of the fixture is dropped
     let app = tauri::test::mock_app();
     let state = AppState {
@@ -710,8 +709,10 @@ fn list_items_archived_only_returns_only_archived() {
         },
     )
     .unwrap();
-    let mut f = ItemFilter::default();
-    f.archived_only = true;
+    let f = ItemFilter {
+        archived_only: true,
+        ..Default::default()
+    };
     let res = items::list_items(app.state::<AppState>(), f).unwrap();
     let ids: Vec<i64> = res.iter().map(|r| r.id).collect();
     assert!(ids.contains(&created.id));

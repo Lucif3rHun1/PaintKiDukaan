@@ -943,17 +943,6 @@ mod tests {
     use crate::commands::sales::{self, CartLine, NewSale, PaymentSplit};
 
     fn seed_basic(db: &Db) -> i64 {
-        // `Db::open_in_memory` applies SCHEMA_FINAL only; the production open
-        // path additionally runs M-INLINE-021, which adds the two cash-movement
-        // columns `trigger_day_close` writes. Replay it here.
-        db.with_raw(|c| {
-            c.execute_batch(
-                "ALTER TABLE day_close ADD COLUMN cash_in_paise INTEGER NOT NULL DEFAULT 0;\
-                 ALTER TABLE day_close ADD COLUMN cash_out_paise INTEGER NOT NULL DEFAULT 0;",
-            )
-            .expect("M-INLINE-021 replay");
-        });
-
         db.with_conn(|c| -> anyhow::Result<()> {
             c.execute(
                 "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at)

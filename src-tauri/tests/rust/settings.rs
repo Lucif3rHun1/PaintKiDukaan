@@ -12,7 +12,6 @@
 //! command delegates to) so they exercise the real validation + SQL write
 //! path without needing a Tauri runtime.
 
-mod common;
 
 use std::collections::HashMap;
 use std::sync::Mutex;

@@ -43,3 +43,6 @@ mod import_validation;
 
 #[path = "rust/backup_scheduler.rs"]
 mod backup_scheduler;
+
+#[path = "rust/db_migration_roundtrip.rs"]
+mod db_migration_roundtrip;

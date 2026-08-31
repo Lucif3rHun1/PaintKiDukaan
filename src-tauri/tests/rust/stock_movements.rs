@@ -9,9 +9,8 @@
 //! Tests run against a real SQLCipher database with the production
 //! `schema_final` applied — see `common.rs` for the shared fixture.
 
-mod common;
 
-use common::*;
+use crate::common::*;
 use paintkiduakan_lib::commands::_stock_movements::{insert_stock_movement, StockMovementKind};
 use paintkiduakan_lib::db::Db;
 

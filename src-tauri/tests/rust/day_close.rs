@@ -5,9 +5,8 @@
 //! a real SQLCipher database with the production `schema_final` applied —
 //! see `common.rs` for the shared fixture.
 
-mod common;
 
-use common::*;
+use crate::common::*;
 use paintkiduakan_lib::commands::day_close::{
     self, cash_sales_for, count_active_cashiers, trigger_day_close, trigger_day_close_auto_mode,
     trigger_day_close_shop, DayCloseError, DayCloseMode,

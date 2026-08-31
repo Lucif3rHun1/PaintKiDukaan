@@ -76,6 +76,32 @@ impl Db {
         conn.execute_batch("CREATE TABLE IF NOT EXISTS _schema_final_applied (dummy INTEGER)")?;
         conn.execute_batch("ANALYZE;")?;
 
+        Self::run_inline_migrations(&conn)?;
+
+        // -- Performance / safety (AFTER schema, outside txn) ------------
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;\
+              PRAGMA journal_mode = WAL;\
+              PRAGMA foreign_keys = ON;\
+              PRAGMA cache_size = -64000;\
+              PRAGMA mmap_size = 268435456;\
+              PRAGMA temp_store = MEMORY;\
+              PRAGMA synchronous = NORMAL;\
+              PRAGMA auto_vacuum = INCREMENTAL;\
+              PRAGMA secure_delete = OFF;",
+        )?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+            dek: Zeroizing::new(*dek),
+        })
+    }
+
+    /// Apply every inline (`M-INLINE-NNN`) migration to `conn`.
+    ///
+    /// Shared by [`Db::open`] and [`Db::open_in_memory`] so tests run against
+    /// the same schema a real installation has. Every migration is idempotent.
+    fn run_inline_migrations(conn: &Connection) -> rusqlite::Result<()> {
         // -- Inline migrations for marker-DBs --------------------------------
         // Marker-DBs skipped the wipe-and-rebootstrap above, so they keep
         // their old column constraints. Apply targeted ALTERs here. Each
@@ -660,9 +686,9 @@ impl Db {
             }
 
             // --- stock_movements (independently idempotent) ---
-            if has_col(&conn, "stock_movements", "unit_id") {
+            if has_col(conn, "stock_movements", "unit_id") {
                 conn.execute_batch("DROP TRIGGER IF EXISTS stock_movements_bu;")?;
-                if !has_col(&conn, "stock_movements", "sale_unit_id") {
+                if !has_col(conn, "stock_movements", "sale_unit_id") {
                     conn.execute_batch(
                         "ALTER TABLE stock_movements ADD COLUMN sale_unit_id INTEGER REFERENCES sale_units(id);",
                     )?;
@@ -683,8 +709,8 @@ impl Db {
             }
 
             // --- purchase_items (independently idempotent) ---
-            if has_col(&conn, "purchase_items", "unit_id") {
-                if !has_col(&conn, "purchase_items", "sale_unit_id") {
+            if has_col(conn, "purchase_items", "unit_id") {
+                if !has_col(conn, "purchase_items", "sale_unit_id") {
                     conn.execute_batch(
                         "ALTER TABLE purchase_items ADD COLUMN sale_unit_id INTEGER REFERENCES sale_units(id);",
                     )?;
@@ -698,7 +724,7 @@ impl Db {
             }
 
             // --- items (last, independently idempotent) ---
-            if has_col(&conn, "items", "unit_id") {
+            if has_col(conn, "items", "unit_id") {
                 conn.execute_batch("ALTER TABLE items DROP COLUMN unit_id;")?;
             }
         }
@@ -1236,7 +1262,7 @@ impl Db {
         }
 
         // M-INLINE-039: TEXT -> INTEGER epoch-ms timestamp columns.
-        Self::migrate_text_timestamps_to_ms(&conn)?;
+        Self::migrate_text_timestamps_to_ms(conn)?;
 
         // M-INLINE-040: scheduled-backup knobs on `settings`.
         for (col, ddl) in [
@@ -1260,24 +1286,7 @@ impl Db {
                 conn.execute_batch(ddl)?;
             }
         }
-
-        // -- Performance / safety (AFTER schema, outside txn) ------------
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;\
-              PRAGMA journal_mode = WAL;\
-              PRAGMA foreign_keys = ON;\
-              PRAGMA cache_size = -64000;\
-              PRAGMA mmap_size = 268435456;\
-              PRAGMA temp_store = MEMORY;\
-              PRAGMA synchronous = NORMAL;\
-              PRAGMA auto_vacuum = INCREMENTAL;\
-              PRAGMA secure_delete = OFF;",
-        )?;
-
-        Ok(Self {
-            conn: Mutex::new(conn),
-            dek: Zeroizing::new(*dek),
-        })
+        Ok(())
     }
 
     /// Return `true` when the database at `conn` has never been initialised.
@@ -1655,6 +1664,7 @@ impl Db {
             conn.execute_batch(SCHEMA_FINAL)?;
         }
         conn.execute_batch("CREATE TABLE IF NOT EXISTS _schema_final_applied (dummy INTEGER)")?;
+        Self::run_inline_migrations(&conn)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;\
              PRAGMA busy_timeout = 5000;\
