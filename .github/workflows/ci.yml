@@ -61,6 +61,12 @@ jobs:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
       # Integration suites are the real regression gate: they drive commands
       # end-to-end against a live SQLCipher DB and are green, so they block.
+      # The antitamper feature is off by default, so it needs its own run or
+      # the 9k lines behind it rot untested.
+      - name: cargo test (antitamper feature)
+        run: cargo test --features antitamper --lib
+        env:
+          TAURI_UPDATER_PUBKEY: "dGVzdA=="
       - name: cargo test (blocking)
         run: >-
           cargo test

@@ -144,6 +144,14 @@ tiny_http = "0.12"
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 test-harness = []
+# Aggressive Windows anti-tamper: anti-debug, anti-VM, direct syscalls,
+# ntdll integrity, IAT/PEB checks, AMSI, firewall, registry/USB watchers.
+# Off by default. These defend against a reverse engineer, not against the
+# threats a shop counter faces (theft, curious staff, commodity malware) --
+# SQLCipher plus the PIN cover those. Direct syscalls and ntdll patch
+# detection are also exactly what EDR heuristics flag, so shipping them by
+# default risks our own installer being quarantined.
+antitamper = []
 
 # Integration tests (sales_integration, parties_integration, inventory_integration)
 # were archived to docs/schema-archive/integration_tests_legacy/ after the schema

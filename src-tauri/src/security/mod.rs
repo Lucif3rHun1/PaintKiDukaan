@@ -1,50 +1,81 @@
+#[cfg(feature = "antitamper")]
 pub mod amsi_check;
 pub mod app_paths;
+#[cfg(feature = "antitamper")]
 pub mod anti_debug;
+#[cfg(feature = "antitamper")]
 pub mod anti_dump;
 pub mod anti_forensic;
+#[cfg(feature = "antitamper")]
 pub mod anti_hook;
+#[cfg(feature = "antitamper")]
 pub mod anti_injection;
+#[cfg(feature = "antitamper")]
 pub mod anti_screenshot;
+#[cfg(feature = "antitamper")]
 pub mod anti_sniff;
+#[cfg(feature = "antitamper")]
 pub mod anti_vm;
+#[cfg(feature = "antitamper")]
 pub mod clock_guard;
 pub mod dpapi_keystore;
+#[cfg(feature = "antitamper")]
 pub mod firewall;
+#[cfg(feature = "antitamper")]
 pub mod hostile_env;
 pub mod install_cleanup;
 pub mod ipc_auth;
+#[cfg(feature = "antitamper")]
 pub mod mitigation_policy;
+#[cfg(feature = "antitamper")]
 pub mod ntdll_integrity;
 pub mod pde;
 pub mod pde_seed;
 pub mod pin_entry;
+#[cfg(feature = "antitamper")]
 pub mod priv_strip;
+#[cfg(feature = "antitamper")]
 pub mod registry_watch;
 pub mod roles;
 pub mod secrets_compat;
 pub mod secure_delete;
 pub mod secure_log;
+#[cfg(feature = "antitamper")]
 pub mod self_integrity;
 pub mod string_obfusc;
+#[cfg(feature = "antitamper")]
 pub mod syscall;
+#[cfg(feature = "antitamper")]
 pub mod telemetry_suppress;
+#[cfg(feature = "antitamper")]
 pub mod usb_watch;
 
+#[cfg(feature = "antitamper")]
 pub use amsi_check::*;
+#[cfg(feature = "antitamper")]
 pub use anti_dump::*;
+#[cfg(feature = "antitamper")]
 pub use clock_guard::*;
+#[cfg(feature = "antitamper")]
 pub use firewall::*;
+#[cfg(feature = "antitamper")]
 pub use hostile_env::{HostileEnvReport, HostileResponse, ResponseAction};
+#[cfg(feature = "antitamper")]
 pub use mitigation_policy::*;
+#[cfg(feature = "antitamper")]
 pub use ntdll_integrity::NtdllReport;
+#[cfg(feature = "antitamper")]
 pub use priv_strip::*;
+#[cfg(feature = "antitamper")]
 pub use registry_watch::*;
 pub use secrets_compat::*;
 pub use secure_delete::*;
 pub use secure_log::*;
+#[cfg(feature = "antitamper")]
 pub use self_integrity::*;
+#[cfg(feature = "antitamper")]
 pub use syscall::{clear_ssn_cache, resolve_ssn_with_fallback};
+#[cfg(feature = "antitamper")]
 pub use usb_watch::*;
 
 pub fn install<R: tauri::Runtime>(
@@ -73,6 +104,17 @@ pub fn run_security_init(
     }
 }
 
+/// Without the `antitamper` feature the startup checks are absent entirely.
+/// Access control (`ipc_auth`), the encrypted keystore, secure logging and
+/// secure delete are unconditional and live elsewhere in this module.
+#[cfg(not(feature = "antitamper"))]
+fn run_security_init_inner(
+    _app: &tauri::AppHandle<impl tauri::Runtime>,
+    _state: &crate::commands::auth::AppState,
+) {
+}
+
+#[cfg(feature = "antitamper")]
 fn run_security_init_inner(
     app: &tauri::AppHandle<impl tauri::Runtime>,
     state: &crate::commands::auth::AppState,
