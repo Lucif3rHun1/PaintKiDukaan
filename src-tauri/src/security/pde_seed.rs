@@ -63,8 +63,12 @@ pub fn seed_decoy_data(
     }
 
     // ── lookup IDs ─────────────────────────────────────────────────
+    // schema_final seeds exactly three sale units: 'pcs', 'mtr', 'kg'.
+    // This asked for 'unit', which has never existed, so the very first
+    // lookup returned QueryReturnedNoRows and decoy provisioning failed
+    // before it wrote a single row.
     let unit_sid: i64 = conn.query_row(
-        "SELECT id FROM sale_units WHERE code='unit'",
+        "SELECT id FROM sale_units WHERE code='pcs'",
         [],
         |r| r.get(0),
     )?;
@@ -520,8 +524,8 @@ pub fn seed_decoy_data(
             "INSERT OR IGNORE INTO day_close \
              (day,location_id,user_id,opening_cash_paise,cash_sales_paise, \
               card_sales_paise,upi_sales_paise,expenses_paise,closing_cash_paise, \
-              actual_cash_paise,variance_paise,is_active,created_at,updated_at) \
-             VALUES (?1,1,1,?2,?3,?4,?5,0,?6,?6,0,1,?7,?7)",
+              actual_cash_paise,variance_paise,created_at,updated_at) \
+             VALUES (?1,1,1,?2,?3,?4,?5,0,?6,?6,0,?7,?7)",
             rusqlite::params![dc_date, opening, cash, card, upi, closing, dc_epoch],
         )?;
     }

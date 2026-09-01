@@ -387,16 +387,9 @@ mod tests {
         );
     }
 
-    /// OPEN FINDING, not a fixture problem: `provision_decoy_db_impl` returns
-    /// NotFound("row") (rusqlite QueryReturnedNoRows) against a fresh decoy DB.
-    /// Ruled out: every lookup in `seed_decoy_data` that this test reaches is
-    /// seeded by schema_final (sale_units, customer_types), inserted first
-    /// (Rack A/Rack B), or already Option-guarded (Godown). The failing query is
-    /// deeper in the seed. Ignored rather than cfg'd out so it stays visible in
-    /// test output — decoy provisioning is a shipped feature and this says it
-    /// may not work.
+    /// Regression: the seed looked up a sale unit code that schema_final
+    /// has never seeded, so provisioning failed at its first query.
     #[test]
-    #[ignore = "decoy provisioning returns NotFound(row); unresolved, see comment"]
     fn provision_decoy_db_creates_rows() {
         let dir = tempfile::tempdir().unwrap();
         let real_db = dir.path().join("paintkiduakan.db");
