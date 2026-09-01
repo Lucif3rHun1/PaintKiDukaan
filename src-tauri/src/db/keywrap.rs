@@ -61,6 +61,15 @@ impl PinRole {
 /// DDL for the unencrypted keywrap sidecar DB. Supports up to 3 rows for PDE
 /// (real/decoy/duress), plus a `lockouts` table so lockout state can be read
 /// before the main DB is unlocked.
+// Deniability limit, deliberately recorded here rather than filed as a bug:
+// the `role` column is plaintext, but it is not the leak. An attacker who can
+// read it has already decrypted the DPAPI-sealed sidecar, which means they hold
+// the owner's login — and at that point the ROW COUNT tells the same story. Three
+// wrapper rows, or two with id 1 missing after a duress wipe, say "a decoy scheme
+// exists and the real key was destroyed" whether or not the rows carry labels.
+// Obfuscating the column would be cosmetic. Real deniability needs the decoy to
+// live in a separate keystore file that the real install never references, so
+// there is nothing to count. That is a layout change, not a hardening pass.
 pub const KEYSTORE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS keywrap (
   id INTEGER PRIMARY KEY,
   role TEXT NOT NULL DEFAULT 'real',

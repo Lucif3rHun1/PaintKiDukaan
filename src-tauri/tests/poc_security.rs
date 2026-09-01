@@ -138,7 +138,7 @@ fn poc_s2_cmd_print_raw_has_no_authorize_call() {
 /// bind (it constructs the state inline in `.manage(...)`), so wiring it is a
 /// refactor rather than a one-line change, for zero security gain.
 #[test]
-fn poc_s1_security_install_never_called_from_lib_rs() {
+fn poc_s1_security_install_is_intentionally_not_wired() {
     let lib_rs = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
     )
