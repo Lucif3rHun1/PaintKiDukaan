@@ -119,8 +119,12 @@ export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) 
   }), [kind, customer, lines, billDiscount, splits, validityDays, ackFlag]);
 
   const { isDirty, markDirty, resetDirty } = useDirtyForm();
+  // One key for the cart, not one per tab. The draft payload already carries
+  // `kind` and restore replays it, so keying on `kind` only meant that
+  // switching Bill <-> Quotation re-keyed the autosave while the cart stayed
+  // put -- persisting a Bill's cart under the quotation key.
   const { draft, loading: draftLoading, status: draftStatus, resetDraft } =
-    useAutosave(`sale-${kind}`, draftData);
+    useAutosave("sale", draftData);
 
   const restoringRef = useRef(false);
   useEffect(() => {
