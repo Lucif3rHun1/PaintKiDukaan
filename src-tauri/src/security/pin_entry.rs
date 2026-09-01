@@ -116,6 +116,27 @@ pub fn try_unlock(
     matched.ok_or_else(|| last_err.unwrap_or(AppError::WrongPin))
 }
 
+/// Every `.pkb1` envelope in the backup folder, for the duress wipe to destroy.
+///
+/// Deliberately a loose `*.pkb1` sweep rather than the scheduler's strict
+/// `paintkiduakan-<stamp>.pkb1` shape: a backup the owner renamed still holds
+/// the real ledger, and this is the one path where missing a file defeats the
+/// feature. Returns empty when the folder cannot be resolved or read.
+fn backup_envelopes() -> Vec<std::path::PathBuf> {
+    let Some(dir) = dirs::data_local_dir() else {
+        return Vec::new();
+    };
+    let dir = dir.join("paintkiduakan").join("backups");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "pkb1"))
+        .collect()
+}
+
 pub(crate) fn spawn_duress_wipe(
     real_db_path: &Path,
     keystore_db_path: &Path,
@@ -151,6 +172,14 @@ pub(crate) fn spawn_duress_wipe(
                 let _ = conn.close();
             }
 
+            // Every backup envelope is a full copy of the real database. A
+            // passphrase-keyed one reopens with the recovery passphrase, which
+            // is exactly what coercion extracts — so leaving them behind makes
+            // the whole duress wipe cosmetic.
+            for env in backup_envelopes() {
+                let _ = crate::security::anti_forensic::secure_delete(&env);
+            }
+
             let _ = crate::security::anti_forensic::clear_shellbags_and_recent();
             let _ = crate::security::anti_forensic::clear_thumbnail_cache();
         })
@@ -159,7 +188,7 @@ pub(crate) fn spawn_duress_wipe(
 
 // Every test here needs the DPAPI-backed encrypted keystore, which only
 // exists on Windows.
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::kdf;
@@ -176,7 +205,12 @@ mod tests {
         let db_path = dir.join("test.db");
         let keystore_path = db_path.with_extension("keystore");
 
-        let conn = rusqlite::Connection::open(&keystore_path).unwrap();
+        // Build the rows in a scratch plaintext DB, then persist it through
+        // the real encrypt path. open_keystore rejects a plaintext keystore
+        // outright, so writing raw SQLite here is what made these tests
+        // Windows-only -- the crypto itself is cross-platform.
+        let scratch = dir.join("scratch.sqlite");
+        let conn = rusqlite::Connection::open(&scratch).unwrap();
         conn.execute_batch(KEYSTORE_SCHEMA).unwrap();
 
         let dek_real = random_dek();
@@ -216,6 +250,16 @@ mod tests {
             keywrap::upsert(&conn, &row).unwrap();
         }
 
+        drop(conn);
+        let plaintext = std::fs::read(&scratch).unwrap();
+        let sealed = crate::security::dpapi_keystore::encrypt_keystore(
+            &plaintext,
+            &keystore_path.to_string_lossy(),
+        )
+        .unwrap();
+        std::fs::write(&keystore_path, &sealed).unwrap();
+        std::fs::remove_file(&scratch).unwrap();
+
         keystore_path
     }
 
@@ -245,6 +289,25 @@ mod tests {
         assert_eq!(result.role, PinRole::Decoy);
         assert!(!result.wipe_triggered);
         assert_eq!(result.db_path, decoy_db);
+    }
+
+    /// The duress path had no test at all, which is the one that matters most:
+    /// it must open the DECOY database, never the real one, and it must report
+    /// the wipe as triggered so the caller knows the real keywrap is going away.
+    #[test]
+    fn try_unlock_duress_pin_opens_the_decoy_and_reports_the_wipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_db = dir.path().join("real.db");
+        let decoy_db = dir.path().join("decoy.db");
+        let ks = setup_pde_keystore(dir.path(), "111111", "222222", "333333");
+        let db_path = ks.with_extension("db");
+
+        // wipe_enabled = false so the test asserts routing without letting the
+        // background wipe touch anything.
+        let result = try_unlock(&db_path, "333333", &real_db, &decoy_db, false, 1).unwrap();
+        assert_eq!(result.role, PinRole::Duress);
+        assert_eq!(result.db_path, decoy_db, "duress must never open the real DB");
+        assert!(result.wipe_triggered);
     }
 
     #[test]
