@@ -1,6 +1,9 @@
 // Inward (purchase) page — single-column layout with sticky toolbar.
 // Entry pad at top (search → packaging → qty → cost → amount → retail → Enter)
 // pushes a read-only line into the draft. Save finalizes all accumulated lines.
+//
+// The receiving state machine lives in `useInwardDraft`; the create-on-the-fly
+// dialogs live in `InwardDialogs`. This file is layout + save/print wiring.
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -8,7 +11,7 @@ import { ArrowLeft, PackagePlus, Printer, Truck, X } from "lucide-react";
 import { invalidateList, invalidateStockViews } from "@/lib/query/invalidateList";
 import { Alert, Badge, EmptyState, Select, Skeleton } from "../../components/ui";
 
-import { Button, InlineDialog, Money, MoneyInput, PageHeader, QtyInput } from "../../components/ui";
+import { Button, Money, MoneyInput, PageHeader } from "../../components/ui";
 import { UnsavedChangesModal } from "../../components/ui/UnsavedChangesModal";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
@@ -16,7 +19,6 @@ import { useShortcut } from "../../lib/shortcuts";
 import { useFormShortcuts } from "../../lib/shortcuts/useFormShortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
-import { ItemForm } from "../../domain/items/ItemForm";
 import { getSetting, listBrands, listItems, previewNextBarcode, updateItem } from "../../domain/items/api";
 import { loadString } from "../../shell/routes/settings/components/SettingsFields";
 import type { Brand } from "../../domain/types";
@@ -24,226 +26,65 @@ import { formatItemName } from "../../domain/items/display";
 import type { BatchLabel } from "../print";
 import { useLabelBatchSeed, type SeedRow } from "../../barcodes/seed";
 import { listLocations } from "../../domain/locations/api";
-import { VendorForm } from "../../domain/vendors/VendorForm";
 import { listVendors } from "../../domain/vendors/api";
 import { outstandingReport } from "../api";
-import type { FormulaSearchHit, Item, Location, Vendor, PurchaseUnit, ItemPurchasePackaging } from "../../domain/types";
-import { createInward, deleteDraft, lastCost, lastRetail, listPurchases } from "../api";
-import { PageBadgeCtx, useAutosave, useDirtyForm } from "../hooks";
+import type { FormulaSearchHit, Item, Location, Vendor, PurchaseUnit } from "../../domain/types";
+import { createInward, deleteDraft, listPurchases } from "../api";
+import { listPurchaseUnits } from "../../domain/units/api";
+import { PageBadgeCtx } from "../hooks";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { formatDateForDisplay } from "../../lib/date";
 import { ItemSearchInput } from "@/components/ui/ItemSearchInput";
-import type { InwardLine, ItemSearchHit, NewPurchase, Purchase, PurchaseCreated } from "../types";
+import type { ItemSearchHit, NewPurchase, Purchase, PurchaseCreated } from "../types";
 import { setHash } from "../../lib/navigate";
 import { getPref, setPref } from "../../lib/storage";
 import { Skeleton as BoneSkeleton } from "boneyard-js/react";
-
-// ponytail: packaging APIs — import from shared module
-import {
-  listPurchaseUnits as listPurchaseUnitsApi,
-  getItemPackaging as getItemPackagingApi,
-  setItemPackaging as setItemPackagingApi,
-} from "../../domain/units/api";
-
-function getItemPackaging(itemId: number): Promise<ItemPurchasePackaging[]> {
-  return getItemPackagingApi(itemId);
-}
-
-function setItemPackaging(itemId: number, purchaseUnitId: number, qtyPerPurchaseUnit: number): Promise<void> {
-  return setItemPackagingApi(itemId, purchaseUnitId, qtyPerPurchaseUnit);
-}
-
-function listPurchaseUnits(): Promise<PurchaseUnit[]> {
-  return listPurchaseUnitsApi(false);
-}
+import { InwardDialogs, useInwardDialogs } from "./InwardDialogs";
+import { baseQty, lineTotalPaise, retailOverrides, toInwardLines, useInwardDraft } from "./useInwardDraft";
 
 interface Props {
   user: { id: number; name: string; role: "owner" | "cashier" | "stocker" };
   onExit?: () => void;
 }
 
-interface DraftLine {
-  row_id: string;
-  item_id: number;
-  qty: number;
-  unit_type: "pcs" | "mtr" | "kg";
-  unit_code: string;
-  cost_price: number;
-  retail_price: number;
-  last_retail: number | null;
-  retail_overridden: boolean;
-  location_id: number;
-  item_query: string;
-  purchase_unit_id: number | null;
-  qty_per_purchase_unit: number;
-}
-
-interface PurchaseDraftData {
-  readonly draftLines?: DraftLine[];
-  readonly vendorId?: number | null;
-  readonly notes?: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function isDraftLine(value: unknown): value is DraftLine {
-  if (!isRecord(value)) return false;
-  const ut = value.unit_type;
-  const validUnitType = ut === "pcs" || ut === "mtr" || ut === "kg";
-  return (
-    typeof value.row_id === "string" &&
-    typeof value.item_id === "number" &&
-    typeof value.qty === "number" &&
-    validUnitType &&
-    typeof value.unit_code === "string" &&
-    typeof value.cost_price === "number" &&
-    typeof value.retail_price === "number" &&
-    (typeof value.last_retail === "number" || value.last_retail === null) &&
-    typeof value.retail_overridden === "boolean" &&
-    typeof value.location_id === "number" &&
-    typeof value.item_query === "string"
-  );
-}
-
-/** Migrate old "box" unit_type and fill missing packaging fields. */
-function migrateDraftLine(line: DraftLine): DraftLine {
-  return {
-    ...line,
-    unit_type: line.unit_type,
-    purchase_unit_id: line.purchase_unit_id ?? null,
-    qty_per_purchase_unit: line.qty_per_purchase_unit ?? 1,
-  };
-}
-
-function parsePurchaseDraft(dataJson: string): PurchaseDraftData | null {
-  const parsed: unknown = JSON.parse(dataJson);
-  if (!isRecord(parsed)) return null;
-  return {
-    draftLines: Array.isArray(parsed.draftLines)
-      ? parsed.draftLines.filter(isDraftLine).map(migrateDraftLine)
-      : undefined,
-    vendorId:
-      typeof parsed.vendorId === "number" || parsed.vendorId === null
-        ? parsed.vendorId
-        : undefined,
-    notes: typeof parsed.notes === "string" ? parsed.notes : undefined,
-  };
-}
-
-function newRowId(): string {
-  return `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function emptyEntry(locationId: number): DraftLine {
-  return {
-    row_id: newRowId(),
-    item_id: 0,
-    qty: 1,
-    unit_type: "pcs",
-    unit_code: "",
-    cost_price: 0,
-    retail_price: 0,
-    last_retail: null,
-    retail_overridden: false,
-    location_id: locationId,
-    item_query: "",
-    purchase_unit_id: null,
-    qty_per_purchase_unit: 1,
-  };
-}
-
-/** Line total in paise = qty (purchase units) × qty_per_purchase_unit × cost_price (per base unit). */
-function lineTotalPaise(l: DraftLine): number {
-  return Math.round(l.qty * l.qty_per_purchase_unit * l.cost_price);
-}
-
 export default function InwardPage({ user: _user, onExit }: Props) {
   const queryClient = useQueryClient();
-  const [draft, setDraft] = useState<DraftLine[]>([]);
-  const [entry, setEntry] = useState<DraftLine>(() => emptyEntry(0));
-  const [editingIndex, setEditingIndex] = useState<number | null>(null);
-  const [highlightedRowId, setHighlightedRowId] = useState<string | null>(null);
-  const [vendorId, setVendorId] = useState<number | null>(getPref("inward:lastVendor", null));
-  const [vendorQuery, setVendorQuery] = useState("");
-  const [vendorMenuOpen, setVendorMenuOpen] = useState(false);
-  const [notes, setNotes] = useState("");
   const [recent, setRecent] = useState<Purchase[]>([]);
   const [recentError, setRecentError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [status, setStatus] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!status) return;
-    const timer = setTimeout(() => setStatus(null), 4000);
-    return () => clearTimeout(timer);
-  }, [status]);
-
-  useEffect(() => {
-    if (!highlightedRowId) return;
-    const timer = setTimeout(() => setHighlightedRowId(null), 1600);
-    return () => clearTimeout(timer);
-  }, [highlightedRowId]);
 
   const [items, setItems] = useState<Item[]>([]);
   const [brands, setBrands] = useState<Brand[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [locations, setLocations] = useState<Location[]>([]);
   const [defaultLocationId, setDefaultLocationId] = useState<number>(0);
-  const [addVendorOpen, setAddVendorOpen] = useState(false);
-  const [addItemOpen, setAddItemOpen] = useState(false);
+  const [purchaseUnits, setPurchaseUnits] = useState<PurchaseUnit[]>([]);
   const [vendorOutstandings, setVendorOutstandings] = useState<Record<number, number>>({});
   const [initialLoading, setInitialLoading] = useState(true);
 
+  const [vendorQuery, setVendorQuery] = useState("");
+  const [vendorMenuOpen, setVendorMenuOpen] = useState(false);
   const [showExitModal, setShowExitModal] = useState(false);
 
-  // Packaging state
-  const [purchaseUnits, setPurchaseUnits] = useState<PurchaseUnit[]>([]);
-  const [itemPackagingMap, setItemPackagingMap] = useState<Map<number, ItemPurchasePackaging[]>>(new Map());
-
-  const draftData = useMemo(() => ({
-    draftLines: draft,
-    vendorId,
-    notes,
-  }), [draft, vendorId, notes]);
-
-  const { isDirty, markDirty, resetDirty } = useDirtyForm();
-  const { draft: savedDraft, loading: draftLoading, status: draftStatus, resetDraft } = useAutosave("purchase", draftData);
-
-  // ponytail: mark dirty when any field changes — lines OR notes
-  useEffect(() => {
-    if (draftLoading) return;
-    if (draftData.draftLines.length > 0 || (notes?.trim() ?? "") !== "") markDirty();
-  }, [draftData, draftLoading, notes, markDirty]);
-
-  const [showDraftBanner, setShowDraftBanner] = useState(false);
-  useEffect(() => {
-    if (!savedDraft || draftLoading || draft.length > 0) return;
-    try {
-      const data = parsePurchaseDraft(savedDraft.data_json);
-      if (!data) { void resetDraft(); return; }
-      if (data.draftLines) setDraft(data.draftLines);
-      if (data.vendorId !== undefined) setVendorId(data.vendorId);
-      if (data.notes !== undefined) setNotes(data.notes);
-      setShowDraftBanner(true);
-    } catch {
-      void resetDraft();
-    }
-  }, [savedDraft, draftLoading]);
+  const dialogs = useInwardDialogs();
+  const draft = useInwardDraft({ items, brands, purchaseUnits, defaultLocationId });
+  const {
+    lines, entry, editingIndex, highlightedRowId,
+    vendorId, setVendorId,
+    notes, setNotes,
+    total, entryAmountPaise,
+    entryPkgOptions, pkgLabelForLine, setEntryPackaging,
+    selectItem, setEntryQty, setEntryQtyPerPkg, setEntryCost, setEntryRetail,
+    commitEntry, startEdit, cancelEdit, removeLine,
+    savedDraft, draftStatus, isDirty, resetDirty,
+  } = draft;
 
   useEffect(() => {
-    window.dispatchEvent(new CustomEvent("paintkiduakan:page-badge", {
-      detail: { status: draftStatus, draft: savedDraft },
-    }));
-    return () => {
-      window.dispatchEvent(new CustomEvent("paintkiduakan:page-badge", {
-        detail: { status: "idle", draft: null },
-      }));
-    };
-  }, [draftStatus, savedDraft]);
-
-  // ponytail: removed dead entrySearchRef — was never attached to DOM
+    if (!status) return;
+    const timer = setTimeout(() => setStatus(null), 4000);
+    return () => clearTimeout(timer);
+  }, [status]);
 
   useEffect(() => {
     setRecentError(null);
@@ -258,9 +99,8 @@ export default function InwardPage({ user: _user, onExit }: Props) {
           ? savedLoc
           : locs[0]?.id ?? 0;
         setDefaultLocationId(loc);
-        setEntry(emptyEntry(loc));
       }),
-      listPurchaseUnits().then((pus) => setPurchaseUnits(pus)),
+      listPurchaseUnits(false).then((pus) => setPurchaseUnits(pus)),
       listBrands().then((d) => setBrands(d ?? [])),
     ]).then(([purchases, itemsResult, vendorsResult, locationsResult, purchaseUnitsResult]) => {
       setInitialLoading(false);
@@ -306,11 +146,6 @@ export default function InwardPage({ user: _user, onExit }: Props) {
       });
   }, [vendors]);
 
-  const total = useMemo(
-    () => draft.reduce((s, l) => s + lineTotalPaise(l), 0),
-    [draft],
-  );
-
   const filteredVendors = useMemo(() => {
     const q = vendorQuery.trim().toLowerCase();
     if (!q) return vendors;
@@ -319,173 +154,10 @@ export default function InwardPage({ user: _user, onExit }: Props) {
     );
   }, [vendors, vendorQuery]);
 
-  // Derived: packaging options for the current entry's item
-  const entryPkgOptions = useMemo(() => {
-    if (entry.item_id <= 0) return [];
-    const itemPkgs = itemPackagingMap.get(entry.item_id);
-    if (itemPkgs && itemPkgs.length > 0) {
-      return itemPkgs.map((pkg) => ({
-        purchase_unit_id: pkg.purchase_unit_id,
-        qty_per_purchase_unit: pkg.qty_per_purchase_unit,
-        label:
-          pkg.purchase_unit_label ??
-          purchaseUnits.find((pu) => pu.id === pkg.purchase_unit_id)?.label ??
-          `Unit #${pkg.purchase_unit_id}`,
-      }));
-    }
-    // No configured packaging → show all active purchase units with default factor 1
-    return purchaseUnits
-      .filter((pu) => pu.is_active)
-      .map((pu) => ({
-        purchase_unit_id: pu.id,
-        qty_per_purchase_unit: 1,
-        label: pu.label,
-      }));
-  }, [entry.item_id, itemPackagingMap, purchaseUnits]);
-
-  // Derived: line total for the entry pad
-  const entryAmountPaise = Math.round(entry.qty * entry.qty_per_purchase_unit * entry.cost_price);
-
-  function pkgLabelForLine(l: DraftLine): string {
-    if (l.purchase_unit_id) {
-      const pu = purchaseUnits.find((p) => p.id === l.purchase_unit_id);
-      if (pu) return pu.label;
-    }
-    return l.unit_code || "pcs";
-  }
-
-  async function selectItemForEntry(itemId: number) {
-    if (itemId <= 0) return;
-    const item = items.find((i) => i.id === itemId);
-    const unitCode = item?.unit_code ?? "";
-    const rawSell = item?.sell_unit;
-    const sellUnit: "pcs" | "mtr" | "kg" =
-      rawSell === "mtr" ? "mtr" : rawSell === "kg" ? "kg" : "pcs";
-    setEntry((e) => ({
-      ...e,
-      item_id: itemId,
-      unit_code: unitCode,
-      unit_type: sellUnit,
-      purchase_unit_id: null,
-      qty_per_purchase_unit: 1,
-    }));
-    if (!item) return;
-    const [lastCostPaise, lastRetailPaise, packaging] = await Promise.all([
-      lastCost(itemId).catch(() => null),
-      lastRetail(itemId).catch(() => null),
-      getItemPackaging(itemId).catch(() => [] as ItemPurchasePackaging[]),
-    ]);
-    setItemPackagingMap((prev) => new Map(prev).set(itemId, packaging));
-    const defaultPkg = packaging[0];
-    setEntry((e) =>
-      e.item_id === itemId
-        ? {
-            ...e,
-            cost_price: lastCostPaise != null ? lastCostPaise : item.cost_paise,
-            retail_price:
-              e.retail_overridden && e.retail_price > 0
-                ? e.retail_price
-                : lastRetailPaise != null
-                  ? lastRetailPaise
-                  : item.retail_price_paise,
-            last_retail: lastRetailPaise,
-            retail_overridden: false,
-            purchase_unit_id: defaultPkg?.purchase_unit_id ?? null,
-            qty_per_purchase_unit: defaultPkg?.qty_per_purchase_unit ?? 1,
-          }
-        : e,
-    );
-  }
-
   const handleInwardItemPick = useCallback((hit: ItemSearchHit | FormulaSearchHit) => {
     if ("kind" in hit && hit.kind === "formula") return;
-    void selectItemForEntry(hit.id);
-  }, [selectItemForEntry]);
-
-  // Local-only. The default packaging is persisted in `commitEntry`, so
-  // arrowing through the <Select> no longer writes server state (and fires a
-  // toast) on every keystroke.
-  function handleEntryPkgChange(purchaseUnitId: number) {
-    const option = entryPkgOptions.find((o) => o.purchase_unit_id === purchaseUnitId);
-    const newQtyPerPkg = option?.qty_per_purchase_unit ?? 1;
-    setEntry((p) => ({
-      ...p,
-      purchase_unit_id: purchaseUnitId,
-      qty_per_purchase_unit: newQtyPerPkg,
-    }));
-  }
-
-  function persistEntryPackaging(entryToSave: typeof entry) {
-    const itemId = entryToSave.item_id;
-    const pkgId = entryToSave.purchase_unit_id;
-    if (itemId <= 0 || !pkgId) return;
-    const foundItem = items.find((i) => i.id === itemId);
-    const itemNameVal = foundItem ? formatItemName(foundItem, brands) : "item";
-    void setItemPackaging(itemId, pkgId, entryToSave.qty_per_purchase_unit)
-      .then(() => getItemPackaging(itemId))
-      .then((pkgs) => {
-        setItemPackagingMap((prev) => new Map(prev).set(itemId, pkgs));
-      })
-      .catch((e: unknown) => {
-        toast.error(`Failed to save packaging for ${itemNameVal}: ${extractError(e)}`);
-      });
-  }
-
-  function commitEntry() {
-    if (entry.item_id === 0) {
-      toast.warning("Pick an item first");
-      return;
-    }
-    if (entry.qty <= 0) {
-      toast.warning("Quantity must be positive");
-      return;
-    }
-    if (entry.retail_price <= 0) {
-      toast.warning("Retail price must be greater than zero");
-      return;
-    }
-    if (editingIndex != null) {
-      setDraft((p) => {
-        const next = [...p];
-        next[editingIndex] = { ...entry, item_query: "" };
-        return next;
-      });
-      setEditingIndex(null);
-    } else {
-      const rowId = newRowId();
-      setDraft((p) => [...p, { ...entry, row_id: rowId, item_query: "" }]);
-      setHighlightedRowId(rowId);
-    }
-    persistEntryPackaging(entry);
-    setEntry(emptyEntry(defaultLocationId));
-    // Back to the scanner so the next line needs no mouse and no F2.
-    document.querySelector<HTMLInputElement>('[data-shortcut="scan"]')?.focus();
-  }
-
-  function startEdit(index: number) {
-    const line = draft[index];
-    if (!line) return;
-    setEditingIndex(index);
-    setEntry({ ...line, item_query: "" });
-    // Ensure packaging data is loaded for this item
-    if (line.item_id > 0 && !itemPackagingMap.has(line.item_id)) {
-      void getItemPackaging(line.item_id)
-        .then((pkgs) => setItemPackagingMap((prev) => new Map(prev).set(line.item_id, pkgs)))
-        .catch(() => { /* packaging fetch failed; non-critical */ });
-    }
-  }
-
-  function removeLine(rowId: string) {
-    const idx = draft.findIndex((x) => x.row_id === rowId);
-    if (idx === -1) return;
-    setDraft((p) => p.filter((x) => x.row_id !== rowId));
-    setEditingIndex((cur) => {
-      if (cur === null) return cur;
-      if (cur === idx) return null;
-      if (cur > idx) return cur - 1;
-      return cur;
-    });
-  }
+    void selectItem(hit.id);
+  }, [selectItem]);
 
   function itemName(id: number): string {
     const item = items.find((i) => i.id === id);
@@ -499,37 +171,20 @@ export default function InwardPage({ user: _user, onExit }: Props) {
   }
 
   async function submit(): Promise<PurchaseCreated | null> {
-    const filled = draft.filter((l) => l.item_id > 0);
-    const lines: InwardLine[] = filled.map((l) => ({
-      item_id: l.item_id,
-      qty: l.qty * l.qty_per_purchase_unit,
-      unit_type: (l.unit_type === "mtr" || l.unit_type === "kg") ? l.unit_type : "pcs",
-      unit_price_paise: l.cost_price,
-      location_id: l.location_id,
-    }));
-    if (lines.length === 0) {
+    const inwardLines = toInwardLines(lines);
+    if (inwardLines.length === 0) {
       toast.warning("Pick at least one item before saving");
       return null;
     }
-    const req: NewPurchase = {
-      vendor_id: vendorId,
-      notes: notes || null,
-      lines,
-    };
+    const req: NewPurchase = { vendor_id: vendorId, notes: notes || null, lines: inwardLines };
     try {
       const res = await toast.promise(createInward(req), {
         loading: "Saving inward…",
         success: (r) => `Inward #${r.id} saved`,
         error: (e) => extractError(e),
       });
-      const overrides = filled.filter(
-        (l) =>
-          l.retail_overridden &&
-          l.retail_price > 0 &&
-          (l.last_retail == null || l.retail_price !== l.last_retail),
-      );
       const results = await Promise.allSettled(
-        overrides.map((l) =>
+        retailOverrides(lines).map((l) =>
           updateItem(l.item_id, { retail_price_paise: l.retail_price }),
         ),
       );
@@ -541,10 +196,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
       setStatus(`Inward #${res.id} saved`);
       setPref("inward:lastVendor", vendorId);
       setPref("inward:lastLocation", defaultLocationId);
-      setDraft([]);
-      setNotes("");
-      void resetDraft();
-      resetDirty();
+      draft.clearAfterSave();
       setRecent(await listPurchases());
       void invalidateList(queryClient, "cmd_list_purchases_paged");
       void invalidateStockViews(queryClient);
@@ -557,7 +209,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
   }
 
   async function handleSaveAndBatchPrint() {
-    const filled = draft.filter((l) => l.item_id > 0);
+    const filled = lines.filter((l) => l.item_id > 0);
     if (filled.length === 0) {
       toast.warning("Pick at least one item before saving");
       return;
@@ -581,21 +233,16 @@ export default function InwardPage({ user: _user, onExit }: Props) {
           continue;
         }
       }
-      const count = Math.max(1, line.qty * line.qty_per_purchase_unit);
-      const itemName = formatItemName(item, brands);
+      const count = Math.max(1, baseQty(line));
+      const labelName = formatItemName(item, brands);
       const label: BatchLabel = {
         barcode,
         line1: shopName || undefined,
-        line2: itemName,
+        line2: labelName,
         sku: item.sku_code ?? undefined,
       };
       for (let i = 0; i < count; i++) {
-        seedRows.push({
-          id: nextId++,
-          label: { ...label },
-          itemId: item.id,
-          itemName,
-        });
+        seedRows.push({ id: nextId++, label: { ...label }, itemId: item.id, itemName: labelName });
       }
     }
     if (seedRows.length === 0) {
@@ -609,10 +256,8 @@ export default function InwardPage({ user: _user, onExit }: Props) {
   useFormShortcuts({
     onSubmit: () => void submit(),
     onCancel: () => {
-      if (draft.length === 0) return;
-      setDraft([]);
-      setEntry(emptyEntry(defaultLocationId));
-      void resetDraft();
+      if (lines.length === 0) return;
+      draft.clearLines();
       setStatus("Draft cleared");
     },
   });
@@ -623,7 +268,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
     meta: true,
     scope: "page",
     description: "Add vendor",
-    onMatch: () => setAddVendorOpen(true),
+    onMatch: () => dialogs.setOpen("vendor"),
   });
 
   useFocusShortcut({
@@ -656,10 +301,6 @@ export default function InwardPage({ user: _user, onExit }: Props) {
     onExit?.();
   }
 
-  function handleCancelExit() {
-    setShowExitModal(false);
-  }
-
   return (
   <BoneSkeleton name="inward-form" loading={false} select="viewport">
     <PageBadgeCtx.Provider value={{ status: draftStatus, draft: savedDraft }}>
@@ -684,17 +325,11 @@ export default function InwardPage({ user: _user, onExit }: Props) {
         }
       />
 
-      {showDraftBanner && (
+      {draft.restored && (
         <Alert variant="info" className="mb-4">
           <span>Draft restored from your previous session.</span>
           <button
-            onClick={() => {
-              setDraft([]);
-              setVendorId(null);
-              setNotes("");
-              void resetDraft();
-              setShowDraftBanner(false);
-            }}
+            onClick={draft.discardRestored}
             className="ml-2 text-sm underline hover:no-underline"
           >
             Start fresh
@@ -729,7 +364,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
                   setVendorQuery("");
                   setVendorMenuOpen(false);
                 } else {
-                  setAddVendorOpen(true);
+                  dialogs.setOpen("vendor");
                   setVendorMenuOpen(false);
                 }
               }
@@ -811,7 +446,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
           variant="secondary"
           size="sm"
           icon={PackagePlus}
-          onClick={() => setAddItemOpen(true)}
+          onClick={() => dialogs.setOpen("item")}
           className="!h-8 !px-3 !text-xs"
           data-testid="inward-new-item"
         >
@@ -825,7 +460,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
           size="sm"
           icon={Printer}
           onClick={() => void handleSaveAndBatchPrint()}
-          disabled={draft.length === 0}
+          disabled={lines.length === 0}
           className="!h-8 !px-3 !text-xs"
           data-testid="inward-save-batch-print"
         >
@@ -836,7 +471,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
         <Button
           type="button"
           onClick={() => void submit()}
-          disabled={draft.length === 0}
+          disabled={lines.length === 0}
           shortcut="F9"
           className="!h-8 !px-3 !text-xs"
           data-testid="inward-submit"
@@ -854,9 +489,9 @@ export default function InwardPage({ user: _user, onExit }: Props) {
         <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
           <h2 className="text-lg font-semibold text-foreground">
             Items{" "}
-            {draft.length > 0 && (
+            {lines.length > 0 && (
               <span className="text-muted-foreground">
-                · {draft.length} line{draft.length !== 1 ? "s" : ""}
+                · {lines.length} line{lines.length !== 1 ? "s" : ""}
               </span>
             )}
           </h2>
@@ -870,9 +505,9 @@ export default function InwardPage({ user: _user, onExit }: Props) {
               onPick={handleInwardItemPick}
               allowOutOfStock
               display={{ priceField: "cost", showBrand: true }}
-              onCreateItem={() => setAddItemOpen(true)}
+              onCreateItem={() => dialogs.setOpen("item")}
               acceptFormula={false}
-              scanEnabled={!addItemOpen && !addVendorOpen}
+              scanEnabled={!dialogs.anyOpen}
             />
           </div>
         )}
@@ -896,7 +531,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
               {editingIndex != null && (
                 <button
                   type="button"
-                  onClick={() => { setEditingIndex(null); setEntry(emptyEntry(defaultLocationId)); }}
+                  onClick={cancelEdit}
                   className="text-xs text-muted-foreground underline hover:text-foreground"
                 >
                   Cancel edit
@@ -911,7 +546,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
                   value={String(entry.purchase_unit_id ?? "")}
                   onChange={(e) => {
                     const v = Number(e.target.value);
-                    if (v > 0) handleEntryPkgChange(v);
+                    if (v > 0) setEntryPackaging(v);
                   }}
                   size="sm"
                   disabled={entryPkgOptions.length === 0}
@@ -928,7 +563,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
                   min={0}
                   step={entry.unit_type === "pcs" ? 1 : 0.001}
                   value={entry.qty}
-                  onChange={(e) => setEntry((p) => ({ ...p, qty: Math.max(0, Number(e.target.value)) }))}
+                  onChange={(e) => setEntryQty(Number(e.target.value))}
                   className="h-9 w-full rounded border border-border bg-card px-2 text-right text-sm tabular-nums outline-none transition-colors duration-fast focus:border-primary focus:ring-2 focus:ring-primary/20 motion-reduce:transition-none"
                 />
               </div>
@@ -940,10 +575,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
                   min={1}
                   step={1}
                   value={entry.qty_per_purchase_unit}
-                  onChange={(e) => {
-                    const v = Math.max(1, Number(e.target.value) || 1);
-                    setEntry((p) => ({ ...p, qty_per_purchase_unit: v }));
-                  }}
+                  onChange={(e) => setEntryQtyPerPkg(Number(e.target.value))}
                   className="h-9 w-full rounded border border-border bg-card px-2 text-right text-sm tabular-nums outline-none transition-colors duration-fast focus:border-primary focus:ring-2 focus:ring-primary/20 motion-reduce:transition-none"
                 />
               </div>
@@ -952,7 +584,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
                 <label className="mb-1 block text-xs font-medium text-muted-foreground">Cost/unit (₹)</label>
                 <MoneyInput
                   value={entry.cost_price}
-                  onChange={(costPrice) => setEntry((p) => ({ ...p, cost_price: costPrice }))}
+                  onChange={setEntryCost}
                   className="[&_input]:h-9"
                 />
               </div>
@@ -968,7 +600,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
                 <label className="mb-1 block text-xs font-medium text-muted-foreground">MRP/unit (₹)</label>
                 <MoneyInput
                   value={entry.retail_price}
-                  onChange={(retailPrice) => setEntry((p) => ({ ...p, retail_price: retailPrice, retail_overridden: true }))}
+                  onChange={setEntryRetail}
                   required
                   className="[&_input]:h-9 [&_input]:border-success/40 [&_input]:bg-success/5"
                 />
@@ -990,7 +622,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
         )}
 
         {/* ── Committed lines table ── */}
-        {draft.length > 0 && (
+        {lines.length > 0 && (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="text-left text-xs uppercase text-muted-foreground">
@@ -1015,7 +647,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
                     </td>
                   </tr>
                 ) : (
-                  draft.map((l, idx) => (
+                  lines.map((l, idx) => (
                     <tr
                       key={l.row_id}
                       onClick={() => startEdit(idx)}
@@ -1040,7 +672,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
                         </span>
                       </td>
                       <td className="px-3 py-2 text-right text-sm tabular-nums text-foreground">
-                        <div>{l.qty * l.qty_per_purchase_unit}</div>
+                        <div>{baseQty(l)}</div>
                         {l.qty_per_purchase_unit !== 1 ? (
                           <div className="text-xs text-muted-foreground">{l.qty} × {l.qty_per_purchase_unit}</div>
                         ) : null}
@@ -1074,7 +706,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
           </div>
         )}
 
-        {!initialLoading && draft.length === 0 && entry.item_id <= 0 && (
+        {!initialLoading && lines.length === 0 && entry.item_id <= 0 && (
           <div className="px-4 py-6">
             <EmptyState
               icon={PackagePlus}
@@ -1147,50 +779,25 @@ export default function InwardPage({ user: _user, onExit }: Props) {
         </section>
       ) : null}
 
-      <InlineDialog
-        open={addVendorOpen}
-        onClose={() => setAddVendorOpen(false)}
-        title="New vendor"
-        description="Add a supplier without leaving the inward flow."
-        size="md"
-      >
-        <VendorForm
-          mode="create"
-          onSaved={(v) => {
-            setVendors((prev) => [...prev, v].sort((a, b) => a.name.localeCompare(b.name)));
-            setVendorId(v.id);
-            setVendorQuery("");
-            setAddVendorOpen(false);
-          }}
-          onCancel={() => setAddVendorOpen(false)}
-        />
-      </InlineDialog>
-
-      <InlineDialog
-        open={addItemOpen}
-        onClose={() => setAddItemOpen(false)}
-        title="New item"
-        description="Add a SKU with full fields. The new item will be selected in the entry pad."
-        size="lg"
-      >
-        <ItemForm
-          mode="create"
-          onSaved={(it) => {
-            setItems((prev) =>
-              [...prev, it].sort((a, b) => a.name.localeCompare(b.name)),
-            );
-            setAddItemOpen(false);
-            void selectItemForEntry(it.id);
-          }}
-          onCancel={() => setAddItemOpen(false)}
-        />
-      </InlineDialog>
+      <InwardDialogs
+        open={dialogs.open}
+        onClose={() => dialogs.setOpen(null)}
+        onVendorCreated={(v) => {
+          setVendors((prev) => [...prev, v].sort((a, b) => a.name.localeCompare(b.name)));
+          setVendorId(v.id);
+          setVendorQuery("");
+        }}
+        onItemCreated={(it) => {
+          setItems((prev) => [...prev, it].sort((a, b) => a.name.localeCompare(b.name)));
+          void selectItem(it.id);
+        }}
+      />
 
       <UnsavedChangesModal
         open={showExitModal}
         onSaveDraft={handleSaveDraftAndExit}
         onDiscard={handleDiscardAndExit}
-        onCancel={handleCancelExit}
+        onCancel={() => setShowExitModal(false)}
       />
 
     </div>
