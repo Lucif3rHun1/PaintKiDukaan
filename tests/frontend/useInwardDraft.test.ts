@@ -577,3 +577,30 @@ describe("useInwardDraft — baseQty", () => {
     expect(baseQty({ qty: 3, qty_per_purchase_unit: 12 })).toBe(36);
   });
 });
+
+describe("useInwardDraft — quantity and MRP integrity", () => {
+  it("rounds fractional quantities for whole units", async () => {
+    const { result } = setup();
+    await fillEntry(result, { qty: 2.5 });
+    expect(result.current.entry.unit_type).toBe("pcs");
+    expect(result.current.entry.qty).toBe(3);
+  });
+
+  it("still allows clearing the quantity field to zero", async () => {
+    const { result } = setup();
+    await fillEntry(result, { qty: 4 });
+    act(() => result.current.setEntryQty(0));
+    expect(result.current.entry.qty).toBe(0);
+  });
+
+  it("keeps a typed MRP selected for write when the item is re-picked", async () => {
+    const { result } = setup();
+    await fillEntry(result, { retail: 99900 });
+    expect(result.current.entry.retail_overridden).toBe(true);
+
+    await act(async () => { await result.current.selectItem(1); });
+
+    expect(result.current.entry.retail_price).toBe(99900);
+    expect(result.current.entry.retail_overridden).toBe(true);
+  });
+});

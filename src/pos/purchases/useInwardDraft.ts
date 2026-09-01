@@ -8,6 +8,7 @@
 // that same expression for one line, and `toInwardLines` is what expands it.
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAutosave, useDirtyForm } from "../hooks";
+import { isDecimalUnit } from "../sales/useSaleDraft";
 import { lastCost, lastRetail } from "../api";
 import { getItemPackaging, setItemPackaging } from "../../domain/units/api";
 import { toast } from "../../lib/feedback/toast";
@@ -303,7 +304,10 @@ export function useInwardDraft({
                     ? lastRetailPaise
                     : item.retail_price_paise,
               last_retail: lastRetailPaise,
-              retail_overridden: false,
+              // Keep the flag whenever the typed price is kept above. Resetting
+              // it unconditionally still showed the new MRP but dropped it from
+              // retailOverrides, so it was never written to the item master.
+              retail_overridden: e.retail_overridden && e.retail_price > 0,
               purchase_unit_id: defaultPkg?.purchase_unit_id ?? null,
               qty_per_purchase_unit: defaultPkg?.qty_per_purchase_unit ?? 1,
             }
@@ -329,7 +333,14 @@ export function useInwardDraft({
   );
 
   const setEntryQty = useCallback((raw: number) => {
-    setEntry((p) => ({ ...p, qty: Math.max(0, raw) }));
+    setEntry((p) => ({
+      ...p,
+      // Whole units cannot be received fractionally -- 2.5 pcs is not a thing,
+      // and nothing downstream rejects it (Rust only guards qty <= 0). Unlike
+      // the sales cart this floors at 0, not 1, so clearing the field while
+      // typing still works.
+      qty: isDecimalUnit(p.unit_type) ? Math.max(0, raw) : Math.max(0, Math.round(raw)),
+    }));
   }, []);
 
   const setEntryQtyPerPkg = useCallback((raw: number) => {
