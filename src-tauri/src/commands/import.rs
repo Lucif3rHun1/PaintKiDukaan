@@ -151,10 +151,10 @@ pub fn parse_paise(s: &str) -> Option<i64> {
     }
     if let Some(dot_pos) = cleaned.find('.') {
         let int_part = &cleaned[..dot_pos];
-        let mut frac_part = &cleaned[dot_pos + 1..];
-        if frac_part.len() > 2 {
-            frac_part = &frac_part[..2];
-        }
+        // Take chars, not bytes: `&frac[..2]` panics when byte 2 lands inside a
+        // multi-byte char ("100.5–200" from a supplier price range), and the
+        // panic unwinds while the `Db::conn` guard is held.
+        let frac_part: String = cleaned[dot_pos + 1..].chars().take(2).collect();
         let rupees: i64 = int_part.parse().ok()?;
         let paise: i64 = frac_part.parse().ok()?;
         // Checked: `overflow-checks = false` in the release profile, so a long
@@ -184,6 +184,14 @@ pub fn finite_qty(q: f64) -> bool {
 pub fn parse_qty(s: &str) -> Option<f64> {
     let q: f64 = s.trim().replace(',', "").parse().ok()?;
     (finite_qty(q) && q > 0.0).then_some(q)
+}
+
+/// Parse the items CSV `stock` cell. Unlike `parse_qty` this allows 0 and
+/// negatives (a stock correction), but applies the same thousands-separator
+/// cleanup — spreadsheets write "1,250" — and the same finiteness bound.
+pub fn parse_stock_cell(s: &str) -> Option<f64> {
+    let q: f64 = s.trim().replace(',', "").parse().ok()?;
+    finite_qty(q).then_some(q)
 }
 
 // ── Items import ───────────────────────────────────────────────────────────
@@ -322,31 +330,53 @@ pub fn cmd_import_items_csv(
             // Location resolution
             let primary_location_name =
                 get_field(row, &hmap, &["primary_location", "location", "location_name"]);
-            let primary_location_id =
-                resolve_primary_location(tx, primary_location_name.as_deref(), default_location_id)?;
+            // One bad cell costs one row, not the file: these resolvers used
+            // `?`, which escapes `with_tx` and rolls back every earlier row.
+            let primary_location_id = match resolve_primary_location(
+                tx,
+                primary_location_name.as_deref(),
+                default_location_id,
+            ) {
+                Ok(id) => id,
+                Err(e) => {
+                    result.errors.push(ImportRowError { row: row_num, message: e.to_string() });
+                    result.skipped += 1;
+                    continue;
+                }
+            };
 
             let position = get_field(row, &hmap, &["position", "pos", "shelf"]);
             let sub_location_name = get_field(row, &hmap, &["sub_location", "sub", "rack"]);
-            let sub_location_id = resolve_sub_location(
+            let sub_location_id = match resolve_sub_location(
                 tx,
                 primary_location_id,
                 sub_location_name.as_deref(),
                 position.as_deref(),
-            )?;
-            let stock_qty = get_field(row, &hmap, &["stock", "qty", "quantity", "stock_qty", "current_stock", "inventory"])
-                .and_then(|s| s.parse::<f64>().ok());
+            ) {
+                Ok(id) => id,
+                Err(e) => {
+                    result.errors.push(ImportRowError { row: row_num, message: e.to_string() });
+                    result.skipped += 1;
+                    continue;
+                }
+            };
+            let stock_cell = get_field(row, &hmap, &["stock", "qty", "quantity", "stock_qty", "current_stock", "inventory"]);
+            let stock_qty = match stock_cell.as_deref() {
+                Some(s) => match parse_stock_cell(s) {
+                    Some(q) => Some(q),
+                    None => {
+                        result.errors.push(ImportRowError {
+                            row: row_num,
+                            message: format!("unparseable stock: \"{s}\""),
+                        });
+                        result.skipped += 1;
+                        continue;
+                    }
+                },
+                None => None,
+            };
 
             // Validate
-            // `stock` may legitimately be 0 or negative (a correction), so only
-            // the finiteness / magnitude bound applies here.
-            if stock_qty.is_some_and(|q| !finite_qty(q)) {
-                result.errors.push(ImportRowError {
-                    row: row_num,
-                    message: "stock must be a finite number".into(),
-                });
-                result.skipped += 1;
-                continue;
-            }
             if retail_price_paise < 0 || cost_price_paise < 0 {
                 result.errors.push(ImportRowError {
                     row: row_num,
@@ -357,7 +387,14 @@ pub fn cmd_import_items_csv(
             }
 
             // Resolve brand_id
-            let brand_id = resolve_brand(tx, brand.as_deref())?;
+            let brand_id = match resolve_brand(tx, brand.as_deref()) {
+                Ok(id) => id,
+                Err(e) => {
+                    result.errors.push(ImportRowError { row: row_num, message: e.to_string() });
+                    result.skipped += 1;
+                    continue;
+                }
+            };
 
             // Resolve sell_unit_id if sell_unit is provided
             let sell_unit_id: Option<i64> = if let Some(ref su) = sell_unit {
@@ -401,7 +438,7 @@ pub fn cmd_import_items_csv(
                     Err(e) => return Err(AppError::from(e)),
                 };
 
-                tx.execute(
+                match tx.execute(
                     "UPDATE items SET
                         barcode = ?1,
                         name = ?2,
@@ -445,9 +482,19 @@ pub fn cmd_import_items_csv(
                         now_ms,
                         item_id,
                     ],
-                )?;
-                processed_item_id = Some(item_id);
-                result.created += 1; // counts as "processed"
+                ) {
+                    Ok(_) => {
+                        processed_item_id = Some(item_id);
+                        result.created += 1; // counts as "processed"
+                    }
+                    Err(e) => {
+                        result.errors.push(ImportRowError {
+                            row: row_num,
+                            message: import_db_error_message(&e),
+                        });
+                        result.skipped += 1;
+                    }
+                }
             } else {
                 // ── INSERT: new item ──
                 let final_sku = match sku_code {
@@ -505,9 +552,12 @@ pub fn cmd_import_items_csv(
             }
 
             if let (Some(item_id), Some(target_stock)) = (processed_item_id, stock_qty) {
+                // Scope the read to the bin the correcting movement is written
+                // to, or "set stock to N" leaves a phantom -N/+N split across
+                // locations that nets to N.
                 let current_balance: f64 = tx.query_row(
-                    "SELECT COALESCE(SUM(qty), 0.0) FROM stock_balances WHERE item_id = ?1",
-                    params![item_id],
+                    "SELECT COALESCE(SUM(qty), 0.0) FROM stock_balances WHERE item_id = ?1 AND location_id = ?2",
+                    params![item_id, primary_location_id],
                     |r| r.get(0),
                 ).unwrap_or(0.0);
                 let delta = target_stock - current_balance;
@@ -563,6 +613,42 @@ fn resolve_primary_location(
             .map_err(|_| AppError::Validation(format!("primary location '{n}' does not exist"))),
         None => Ok(default_id),
     }
+}
+
+/// Resolve an inward CSV `location` cell: a location name (what the items
+/// importer accepts for the same column) or a numeric id. Errors instead of
+/// falling back, so stock is never posted to a bin the sheet never named.
+fn resolve_inward_location(
+    conn: &rusqlite::Connection,
+    cell: Option<&str>,
+    default_id: i64,
+) -> AppResult<i64> {
+    let Some(cell) = cell else {
+        return Ok(default_id);
+    };
+    if let Ok(id) = cell.parse::<i64>() {
+        return conn
+            .query_row(
+                "SELECT id FROM locations WHERE id = ?1 AND is_active = 1",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|_| AppError::Validation(format!("location id {id} does not exist")));
+    }
+    resolve_primary_location(conn, Some(cell), default_id)
+}
+
+/// Parse an import date cell against the formats Indian spreadsheets actually
+/// write. `None` for anything else, so the row is reported rather than dated
+/// today the way `date_to_ms`'s fallback would.
+fn parse_import_date(s: &str) -> Option<i64> {
+    let s = s.trim();
+    ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"]
+        .into_iter()
+        .find_map(|f| chrono::NaiveDate::parse_from_str(s, f).ok())
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|t| t.and_local_timezone(chrono::Local).single())
+        .map(|dt| dt.timestamp_millis())
 }
 
 fn resolve_sub_location(
@@ -778,7 +864,17 @@ pub fn cmd_import_inward_csv(
 
             // Cost price
             let cost_paise = match get_field(row, &hmap, &["cost_price", "cost", "price", "unit_price"]) {
-                Some(s) => parse_paise(&s).unwrap_or(item.cost_paise),
+                Some(s) => match parse_paise(&s) {
+                    Some(v) => v,
+                    None => {
+                        result.errors.push(ImportRowError {
+                            row: row_num,
+                            message: format!("unparseable cost_price: \"{s}\""),
+                        });
+                        result.skipped += 1;
+                        continue;
+                    }
+                },
                 None => item.cost_paise,
             };
             if cost_paise < 0 {
@@ -832,15 +928,38 @@ pub fn cmd_import_inward_csv(
                 }
             };
 
-            // Date
-            let date_str = get_field(row, &hmap, &["date", "bill_date"])
-                .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
-            let bill_date = date_to_ms(&date_str);
+            // Date — a cell we cannot read is a row error; dating it today
+            // would stack a year of vendor bills on the import date.
+            let bill_date = match get_field(row, &hmap, &["date", "bill_date"]) {
+                Some(s) => match parse_import_date(&s) {
+                    Some(ms) => ms,
+                    None => {
+                        result.errors.push(ImportRowError {
+                            row: row_num,
+                            message: format!(
+                                "unparseable date: \"{s}\" (use YYYY-MM-DD or DD-MM-YYYY)"
+                            ),
+                        });
+                        result.skipped += 1;
+                        continue;
+                    }
+                },
+                None => date_to_ms(&chrono::Local::now().format("%Y-%m-%d").to_string()),
+            };
 
-            // Location
-            let location_id = get_field(row, &hmap, &["location", "location_id"])
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(default_location_id);
+            // Location — a name (what the items importer accepts for this same
+            // column) or a numeric id. An unresolvable cell must not silently
+            // post the stock to the default bin.
+            let location_cell = get_field(row, &hmap, &["location", "location_id"]);
+            let location_id =
+                match resolve_inward_location(tx, location_cell.as_deref(), default_location_id) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        result.errors.push(ImportRowError { row: row_num, message: e.to_string() });
+                        result.skipped += 1;
+                        continue;
+                    }
+                };
 
             // Notes
             let notes = get_field(row, &hmap, &["notes", "note", "remarks"]);
@@ -1088,6 +1207,52 @@ mod tests {
                 .unwrap();
             // make_name_abbreviation("Foo Bar") → "FOOB" (first word "Foo"→"FOO", second "Bar"→"B" → break at 4)
             assert_eq!(prefix, "FOOB");
+        });
+    }
+
+    #[test]
+    fn parse_paise_handles_a_multibyte_fraction_without_panicking() {
+        // Byte index 2 used to land inside the en-dash and panic, unwinding
+        // while the `Db::conn` guard was held.
+        assert_eq!(parse_paise("100.5–200"), None);
+        assert_eq!(parse_paise("250.5°"), None);
+        assert_eq!(parse_paise("12.9€5"), None);
+        assert_eq!(parse_paise("250.50"), Some(25_050));
+    }
+
+    #[test]
+    fn stock_cell_strips_separators_and_allows_corrections() {
+        assert_eq!(parse_stock_cell("1,250"), Some(1250.0));
+        assert_eq!(parse_stock_cell(" 0 "), Some(0.0));
+        assert_eq!(parse_stock_cell("-5"), Some(-5.0));
+        assert_eq!(parse_stock_cell("inf"), None);
+        assert_eq!(parse_stock_cell("abc"), None);
+    }
+
+    #[test]
+    fn import_date_accepts_indian_formats_and_rejects_the_rest() {
+        let iso = parse_import_date("2025-01-15").expect("iso date");
+        assert_eq!(parse_import_date("15-01-2025"), Some(iso));
+        assert_eq!(parse_import_date("15/01/2025"), Some(iso));
+        // No silent fallback to "today".
+        assert_eq!(parse_import_date("Jan 15 2025"), None);
+        assert_eq!(parse_import_date("45678"), None);
+        assert_eq!(parse_import_date(""), None);
+    }
+
+    #[test]
+    fn inward_location_resolves_by_name_or_id_and_errors_otherwise() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_raw(|c| {
+            let godown = seed_location(c, "ImportGodown", false);
+            assert_eq!(resolve_inward_location(c, Some("importgodown"), 999).unwrap(), godown);
+            let as_id = godown.to_string();
+            assert_eq!(resolve_inward_location(c, Some(as_id.as_str()), 999).unwrap(), godown);
+            // Column absent → default, as before.
+            assert_eq!(resolve_inward_location(c, None, 999).unwrap(), 999);
+            // Unknown name and unknown id are row errors, not silent fallbacks.
+            assert!(resolve_inward_location(c, Some("Nowhere"), 999).is_err());
+            assert!(resolve_inward_location(c, Some("424242"), 999).is_err());
         });
     }
 

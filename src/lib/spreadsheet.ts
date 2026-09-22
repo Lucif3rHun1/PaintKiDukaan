@@ -37,13 +37,21 @@ export async function parseSpreadsheet(file: File): Promise<ParsedSpreadsheet> {
   throw new Error("Unsupported file format. Use CSV, XLSX, or XLS.");
 }
 
-/** Convert parsed spreadsheet rows back to CSV text for the backend API. */
+/**
+ * Convert parsed spreadsheet rows back to CSV text for the backend API.
+ *
+ * Both of this app's CSV parsers (the Rust importer and `parseCsvText` below)
+ * are line-oriented, so an in-cell line break — routine in an .xlsx notes or
+ * address column — would tear one record into two and import a phantom row.
+ * Flatten it to a space instead of emitting a quoted multi-line field.
+ */
 export function toCsvText(headers: string[], rows: string[][]): string {
   const escape = (s: string) => {
-    if (s.includes(",") || s.includes('"') || s.includes("\n")) {
-      return `"${s.replace(/"/g, '""')}"`;
+    const flat = s.replace(/[\r\n]+/g, " ");
+    if (flat.includes(",") || flat.includes('"')) {
+      return `"${flat.replace(/"/g, '""')}"`;
     }
-    return s;
+    return flat;
   };
   const lines = [headers, ...rows].map((row) => row.map(escape).join(","));
   return lines.join("\n");
@@ -53,12 +61,20 @@ export function toCsvText(headers: string[], rows: string[][]): string {
 export interface TemplateColumn {
   name: string;
   required?: boolean;
-  example?: string;
 }
 
-const REQUIRED_NOTE = "# * = required column";
-
 export type ColumnType = "string" | "number" | "date";
+
+/**
+ * Canonical token for a column header, matching the backend's `header_map`
+ * (src-tauri/src/commands/import.rs): drop the "(or Alias, …)" annotation and
+ * the required marker, then snake-case. Column defs carry the annotated
+ * display name and uploaded files carry the bare one, so both sides of any
+ * header lookup must go through this or the lookup silently always misses.
+ */
+export function canonicalHeader(header: string): string {
+  return header.split("(")[0].replace(/\*/g, "").trim().toLowerCase().replace(/\s+/g, "_");
+}
 
 /**
  * Validate a single cell value against a column definition.
@@ -73,13 +89,21 @@ export function validateCell(
     return col?.required ? "Required" : null;
   }
   if (col?.type === "number") {
-    const n = Number(trimmed);
-    if (!Number.isFinite(n)) return "Must be a number";
+    // Mirror the importer's rupee cleanup (parse_paise / parse_qty): it accepts
+    // "₹1,250" and "Rs. 500/-", so flagging those would block a file the
+    // backend imports fine.
+    const cleaned = trimmed.replace(/₹|Rs\.?|INR|\/-|,/gi, "").trim();
+    if (cleaned.length === 0 || !Number.isFinite(Number(cleaned))) {
+      return "Must be a number";
+    }
     return null;
   }
   if (col?.type === "date") {
-    const d = new Date(trimmed);
-    if (Number.isNaN(d.getTime())) return "Invalid date";
+    // The importer accepts YYYY-MM-DD, DD-MM-YYYY and DD/MM/YYYY. `new Date()`
+    // rejects the last two and accepts things the importer does not.
+    if (!/^\d{1,4}[-/]\d{1,2}[-/]\d{1,4}$/.test(trimmed)) {
+      return "Use YYYY-MM-DD or DD-MM-YYYY";
+    }
     return null;
   }
   return null;
@@ -91,17 +115,17 @@ export function downloadTemplate(
   filename: string,
   format: "csv" | "xlsx",
 ): void {
+  // Header row only: the importer has no comment convention, so an example
+  // row and a "# * = required" note both arrive as real data and create
+  // phantom items (the note becoming an item literally named after itself).
   const header = columns.map((c) => `${c.name}${c.required ? "*" : ""}`);
-  const example = columns.map((c) => c.example ?? "");
   if (format === "csv") {
     downloadBlob(
-      new Blob([header.join(",") + "\n" + example.join(",") + "\n" + REQUIRED_NOTE + "\n"], {
-        type: "text/csv",
-      }),
+      new Blob([header.join(",") + "\n"], { type: "text/csv" }),
       `${filename}.csv`,
     );
   } else {
-    const ws = XLSX.utils.aoa_to_sheet([header, example, [REQUIRED_NOTE]]);
+    const ws = XLSX.utils.aoa_to_sheet([header]);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Template");
     const buf = XLSX.write(wb, { bookType: "xlsx", type: "array" });
@@ -114,6 +138,18 @@ export function downloadTemplate(
   }
 }
 
+/**
+ * Excel and LibreOffice execute a cell whose text starts with `=`, `+`, `-`,
+ * `@`, TAB or CR. Item names, categories and location names are free text, so
+ * prefix a quote to force the cell to land as literal text — unless the whole
+ * cell is a plain number, which must stay numeric (an amount may start `-`).
+ */
+export function sanitizeCsvCell(s: string): string {
+  if (!/^[=+\-@\t\r]/.test(s)) return s;
+  if (/^[-+]?[\d,]*\.?\d+$/.test(s)) return s;
+  return `'${s}`;
+}
+
 /** Export data as a downloadable file (CSV or XLSX). */
 export function downloadSpreadsheet(
   headers: string[],
@@ -123,7 +159,9 @@ export function downloadSpreadsheet(
 ): void {
   if (format === "csv") {
     downloadBlob(
-      new Blob([toCsvText(headers, rows)], { type: "text/csv" }),
+      new Blob([toCsvText(headers, rows.map((r) => r.map(sanitizeCsvCell)))], {
+        type: "text/csv",
+      }),
       `${filename}.csv`,
     );
   } else {

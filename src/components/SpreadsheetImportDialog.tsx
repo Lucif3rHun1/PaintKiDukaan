@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   FileUp,
   Loader2,
@@ -19,6 +20,7 @@ import {
   toCsvText,
   downloadTemplate,
   validateCell,
+  canonicalHeader,
   type ColumnType,
   type TemplateColumn,
 } from "../lib/spreadsheet";
@@ -33,7 +35,7 @@ export interface ImportColumn {
   required: boolean;
   /** Type used for per-cell validation; defaults to "string". */
   type?: ColumnType;
-  /** Example value shown in the template row. */
+  /** Example value for this column (documentation for callers only). */
   example?: string;
   /** If true, cell is displayed as read-only (auto-generated/prefixed values). */
   readonly?: boolean;
@@ -65,8 +67,8 @@ type Phase = "select" | "preview" | "importing" | "done";
 
 function parseHeaderDisplay(header: string): string {
   const orIdx = header.indexOf("(or ");
-  if (orIdx > 0) return header.slice(0, orIdx).trim();
-  return header;
+  const base = orIdx > 0 ? header.slice(0, orIdx) : header;
+  return base.replace(/\*$/, "").trim();
 }
 
 export function SpreadsheetImportDialog({
@@ -91,9 +93,6 @@ export function SpreadsheetImportDialog({
   const [result, setResult] = useState<ImportResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [templateOpen, setTemplateOpen] = useState(false);
-
-  // Required column names for quick lookup
-  const requiredCols = columns.filter((c) => c.required).map((c) => c.name);
 
   const reset = useCallback(() => {
     setPhase("select");
@@ -194,7 +193,6 @@ export function SpreadsheetImportDialog({
       const tplCols: TemplateColumn[] = columns.map((c) => ({
         name: c.name,
         required: c.required,
-        example: c.example,
       }));
       downloadTemplate(tplCols, templateFilename, fmt);
       setTemplateOpen(false);
@@ -204,43 +202,54 @@ export function SpreadsheetImportDialog({
 
   /* ── cell error check ──────────────────────────────────────── */
 
-  const isRequiredMissing = useCallback(
-    (header: string, value: string) => {
-      const normalized = header.toLowerCase().replace(/\s+/g, "_");
-      return (
-        requiredCols.includes(normalized) && value.trim().length === 0
-      );
-    },
-    [requiredCols],
-  );
-
-  /* ── counts ────────────────────────────────────────────────── */
-
   const activeCount = rows.length - skipped.size;
 
+  // Both sides of the lookup go through canonicalHeader: the column defs carry
+  // the annotated display name ("name (or Product, …)") and the uploaded file
+  // carries the bare one, so raw names never match.
   const colDefByHeader = useMemo(() => {
     const map = new Map<string, (typeof columns)[number]>();
     for (const c of columns) {
-      map.set(c.name.toLowerCase().replace(/\s+/g, "_"), c);
+      map.set(canonicalHeader(c.name), c);
     }
     return map;
   }, [columns]);
 
-  const cellErrors = useMemo(() => {
-    return rows.map((row) =>
-      headers.map((h) => {
-        const normalized = h.toLowerCase().replace(/\s+/g, "_");
-        const col = colDefByHeader.get(normalized);
-        const value = row[headers.indexOf(h)] ?? "";
-        return validateCell(value, col);
-      }),
-    );
-  }, [rows, headers, colDefByHeader]);
+  /** Column def per file column, resolved once instead of once per cell. */
+  const colDefByIndex = useMemo(
+    () => headers.map((h) => colDefByHeader.get(canonicalHeader(h))),
+    [headers, colDefByHeader],
+  );
+
+  const isRequiredMissing = useCallback(
+    (colIdx: number, value: string) =>
+      colDefByIndex[colIdx]?.required === true && value.trim().length === 0,
+    [colDefByIndex],
+  );
+
+  const cellErrors = useMemo(
+    () => rows.map((row) => colDefByIndex.map((col, ci) => validateCell(row[ci] ?? "", col))),
+    [rows, colDefByIndex],
+  );
 
   const issueCount = useMemo(
     () => cellErrors.filter((row, ri) => !skipped.has(ri) && row.some(Boolean)).length,
     [cellErrors, skipped],
   );
+
+  // A messy sheet is routinely thousands of rows; rendering every one blows up
+  // the preview the dialog exists to provide.
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const rowVirtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollerRef.current,
+    estimateSize: () => 29,
+    overscan: 12,
+  });
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const padTop = virtualRows[0]?.start ?? 0;
+  const padBottom =
+    rowVirtualizer.getTotalSize() - (virtualRows[virtualRows.length - 1]?.end ?? 0);
 
   if (!open) return null;
 
@@ -363,7 +372,7 @@ export function SpreadsheetImportDialog({
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  {requiredCols.length > 0 && (
+                  {columns.some((c) => c.required) && (
                     <span className="inline-flex items-center gap-1 text-xs text-warning">
                       <span className="inline-block h-2 w-2 rounded-full bg-warning" />
                       = required
@@ -377,7 +386,10 @@ export function SpreadsheetImportDialog({
               </div>
 
               {/* Scrollable table */}
-              <div className="max-h-96 overflow-auto rounded-lg border border-border">
+              <div
+                ref={scrollerRef}
+                className="max-h-96 overflow-auto rounded-lg border border-border"
+              >
                 <table className="w-full text-xs">
                   <thead className="sticky top-0 z-10">
                     <tr className="border-b border-border bg-muted">
@@ -394,12 +406,9 @@ export function SpreadsheetImportDialog({
                         #
                       </th>
                       {headers.map((h, i) => {
-                        const normalized = h
-                          .toLowerCase()
-                          .replace(/\s+/g, "_");
-                        const isReq = requiredCols.includes(normalized);
+                        const colDef = colDefByIndex[i];
+                        const isReq = colDef?.required === true;
                         const displayName = parseHeaderDisplay(h);
-                        const colDef = colDefByHeader.get(normalized);
                         const colType = colDef?.type;
                         return (
                           <th
@@ -428,14 +437,16 @@ export function SpreadsheetImportDialog({
                     </tr>
                   </thead>
                   <tbody>
-                    {rows.map((row, ri) => {
+                    {padTop > 0 && (
+                      <tr>
+                        <td colSpan={headers.length + 2} style={{ height: padTop }} />
+                      </tr>
+                    )}
+                    {virtualRows.map((vr) => {
+                      const ri = vr.index;
+                      const row = rows[ri];
                       const isSkipped = skipped.has(ri);
-                      const actualRowErrors = headers.reduce((acc, h, ci) => {
-                        const val = row[ci] ?? "";
-                        const missing = isRequiredMissing(h, val);
-                        const errMsg = cellErrors[ri]?.[ci] ?? null;
-                        return acc + ((missing || errMsg) ? 1 : 0);
-                      }, 0);
+                      const actualRowErrors = (cellErrors[ri] ?? []).filter(Boolean).length;
                       return (
                         <tr
                           key={ri}
@@ -470,15 +481,9 @@ export function SpreadsheetImportDialog({
                           {/* Data cells */}
                           {headers.map((_, ci) => {
                             const val = row[ci] ?? "";
-                            const normalized = headers[ci].toLowerCase().replace(/\s+/g, "_");
-                            const colDef = colDefByHeader.get(normalized);
-                            const isReadonly = colDef?.readonly === true;
-                            const missing = isRequiredMissing(
-                              headers[ci],
-                              val,
-                            );
+                            const isReadonly = colDefByIndex[ci]?.readonly === true;
+                            const missing = isRequiredMissing(ci, val);
                             const errMsg = cellErrors[ri]?.[ci] ?? null;
-                            const hasError = !!(missing || errMsg);
                             const isEdit =
                               !isReadonly &&
                               editing?.row === ri &&
@@ -489,9 +494,9 @@ export function SpreadsheetImportDialog({
                                 key={ci}
                                 className={cn(
                                   "px-3 py-1.5",
-                                  hasError && missing && !errMsg
+                                  missing
                                     ? "bg-warning/10 dark:bg-warning/20"
-                                    : hasError
+                                    : errMsg
                                       ? "bg-destructive/10 dark:bg-destructive/20 border border-destructive/20 dark:border-destructive/40"
                                       : "",
                                   isSkipped
@@ -571,6 +576,11 @@ export function SpreadsheetImportDialog({
                         </tr>
                       );
                     })}
+                    {padBottom > 0 && (
+                      <tr>
+                        <td colSpan={headers.length + 2} style={{ height: padBottom }} />
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
