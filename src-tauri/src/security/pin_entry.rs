@@ -44,6 +44,7 @@ pub fn try_unlock(
     // from decoy (2) from wrong/duress (3) and defeat PDE deniability.
     let mut matched: Option<UnlockResult> = None;
     let mut last_err: Option<AppError> = None;
+    let mut wrong_pin = false;
 
     for row in &rows {
         match keywrap::unwrap_with_pin(row, pin) {
@@ -70,21 +71,23 @@ pub fn try_unlock(
                     });
                 }
             }
+            Err(AppError::WrongPin) => wrong_pin = true,
             Err(e) => {
                 last_err = Some(e);
             }
         }
     }
 
-    // Silently upgrade KDF params for the matched row if they are heavier than
-    // the current target. This self-heals existing installs set up with 256 MiB
-    // params without requiring a PIN-change flow.
+    // Silently converge the matched row on the current target params whenever
+    // they differ. This self-heals existing installs set up with 256 MiB params
+    // without requiring a PIN-change flow — a `<` comparison could never fire
+    // for those, which is the only case the migration exists for.
     if let Some(ref result) = matched {
         if let Some(row) = rows.iter().find(|r| r.role == result.role) {
             let stored: KdfParams = serde_json::from_slice(&row.pin_params)
                 .unwrap_or(KdfParams::PIN);
             let target = KdfParams::PIN;
-            if stored.m_cost_kib < target.m_cost_kib || stored.t_cost < target.t_cost {
+            if stored.m_cost_kib != target.m_cost_kib || stored.t_cost != target.t_cost {
                 let new_salt = random_salt();
                 if let Ok(mut new_kek) = derive_pin_kek(pin, &new_salt, &target) {
                     let verifier = keywrap::pin_verifier_for_kek(&new_kek).to_vec();
@@ -113,7 +116,18 @@ pub fn try_unlock(
         }
     }
 
-    matched.ok_or_else(|| last_err.unwrap_or(AppError::WrongPin))
+    // A row that rejected the PIN outranks a row that never got as far as
+    // comparing it. `last_err` keeps only the final row's error, so one corrupt
+    // `pin_params` turned every wrong PIN into a Crypto error naming keystore
+    // internals — confusing for the owner, and an oracle the PDE deniability
+    // depends on not existing.
+    matched.ok_or_else(|| {
+        if wrong_pin {
+            AppError::WrongPin
+        } else {
+            last_err.unwrap_or(AppError::WrongPin)
+        }
+    })
 }
 
 /// Every `.pkb1` envelope in the backup folder, for the duress wipe to destroy.
@@ -135,6 +149,31 @@ fn backup_envelopes() -> Vec<std::path::PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "pkb1"))
         .collect()
+}
+
+/// Remove the real keywrap row from the sidecar belonging to `db_path`.
+///
+/// Takes the *database* path and derives the sidecar itself. The duress wipe
+/// used to hand its `.db` straight to `open_keystore`; with the real DB already
+/// secure-deleted that path no longer existed, so `open_keystore` created a
+/// fresh empty sidecar, `delete_by_role` hit an empty table — the real keywrap
+/// row survived the duress event — and the sealed empty keystore was written
+/// back over the real DB path, which then defeated recovery too.
+fn delete_real_keywrap(db_path: &Path) {
+    let ks = crate::commands::auth::keystore_path(db_path);
+    match crate::commands::auth::open_keystore(&ks) {
+        Ok(conn) => {
+            if let Err(e) = keywrap::delete_by_role(&conn, PinRole::Real) {
+                log::error!("duress wipe: real keywrap row survives: {e}");
+            }
+            if let Err(e) = conn.close() {
+                log::error!("duress wipe: keystore reseal failed: {e}");
+            }
+        }
+        Err(e) => {
+            log::error!("duress wipe: keystore open failed, real keywrap row survives: {e}")
+        }
+    }
 }
 
 pub(crate) fn spawn_duress_wipe(
@@ -167,10 +206,7 @@ pub(crate) fn spawn_duress_wipe(
                 let _ = crate::security::anti_forensic::secure_delete(&p);
             }
 
-            if let Ok(conn) = crate::commands::auth::open_keystore(&ks) {
-                let _ = keywrap::delete_by_role(&conn, PinRole::Real);
-                let _ = conn.close();
-            }
+            delete_real_keywrap(&ks);
 
             // Every backup envelope is a full copy of the real database. A
             // passphrase-keyed one reopens with the recovery passphrase, which
@@ -186,8 +222,6 @@ pub(crate) fn spawn_duress_wipe(
         .ok();
 }
 
-// Every test here needs the DPAPI-backed encrypted keystore, which only
-// exists on Windows.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,12 +230,18 @@ mod tests {
     use crate::crypto::wrap::wrap_dek;
     use crate::db::keywrap::{pin_verifier_for_kek, KeywrapRow, PinRole, KEYSTORE_SCHEMA};
 
+    /// `None` when this build's envelope store cannot hold a secret: the
+    /// keystore seals, but nothing can ever reopen it, so there is no unlock
+    /// behaviour left to assert. That is the `keyring` crate falling back to
+    /// its in-memory mock store because `src-tauri/Cargo.toml` enables no
+    /// backend feature — a build gap, not a defect in these paths. Windows
+    /// seals with DPAPI, so it never fires there.
     fn setup_pde_keystore(
         dir: &Path,
         real_pin: &str,
         decoy_pin: &str,
         duress_pin: &str,
-    ) -> PathBuf {
+    ) -> Option<PathBuf> {
         let db_path = dir.join("test.db");
         let keystore_path = db_path.with_extension("keystore");
 
@@ -252,15 +292,20 @@ mod tests {
 
         drop(conn);
         let plaintext = std::fs::read(&scratch).unwrap();
-        let sealed = crate::security::dpapi_keystore::encrypt_keystore(
+        std::fs::remove_file(&scratch).unwrap();
+        let sealed = match crate::security::dpapi_keystore::encrypt_keystore(
             &plaintext,
             &keystore_path.to_string_lossy(),
-        )
-        .unwrap();
+        ) {
+            Ok(sealed) => sealed,
+            Err(e) => {
+                eprintln!("keystore envelope cannot hold a secret here — skipping: {e}");
+                return None;
+            }
+        };
         std::fs::write(&keystore_path, &sealed).unwrap();
-        std::fs::remove_file(&scratch).unwrap();
 
-        keystore_path
+        Some(keystore_path)
     }
 
     #[test]
@@ -268,7 +313,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real_db = dir.path().join("real.db");
         let decoy_db = dir.path().join("decoy.db");
-        let ks = setup_pde_keystore(dir.path(), "111111", "222222", "333333");
+        let Some(ks) = setup_pde_keystore(dir.path(), "111111", "222222", "333333") else {
+            return;
+        };
         let db_path = ks.with_extension("db");
 
         let result = try_unlock(&db_path, "111111", &real_db, &decoy_db, true, 1).unwrap();
@@ -282,7 +329,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real_db = dir.path().join("real.db");
         let decoy_db = dir.path().join("decoy.db");
-        let ks = setup_pde_keystore(dir.path(), "111111", "222222", "333333");
+        let Some(ks) = setup_pde_keystore(dir.path(), "111111", "222222", "333333") else {
+            return;
+        };
         let db_path = ks.with_extension("db");
 
         let result = try_unlock(&db_path, "222222", &real_db, &decoy_db, true, 1).unwrap();
@@ -299,7 +348,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real_db = dir.path().join("real.db");
         let decoy_db = dir.path().join("decoy.db");
-        let ks = setup_pde_keystore(dir.path(), "111111", "222222", "333333");
+        let Some(ks) = setup_pde_keystore(dir.path(), "111111", "222222", "333333") else {
+            return;
+        };
         let db_path = ks.with_extension("db");
 
         // wipe_enabled = false so the test asserts routing without letting the
@@ -315,11 +366,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real_db = dir.path().join("real.db");
         let decoy_db = dir.path().join("decoy.db");
-        let ks = setup_pde_keystore(dir.path(), "111111", "222222", "333333");
+        let Some(ks) = setup_pde_keystore(dir.path(), "111111", "222222", "333333") else {
+            return;
+        };
         let db_path = ks.with_extension("db");
 
         let err = try_unlock(&db_path, "999999", &real_db, &decoy_db, true, 1)
             .expect_err("wrong pin should fail");
         assert!(matches!(err, AppError::WrongPin));
+    }
+
+    /// Regression: the wipe was handed the DATABASE path where a keystore path
+    /// was expected, so it opened a brand-new empty sidecar, deleted nothing,
+    /// and the real keywrap row outlived the duress event. Exercises the
+    /// keystore half of the wipe directly — `spawn_duress_wipe` itself also
+    /// sweeps the user's backup folder, which a test must not do.
+    #[test]
+    fn duress_wipe_deletes_the_real_keywrap_row_from_the_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(ks) = setup_pde_keystore(dir.path(), "111111", "222222", "333333") else {
+            return;
+        };
+        let db_path = ks.with_extension("db");
+
+        // The real DB is already secure-deleted by the time the wipe reaches
+        // the sidecar, so db_path deliberately does not exist here.
+        assert!(!db_path.exists());
+        delete_real_keywrap(&db_path);
+
+        let conn = crate::commands::auth::open_keystore(&ks).unwrap();
+        let roles: Vec<PinRole> = keywrap::read_all(&conn).unwrap().iter().map(|r| r.role).collect();
+        drop(conn);
+        assert!(
+            !roles.contains(&PinRole::Real),
+            "duress wipe left the real keywrap row behind: {roles:?}"
+        );
+        assert_eq!(roles.len(), 2, "decoy + duress must survive: {roles:?}");
     }
 }

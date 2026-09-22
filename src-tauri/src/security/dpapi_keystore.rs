@@ -218,11 +218,13 @@ mod platform {
 #[cfg(not(target_os = "windows"))]
 mod platform {
     use base64::Engine;
+    #[cfg(not(test))]
     use keyring::Entry;
     use sha2::{Digest, Sha256};
 
     use crate::crypto::wrap;
 
+    #[cfg(not(test))]
     fn service() -> String { crate::obs!("paintkiduakan-master") }
 
     /// Per-DB keyring user derived from SHA-256 of the db_id (first 8 bytes → 16 hex chars).
@@ -232,8 +234,51 @@ mod platform {
         format!("{}-{hex_id}", crate::obs!("keystore-aes-key-v1"))
     }
 
+    #[cfg(not(test))]
     fn keyring_entry(user: &str) -> Result<Entry, super::DpapiError> {
         Entry::new(&service(), user).map_err(|e| super::DpapiError::KeyringStore(e.to_string()))
+    }
+
+    /// Put the envelope key into the OS keyring.
+    #[cfg(not(test))]
+    fn store_secret(user: &str, secret: &str) -> Result<(), super::DpapiError> {
+        keyring_entry(user)?
+            .set_password(secret)
+            .map_err(|e| super::DpapiError::KeyringStore(e.to_string()))
+    }
+
+    /// Take it back out. `None` when the entry is absent or unreadable.
+    #[cfg(not(test))]
+    fn fetch_secret(user: &str) -> Option<String> {
+        keyring_entry(user).ok()?.get_password().ok()
+    }
+
+    /// Unit tests get a process-local store instead of the real one. With a
+    /// backend compiled in (`apple-native`, see `Cargo.toml`) every `cargo test
+    /// --lib` run would otherwise write into — and prompt for access to — the
+    /// developer's login Keychain, and a headless runner has no UI to answer
+    /// that prompt. Integration tests link the lib without `cfg(test)`, so the
+    /// real keyring still gets exercised there.
+    #[cfg(test)]
+    static TEST_KEYRING: std::sync::Mutex<Vec<(String, String)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    #[cfg(test)]
+    fn store_secret(user: &str, secret: &str) -> Result<(), super::DpapiError> {
+        let mut mem = TEST_KEYRING.lock().unwrap();
+        match mem.iter_mut().find(|(u, _)| u == user) {
+            Some(slot) => slot.1 = secret.to_string(),
+            None => mem.push((user.to_string(), secret.to_string())),
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn fetch_secret(user: &str) -> Option<String> {
+        let mem = TEST_KEYRING.lock().unwrap();
+        mem.iter()
+            .find(|(u, _)| u == user)
+            .map(|(_, secret)| secret.clone())
     }
 
     fn read_machine_id() -> String {
@@ -290,49 +335,102 @@ mod platform {
         key
     }
 
-    /// Get AES-256 key: try keyring cache first, derive + store on miss.
-    fn get_or_create_key(db_id: &str) -> Result<[u8; 32], super::DpapiError> {
-        let entry = keyring_entry(&keyring_user(db_id))?;
-
-        if let Ok(encoded) = entry.get_password() {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&encoded)
-                .map_err(|e| super::DpapiError::KeyringRetrieve(e.to_string()))?;
-            if bytes.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&bytes);
-                return Ok(key);
-            }
+    /// Read the envelope key out of the OS keyring. `None` when the entry is
+    /// absent or the wrong length.
+    fn load_key(db_id: &str) -> Option<[u8; 32]> {
+        let encoded = fetch_secret(&keyring_user(db_id))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .ok()?;
+        if bytes.len() != 32 {
+            return None;
         }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes);
+        Some(key)
+    }
 
-        let key = derive_key(db_id);
+    /// Mint a fresh random envelope key and persist it in the keyring.
+    ///
+    /// The key used to be `SHA-256(app constant || machine id || keystore
+    /// path)`. All three inputs are public — the constant is in the binary, the
+    /// machine UUID is readable by any unprivileged process, the path is fixed
+    /// by the app — so anyone holding the machine could recompute it, decrypt
+    /// the sidecar and brute-force the 6-digit PIN offline with the lockout,
+    /// the deception trap and the duress wipe all bypassed. That made the seal
+    /// obfuscation, not encryption.
+    ///
+    /// A failed store is fatal: sealing under a key that was never persisted
+    /// would lose the keystore outright. `set_password` returning `Ok` is not
+    /// proof of that — the `keyring` crate falls back to an in-memory mock
+    /// store when no backend feature is compiled in, and a real Keychain can
+    /// still refuse the readback on ACL grounds. Both accept the write and
+    /// drop the secret. So read it straight back and treat a miss as a store
+    /// failure, otherwise the caller seals `pin_wrapped_dek` under a key
+    /// nobody can ever produce again.
+    fn create_key(db_id: &str) -> Result<[u8; 32], super::DpapiError> {
+        let key = crate::crypto::kdf::random_dek();
         let encoded = base64::engine::general_purpose::STANDARD.encode(key);
-        let _ = entry.set_password(&encoded);
+        store_secret(&keyring_user(db_id), &encoded)?;
+        if load_key(db_id) != Some(key) {
+            return Err(super::DpapiError::KeyringStore(
+                "keyring accepted the envelope key but cannot return it".to_string(),
+            ));
+        }
         Ok(key)
     }
 
     pub fn dpapi_encrypt(plaintext: &[u8], db_id: &str) -> Result<Vec<u8>, super::DpapiError> {
-        let key = get_or_create_key(db_id)?;
+        let key = match load_key(db_id) {
+            Some(k) => k,
+            None => create_key(db_id)?,
+        };
         wrap::encrypt_blob(&key, plaintext)
             .map_err(|e| super::DpapiError::KeyringStore(e.to_string()))
     }
 
     pub fn dpapi_decrypt(ciphertext: &[u8], db_id: &str) -> Result<Vec<u8>, super::DpapiError> {
-        let key = get_or_create_key(db_id)?;
-        if let Ok(plain) = wrap::decrypt_blob(&key, ciphertext) {
-            return Ok(plain);
+        if let Some(key) = load_key(db_id) {
+            if let Ok(plain) = wrap::decrypt_blob(&key, ciphertext) {
+                return Ok(plain);
+            }
         }
-        // Keyring entry drifted (e.g. macOS Keychain cleared); fall back to the
-        // deterministic derivation. On success, re-store the derived key so future
-        // decryptions use the fast cached path again.
+        // Legacy blob: sealed before the envelope key became a real secret, or
+        // the keyring entry drifted (macOS Keychain cleared). Still open it —
+        // an attacker can recompute the derived key without our help, so
+        // refusing here would lock out only the owner — then mint a random key
+        // so the reseal that always follows an open upgrades the envelope. If
+        // that mint fails the next open simply lands here again.
         let fallback = derive_key(db_id);
         let plain = wrap::decrypt_blob(&fallback, ciphertext)
             .map_err(|e| super::DpapiError::KeyringRetrieve(e.to_string()))?;
-        if let Ok(entry) = keyring_entry(&keyring_user(db_id)) {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(fallback);
-            let _ = entry.set_password(&encoded);
-        }
+        let _ = create_key(db_id);
         Ok(plain)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The envelope key must be a secret the machine holds, not a hash over
+        /// data anyone holding the machine can read.
+        #[test]
+        fn a_fresh_envelope_key_is_random_not_derived() {
+            let db_id = format!("pkd-envelope-test-{}", std::process::id());
+            // No skip: unit tests run against the process-local store, so a
+            // failure here is a real defect and not a locked keychain.
+            let key = create_key(&db_id).expect("envelope key must be storable");
+            assert_ne!(
+                key,
+                derive_key(&db_id),
+                "envelope key must not be derivable from public machine data"
+            );
+            assert_eq!(
+                load_key(&db_id),
+                Some(key),
+                "the minted key must come back out of the keyring"
+            );
+        }
     }
 }
 

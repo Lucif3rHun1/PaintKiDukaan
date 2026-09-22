@@ -110,8 +110,11 @@ pub fn rotate_log() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Zero the current log file contents. Called on lock to scrub sensitive
-/// session data before rotation.
+/// Zero the current log file contents.
+///
+/// NOT WIRED: nothing calls this today. It is the intended lock-time scrub
+/// (see [`on_lock_scrub_and_rotate`]), but the lock command and the idle
+/// auto-lock path do not invoke it, so session log contents survive a lock.
 pub fn scrub_now() -> std::io::Result<()> {
     use std::io::Write;
     let path = log_path();
@@ -137,6 +140,10 @@ pub fn scrub_now() -> std::io::Result<()> {
 }
 
 /// Combined lock-event handler: scrub + rotate.
+///
+/// NOT WIRED: zero call sites. The only external entry into this module is
+/// `security::anti_forensic`, which calls [`rotate_log`] alone. Until this is
+/// called from the lock path, do not assume lock-time scrubbing happens.
 pub fn on_lock_scrub_and_rotate() {
     if let Err(e) = scrub_now() {
         log::warn!("scrub_now failed: {e}");

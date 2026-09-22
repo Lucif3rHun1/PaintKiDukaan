@@ -16,7 +16,8 @@ pub mod anti_screenshot;
 pub mod anti_sniff;
 #[cfg(feature = "antitamper")]
 pub mod anti_vm;
-#[cfg(feature = "antitamper")]
+// NOT antitamper-gated: the persisted rollback check below is the one guard
+// here that a default shop build actually needs, and `antitamper` ships off.
 pub mod clock_guard;
 pub mod dpapi_keystore;
 #[cfg(feature = "antitamper")]
@@ -54,8 +55,6 @@ pub mod usb_watch;
 pub use amsi_check::*;
 #[cfg(feature = "antitamper")]
 pub use anti_dump::*;
-#[cfg(feature = "antitamper")]
-pub use clock_guard::*;
 #[cfg(feature = "antitamper")]
 pub use firewall::*;
 #[cfg(feature = "antitamper")]
@@ -250,15 +249,12 @@ fn run_security_init_inner(
         Err(e) => log::warn!("security: firewall setup failed: {e}"),
     }
 
-    // Clock guard
-    let mut clock = clock_guard::MonotonicClock::new();
-    match clock.check_for_rollback() {
-        Ok(v) if v.rollback_detected => {
-            log::warn!("security: clock rollback detected — {}", v.explanation)
-        }
-        Ok(_) => {}
-        Err(e) => log::warn!("security: clock guard failed: {e}"),
-    }
+    // Clock guard is deliberately absent from this sequence. Its only useful
+    // check needs the database path so it can compare against a persisted
+    // high-water mark, and it therefore runs on the unlock path
+    // (`commands::auth::unlock`) rather than at startup. The in-process
+    // monotonic-vs-wall comparison that used to live here set its own baseline
+    // microseconds before reading it and could never fire.
 
     // AMSI check — log full verdict so false positives are diagnosable.
     match amsi_check::init_amsi("PaintKiDukaan") {

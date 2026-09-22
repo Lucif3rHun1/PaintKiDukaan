@@ -21,11 +21,18 @@ path = "src/main.rs"
 name = "bench_list_items"
 path = "benches/list_items.rs"
 
+# Audit PoC suite with inverted polarity (a pass means the vulnerability still
+# reproduces). Excluded from `cargo test --tests`; CI runs it by name in its own
+# reporting-only step.
+[[test]]
+name = "poc_security"
+path = "tests/poc_security.rs"
+test = false
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-ts-rs = "12.0.1"
 # Tauri core
 tauri = { version = "2", features = ["tray-icon", "test"] }
 tauri-plugin-log = "2"
@@ -94,8 +101,17 @@ hidapi = { version = "2.6", features = ["windows-native"] }
 dirs = "5"
 fs2 = "0.4"
 
-# Cross-platform OS keystore (macOS Keychain, Linux secret-service, Windows cred)
-keyring = "3"
+# OS keystore for the keystore envelope key (security/dpapi_keystore.rs — the
+# non-Windows half; Windows uses DPAPI directly).
+# keyring 3.x ships NO backend by default: with no platform feature enabled it
+# links an in-memory mock store that accepts `set_password` and then drops the
+# secret, so the envelope key would never be persisted at all. Each backend dep
+# is target-gated inside `keyring`, so naming both platforms we ship is a no-op
+# off that platform. Linux keeps the mock store on purpose — the alternatives
+# are keyutils (not persistent across reboots) or dbus-secret-service (needs
+# libdbus at build time), and we ship no Linux build. `create_key` reads the key
+# straight back, so a mock store fails loudly instead of losing the keystore.
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
 
 # Anti-forensic (Track A — secure delete needs rand + libc)
 rand = "0.8"

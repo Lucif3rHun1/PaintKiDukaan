@@ -6,9 +6,9 @@ use tauri::{AppHandle, Manager, State};
 use zeroize::Zeroizing;
 
 use crate::commands::auth::{
-    default_lockout_row, now_unix, read_keywrap_from_keystore,
-    validate_owner_pin, write_keywrap_to_keystore, write_lockout_to_keystore, AppState, Session,
-    User,
+    clear_lockout_keystore, default_lockout_row, now_unix, read_keywrap_from_keystore,
+    read_lockout_from_keystore, validate_owner_pin, write_keywrap_to_keystore,
+    write_lockout_to_keystore, AppState, Session, User,
 };
 use crate::crypto::kdf::{self, random_dek, random_salt, KdfParams, KEK_LEN};
 use crate::crypto::wrap::wrap_dek;
@@ -24,6 +24,10 @@ pub(crate) fn wipe_existing_setup(db_path: &Path) -> std::io::Result<()> {
         db_path.with_extension("db-wal"),
         db_path.with_extension("db-shm"),
         db_path.with_extension("keystore"),
+        // Stale audit log. First-launch setup mints a fresh DEK, so a leftover
+        // `.al` would be extended under a different key and quietly stop
+        // verifying — `SecureLog::new` continues an existing chain by design.
+        db_path.with_extension("al"),
         // ponytail: decoy DB lives next to the real one
         db_path.parent().unwrap_or(db_path).join(crate::obs!("pkb_cache_v2.db")),
     ];
@@ -46,6 +50,81 @@ pub(crate) fn wipe_existing_setup(db_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Attempts allowed across the PIN and recovery doors before both lock.
+///
+/// Mirrors the auth slice's own threshold. `commands::auth::lockout` is private
+/// to that slice, so the value is restated rather than imported; the flat
+/// `base_minutes` lock below is deliberately the smaller half of the PIN path's
+/// exponential schedule.
+const RECOVERY_MAX_ATTEMPTS: i64 = 5;
+
+/// Refuse a recovery attempt while the shared lockout window is open.
+///
+/// `restore_from_recovery` is `public` in commands.toml and reachable from the
+/// lock screen, so without this the passphrase is a rate-limit-free door past
+/// every PIN defence: the attempt counter, the backoff and the deception trap
+/// all sit on the `unlock` path only.
+/// Domain-separated audit-log key and sidecar path for a database that just
+/// became live.
+///
+/// Split out from `arm_audit_log` so the derivation is testable without a live
+/// SQLCipher handle. It must stay byte-identical to the block in
+/// `auth::commands::unlock`: the two paths arm the same `.al` file, and a
+/// drifted domain string would key new entries differently from the existing
+/// hash chain and break `verify_audit_chain` on a real shop's log.
+///
+/// A key derived from the DEK rather than the DEK itself — one secret driving
+/// both SQLCipher and this log's AEAD is a reuse mistake worth three lines.
+fn audit_sink_for(dek: &[u8; 32], db_path: &Path) -> (PathBuf, [u8; 32]) {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"pkb-audit-log-v1");
+    hasher.update(dek);
+    (db_path.with_extension("al"), hasher.finalize().into())
+}
+
+/// Point the encrypted audit sink at a database that has just been opened.
+///
+/// First-launch setup and restore-from-recovery both publish a live DB into
+/// `state.db` without going through `unlock`, so without this every
+/// `obs::audit_event` raised in those sessions reached the plain session log
+/// only. Keyed off whichever database actually opened.
+///
+/// Non-fatal by design: losing the tamper-evident log must not brick setup or
+/// lock an owner out of their own recovery.
+fn arm_audit_log(dek: &[u8; 32], db_path: &Path) {
+    let (path, key) = audit_sink_for(dek, db_path);
+    if let Err(e) = crate::obs::init_audit_log(path, key) {
+        log::warn!("[RECOVERY] audit log unavailable, events go to session log only: {e}");
+    }
+}
+
+fn recovery_lockout_gate(db_path: &Path) -> Result<(), AppError> {
+    let row = read_lockout_from_keystore(db_path).unwrap_or_else(|_| default_lockout_row());
+    if let Some(until) = row.locked_until {
+        let until = until as u64;
+        if now_unix() < until {
+            return Err(AppError::LockedOut {
+                until: until * 1000,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Count a wrong passphrase into the same counter the PIN path uses, and close
+/// the shared lockout window once the threshold is reached.
+fn record_recovery_failure(db_path: &Path) {
+    let mut row = read_lockout_from_keystore(db_path).unwrap_or_else(|_| default_lockout_row());
+    row.failed_attempts += 1;
+    if row.failed_attempts >= RECOVERY_MAX_ATTEMPTS {
+        row.locked_until = Some(now_unix() as i64 + row.base_minutes * 60);
+    }
+    if let Err(e) = write_lockout_to_keystore(db_path, &row) {
+        log::error!("recovery: could not record the failed attempt: {e}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
@@ -66,6 +145,26 @@ pub(crate) fn first_launch_setup_at_path(
     gstin: Option<String>,
 ) -> Result<Session, AppError> {
     log::info!("[SETUP] first_launch_setup_at_path called");
+    // This command is `public` in commands.toml and unauthenticated by design —
+    // it mints the very first owner. Its first act is `wipe_existing_setup`, so
+    // without these two refusals anyone reaching the IPC (a stocker at the shop
+    // machine, anyone at the lock screen) could destroy the DB *and* its
+    // keystore in one call and come back as owner. The stale-keystore case that
+    // legitimately needs the wipe is already handled by `app_bootstrap`, which
+    // removes the files before ever offering setup.
+    if db_path.exists() {
+        return Err(AppError::Forbidden("setup already completed".into()));
+    }
+    if state
+        .session
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
+        .is_some()
+    {
+        return Err(AppError::Forbidden(
+            "setup cannot run inside an active session".into(),
+        ));
+    }
     // ponytail: frontend enforces 12 chars, backend must too
     if passphrase.len() < 12 {
         return Err(AppError::Validation("recovery passphrase must be at least 12 characters".into()));
@@ -178,6 +277,7 @@ pub(crate) fn first_launch_setup_at_path(
     // --- Set state -------------------------------------------------------
     log::info!("[SETUP] Setting app state...");
     *state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db_path.to_path_buf());
+    arm_audit_log(db.dek(), db_path);
     *state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db);
 
     let user = User {
@@ -312,9 +412,19 @@ pub fn restore_from_recovery(
         }
     };
 
-    // Read keywrap, unwrap with recovery.
+    recovery_lockout_gate(&db_path)?;
+
+    // Read keywrap, unwrap with recovery. A wrong passphrase must cost the
+    // attacker an attempt against the shared counter, exactly as a wrong PIN
+    // does — the PIN is only rewrapped once the passphrase has verified.
     let mut row = read_keywrap_from_keystore(&db_path)?;
-    let dek = keywrap::unwrap_with_recovery(&row, &passphrase)?;
+    let dek = match keywrap::unwrap_with_recovery(&row, &passphrase) {
+        Ok(dek) => dek,
+        Err(e) => {
+            record_recovery_failure(&db_path);
+            return Err(e);
+        }
+    };
 
     // Rewrap with the new PIN.
     keywrap::rewrap_pin(&mut row, &dek, &new_pin)?;
@@ -338,9 +448,14 @@ pub fn restore_from_recovery(
         })
     })?;
 
+    arm_audit_log(db.dek(), &db_path);
     *state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db);
     *state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(user.clone());
     *state.failed_attempts.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
+    // Drops the whole lockout row: attempt counter, lockout window and the
+    // deception flag. An owner who recovered after tripping deception mode was
+    // otherwise still flagged, and previously that flag was a one-way door.
+    clear_lockout_keystore(&db_path)?;
     state
         .last_activity
         .store(now_unix(), std::sync::atomic::Ordering::SeqCst);
@@ -389,6 +504,41 @@ mod tests {
         dir
     }
 
+    /// Every keystore test below seals a sidecar through
+    /// `security::dpapi_keystore`, which now refuses to seal under an envelope
+    /// key the OS keyring cannot hand back. The `keyring` crate is built with
+    /// no backend feature (see `src-tauri/Cargo.toml`), so off Windows it falls
+    /// back to a per-`Entry` in-memory mock that accepts the write and drops
+    /// the secret — and the refusal fires for reasons that have nothing to do
+    /// with the code under test. Probe once and skip.
+    fn keystore_usable() -> bool {
+        if crate::security::dpapi_keystore::encrypt_keystore(b"probe", "pkd-keystore-probe").is_ok()
+        {
+            return true;
+        }
+        eprintln!("keyring cannot hold a secret on this build — skipping keystore test");
+        false
+    }
+
+    /// Golden-value lock on the audit-sink derivation. `auth::commands::unlock`
+    /// arms the same `.al` file from the same domain string; if either side
+    /// drifts, new entries key differently from the existing hash chain and a
+    /// real shop's audit log stops verifying. Pure — touches no global state.
+    #[test]
+    fn audit_sink_derivation_is_pinned() {
+        let dek = [7u8; 32];
+        let db_path = Path::new("/tmp/pkd/shop.db");
+        let (path, key) = audit_sink_for(&dek, db_path);
+
+        assert_eq!(path, Path::new("/tmp/pkd/shop.al"), "sidecar sits beside the DB");
+        assert_ne!(key, dek, "the audit key must not be the DEK itself");
+        assert_eq!(
+            hex::encode(key),
+            "36875b666d5050955ae3ece194d22768e08303face49018cf612abd2aba2389d",
+            "audit key derivation drifted from auth::commands::unlock"
+        );
+    }
+
     #[test]
     fn wipe_existing_setup_no_files_is_noop() {
         let dir = unique_test_dir("wipe-empty");
@@ -409,14 +559,17 @@ mod tests {
         let wal = db_path.with_extension("db-wal");
         let shm = db_path.with_extension("db-shm");
         let keystore = db_path.with_extension("keystore");
+        let audit = db_path.with_extension("al");
         std::fs::write(&wal, b"wal bytes").unwrap();
         std::fs::write(&shm, b"shm bytes").unwrap();
         std::fs::write(&keystore, b"keystore bytes").unwrap();
+        std::fs::write(&audit, b"stale audit chain").unwrap();
 
         assert!(db_path.exists());
         assert!(wal.exists());
         assert!(shm.exists());
         assert!(keystore.exists());
+        assert!(audit.exists());
 
         wipe_existing_setup(&db_path).expect("wipe should succeed");
 
@@ -424,6 +577,10 @@ mod tests {
         assert!(!wal.exists(), "wal file should be removed");
         assert!(!shm.exists(), "shm file should be removed");
         assert!(!keystore.exists(), "keystore file should be removed");
+        assert!(
+            !audit.exists(),
+            "stale audit log must go, or the new session extends a chain keyed to the old DEK"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -449,6 +606,9 @@ mod tests {
     /// the empty-keystore regression.
     #[test]
     fn pre_db_open_flow_with_prod_cipher() {
+        if !keystore_usable() {
+            return;
+        }
         use crate::crypto::kdf::{derive_pin_kek, random_dek, random_salt, KdfParams, KEK_LEN};
         use crate::crypto::wrap::wrap_dek;
         use crate::db::keywrap::{pin_verifier_for_kek, KeywrapRow, PinRole};
@@ -552,6 +712,9 @@ mod tests {
     /// main DB is closed, must return the persisted row.
     #[test]
     fn first_launch_setup_keystore_persists_keywrap_row() {
+        if !keystore_usable() {
+            return;
+        }
         use crate::crypto::kdf::{derive_pin_kek, random_dek, random_salt, KdfParams};
         use crate::crypto::wrap::wrap_dek;
         use crate::db::keywrap::KeywrapRow;
@@ -616,6 +779,9 @@ mod tests {
     /// contains the keywrap row after the wizard completes.
     #[test]
     fn first_launch_setup_end_to_end_keystore_persists() {
+        if !keystore_usable() {
+            return;
+        }
         use tauri::Manager;
 
         let app = tauri::test::mock_builder()
@@ -625,6 +791,16 @@ mod tests {
 
         let state = app.state::<AppState>();
         let handle = app.handle();
+
+        // The command resolves the real app-data dir, which is shared across
+        // runs — and setup now refuses to overwrite an existing DB, so a run
+        // that died before its cleanup would poison every later run.
+        let app_db_path = handle
+            .path()
+            .app_data_dir()
+            .expect("app data dir should resolve")
+            .join(crate::security::app_paths::db_name());
+        wipe_existing_setup(&app_db_path).expect("stale setup from an earlier run must be wiped");
 
         let session = first_launch_setup(
             state.clone(),
@@ -687,6 +863,9 @@ mod tests {
     /// failing to fsync. Fixed by b79aa3a (synchronous=FULL + explicit close).
     #[test]
     fn setup_then_reopen_keywrap_row_survives() {
+        if !keystore_usable() {
+            return;
+        }
         use crate::commands::auth::{read_keywrap_from_keystore, AppState};
 
         let dir = unique_test_dir("setup-reopen");
@@ -752,6 +931,9 @@ mod tests {
     /// mismatches between the write path (setup) and read path (unlock).
     #[test]
     fn setup_then_unlock_roundtrip() {
+        if !keystore_usable() {
+            return;
+        }
         use crate::commands::auth::{read_keywrap_from_keystore, AppState};
         use crate::db;
         use crate::db::keywrap;
@@ -803,6 +985,9 @@ mod tests {
 
     #[test]
     fn unlock_with_wrong_pin_fails_with_wrong_pin() {
+        if !keystore_usable() {
+            return;
+        }
         use crate::db;
         use crate::db::keywrap;
 
@@ -845,6 +1030,9 @@ mod tests {
 
     #[test]
     fn recovery_with_wrong_passphrase_returns_wrong_recovery_passphrase() {
+        if !keystore_usable() {
+            return;
+        }
         use crate::db::keywrap;
 
         let dir = unique_test_dir("recovery-wrong-passphrase");
@@ -883,20 +1071,26 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Setup is a one-shot bootstrap, not an idempotent rebuild. Its first act
+    /// is `wipe_existing_setup`, so a re-runnable setup would be an
+    /// unauthenticated "destroy the DB and come back as owner" IPC — it must
+    /// refuse once a DB exists and leave that install untouched.
     #[test]
-    fn setup_is_idempotent_wipes_then_rebuilds() {
-        use crate::db;
+    fn setup_refuses_to_overwrite_an_existing_install() {
+        if !keystore_usable() {
+            return;
+        }
         use crate::db::keywrap;
 
-        let dir = unique_test_dir("setup-idempotent");
+        let dir = unique_test_dir("setup-refuses-overwrite");
         let db_path = dir.join("paintkiduakan.db");
 
         let state = AppState::default();
-        let old_pin = "111111".to_string();
+        let pin = "111111".to_string();
         first_launch_setup_at_path(
             &state,
             &db_path,
-            old_pin.clone(),
+            pin.clone(),
             "old-passphrase".to_string(),
             "Old Shop".to_string(),
             "Old Addr".to_string(),
@@ -907,33 +1101,29 @@ mod tests {
         drop(state);
 
         let state = AppState::default();
-        let new_pin = "222222".to_string();
-        first_launch_setup_at_path(
+        let err = first_launch_setup_at_path(
             &state,
             &db_path,
-            new_pin.clone(),
+            "222222".to_string(),
             "new-passphrase".to_string(),
             "New Shop".to_string(),
             "New Addr".to_string(),
             "+919876543210".to_string(),
             None,
         )
-        .expect("re-setup on existing files must wipe and rebuild");
+        .expect_err("re-setup on an existing DB must be refused");
+        match err {
+            crate::AppError::Forbidden(_) => {}
+            other => panic!("expected Forbidden, got {other:?}"),
+        }
         drop(state);
 
-        let row = read_keywrap_from_keystore(&db_path).expect("keywrap must exist after re-setup");
-
-        let err = keywrap::unwrap_with_pin(&row, &old_pin)
-            .expect_err("old PIN must be rejected after re-setup");
-        match err {
-            crate::AppError::WrongPin => {}
-            other => panic!("expected WrongPin for old PIN, got {other:?}"),
-        }
-
-        let dek =
-            keywrap::unwrap_with_pin(&row, &new_pin).expect("new PIN must unwrap after re-setup");
-        let _db = db::Db::open(&db_path, &dek)
-            .expect("SQLCipher DB must open with new DEK after re-setup");
+        // The original install survives the refusal untouched.
+        let row = read_keywrap_from_keystore(&db_path).expect("keywrap must survive the refusal");
+        assert!(
+            keywrap::unwrap_with_pin(&row, &pin).is_ok(),
+            "the original PIN must still unwrap the DEK"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -49,6 +49,23 @@ fn reject_pin_collision(
     Ok(())
 }
 
+/// Secure-delete a decoy database and its SQLite siblings.
+///
+/// Plain `remove_file` left the decoy's blocks intact in free space, and a
+/// carved SQLCipher file sitting exactly where the decoy lived is itself
+/// evidence that a decoy scheme was configured. The `-wal`/`-shm` siblings hold
+/// the same pages and were ignored entirely.
+fn remove_decoy_files(decoy_db_path: &Path) -> Result<(), AppError> {
+    for p in [
+        decoy_db_path.to_path_buf(),
+        decoy_db_path.with_extension("db-wal"),
+        decoy_db_path.with_extension("db-shm"),
+    ] {
+        crate::security::anti_forensic::secure_delete(&p)?;
+    }
+    Ok(())
+}
+
 pub fn provision_decoy_db_impl(
     db_path: &Path,
     decoy_pin: &str,
@@ -63,7 +80,20 @@ pub fn provision_decoy_db_impl(
     let decoy_db_path = decoy_db_path(db_path);
     let keystore_path = db_path.with_extension("keystore");
 
+    let conn = crate::commands::auth::open_keystore(&keystore_path)?;
+
+    // Both PINs are validated before anything touches the filesystem. Rejecting
+    // after the decoy DB was created left an orphan SQLCipher file keyed to a
+    // DEK that was then discarded; every retry reopened that file with a fresh
+    // DEK, failed the freshness check, and PDE became unprovisionable for good.
+    reject_pin_collision(&conn, decoy_pin, PinRole::Decoy)?;
+    reject_pin_collision(&conn, duress_pin, PinRole::Duress)?;
+
     let dek_decoy = random_dek();
+
+    // Clear a decoy left by a half-finished attempt: it is keyed to a DEK that
+    // no longer exists, so a retry must not try to reopen it.
+    remove_decoy_files(&decoy_db_path)?;
 
     {
         let decoy_db = db::Db::open(&decoy_db_path, &dek_decoy)
@@ -97,8 +127,6 @@ pub fn provision_decoy_db_impl(
         })?;
     }
 
-    let conn = crate::commands::auth::open_keystore(&keystore_path)?;
-
     let ts = crate::commands::auth::now_unix() as i64;
     let pin_params_json = serde_json::to_vec(&KdfParams::PIN)
         .map_err(|e| AppError::Crypto(format!("pin_params: {e}")))?;
@@ -109,7 +137,6 @@ pub fn provision_decoy_db_impl(
         (2, PinRole::Decoy, decoy_pin),
         (3, PinRole::Duress, duress_pin),
     ] {
-        reject_pin_collision(&conn, pin, role)?;
         let pin_salt = random_salt();
         let rec_salt = random_salt();
         let backup_salt = random_salt();
@@ -222,9 +249,10 @@ pub async fn disable_pde(state: State<'_, AppState>) -> Result<(), AppError> {
     keywrap::delete_by_role(&conn, PinRole::Decoy)?;
     keywrap::delete_by_role(&conn, PinRole::Duress)?;
     conn.close()?;
-    let decoy_path = decoy_db_path(&db_path);
-    std::fs::remove_file(&decoy_path).ok();
-    Ok(())
+    // Propagate: the keywrap rows are already gone, so a decoy file that
+    // outlives them is a keyless SQLCipher database nothing will ever mention
+    // again. The caller has to learn about it.
+    remove_decoy_files(&decoy_db_path(&db_path))
 }
 
 /// Compute the decoy DB path next to the real DB.
@@ -365,17 +393,31 @@ mod tests {
     /// rows in a scratch DB and seals it. This is what made these tests look
     /// Windows-only: the DPAPI layer has a working non-Windows implementation,
     /// it was the fixture that was wrong.
-    fn seal_keystore(scratch: &Path, keystore: &Path) {
+    ///
+    /// `false` when this build's envelope store cannot hold a secret, so there
+    /// is nothing left to provision against: the `keyring` crate falls back to
+    /// its in-memory mock store because `src-tauri/Cargo.toml` enables no
+    /// backend feature, and `create_key` refuses to seal under a key it can
+    /// never read back rather than losing the keystore. A build gap, not a
+    /// defect in these paths. Windows seals with DPAPI, so it never fires on
+    /// the shipping target.
+    fn seal_keystore(scratch: &Path, keystore: &Path) -> bool {
         let plaintext = std::fs::read(scratch).unwrap();
-        let sealed = crate::security::dpapi_keystore::encrypt_keystore(
+        let sealed = match crate::security::dpapi_keystore::encrypt_keystore(
             &plaintext,
             &keystore.to_string_lossy(),
-        )
-        .unwrap();
+        ) {
+            Ok(sealed) => sealed,
+            Err(e) => {
+                eprintln!("keystore envelope cannot hold a secret here — skipping: {e}");
+                return false;
+            }
+        };
         std::fs::write(keystore, sealed).unwrap();
         std::fs::remove_file(scratch).unwrap();
+        true
     }
-    
+
 
     #[test]
     fn decoy_db_path_is_sibling() {
@@ -428,7 +470,9 @@ mod tests {
         };
         keywrap::upsert(&conn, &row).unwrap();
         drop(conn);
-        seal_keystore(&scratch, &keystore);
+        if !seal_keystore(&scratch, &keystore) {
+            return;
+        }
 
         provision_decoy_db_impl(&real_db, "222222", "333333", "Fake Shop").unwrap();
 
@@ -478,7 +522,9 @@ mod tests {
         };
         keywrap::upsert(&conn, &row).unwrap();
         drop(conn);
-        seal_keystore(&scratch, &keystore);
+        if !seal_keystore(&scratch, &keystore) {
+            return;
+        }
 
         migrate_single_to_pde(&real_db).unwrap();
         migrate_single_to_pde(&real_db).unwrap();

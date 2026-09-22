@@ -21,6 +21,48 @@ pub(crate) fn keystore_path(db_path: &Path) -> PathBuf {
     p
 }
 
+/// Prefix for the private tempdir holding a decrypted keystore, so a leftover
+/// from a killed process is identifiable and sweepable.
+const TEMP_DIR_PREFIX: &str = "pkb-ks-";
+
+/// Secure-delete decrypted keystore tempfiles left behind by a previous run.
+///
+/// [`KeystoreConn::drop`] shreds the plaintext, but Drop does not run on a hard
+/// kill — `taskkill /F`, an OOM kill, a panic-abort, a power cut. The sidecar is
+/// decrypted on *every* keystore touch (each unlock attempt included), so a
+/// leftover is the complete offline Argon2id brute-force target that encrypting
+/// the sidecar exists to withhold. Runs once per process, before the first open.
+/// Directories younger than five minutes are skipped so a concurrently running
+/// instance never has its live tempdir pulled out from under it.
+fn sweep_stale_keystore_temps() {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir()
+                || !path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(TEMP_DIR_PREFIX))
+            {
+                continue;
+            }
+            let still_live = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|m| m > cutoff);
+            if still_live {
+                continue;
+            }
+            let _ = crate::security::anti_forensic::secure_delete(&path.join("keystore.sqlite"));
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    });
+}
+
 /// On Unix, restrict tempdir to owner-only access. Windows inherits the user's profile ACL.
 #[cfg(unix)]
 fn lock_dir_perms(path: &Path) -> std::io::Result<()> {
@@ -119,7 +161,8 @@ impl Drop for KeystoreConn {
 /// sidecars only appear on hand-edited installs — those must wipe + restore
 /// from recovery.
 pub(crate) fn open_keystore(path: &Path) -> Result<KeystoreConn, AppError> {
-    let temp_dir = tempfile::TempDir::new()?;
+    sweep_stale_keystore_temps();
+    let temp_dir = tempfile::Builder::new().prefix(TEMP_DIR_PREFIX).tempdir()?;
     lock_dir_perms(temp_dir.path())?;
     let keystore_path = temp_dir.path().join("keystore.sqlite");
 

@@ -17,8 +17,7 @@ use super::keystore::{
 };
 use super::lockout::{
     clear_lockout, current_lockout_until, handle_lockout, max_failed_attempts,
-    read_deception_flag, record_failed_attempt, set_deception_flag, unlock_into_decoy,
-    validate_owner_pin, DECEPTION_THRESHOLD,
+    record_failed_attempt, set_deception_flag, validate_owner_pin, DECEPTION_THRESHOLD,
 };
 use super::types::{AppState, Bootstrap, Session, UnlockResult, User, now_unix};
 
@@ -147,10 +146,12 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
         clear_lockout(&db_path, &state)?;
     }
 
-    if read_deception_flag(&db_path)? {
-        return unlock_into_decoy(&state, &db_path, &pin);
-    }
-
+    // Deliberately NO deception short-circuit here. `try_unlock` below weighs
+    // the real keywrap row alongside the decoy and duress rows, so the owner's
+    // own PIN is always evaluated and `clear_lockout` on success clears the
+    // flag. Routing straight into the decoy once the flag was set made three
+    // mistyped PINs a one-way door: the real row was never tried again, the
+    // failure counter never advanced, and no lockout could expire to reset it.
     let (wipe_enabled, wipe_timeout) = {
         let settings = state.settings.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
         let wipe_enabled = settings
@@ -176,12 +177,12 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
 
     match result {
         Ok(unlock) => {
-            let target_db = &unlock.db_path;
-            let db = if target_db.exists() {
-                db::Db::open(target_db, &unlock.dek).map_err(AppError::Db)?
+            let opened_path = if unlock.db_path.exists() {
+                unlock.db_path.clone()
             } else {
-                db::Db::open(&db_path, &unlock.dek).map_err(AppError::Db)?
+                db_path.clone()
             };
+            let db = db::Db::open(&opened_path, &unlock.dek).map_err(AppError::Db)?;
 
             let user = db.with_conn(|conn| {
                 let mut stmt = conn.prepare(
@@ -197,6 +198,28 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
                 })
             })?;
 
+            // Arm the encrypted, hash-chained audit sink. Before this, every
+            // `obs::audit_event` call in the app wrote to the plain session log
+            // and was dropped by the release log level — the sink had no call
+            // site at all. Keyed off whichever database actually opened, so a
+            // decoy session writes a decoy log and never touches the real one.
+            //
+            // A derived key rather than the DEK itself: one secret driving two
+            // independent AEAD constructions (SQLCipher and this log) is a
+            // reuse mistake worth three lines to avoid.
+            let audit_key: [u8; 32] = {
+                use sha2::Digest;
+                let mut hasher = sha2::Sha256::new();
+                hasher.update(b"pkb-audit-log-v1");
+                hasher.update(db.dek());
+                hasher.finalize().into()
+            };
+            if let Err(e) =
+                crate::obs::init_audit_log(opened_path.with_extension("al"), audit_key)
+            {
+                log::warn!("[AUTH] audit log unavailable, events go to session log only: {e}");
+            }
+
             *state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db);
             crate::commands::settings::hydrate_settings_from_sql(
                 state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?.as_ref().ok_or(AppError::NotUnlocked)?,
@@ -208,6 +231,24 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
             state
                 .last_activity
                 .store(now_unix(), std::sync::atomic::Ordering::SeqCst);
+
+            // A clock moved backwards between runs can make an already-closed
+            // business day look open again. An in-process baseline cannot see
+            // that — the move happens while the app is down — so the guard
+            // compares against a mark persisted beside the database. Run here,
+            // after the audit sink is armed, so the finding lands in the
+            // tamper-evident log rather than only in a warning nobody reads.
+            // Detect and record, never refuse: a shop whose RTC battery died
+            // must still be able to open its books.
+            if let Some(behind) = crate::security::clock_guard::check_and_record(&db_path) {
+                crate::obs::audit_event(
+                    "SECURITY",
+                    &format!(
+                        "clock rollback: system time is {behind}s behind the highest \
+                         value recorded at a previous unlock"
+                    ),
+                );
+            }
 
             Ok(UnlockResult {
                 user: Some(user),
@@ -250,6 +291,9 @@ pub fn lock(state: State<AppState>) -> Result<(), AppError> {
     if let Some(ref p) = *state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? {
         let _ = set_deception_flag(p, false);
     }
+    // The audit sink's key is derived from the DEK; it must not outlive the
+    // unlocked session in memory. Flushes any buffered entries on the way out.
+    crate::obs::close_audit_log();
     *state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
     *state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
     *state.recovery_passphrase.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
@@ -502,11 +546,10 @@ pub fn login_user(state: State<AppState>, name: String, pin: String) -> Result<S
         .clone()
         .ok_or(AppError::NoDb)?;
 
-    // If deception mode is tripped, reject cashier/stocker login (same as owner).
-    if read_deception_flag(&db_path)? {
-        return Err(AppError::WrongPin);
-    }
-
+    // No deception check here either. It rejected every staff PIN, correct or
+    // not, while the flag was up — and `clear_lockout` on the success path
+    // below, the only thing that would have lowered it, sat past the early
+    // return. The lockout gate is what rate-limits this door.
     if let Some(locked_until_unix) = current_lockout_until(&db_path)? {
         let now = now_unix();
         if now < locked_until_unix {
@@ -584,6 +627,13 @@ pub fn login_user(state: State<AppState>, name: String, pin: String) -> Result<S
     *state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(authenticated_user.clone());
     *state.failed_attempts.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
     clear_lockout(&db_path, &state)?;
+    // `last_activity` is process-global, not per-session: without this stamp a
+    // user-switch after a quiet spell inherits the previous user's stale
+    // timestamp and `authorize` expires the brand-new session on its first
+    // command.
+    state
+        .last_activity
+        .store(now_unix(), std::sync::atomic::Ordering::SeqCst);
 
     Ok(Session {
         user: Some(authenticated_user),
@@ -592,3 +642,68 @@ pub fn login_user(state: State<AppState>, name: String, pin: String) -> Result<S
 }
 
 
+#[cfg(test)]
+mod tests {
+    use super::super::lockout::read_deception_flag;
+    use super::*;
+    use crate::commands::recovery::first_launch_setup_at_path;
+    use crate::db::keywrap::PinRole;
+    use tauri::Manager;
+
+    /// Blocker regression. `DECEPTION_THRESHOLD` (3) fires below the lockout
+    /// threshold (5), so the flag was raised with no lockout window to expire,
+    /// and every later unlock short-circuited into `unlock_into_decoy` — which
+    /// only ever tried the decoy and duress rows and never advanced the failure
+    /// counter. The real keywrap row was therefore never evaluated again and
+    /// nothing could ever clear the flag: three mistyped PINs permanently
+    /// locked the owner out of their own books, and on an install with no PDE
+    /// rows at all every PIN, correct or not, returned WrongPin forever.
+    #[test]
+    fn a_correct_pin_still_unlocks_after_deception_mode_is_set() {
+        let app = tauri::test::mock_builder()
+            .manage(AppState::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app should build");
+        let state = app.state::<AppState>();
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pkb.db");
+        if let Err(e) = first_launch_setup_at_path(
+            state.inner(),
+            &db_path,
+            "123456".into(),
+            "correct horse battery staple".into(),
+            "Test Shop".into(),
+            String::new(),
+            String::new(),
+            None,
+        ) {
+            // Sealing the keystore sidecar needs an OS keyring that hands the
+            // secret back on readback. A headless CI box, a locked Keychain or
+            // a build with no `keyring` backend feature has none — an
+            // environment fact, not this regression. Same skip the
+            // `security::dpapi_keystore` tests take.
+            assert!(
+                e.to_string().contains("keyring"),
+                "first-launch setup should succeed: {e}"
+            );
+            eprintln!("keyring cannot hold a secret here — skipping");
+            return;
+        }
+
+        // Back at the lock screen, three typos later.
+        *state.session.lock().unwrap() = None;
+        *state.db.lock().unwrap() = None;
+        set_deception_flag(&db_path, true).unwrap();
+        assert!(read_deception_flag(&db_path).unwrap(), "precondition");
+
+        let result =
+            unlock(state.clone(), "123456".into()).expect("the real PIN must still open the DB");
+        assert_eq!(result.pin_role, PinRole::Real, "must open the real DB");
+        assert!(!result.wipe_triggered);
+        assert!(
+            !read_deception_flag(&db_path).unwrap(),
+            "a correct real PIN must clear the deception flag, not leave a one-way door"
+        );
+    }
+}
