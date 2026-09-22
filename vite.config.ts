@@ -40,5 +40,19 @@ export default defineConfig({
     target: "esnext",
     minify: "esbuild",
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        // Without this Rollup folds the big vendors into whichever chunk
+        // reaches them first — recharts ended up in a 311 kB chunk named after
+        // a 2 kB component, and react sat in the 666 kB entry chunk that has to
+        // parse before the PIN screen can render.
+        manualChunks(id) {
+          if (!id.includes("/node_modules/")) return;
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react";
+          if (/\/node_modules\/(recharts|victory-vendor|d3-[^/]+)\//.test(id)) return "charts";
+          if (id.includes("/node_modules/@tanstack/")) return "tanstack";
+        },
+      },
+    },
   },
 });

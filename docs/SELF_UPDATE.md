@@ -91,17 +91,25 @@ trusted-comment header. The same keypair signs every release artifact.
    brew install minisign   # macOS
    apt install minisign    # Debian/Ubuntu
    ```
-2. Generate the keypair with a non-empty password (Tauri CLI requires it):
+2. Generate the keypair outside the worktree. Plain `minisign -G` prompts
+   twice for a password and refuses an empty one:
    ```bash
-   minisign -G -p minisign.pub -s minisign.key -W
+   cd "$(mktemp -d)"   # never generate inside the repo
+   minisign -G -p minisign.pub -s minisign.key
    ```
-   `minisign.key` is the encrypted private key (base64 + comment header);
-   `minisign.pub` is the public key (also base64 + comment header).
+   Do **NOT** pass `-W`: that flag means "do not encrypt the secret key with
+   a password". It suppresses the prompt entirely and writes a bare Ed25519
+   seed, so the GitHub secret would be the signing key itself with no second
+   factor. CI rejects such a key (see [CI Signing](#ci-signing)).
+   `minisign.key` is the scrypt-encrypted private key (base64 + comment
+   header); `minisign.pub` is the public key (also base64 + comment header).
 3. Set two GitHub repository secrets (Settings → Secrets and variables → Actions):
-   - `TAURI_SIGNING_PRIVATE_KEY` — contents of `minisign.key` (the entire
-     keybox file, not just the base64 payload).
-   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` — the password you typed at
-     the `-W` prompt.
+   - `TAURI_SIGNING_PRIVATE_KEY` — base64 of the **entire** `minisign.key`
+     keybox file, comment header included: `base64 -w0 < minisign.key`
+     (macOS: `base64 -i minisign.key | tr -d '\n'`). Both Tauri CLI and the
+     CI preflight base64-decode this value before use.
+   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` — the password you typed at the
+     `minisign -G` prompt.
 4. Embed the **public key** in the binary via the build script:
    `src-tauri/build.rs` reads `TAURI_UPDATER_PUBKEY` from the
    environment (or `.cargo/config.toml`) and emits
@@ -119,11 +127,42 @@ When rotating (suspected compromise, periodic hygiene):
 1. Generate a new keypair with `minisign -G` as above.
 2. Update `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
    in GitHub Actions secrets.
-3. Update `TAURI_UPDATER_PUBKEY` for local builds (e.g. via
-   `.cargo/config.toml`).
-4. Ship a release. Every existing user receives the new release as an
+3. Update the **GitHub Actions secret `TAURI_UPDATER_PUBKEY`** — this is the
+   anchor that released binaries actually trust (see [Trust anchor](#trust-anchor)).
+   Editing `tauri.conf.json` does nothing. Update `.cargo/config.toml` too, but
+   only so local builds work; it never reaches a shipped binary.
+4. Record the new key's fingerprint in the [Key Rotation Log](#key-rotation-log)
+   below (`minisign -V` prints it; it is also the trailing hex of the
+   `untrusted comment:` line in `minisign.pub`). This log is the only place the
+   live anchor is auditable from the repo — skipping it is what made the
+   previous anchor unknowable.
+5. Ship a release. Every existing user receives the new release as an
    update — the embedded pubkey rotates automatically. **You MUST also
    bump the release version** because the plugin won't downgrade.
+
+### Trust anchor
+
+There is **exactly one** updater trust anchor: the GitHub Actions secret
+`TAURI_UPDATER_PUBKEY`. `src-tauri/build.rs` reads it at compile time and
+re-exports it as `cargo:rustc-env`; `src-tauri/src/lib.rs` passes it to
+`tauri_plugin_updater::Builder::pubkey(env!("TAURI_UPDATER_PUBKEY"))`, which
+overwrites whatever the plugin parsed out of `tauri.conf.json`.
+
+`plugins.updater.pubkey` in `src-tauri/tauri.conf.json` is therefore **not**
+the anchor. It is deliberately the empty string: the plugin's `Config` makes
+the field mandatory so it cannot simply be deleted, and an empty value both
+removes the decoy and fails closed — if the `.pubkey()` builder call were ever
+dropped, signature verification would reject every update rather than silently
+trusting a stale key. `src-tauri/tests/fixtures/tauri.conf.json` has used the
+same empty-plus-override pattern since the fixture was written.
+
+It previously held a real-looking key (`FBD4225D4ED090D3`) that no shipped
+binary ever consulted. Because that value disagreed with the keypair committed
+at `c443dad` (`CB9DEF1F2B283EB2`), it invited the conclusion that the leaked
+committed key was not the live one — a conclusion the repo cannot support
+either way, since the live value lives only in the CI secret. **Until a
+rotation is completed and logged below, treat `CB9DEF1F2B283EB2` as
+potentially live.**
 
 ### Backup
 
@@ -133,10 +172,12 @@ production copy; losing it means you cannot ship further updates.
 
 ## CI Signing
 
-`.github/workflows/release.yml` does NOT call `minisign` directly. Tauri CLI
-detects `TAURI_SIGNING_PRIVATE_KEY` (and its password env var) at build
-time and signs every bundle artifact automatically, writing a `.sig`
-file next to each:
+`.github/workflows/ci.yml` does not sign with `minisign` itself — it only
+runs a pre-build probe that decodes both secrets and asserts the key is
+password-encrypted. The signing proper is Tauri CLI's: it detects
+`TAURI_SIGNING_PRIVATE_KEY` (and its password env var) at build time and
+signs every bundle artifact automatically, writing a `.sig` file next to
+each:
 
 ```yaml
 - name: Build Tauri app
@@ -146,9 +187,8 @@ file next to each:
   run: pnpm tauri build --target ${{ matrix.target }}
 ```
 
-The `latest-json` job downloads all four platform artifacts, reads each
-`<bundle>.sig` file, and embeds the raw Minisign signature box content as
-the `signature` field per platform:
+The `latest-json` job downloads all four platform artifacts and embeds
+`base64 -w0 < <bundle>.sig` as the `signature` field per platform:
 
 ```json
 {
@@ -156,18 +196,21 @@ the `signature` field per platform:
   "notes": "Release 0.1.38",
   "pub_date": "2026-...",
   "platforms": {
-    "darwin-aarch64":   { "url": "https://.../PaintKiDukaan.app.tar.gz",   "signature": "<minisign box>" },
-    "darwin-x86_64":    { "url": "https://.../PaintKiDukaan.app.tar.gz",   "signature": "<minisign box>" },
-    "windows-x86_64":   { "url": "https://.../PaintKiDukaan_0.1.38_x64-setup.exe", "signature": "<minisign box>" },
-    "windows-aarch64":  { "url": "https://.../PaintKiDukaan_0.1.38_arm64-setup.exe", "signature": "<minisign box>" }
+    "darwin-aarch64":   { "url": "https://.../PaintKiDukaan.app.tar.gz",   "signature": "<base64 of .sig>" },
+    "darwin-x86_64":    { "url": "https://.../PaintKiDukaan.app.tar.gz",   "signature": "<base64 of .sig>" },
+    "windows-x86_64":   { "url": "https://.../PaintKiDukaan_0.1.38_x64-setup.exe", "signature": "<base64 of .sig>" },
+    "windows-aarch64":  { "url": "https://.../PaintKiDukaan_0.1.38_arm64-setup.exe", "signature": "<base64 of .sig>" }
   }
 }
 ```
 
-The `signature` field must be the **raw Minisign box** (multi-line,
-including the trusted/untrusted comment headers), NOT a base64 of raw
-Ed25519. This is the format that `minisign_verify::Signature::from_base64`
-on the plugin side expects.
+The `signature` field must be the **base64 encoding of the whole `.sig`
+file** — the Minisign box, comment headers included — i.e.
+`base64 -w0 < bundle.sig`, which is what `.github/workflows/ci.yml` emits.
+The plugin base64-decodes this field first and only then hands the decoded
+box to `minisign_verify::Signature::decode`, so pasting the raw multi-line
+box fails to parse and every client is blocked (auto-update is mandatory:
+there is no skip branch).
 
 ## Update Flow (in-app)
 
@@ -182,7 +225,7 @@ on the plugin side expects.
    Minisign signature against the embedded pubkey. If either fails, the
    plugin surfaces an error and aborts.
 4. **Install.** On the next plugin `install()` call (called from
-   `cmd_install_update` after the user confirms), the plugin:
+   `cmd_update_apply` after the user confirms), the plugin:
    - **Windows:** extracts the zip and runs the NSIS installer with `/S`
      flags; rollback is delegated to NSIS.
    - **macOS:** moves the current `.app` to a temp backup
@@ -265,3 +308,12 @@ Document this prominently in the v0.1.38 release notes.
   via `src-tauri/build.rs`; private key held only as
   `$TAURI_SIGNING_PRIVATE_KEY` + `$TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
   GitHub Actions secrets.
+  **Compromised by construction — MUST be rotated.** `-W` disabled password
+  encryption, so `$TAURI_SIGNING_PRIVATE_KEY` is a bare Ed25519 seed and the
+  password secret protects nothing. Rotate per the steps above (without
+  `-W`); the CI preflight now fails the build until that is done.
+- v0.3.3 — no key change. The decoy `plugins.updater.pubkey`
+  (`FBD4225D4ED090D3`) was cleared from `src-tauri/tauri.conf.json`; the sole
+  anchor is now unambiguously the `TAURI_UPDATER_PUBKEY` GitHub Actions secret.
+  **Live fingerprint: UNRECORDED.** It was never written down and cannot be
+  read from this repo. The next rotation MUST fill it in here (step 4 above).

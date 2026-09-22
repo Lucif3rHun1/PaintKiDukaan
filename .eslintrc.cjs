@@ -16,6 +16,12 @@ module.exports = {
     // and globals that eslint:recommended does not. Off to avoid false positives.
     "no-undef": "off",
 
+    // Same reason: the base rule cannot see TS type positions, so it reports
+    // every type-only import and every `interface` member as unused (223 false
+    // positives at 0.3.3). tsconfig has noUnusedLocals/noUnusedParameters for
+    // the real thing. Off until @typescript-eslint/eslint-plugin is installed.
+    "no-unused-vars": "off",
+
     // Guard: ban raw queryClient.invalidateQueries(...) calls outside the
     // src/lib/query/ helper. The umbrella "use the helper instead" message is
     // enforced; the override below exempts the helper itself.

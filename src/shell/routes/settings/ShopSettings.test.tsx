@@ -28,7 +28,7 @@ describe("Shop settings state", () => {
 
   it("registers edits as dirty and resets after a successful sequential save", async () => {
     // Given: an unloaded Shop profile becomes ready.
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<ShopInfoSettings />);
     const name = await screen.findByLabelText("Shop name");
 
@@ -45,7 +45,7 @@ describe("Shop settings state", () => {
 
   it("rejects an invalid GSTIN before saving", async () => {
     // Given: Shop settings are loaded with no saved GSTIN.
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<ShopInfoSettings />);
     const gstin = await screen.findByLabelText("GSTIN");
 
@@ -60,7 +60,7 @@ describe("Shop settings state", () => {
 
   it("shows Default and rejects decimal precision outside 0 to 4", async () => {
     // Given: no currency setting has been persisted.
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<CurrencySettings />);
     expect(await screen.findByText("Default")).toBeInTheDocument();
 

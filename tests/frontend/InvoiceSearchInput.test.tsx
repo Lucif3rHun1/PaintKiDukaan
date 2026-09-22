@@ -74,8 +74,13 @@ describe("InvoiceSearchInput", () => {
 
     await user.click(screen.getByText("INV-001"));
 
-    await waitFor(() => expect(screen.queryByText("INV-001")).not.toBeInTheDocument());
-    expect(screen.getByText("INV-002")).toBeInTheDocument();
+    // Both halves in one waitFor: the debounced refetch can leave the list
+    // momentarily empty, so asserting INV-002 outside the wait samples a
+    // transient state under CPU load.
+    await waitFor(() => {
+      expect(screen.queryByText("INV-001")).not.toBeInTheDocument();
+      expect(screen.getByText("INV-002")).toBeInTheDocument();
+    });
   });
 
 });

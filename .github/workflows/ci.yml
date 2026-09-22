@@ -12,9 +12,6 @@ permissions:
 
 env:
   NODE_VERSION: 22
-  # Pinned for reproducible builds. Must match `rust-version` in src-tauri/Cargo.toml.
-  # If CI fails to compile at this version, the declared MSRV is wrong — bump both.
-  RUST_TOOLCHAIN: "1.77"
 
 jobs:
   # ============================================================
@@ -24,19 +21,19 @@ jobs:
     name: typecheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1  # v4.2.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
-      # TODO: drop continue-on-error once the existing violations are fixed
-      # (10 raw .invalidateQueries() calls as of 0.3.3). Until then this reports only.
+      # Blocking as of the 0.3.3 audit sweep: the tree is at zero eslint
+      # errors, so the invalidateQueries guard in .eslintrc.cjs is a real
+      # gate again. Do not re-add continue-on-error — fix the violation.
       - run: pnpm lint
-        continue-on-error: true
 
   rust-check:
     name: rust-check
@@ -45,9 +42,12 @@ jobs:
       run:
         working-directory: src-tauri
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      # Branch head of dtolnay/rust-toolchain@1.77, which bakes toolchain 1.77.2
+      # into its action.yml. Must match `rust-version` in src-tauri/Cargo.toml;
+      # if CI fails to compile at this version, the declared MSRV is wrong.
+      - uses: dtolnay/rust-toolchain@0e54efed17542127885e90b20fc224dd67d873a3  # 1.77
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: src-tauri
       - name: Install system dependencies
@@ -67,15 +67,11 @@ jobs:
         run: cargo test --features antitamper --lib
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
+      # `--tests` discovers every tests/*.rs target, so a new integration file
+      # cannot be silently skipped. poc_security opts out via `test = false` in
+      # src-tauri/Cargo.toml and runs in its own reporting-only step below.
       - name: cargo test (blocking)
-        run: >-
-          cargo test
-          --lib
-          --test rust
-          --test cross_os_native_ops
-          --test sale_return_balance_mode
-          --test sale_returns_paged_null_date
-          --test sales_list_date_filter
+        run: cargo test --lib --tests
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
       # poc_security is an audit PoC suite with INVERTED polarity: each test
@@ -96,9 +92,9 @@ jobs:
     name: sql-schema
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1  # v4.2.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
@@ -112,17 +108,17 @@ jobs:
     # not block a merge or a release. Remove it to make advisories gate.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1  # v4.2.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: npm audit
         run: pnpm audit --audit-level=high
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: src-tauri
       - name: Install cargo-audit
@@ -173,11 +169,11 @@ jobs:
             is_release: false
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1  # v4.2.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
@@ -186,11 +182,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/check-release-version.cjs
 
-      - uses: dtolnay/rust-toolchain@${{ env.RUST_TOOLCHAIN }}
+      - uses: dtolnay/rust-toolchain@0e54efed17542127885e90b20fc224dd67d873a3  # 1.77
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: src-tauri -> target
           key: ${{ matrix.target }}
@@ -212,7 +208,7 @@ jobs:
 
       - name: Cache vcpkg binary packages (Windows)
         if: runner.os == 'Windows'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: ${{ runner.temp }}/vcpkg-binary-cache
           key: vcpkg-${{ matrix.openssl_triplet }}-${{ hashFiles('.github/workflows/ci.yml') }}
@@ -275,13 +271,22 @@ jobs:
             echo "::error::minisign binary not found in PATH after install step — cannot validate secrets."
             exit 1
           fi
-          echo "secret byte-lengths: key=${#TAURI_SIGNING_PRIVATE_KEY} pw=${#TAURI_SIGNING_PRIVATE_KEY_PASSWORD} pub=${#TAURI_UPDATER_PUBKEY}"
+          echo "secret byte-lengths: key=${#TAURI_SIGNING_PRIVATE_KEY} pub=${#TAURI_UPDATER_PUBKEY}"
           WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
           KEY="$WORK/updater.key"
           PUB="$WORK/updater.pub"
           printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" | base64 -d > "$KEY"
           printf '%s' "$TAURI_UPDATER_PUBKEY" | base64 -d > "$PUB"
           chmod 600 "$KEY"
+          # A minisign secret key stores its KDF id at bytes 2..3 of the decoded
+          # payload: 0x5363 ("Sc") = scrypt-wrapped, 0x0000 = no password at all.
+          # `minisign -S` never reads stdin for an unencrypted key, so the probe
+          # below would pass with ANY password — check the field itself first.
+          kdf_hex=$(tail -n1 "$KEY" | tr -d '\r\n' | base64 -d | od -An -tx1 -j2 -N2 | tr -d ' \n') || kdf_hex=""
+          if [ "$kdf_hex" != "5363" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is not password-encrypted (minisign KDF field = 0x${kdf_hex:-unreadable}, expected 0x5363). Regenerate the keypair with 'minisign -G' — WITHOUT -W — and update both updater secrets. See docs/SELF_UPDATE.md."
+            exit 1
+          fi
           echo "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" > "$WORK/pw"
           echo "probe" > "$WORK/probe"
           if ! minisign -S -s "$KEY" -m "$WORK/probe" -p "$PUB" < "$WORK/pw" 2>"$WORK/sign.err"; then
@@ -304,7 +309,7 @@ jobs:
         run: pnpm tauri build --target ${{ matrix.target }}
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: ${{ matrix.artifact_name }}
           if-no-files-found: error
@@ -322,9 +327,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           path: release-artifacts
 
@@ -401,14 +406,14 @@ jobs:
           cat latest.json
 
       - name: Upload latest.json as artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: latest.json
           path: latest.json
           retention-days: 90
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
         with:
           files: |
             release-artifacts/**/*
