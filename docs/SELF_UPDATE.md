@@ -312,7 +312,7 @@ Document this prominently in the v0.1.38 release notes.
   encryption, so `$TAURI_SIGNING_PRIVATE_KEY` is a bare Ed25519 seed and the
   password secret protects nothing. Rotate per the steps above (without
   `-W`); the CI preflight now fails the build until that is done.
-- v0.3.3 — no key change. The decoy `plugins.updater.pubkey`
+- v0.4.0 — no key change. The decoy `plugins.updater.pubkey`
   (`FBD4225D4ED090D3`) was cleared from `src-tauri/tauri.conf.json`; the sole
   anchor is now unambiguously the `TAURI_UPDATER_PUBKEY` GitHub Actions secret.
   **Live fingerprint: UNRECORDED.** It was never written down and cannot be
