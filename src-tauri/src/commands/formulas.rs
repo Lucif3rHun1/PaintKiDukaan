@@ -116,6 +116,23 @@ fn validate_price(p: i64) -> AppResult<()> {
 // Reads.
 // -----------------------------------------------------------------------------
 
+/// Shared SELECT for `Formula` rows (column order must match `row_to_formula`).
+///
+/// `fs` aggregates every final sale line once instead of running two correlated
+/// subqueries per output row, and exposing `sales_count` / `last_sold_at` as
+/// plain result aliases is what lets ORDER BY reference them at all.
+const FORMULA_SELECT: &str =
+    "SELECT f.id, f.id_code, f.name, f.with_base, f.retail_price_paise, f.is_active, \
+            f.created_at, f.created_by, \
+            COALESCE(fs.sales_count, 0) AS sales_count, fs.last_sold_at AS last_sold_at, \
+            f.base_item_id, COALESCE(b.name || ' · ' || bi.name, bi.name) AS base_item_name \
+     FROM formulas f \
+     LEFT JOIN items bi ON bi.id = f.base_item_id \
+     LEFT JOIN brands b ON b.id = bi.brand_id \
+     LEFT JOIN (SELECT si.formula_id, COUNT(*) AS sales_count, MAX(s.created_at) AS last_sold_at \
+                FROM sale_items si JOIN sales s ON s.id = si.sale_id \
+                WHERE s.status = 'final' GROUP BY si.formula_id) fs ON fs.formula_id = f.id";
+
 fn row_to_formula(r: &rusqlite::Row<'_>) -> rusqlite::Result<Formula> {
     Ok(Formula {
         id: r.get(0)?,
@@ -134,19 +151,7 @@ fn row_to_formula(r: &rusqlite::Row<'_>) -> rusqlite::Result<Formula> {
 }
 
 pub fn list(db: &Db, filter: FormulaFilter) -> AppResult<Vec<Formula>> {
-    let mut sql = String::from(
-        "SELECT f.id, f.id_code, f.name, f.with_base, f.retail_price_paise, f.is_active, \
-                f.created_at, f.created_by, \
-                (SELECT COUNT(*) FROM sale_items si JOIN sales s ON s.id = si.sale_id \
-                  WHERE si.formula_id = f.id AND s.status = 'final') AS sales_count, \
-                (SELECT MAX(s.created_at) FROM sale_items si JOIN sales s ON s.id = si.sale_id \
-                  WHERE si.formula_id = f.id AND s.status = 'final') AS last_sold_at, \
-                f.base_item_id, COALESCE(b.name || ' · ' || bi.name, bi.name) AS base_item_name \
-         FROM formulas f \
-         LEFT JOIN items bi ON bi.id = f.base_item_id \
-         LEFT JOIN brands b ON b.id = bi.brand_id \
-         WHERE 1=1",
-    );
+    let mut sql = format!("{FORMULA_SELECT} WHERE 1=1");
     let mut bound: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     if let Some(active) = filter.active {
         sql.push_str(&format!(" AND f.is_active = ?{}", bound.len() + 1));
@@ -177,17 +182,7 @@ pub fn get_by_id(db: &Db, id: i64) -> AppResult<Option<Formula>> {
     db.with_raw(|c| {
         let row = c
             .query_row(
-                "SELECT f.id, f.id_code, f.name, f.with_base, f.retail_price_paise, f.is_active, \
-                        f.created_at, f.created_by, \
-                        (SELECT COUNT(*) FROM sale_items si JOIN sales s ON s.id = si.sale_id \
-                          WHERE si.formula_id = f.id AND s.status = 'final') AS sales_count, \
-                        (SELECT MAX(s.created_at) FROM sale_items si JOIN sales s ON s.id = si.sale_id \
-                          WHERE si.formula_id = f.id AND s.status = 'final') AS last_sold_at, \
-                        f.base_item_id, COALESCE(b.name || ' · ' || bi.name, bi.name) AS base_item_name \
-                 FROM formulas f \
-                 LEFT JOIN items bi ON bi.id = f.base_item_id \
-                 LEFT JOIN brands b ON b.id = bi.brand_id \
-                 WHERE f.id = ?1",
+                &format!("{FORMULA_SELECT} WHERE f.id = ?1"),
                 params![id],
                 row_to_formula,
             )
@@ -501,30 +496,22 @@ pub fn cmd_list_formulas_paged(
         let order_by = if sort_field == "id_code" && sort_dir == "ASC" {
             " ORDER BY f.is_active DESC, f.id_code ASC LIMIT ? OFFSET ?".to_string()
         } else {
-            format!(
-                " ORDER BY f.{} {} LIMIT ? OFFSET ?",
-                sort_field, sort_dir
-            )
+            // `sales_count` / `last_sold_at` are result aliases, not columns of
+            // `formulas`; a table qualifier makes the statement fail to prepare.
+            let sort_col = match sort_field.as_str() {
+                "sales_count" | "last_sold_at" => sort_field.clone(),
+                other => format!("f.{other}"),
+            };
+            format!(" ORDER BY {} {} LIMIT ? OFFSET ?", sort_col, sort_dir)
         };
         params.push(Box::new(limit));
         params.push(Box::new(offset));
 
-        let base_select =
-            "SELECT f.id, f.id_code, f.name, f.with_base, f.retail_price_paise, f.is_active, \
-                    f.created_at, f.created_by, \
-                    (SELECT COUNT(*) FROM sale_items si JOIN sales s ON s.id = si.sale_id \
-                      WHERE si.formula_id = f.id AND s.status = 'final') AS sales_count, \
-                    (SELECT MAX(s.created_at) FROM sale_items si JOIN sales s ON s.id = si.sale_id \
-                      WHERE si.formula_id = f.id AND s.status = 'final') AS last_sold_at, \
-                    f.base_item_id, COALESCE(b.name || ' · ' || bi.name, bi.name) AS base_item_name \
-             FROM formulas f \
-             LEFT JOIN items bi ON bi.id = f.base_item_id \
-             LEFT JOIN brands b ON b.id = bi.brand_id";
         let count_select = "SELECT COUNT(*) FROM formulas f";
 
         let (rows, total) = paged_query(
             c,
-            base_select,
+            FORMULA_SELECT,
             count_select,
             &where_refs,
             &order_by,

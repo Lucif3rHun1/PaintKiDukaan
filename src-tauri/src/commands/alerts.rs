@@ -410,7 +410,9 @@ fn refresh_low_stock_alerts(conn: &rusqlite::Connection) -> Result<(), AppError>
          AND entity_id NOT IN (
              SELECT CAST(i.id AS TEXT) FROM items i
              LEFT JOIN stock_balances sb ON sb.item_id = i.id
-             WHERE i.is_active = 1 AND COALESCE(sb.qty, 0) <= i.min_stock
+             WHERE i.is_active = 1
+             GROUP BY i.id
+             HAVING COALESCE(SUM(sb.qty), 0) <= i.min_stock
          )",
         params![now_ms()],
     )?;
@@ -438,14 +440,15 @@ fn refresh_day_close_alerts(conn: &rusqlite::Connection) -> Result<(), AppError>
         let name: String = row.get(1)?;
         Ok((id, name))
     })?;
+    // A shop-mode close (`user_id IS NULL`) clears everyone; a per-cashier row
+    // only clears that cashier. Prepared once — this runs per active user.
+    let mut closed_stmt = conn.prepare(
+        "SELECT 1 FROM day_close WHERE day = ?1 AND (user_id = ?2 OR user_id IS NULL) LIMIT 1",
+    )?;
     for user in users {
         let (user_id, name) = user?;
-        let closed: bool = conn
-            .query_row(
-                "SELECT 1 FROM day_close WHERE day = ?1 LIMIT 1",
-                params![yesterday_str],
-                |_row| Ok(true),
-            )
+        let closed: bool = closed_stmt
+            .query_row(params![yesterday_str, user_id], |_row| Ok(true))
             .optional()?
             .unwrap_or(false);
         let entity_id = format!("{}/{}", user_id, yesterday_ms);
@@ -698,6 +701,83 @@ mod tests {
             let alerts = list_alerts_for_role(conn, "owner").unwrap();
             assert_eq!(alerts.len(), 1);
             assert_eq!(alerts[0].kind, AlertKind::LowStock);
+            Ok::<(), AppError>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn low_stock_resolves_once_the_total_across_locations_recovers() {
+        // The resolve pass has to aggregate like the detect pass. Matching a
+        // single location row left restocked items flagged "Low stock" forever.
+        let db = setup_db();
+        db.with_conn_immediate(|conn| {
+            conn.execute(
+                "INSERT INTO items (id, name, sku_code, unit_code, unit_label, min_stock, retail_price_paise, cost_paise, is_active, created_at, updated_at) VALUES (1, 'Paint', 'SKU001', 'pc', 'Piece', 5, 10000, 5000, 1, 0, 0)",
+                [],
+            ).unwrap();
+            seed_user(conn, 1, "Owner", "owner");
+            conn.execute(
+                "INSERT INTO locations (id, name, is_active, created_at, updated_at) VALUES (1, 'Counter', 1, 0, 0), (2, 'Godown', 1, 0, 0)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, last_movement_id, updated_at) VALUES (1, 1, 1, NULL, 0), (1, 2, 1, NULL, 0)",
+                [],
+            ).unwrap();
+            Ok::<(), AppError>(())
+        })
+        .unwrap();
+
+        db.with_conn(|conn| {
+            refresh_low_stock_alerts(conn).unwrap();
+            assert_eq!(list_alerts_for_role(conn, "owner").unwrap().len(), 1);
+
+            // Godown receives 40: 1 + 41 = 42, far above min_stock 5, even
+            // though the counter row is still at 1.
+            conn.execute(
+                "UPDATE stock_balances SET qty = 41 WHERE item_id = 1 AND location_id = 2",
+                [],
+            )
+            .unwrap();
+            refresh_low_stock_alerts(conn).unwrap();
+            assert!(
+                list_alerts_for_role(conn, "owner").unwrap().is_empty(),
+                "restocked item must clear even while one location stays low"
+            );
+            Ok::<(), AppError>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn day_close_overdue_is_decided_per_cashier() {
+        // Asha closed her till, Bilal did not. Only Bilal should be flagged.
+        let db = setup_db();
+        let yesterday = (chrono::Local::now() - chrono::Duration::days(1))
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string();
+        db.with_conn_immediate(|conn| {
+            seed_user(conn, 3, "Asha", "cashier");
+            seed_user(conn, 4, "Bilal", "cashier");
+            conn.execute(
+                "INSERT INTO locations (id, name, is_default, is_active, created_at, updated_at) VALUES (1, 'Default', 1, 1, 0, 0)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO day_close (user_id, day, location_id, created_at, updated_at) VALUES (3, ?1, 1, 0, 0)",
+                params![yesterday],
+            ).unwrap();
+            Ok::<(), AppError>(())
+        })
+        .unwrap();
+
+        db.with_conn(|conn| {
+            refresh_day_close_alerts(conn).unwrap();
+            let alerts = list_alerts_for_role(conn, "cashier").unwrap();
+            assert_eq!(alerts.len(), 1, "Asha's close must not clear Bilal's alert");
+            assert!(alerts[0].message.contains("Bilal"), "{}", alerts[0].message);
             Ok::<(), AppError>(())
         })
         .unwrap();

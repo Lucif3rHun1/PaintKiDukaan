@@ -433,30 +433,9 @@ pub fn purchase_total_in_db(db: &Db, purchase_id: i64) -> i64 {
 }
 
 pub fn vendor_outstanding_in_db(db: &Db, vendor_id: i64) -> i64 {
-    db.with_raw(|c| {
-        let opening: i64 = c
-            .query_row(
-                "SELECT COALESCE(opening_balance_paise, 0) FROM vendors WHERE id = ?1",
-                rusqlite::params![vendor_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let total_purchases: i64 = c
-            .query_row(
-                "SELECT COALESCE(SUM(total_paise), 0) FROM purchases WHERE vendor_id = ?1",
-                rusqlite::params![vendor_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let total_payments: i64 = c
-            .query_row(
-                "SELECT COALESCE(SUM(amount_paise), 0) FROM vendor_payments WHERE vendor_id = ?1",
-                rusqlite::params![vendor_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        opening + total_purchases - total_payments
-    })
+    paintkiduakan_lib::commands::vendor_ledger::vendor_outstanding_impl(db, vendor_id)
+        .map(|o| o.outstanding)
+        .unwrap_or(0)
 }
 
 pub fn customer_outstanding_in_db(db: &Db, customer_id: i64) -> i64 {
@@ -490,12 +469,12 @@ pub fn assert_app_error_msg<T: std::fmt::Debug>(result: AppResult<T>, expected_m
 // ---- Vendor payment replication ------------------------------------------
 //
 // The production `record_vendor_payment` Tauri command is inline (no
-// `_impl(db, &user, payload)` export). We exercise the same SQL with the
-// same validation order the command body runs, so the test is the real
-// public surface minus the Tauri-state plumbing.
+// `_impl(db, &user, payload)` export), so the validation and the INSERT are
+// mirrored here. The outstanding it returns is NOT mirrored — it comes from
+// production `compute_outstanding_tx`, the same call the command makes.
 
 /// Validate and persist a vendor payment, returning the new outstanding.
-/// Mirrors `record_vendor_payment` (commands/vendors.rs:267-313) without the
+/// Mirrors `record_vendor_payment` (commands/vendor_ledger.rs:101) without the
 /// `tauri::State` lookup.
 pub fn record_vendor_payment_impl(
     db: &Db,
@@ -544,27 +523,40 @@ pub fn record_vendor_payment_impl(
                 user.id,
             ],
         )?;
-        let opening: i64 = tx
-            .query_row(
-                "SELECT COALESCE(opening_balance_paise, 0) FROM vendors WHERE id = ?1",
-                rusqlite::params![payload.vendor_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let total_purchases: i64 = tx
-            .query_row(
-                "SELECT COALESCE(SUM(total_paise), 0) FROM purchases WHERE vendor_id = ?1",
-                rusqlite::params![payload.vendor_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let total_payments: i64 = tx
-            .query_row(
-                "SELECT COALESCE(SUM(amount_paise), 0) FROM vendor_payments WHERE vendor_id = ?1",
-                rusqlite::params![payload.vendor_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        Ok(opening + total_purchases - total_payments)
+        Ok(
+            paintkiduakan_lib::commands::vendor_ledger::compute_outstanding_tx(
+                tx,
+                payload.vendor_id,
+            )?
+            .outstanding,
+        )
     })
+}
+
+/// Guard for the above: the fixture vendor and both inline tests of
+/// `compute_outstanding_tx` seed `opening_balance_paise = 0`, so dropping the
+/// opening balance from the production formula used to leave every test in the
+/// repo green while under-reporting a migrated vendor's dues everywhere.
+#[test]
+fn vendor_payment_outstanding_includes_opening_balance() {
+    let f = setup();
+    let opening: i64 = 5_000_000; // ₹50,000 carried in at migration
+    f.db.with_raw(|c| {
+        c.execute(
+            "UPDATE vendors SET opening_balance_paise = ?1 WHERE id = ?2",
+            rusqlite::params![opening, VENDOR_ID],
+        )
+        .expect("seed opening balance");
+    });
+
+    let paid: i64 = 200_000; // ₹2,000
+    let outstanding = record_vendor_payment_impl(
+        &f.db,
+        &f.owner,
+        vendor_payment(VENDOR_ID, paid, "cash", TEST_DAY),
+    )
+    .expect("payment should record");
+
+    assert_eq!(outstanding, opening - paid);
+    assert_eq!(vendor_outstanding_in_db(&f.db, VENDOR_ID), outstanding);
 }

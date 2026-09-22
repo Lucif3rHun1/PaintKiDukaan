@@ -48,17 +48,30 @@ fn sanitize_log_input(level: &str, message: &str) -> Result<String, String> {
 /// frontend can report errors that happen before (or because of) a failed
 /// unlock. Input is length-capped and control-character-stripped above.
 #[tauri::command(rename_all = "snake_case")]
-fn log_frontend(level: String, message: String) -> Result<(), String> {
+fn log_frontend(
+    level: String,
+    message: String,
+    correlation_id: Option<String>,
+) -> Result<(), String> {
     if !cfg!(debug_assertions) && !matches!(level.as_str(), "error" | "warn") {
         return Ok(());
     }
     let sanitized = sanitize_log_input(&level, &message)?;
+    // The id the frontend already generates per invoke — without it every
+    // logged line carried a freshly minted, uncorrelatable value.
+    let line = match correlation_id.as_deref() {
+        Some(cid) => {
+            let cid: String = cid.chars().filter(|c| !c.is_control()).take(64).collect();
+            format!("[cid:{cid}] {sanitized}")
+        }
+        None => sanitized,
+    };
     match level.as_str() {
-        "error" => log::error!("{}", sanitized),
-        "warn" => log::warn!("{}", sanitized),
-        "info" => log::info!("{}", sanitized),
-        "debug" => log::debug!("{}", sanitized),
-        "trace" => log::trace!("{}", sanitized),
+        "error" => log::error!("{}", line),
+        "warn" => log::warn!("{}", line),
+        "info" => log::info!("{}", line),
+        "debug" => log::debug!("{}", line),
+        "trace" => log::trace!("{}", line),
         _ => unreachable!(),
     }
     Ok(())
@@ -128,8 +141,12 @@ pub fn run() {
 
     let log_name = security::app_paths::log_name().to_string();
     let log_file = log_dir.join(&log_name);
-    // Secure-delete the previous session log before starting a new one.
-    let _ = security::anti_forensic::secure_delete(&log_file);
+    // Keep one previous session so a crash survives the restart that follows
+    // it; only the generation falling off the end is scrubbed. The
+    // wipe-everything path is `anti_forensic`/`SecureLog::scrub`, not launch.
+    let prev_log = log_dir.join(format!("{log_name}.1"));
+    let _ = security::anti_forensic::secure_delete(&prev_log);
+    let _ = std::fs::rename(&log_file, &prev_log);
 
     let app = tauri::Builder::default()
         .plugin(
@@ -484,7 +501,6 @@ pub fn run() {
             commands::sales::cmd_sale_returns_period_summary,
             commands::sales::cmd_list_sale_payments,
             commands::sales::cmd_record_sale_payment,
-            commands::sales::cmd_void_sale,
             commands::drafts::cmd_save_draft,
             commands::drafts::cmd_get_draft,
             commands::drafts::cmd_delete_draft,
@@ -513,6 +529,8 @@ pub fn run() {
             // Reports (Slice C)
             commands::reports::cmd_daily_sales,
             commands::reports::cmd_stock_report,
+            commands::reports::cmd_stock_group_summary,
+            commands::reports::cmd_sales_breakdown,
             commands::reports::cmd_outstanding_report,
             commands::reports::cmd_purchase_summary,
             commands::reports::cmd_expense_summary,
@@ -671,7 +689,7 @@ mod poc_tests {
             .unwrap();
 
         let payload = "user action\n[INFO] forged admin event";
-        let result = super::log_frontend("info".into(), payload.into());
+        let result = super::log_frontend("info".into(), payload.into(), None);
         assert!(result.is_ok(), "log_frontend should accept the message");
 
         log::logger().flush();
@@ -694,32 +712,52 @@ mod poc_tests {
             !log_content.contains("user action\n[INFO]"),
             "newline should be stripped from payload"
         );
+
+        // The correlation ID the frontend sends must reach the log, and must
+        // not be a second injection channel.
+        let cid_result = super::log_frontend(
+            "info".into(),
+            "tagged event".into(),
+            Some("abc123\n[INFO] forged via cid".into()),
+        );
+        assert!(cid_result.is_ok());
+        log::logger().flush();
+
+        let reader = BufReader::new(File::open(tmp.path()).unwrap());
+        let lines: Vec<String> = reader.lines().map(|l| l.unwrap()).collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("[cid:abc123[INFO] forged via cid] tagged event")),
+            "correlation id should be logged inline with newlines stripped: {:?}",
+            lines
+        );
     }
 
     #[test]
     fn log_frontend_rejects_empty_message() {
-        let result = super::log_frontend("info".into(), String::new());
+        let result = super::log_frontend("info".into(), String::new(), None);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("empty message"));
     }
 
     #[test]
     fn log_frontend_rejects_invalid_level() {
-        let result = super::log_frontend("panic".into(), "hello".into());
+        let result = super::log_frontend("panic".into(), "hello".into(), None);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("invalid log level"));
     }
 
     #[test]
     fn log_frontend_strips_control_chars() {
-        let result = super::log_frontend("info".into(), "hello\x00\x01world".into());
+        let result = super::log_frontend("info".into(), "hello\x00\x01world".into(), None);
         assert!(result.is_ok());
     }
 
     #[test]
     fn log_frontend_caps_length() {
         let long_msg = "A".repeat(5000);
-        let result = super::log_frontend("info".into(), long_msg);
+        let result = super::log_frontend("info".into(), long_msg, None);
         assert!(result.is_ok());
     }
 

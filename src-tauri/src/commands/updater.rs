@@ -225,7 +225,7 @@ pub async fn cmd_update_check(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<UpdatePromptKind, AppError> {
-    ipc_auth::authorize("update_check", state.inner())?;
+    ipc_auth::authorize("cmd_update_check", state.inner())?;
     Ok(state.inner().updater.run_check(&app).await)
 }
 
@@ -234,7 +234,7 @@ pub async fn cmd_update_apply(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), AppError> {
-    ipc_auth::authorize("update_apply", state.inner())?;
+    ipc_auth::authorize("cmd_update_apply", state.inner())?;
     state.inner().updater.apply(&app).await
 }
 
@@ -242,7 +242,7 @@ pub async fn cmd_update_apply(
 pub fn cmd_update_pending(
     state: tauri::State<'_, AppState>,
 ) -> Result<UpdatePromptKind, AppError> {
-    ipc_auth::authorize("update_pending", state.inner())?;
+    ipc_auth::authorize("cmd_update_pending", state.inner())?;
     Ok(state.inner().updater.current())
 }
 

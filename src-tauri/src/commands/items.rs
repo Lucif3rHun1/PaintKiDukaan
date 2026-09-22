@@ -208,25 +208,27 @@ pub fn make_name_abbreviation(name: &str) -> String {
             continue;
         }
         if abbr.is_empty() {
-            // First word: take up to 3 chars
-            let take = clean.len().min(3);
-            abbr.push_str(&clean[..take].to_uppercase());
+            // First word: take up to 3 chars. Count/slice by chars, never bytes —
+            // a non-ASCII name would otherwise split a char and panic inside the DB lock.
+            abbr.extend(clean.chars().take(3).flat_map(char::to_uppercase));
         } else {
             // Subsequent words: take first char only
             if let Some(first) = clean.chars().next() {
-                abbr.push_str(&first.to_uppercase().to_string());
-                if abbr.len() >= 4 {
+                abbr.extend(first.to_uppercase());
+                if abbr.chars().count() >= 4 {
                     break;
                 }
             }
         }
     }
     // Pad with first char if too short
-    if abbr.len() < 2 {
-        if let Some(first_word) = words.first() {
-            let clean: String = first_word.chars().filter(|c| c.is_alphabetic()).collect();
-            while abbr.len() < 2 && !clean.is_empty() {
-                abbr.push_str(&clean[..1].to_uppercase());
+    if abbr.chars().count() < 2 {
+        if let Some(first) = words
+            .first()
+            .and_then(|w| w.chars().find(|c| c.is_alphabetic()))
+        {
+            while abbr.chars().count() < 2 {
+                abbr.extend(first.to_uppercase());
             }
         }
     }
@@ -670,7 +672,8 @@ pub fn cmd_list_items_paged(
         }
         if low_stock_only {
             wheres.push(
-                "i.id IN (SELECT item_id FROM stock_balances GROUP BY item_id HAVING SUM(qty) <= i.min_stock)"
+                "i.id IN (SELECT item_id FROM stock_balances GROUP BY item_id \
+                 HAVING SUM(qty) <= (SELECT min_stock FROM items i2 WHERE i2.id = item_id))"
                     .to_string(),
             );
         }
@@ -681,9 +684,15 @@ pub fn cmd_list_items_paged(
         } else {
             format!("i.{}", sort_field)
         };
+        // NOCASE only helps text sorts; on numeric/timestamp columns it merely makes
+        // the BINARY indexes unusable and forces a temp b-tree over the catalogue.
+        let collate = match sort_field.as_str() {
+            "name" | "sku_code" | "barcode" | "category" | "brand" => " COLLATE NOCASE",
+            _ => "",
+        };
         let order_by = format!(
-            " ORDER BY {} COLLATE NOCASE {} LIMIT ? OFFSET ?",
-            sort_col, sort_dir
+            " ORDER BY {}{} {} LIMIT ? OFFSET ?",
+            sort_col, collate, sort_dir
         );
         params.push(Box::new(limit));
         params.push(Box::new(offset));

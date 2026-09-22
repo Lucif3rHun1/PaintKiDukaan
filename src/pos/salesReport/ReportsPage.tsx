@@ -25,13 +25,10 @@ import { PeriodDropdown } from "../../components/ui/PeriodDropdown";
 import type { ColumnDef } from "../../components/ui";
 import { useShortcut } from "../../lib/shortcuts";
 import { formatDateForDisplay, todayLocalYyyymmdd, shiftDaysLocal } from "../../lib/date";
-import { listCustomers } from "../../domain/customers/api";
-import { listItems } from "../../domain/items/api";
-import type { Customer, Item } from "../../domain/types";
 import { setHash } from "../../lib/navigate";
 import { extractError } from "../../lib/extractError";
 import { toast } from "../../lib/feedback/toast";
-import { dailySales, stockReport, outstandingReport, listDayClose, listSales, comparisonMetrics } from "../api";
+import { dailySales, stockReport, outstandingReport, listDayClose, salesBreakdown, comparisonMetrics } from "../api";
 import type {
   DailySalesRow,
   DailySalesReport,
@@ -39,13 +36,19 @@ import type {
   StockReport,
   StockRow,
   DayClose,
-  Sale,
+  SalesBreakdown,
   ComparisonMetricsReport,
   ComparisonMetric,
 } from "../types";
 import { Skeleton as BoneSkeleton } from "boneyard-js/react";
 
 type ReportSection = "sales" | "inventory" | "customers";
+
+// DataTable and the stock lists render one node per row with no virtualisation,
+// so a 20k-item shop would mount hundreds of thousands of DOM nodes in a single
+// commit. Cap what we mount; the headings keep showing the true count and the
+// CSV/PDF exports below still get every row.
+const ROW_RENDER_CAP = 500;
 
 interface Props {
   user: { id: number; name: string; role: "owner" | "cashier" | "stocker" };
@@ -197,9 +200,7 @@ export default function ReportsPage({ user }: Props) {
   const [stock, setStock] = useState<StockReport | null>(null);
   const [out, setOut] = useState<OutstandingReport | null>(null);
   const [closes, setCloses] = useState<DayClose[]>([]);
-  const [salesDetail, setSalesDetail] = useState<Sale[]>([]);
-  const [items, setItems] = useState<Item[]>([]);
-  const [customersList, setCustomersList] = useState<Customer[]>([]);
+  const [breakdown, setBreakdown] = useState<SalesBreakdown | null>(null);
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState<string | null>(null);
   const [stockSearch, setStockSearch] = useState("");
@@ -225,19 +226,11 @@ export default function ReportsPage({ user }: Props) {
       setLoading(false);
       return;
     }
-    Promise.all([
-      stockReport(),
-      outstandingReport(),
-      listDayClose(60),
-      listItems(),
-      listCustomers(),
-    ])
-      .then(([st, o, c, itemRows, customerRows]) => {
+    Promise.all([stockReport(), outstandingReport(), listDayClose(60)])
+      .then(([st, o, c]) => {
         setStock(st);
         setOut(o);
         setCloses(c ?? []);
-        setItems(itemRows ?? []);
-        setCustomersList(customerRows ?? []);
       })
       .catch((e) => setStatus(`Failed: ${extractError(e)}`));
   }, [user.role]);
@@ -246,13 +239,10 @@ export default function ReportsPage({ user }: Props) {
   useEffect(() => {
     if (user.role !== "owner") return;
     setLoading(true);
-    Promise.all([
-      dailySales(from, to),
-      listSales(from, to, 2000),
-    ])
-      .then(([s, detail]) => {
+    Promise.all([dailySales(from, to), salesBreakdown(from, to)])
+      .then(([s, b]) => {
         setSales(s);
-        setSalesDetail(detail ?? []);
+        setBreakdown(b);
       })
       .catch((e) => setStatus(`Failed: ${extractError(e)}`))
       .finally(() => setLoading(false));
@@ -343,6 +333,15 @@ export default function ReportsPage({ user }: Props) {
     return out.vendors.filter((v) => v.name.toLowerCase().includes(q));
   }, [out, outstandingSearch]);
 
+  const visibleLowStock = useMemo(
+    () => filteredLowStock.slice(0, ROW_RENDER_CAP),
+    [filteredLowStock],
+  );
+  const visibleByLocation = useMemo(
+    () => filteredByLocation.slice(0, ROW_RENDER_CAP),
+    [filteredByLocation],
+  );
+
   const paiseToRupees = (p: number) => (p / 100).toFixed(2);
 
   const salesHeaders = ["Date", "Bills", "Discount (₹)", "Total (₹)"];
@@ -388,41 +387,29 @@ export default function ReportsPage({ user }: Props) {
       .map(([mode, amount]) => [mode.toUpperCase(), paiseToRupees(amount)]);
   }, [mergedRows]);
 
-  const salesByBrand = useMemo(() => {
-    const itemById = new Map(items.map((item) => [item.id, item]));
-    const totals = new Map<string, { qty: number; amount: number }>();
-    for (const sale of salesDetail) {
-      if (sale.status !== "final") continue;
-      for (const line of sale.items) {
-        const brand = line.item_id ? itemById.get(line.item_id)?.brand : null;
-        const key = brand || "Unbranded";
-        const current = totals.get(key) ?? { qty: 0, amount: 0 };
-        current.qty += line.qty;
-        current.amount += line.price * line.qty - line.line_discount;
-        totals.set(key, current);
-      }
-    }
-    return [...totals.entries()]
-      .sort((a, b) => b[1].amount - a[1].amount)
-      .map(([brand, value]) => [brand, value.qty, paiseToRupees(value.amount)]);
-  }, [items, salesDetail]);
+  // Both rollups come from `cmd_sales_breakdown`, a SQL GROUP BY over the whole
+  // range. They used to be joined in the browser from a 2000-bill page of
+  // `listSales` against a 500-row `listItems`, which silently reported a slice
+  // of the range and dumped the rest into "Unbranded" / "Walk-in".
+  const salesByBrand = useMemo(
+    () =>
+      (breakdown?.by_brand ?? []).map((r) => [
+        r.brand,
+        r.total_qty,
+        paiseToRupees(r.total_value),
+      ]),
+    [breakdown],
+  );
 
-  const salesByCustomerType = useMemo(() => {
-    const customerById = new Map(customersList.map((customer) => [customer.id, customer]));
-    const totals = new Map<string, { bills: number; amount: number }>();
-    for (const sale of salesDetail) {
-      if (sale.status !== "final") continue;
-      const customer = sale.customer_id ? customerById.get(sale.customer_id) : null;
-      const key = customer?.type_name || "Walk-in";
-      const current = totals.get(key) ?? { bills: 0, amount: 0 };
-      current.bills += 1;
-      current.amount += sale.total;
-      totals.set(key, current);
-    }
-    return [...totals.entries()]
-      .sort((a, b) => b[1].amount - a[1].amount)
-      .map(([type, value]) => [type, value.bills, paiseToRupees(value.amount)]);
-  }, [customersList, salesDetail]);
+  const salesByCustomerType = useMemo(
+    () =>
+      (breakdown?.by_customer_type ?? []).map((r) => [
+        r.type_name,
+        r.bill_count,
+        paiseToRupees(r.total_value),
+      ]),
+    [breakdown],
+  );
 
   // ── shortcuts ───────────────────────────────────────────────────
 
@@ -629,10 +616,14 @@ export default function ReportsPage({ user }: Props) {
                 <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
                   <div>
                     <p className="mb-2 text-xs uppercase text-muted-foreground">
-                      Low stock
+                      Low stock ({filteredLowStock.length}
+                      {filteredLowStock.length > ROW_RENDER_CAP
+                        ? `, showing ${ROW_RENDER_CAP}`
+                        : ""}
+                      )
                     </p>
                     <ul className="text-sm text-muted-foreground">
-                      {filteredLowStock.map((r) => (
+                      {visibleLowStock.map((r) => (
                         <li
                           key={`${r.item_id}-${r.location_id}`}
                           className="flex items-center justify-between border-b border-border py-1 transition-colors hover:text-foreground"
@@ -673,10 +664,14 @@ export default function ReportsPage({ user }: Props) {
                 </div>
                 <div>
                   <p className="mb-2 text-xs uppercase text-muted-foreground">
-                    All stock ({filteredByLocation.length})
+                    All stock ({filteredByLocation.length}
+                    {filteredByLocation.length > ROW_RENDER_CAP
+                      ? `, showing ${ROW_RENDER_CAP} — search to narrow`
+                      : ""}
+                    )
                   </p>
                   <DataTable
-                    data={filteredByLocation}
+                    data={visibleByLocation}
                     columns={[
                       {
                         header: "Name",

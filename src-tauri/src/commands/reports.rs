@@ -79,9 +79,19 @@ pub fn daily_sales(
         }
 
         let mut stmt2 = c.prepare(
-            "SELECT s.date AS day, sp.mode, sp.amount_paise
+            // `create_sale_return` decrements the original `sales.total`, so
+            // `grand_total` above is already net of refunds. The mode split has
+            // to follow the same rule — refunds are charged back to the day of
+            // the bill they reverse — or the two halves of one report disagree.
+            "SELECT s.date AS day, sp.mode AS mode, sp.amount_paise AS amt
              FROM sales s
              JOIN sale_payments sp ON sp.sale_id = s.id
+             WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
+             UNION ALL
+             SELECT s.date AS day, srp.mode AS mode, -srp.amount_paise AS amt
+             FROM sale_returns sr
+             JOIN sales s ON s.id = sr.sale_id
+             JOIN sale_return_payments srp ON srp.sale_return_id = sr.id
              WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2",
         )?;
         let mode_rows = stmt2.query_map(params![from_date, to_date], |r| {
@@ -158,6 +168,33 @@ pub struct StockReport {
     pub by_group: Vec<StockGroupRow>,
 }
 
+/// The brand/category rollup shared by `stock_report` and
+/// `cmd_stock_group_summary`. ~50 rows; the dashboard wants only this, not the
+/// per-(item, location) ledger `stock_report` also carries.
+fn stock_groups_query(c: &rusqlite::Connection) -> Result<Vec<StockGroupRow>, ReportsError> {
+    let mut stmt = c.prepare(
+        "SELECT COALESCE(NULLIF(b.name, ''), NULLIF(i.category, ''), '(uncategorised)') AS grp,
+                COALESCE(SUM(sb.qty), 0) AS qty,
+                COALESCE(CAST(SUM(sb.qty * i.retail_price_paise) AS INTEGER), 0) AS value
+         FROM stock_balances sb
+         JOIN items i ON i.id = sb.item_id
+         LEFT JOIN brands b ON b.id = i.brand_id
+         GROUP BY grp ORDER BY grp",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(StockGroupRow {
+            group: r.get(0)?,
+            total_qty: r.get::<_, f64>(1)?,
+            total_retail_value: r.get::<_, i64>(2)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+pub fn stock_groups(db: &Db) -> Result<Vec<StockGroupRow>, ReportsError> {
+    db.with_conn(stock_groups_query)
+}
+
 pub fn stock_report(db: &Db) -> Result<StockReport, ReportsError> {
     db.with_conn(|c| -> Result<StockReport, ReportsError> {
         let mut by_location: Vec<StockRow> = Vec::new();
@@ -195,28 +232,7 @@ pub fn stock_report(db: &Db) -> Result<StockReport, ReportsError> {
             .cloned()
             .collect();
 
-        let mut by_group: Vec<StockGroupRow> = Vec::new();
-        {
-            let mut stmt = c.prepare(
-                "SELECT COALESCE(NULLIF(b.name, ''), NULLIF(i.category, ''), '(uncategorised)') AS grp,
-                        COALESCE(SUM(sb.qty), 0) AS qty,
-                        COALESCE(CAST(SUM(sb.qty * i.retail_price_paise) AS INTEGER), 0) AS value
-                 FROM stock_balances sb
-                 JOIN items i ON i.id = sb.item_id
-                 LEFT JOIN brands b ON b.id = i.brand_id
-                 GROUP BY grp ORDER BY grp",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok(StockGroupRow {
-                    group: r.get(0)?,
-                    total_qty: r.get::<_, f64>(1)?,
-                    total_retail_value: r.get::<_, i64>(2)?,
-                })
-            })?;
-            for r in rows {
-                by_group.push(r?);
-            }
-        }
+        let by_group = stock_groups_query(c)?;
         Ok(StockReport {
             by_location,
             low_stock,
@@ -262,12 +278,16 @@ pub fn outstanding_report(db: &Db) -> Result<OutstandingReport, ReportsError> {
                  FROM (
                      SELECT c.id, c.name, c.phone,
                             c.opening_balance_paise
-                            + COALESCE((SELECT SUM(s.total - s.paid_amount) FROM sales s
-                                        WHERE s.customer_id = c.id AND s.status = 'final'), 0)
-                            - COALESCE((SELECT SUM(p.amount_paise) FROM customer_payments p
-                                        WHERE p.customer_id = c.id), 0)
+                            + COALESCE(due.amount, 0)
+                            - COALESCE(paid.amount, 0)
                             AS outstanding
                      FROM customers c
+                     LEFT JOIN (SELECT customer_id, SUM(total - paid_amount) AS amount
+                                FROM sales WHERE status = 'final'
+                                GROUP BY customer_id) due ON due.customer_id = c.id
+                     LEFT JOIN (SELECT customer_id, SUM(amount_paise) AS amount
+                                FROM customer_payments
+                                GROUP BY customer_id) paid ON paid.customer_id = c.id
                  )
                  WHERE outstanding > 0
                  ORDER BY outstanding DESC, name",
@@ -294,12 +314,16 @@ pub fn outstanding_report(db: &Db) -> Result<OutstandingReport, ReportsError> {
                  FROM (
                      SELECT v.id, v.name,
                             COALESCE(v.opening_balance_paise, 0)
-                            + COALESCE((SELECT SUM(p.total_paise) FROM purchases p
-                                        WHERE p.vendor_id = v.id), 0)
-                            - COALESCE((SELECT SUM(vp.amount_paise) FROM vendor_payments vp
-                                        WHERE vp.vendor_id = v.id), 0)
+                            + COALESCE(billed.amount, 0)
+                            - COALESCE(paid.amount, 0)
                             AS outstanding
                      FROM vendors v
+                     LEFT JOIN (SELECT vendor_id, SUM(total_paise) AS amount
+                                FROM purchases
+                                GROUP BY vendor_id) billed ON billed.vendor_id = v.id
+                     LEFT JOIN (SELECT vendor_id, SUM(amount_paise) AS amount
+                                FROM vendor_payments
+                                GROUP BY vendor_id) paid ON paid.vendor_id = v.id
                  )
                  WHERE outstanding > 0
                  ORDER BY outstanding DESC, name",
@@ -393,6 +417,133 @@ pub fn cmd_stock_report(state: tauri::State<'_, AppState>) -> AppResult<StockRep
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn cmd_stock_group_summary(
+    state: tauri::State<'_, AppState>,
+) -> AppResult<Vec<StockGroupRow>> {
+    ipc_auth::authorize_err("cmd_stock_group_summary", state.inner())?;
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
+    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    Ok(stock_groups(db)?)
+}
+
+// -----------------------------------------------------------------------------
+// Sales breakdown — brand and customer-type rollups for a date range.
+//
+// These used to be computed in the browser from `cmd_list_sales(from, to, 2000)`
+// joined against `list_items()` / `list_customers()`, both row-capped: past a
+// few thousand bills or 500 items the cards silently reported a fraction of the
+// range and bucketed the rest as "Unbranded" / "Walk-in". Rolling up in SQL
+// removes both caps and the 2001-query N+1 that fetching the bills required.
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BrandSalesRow {
+    pub brand: String,
+    pub total_qty: f64,
+    pub total_value: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CustomerTypeSalesRow {
+    pub type_name: String,
+    pub bill_count: i64,
+    pub total_value: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SalesBreakdown {
+    pub by_brand: Vec<BrandSalesRow>,
+    pub by_customer_type: Vec<CustomerTypeSalesRow>,
+}
+
+pub fn sales_breakdown(
+    db: &Db,
+    from_date: &str,
+    to_date: &str,
+) -> Result<SalesBreakdown, ReportsError> {
+    db.with_conn(|c| -> Result<SalesBreakdown, ReportsError> {
+        let by_brand = {
+            // Net line value, matching `sales::line_value` and `top_items_sold`:
+            // round(qty × price) less the line discount, floored at zero.
+            // `items` is LEFT JOINed so formula and custom lines (item_id NULL)
+            // still land in "Unbranded" rather than vanishing from the total.
+            // GROUP BY repeats the expression instead of naming the `brand`
+            // alias: SQLite resolves a GROUP BY name against input columns
+            // first, and `items.brand` (the denormalized, usually-NULL name
+            // column) shadows the alias — collapsing every brand into one row.
+            let mut stmt = c.prepare(
+                "SELECT COALESCE(NULLIF(b.name, ''), 'Unbranded') AS brand,
+                        COALESCE(SUM(si.qty), 0) AS total_qty,
+                        CAST(COALESCE(SUM(MAX(0, CAST(ROUND(si.qty * si.price) AS INTEGER) - si.line_discount)), 0) AS INTEGER) AS total_value
+                 FROM sale_items si
+                 JOIN sales s ON s.id = si.sale_id
+                 LEFT JOIN items i ON i.id = si.item_id
+                 LEFT JOIN brands b ON b.id = i.brand_id
+                 WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
+                 GROUP BY COALESCE(NULLIF(b.name, ''), 'Unbranded')
+                 ORDER BY total_value DESC, brand",
+            )?;
+            let rows = stmt.query_map(params![from_date, to_date], |r| {
+                Ok(BrandSalesRow {
+                    brand: r.get(0)?,
+                    total_qty: r.get(1)?,
+                    total_value: r.get(2)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let by_customer_type = {
+            // SUM(s.total) is net of refunds — `create_sale_return` decrements
+            // the bill in place — so this agrees with `daily_sales.grand_total`
+            // rendered beside it.
+            let mut stmt = c.prepare(
+                "SELECT COALESCE(NULLIF(t.name, ''), 'Walk-in') AS type_name,
+                        COUNT(*) AS bill_count,
+                        CAST(COALESCE(SUM(s.total), 0) AS INTEGER) AS total_value
+                 FROM sales s
+                 LEFT JOIN customers cu ON cu.id = s.customer_id
+                 LEFT JOIN customer_types t ON t.id = cu.customer_type_id
+                 WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
+                 GROUP BY type_name
+                 ORDER BY total_value DESC, type_name",
+            )?;
+            let rows = stmt.query_map(params![from_date, to_date], |r| {
+                Ok(CustomerTypeSalesRow {
+                    type_name: r.get(0)?,
+                    bill_count: r.get(1)?,
+                    total_value: r.get(2)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        Ok(SalesBreakdown {
+            by_brand,
+            by_customer_type,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn cmd_sales_breakdown(
+    state: tauri::State<'_, AppState>,
+    from_date: String,
+    to_date: String,
+) -> AppResult<SalesBreakdown> {
+    ipc_auth::authorize_err("cmd_sales_breakdown", state.inner())?;
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
+    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    Ok(sales_breakdown(db, &from_date, &to_date)?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub fn cmd_outstanding_report(state: tauri::State<'_, AppState>) -> AppResult<OutstandingReport> {
     ipc_auth::authorize_err("cmd_outstanding_report", state.inner())?;
     let guard = state
@@ -483,7 +634,11 @@ pub fn expense_summary(
     db.with_conn(|c| -> Result<ExpenseSummary, ReportsError> {
         let grand_total: i64 = c
             .query_row(
-                "SELECT COALESCE(SUM(expenses_paise), 0) FROM day_close WHERE day BETWEEN ?1 AND ?2",
+                // `expenses_paise` is bound to a literal 0 by both day_close
+                // inserts; money paid out of the drawer lands in
+                // `cash_out_paise` (day_close.rs "B2 fix"). Summing the dead
+                // column reported every shop's expenses as zero.
+                "SELECT COALESCE(SUM(cash_out_paise), 0) FROM day_close WHERE day BETWEEN ?1 AND ?2",
                 params![from_date, to_date],
                 |r| r.get(0),
             )
@@ -512,7 +667,7 @@ pub struct TopItemRow {
     pub item_id: i64,
     pub name: String,
     pub total_qty: f64,
-    pub total_value: f64,
+    pub total_value: i64,
 }
 
 pub fn top_items_sold(
@@ -523,8 +678,11 @@ pub fn top_items_sold(
 ) -> Result<Vec<TopItemRow>, ReportsError> {
     db.with_conn(|c| -> Result<Vec<TopItemRow>, ReportsError> {
         let mut stmt = c.prepare(
+            // Net line value, matching `sales::line_value`: round(qty × price)
+            // less the line discount, floored at zero. The gross form ranked
+            // discounted lines by money that was never billed.
             "SELECT si.item_id, COALESCE(b.name || ' · ' || i.name, i.name), SUM(si.qty) AS total_qty,
-                    SUM(si.qty * si.price) AS total_value
+                    CAST(SUM(MAX(0, CAST(ROUND(si.qty * si.price) AS INTEGER) - si.line_discount)) AS INTEGER) AS total_value
              FROM sale_items si
              JOIN sales s ON s.id = si.sale_id
              JOIN items i ON i.id = si.item_id
@@ -568,7 +726,7 @@ pub fn cmd_top_items_sold(
 pub struct TopCustomerRow {
     pub customer_id: Option<i64>,
     pub name: String,
-    pub total_value: f64,
+    pub total_value: i64,
     pub bill_count: i64,
 }
 
@@ -581,7 +739,7 @@ pub fn top_customers(
     db.with_conn(|c| -> Result<Vec<TopCustomerRow>, ReportsError> {
         let mut stmt = c.prepare(
             "SELECT s.customer_id, COALESCE(c.name, 'Walk-in') AS name,
-                    SUM(s.total) AS total_value, COUNT(*) AS bill_count
+                    CAST(SUM(s.total) AS INTEGER) AS total_value, COUNT(*) AS bill_count
              FROM sales s
              LEFT JOIN customers c ON c.id = s.customer_id
              WHERE s.status = 'final' AND date(s.date) BETWEEN ?1 AND ?2
@@ -628,7 +786,7 @@ pub fn top_items_purchased(
         let to_ms = date_to_ms(to_date).saturating_add(86_400_000);
         let mut stmt = c.prepare(
             "SELECT pi.item_id, COALESCE(b.name || ' · ' || i.name, i.name), SUM(pi.qty) AS total_qty,
-                    SUM(pi.line_total_paise) AS total_value
+                    CAST(SUM(pi.line_total_paise) AS INTEGER) AS total_value
              FROM purchase_items pi
              JOIN purchases p ON p.id = pi.purchase_id
              JOIN items i ON i.id = pi.item_id
@@ -670,7 +828,7 @@ pub fn cmd_top_items_purchased(
 pub struct TopVendorRow {
     pub vendor_id: Option<i64>,
     pub name: String,
-    pub total_value: f64,
+    pub total_value: i64,
 }
 
 pub fn top_vendors(
@@ -684,7 +842,7 @@ pub fn top_vendors(
         let to_ms = date_to_ms(to_date).saturating_add(86_400_000);
         let mut stmt = c.prepare(
             "SELECT p.vendor_id, COALESCE(v.name, 'Unknown') AS name,
-                    SUM(p.total_paise) AS total_value
+                    CAST(SUM(p.total_paise) AS INTEGER) AS total_value
              FROM purchases p
              LEFT JOIN vendors v ON v.id = p.vendor_id
              WHERE p.bill_date >= ?1 AND p.bill_date < ?2
@@ -1020,10 +1178,12 @@ pub struct InventoryTurnoverReport {
 pub fn inventory_turnover(db: &Db) -> Result<InventoryTurnoverReport, ReportsError> {
     db.with_conn(|c| -> Result<InventoryTurnoverReport, ReportsError> {
         let val: i64 = c.query_row(
+            // No `qty > 0` filter: dropping negative rows inflates the value
+            // exactly when the ledger is broken, and makes this disagree with
+            // `stock_report.by_group`, which sums every row.
             "SELECT CAST(COALESCE(SUM(sb.qty * i.cost_paise), 0) AS INTEGER)
              FROM stock_balances sb
-             JOIN items i ON sb.item_id = i.id
-             WHERE sb.qty > 0",
+             JOIN items i ON sb.item_id = i.id",
             [],
             |r| r.get(0),
         )?;
@@ -1084,7 +1244,8 @@ pub fn receivable_aging(db: &Db) -> Result<ReceivableAgingReport, ReportsError> 
                     outstanding,
                     CASE
                         WHEN oldest_unpaid_date IS NULL THEN 999
-                        ELSE CAST(julianday('now') - julianday(oldest_unpaid_date) AS INTEGER)
+                        ELSE CAST(julianday(date('now', 'localtime'))
+                                  - julianday(oldest_unpaid_date) AS INTEGER)
                     END AS days_old
                 FROM customer_balances
                 WHERE outstanding > 0
@@ -1340,6 +1501,57 @@ mod tests {
     }
 
     #[test]
+    fn daily_sales_mode_split_nets_out_returns() {
+        // A refund decrements the original `sales.total` in place, so that
+        // day's `grand_total` drops. The mode split has to drop with it, or the
+        // two halves of one report disagree by the refund amount.
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        seed(&db);
+        db.with_conn(|c| -> anyhow::Result<()> {
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, last_movement_id, updated_at)
+                 VALUES (1, 1, 10, NULL, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let sale_id = sell(&db, "2026-06-19", 1000, "cash");
+
+        // Exactly what `create_sale_return` writes: refund rows dated later,
+        // plus an in-place decrement of the original bill.
+        db.with_conn(|c| -> anyhow::Result<()> {
+            c.execute(
+                "INSERT INTO sale_returns (sale_id, refund_total_paise, no, date, created_at, created_by)
+                 VALUES (?1, 300, 'RET-0001', '2026-06-24', 0, 1)",
+                params![sale_id],
+            )?;
+            let return_id = c.last_insert_rowid();
+            c.execute(
+                "INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at, created_by)
+                 VALUES (?1, 'cash', 300, 0, 1)",
+                params![return_id],
+            )?;
+            c.execute(
+                "UPDATE sales SET total = total - 300, paid_amount = paid_amount - 300 WHERE id = ?1",
+                params![sale_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let report = daily_sales(&db, "2026-06-19", "2026-06-19").expect("report");
+        assert_eq!(report.grand_total, 700);
+        let cash = report.rows[0]
+            .by_mode
+            .iter()
+            .find(|m| m.mode == "cash")
+            .expect("cash mode")
+            .amount;
+        assert_eq!(cash, 700, "mode split must be net of the refund");
+    }
+
+    #[test]
     fn outstanding_excludes_zero_and_sums() {
         // E56.
         let db = crate::db::Db::open_in_memory().expect("mem db");
@@ -1401,6 +1613,162 @@ mod tests {
 
         let report = inventory_turnover(&db).expect("inventory_turnover must accept REAL qty");
         assert_eq!(report.stock_value_paise, 20_000);
+    }
+
+    #[test]
+    fn expense_summary_reads_the_column_day_close_actually_writes() {
+        // Both day_close inserts bind a literal 0 to `expenses_paise` and put
+        // drawer cash-out in `cash_out_paise`. Summing the dead column reported
+        // every shop's expenses as zero, overstating profit by the whole amount.
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        seed(&db);
+        db.with_conn(|c| -> anyhow::Result<()> {
+            c.execute(
+                "INSERT INTO day_close
+                    (day, location_id, user_id, opening_cash_paise, cash_sales_paise,
+                     card_sales_paise, upi_sales_paise, expenses_paise, closing_cash_paise,
+                     created_at, updated_at, cash_in_paise, cash_out_paise)
+                 VALUES ('2026-06-19', 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200000)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO day_close
+                    (day, location_id, user_id, opening_cash_paise, cash_sales_paise,
+                     card_sales_paise, upi_sales_paise, expenses_paise, closing_cash_paise,
+                     created_at, updated_at, cash_in_paise, cash_out_paise)
+                 VALUES ('2026-06-20', 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100000)",
+                [],
+            )?;
+            // Outside the range — must not be counted.
+            c.execute(
+                "INSERT INTO day_close
+                    (day, location_id, user_id, opening_cash_paise, cash_sales_paise,
+                     card_sales_paise, upi_sales_paise, expenses_paise, closing_cash_paise,
+                     created_at, updated_at, cash_in_paise, cash_out_paise)
+                 VALUES ('2026-07-01', 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 999900)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let rep = expense_summary(&db, "2026-06-19", "2026-06-20").expect("summary");
+        assert_eq!(rep.grand_total, 300_000, "must sum cash_out_paise, not the always-zero expenses_paise");
+    }
+
+    #[test]
+    fn sales_breakdown_rolls_up_every_bill_in_range() {
+        // Replaces a browser-side join of `list_sales(from, to, 2000)` against
+        // a 500-row `list_items()`, which bucketed everything it could not look
+        // up as "Unbranded" with no warning.
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        seed(&db);
+        db.with_conn(|c| -> anyhow::Result<()> {
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, last_movement_id, updated_at)
+                 VALUES (1, 1, 10, NULL, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let _ = sell(&db, "2026-06-19", 1000, "cash");
+        let _ = sell(&db, "2026-06-20", 2500, "cash");
+        // Out of range — must not appear.
+        let _ = sell(&db, "2026-07-01", 7700, "cash");
+
+        // A custom line (item_id NULL) on a typed customer: it has no brand, so
+        // it belongs in "Unbranded" rather than being dropped from the total.
+        db.with_conn(|c| -> anyhow::Result<()> {
+            // 'Contractor' is seeded by the schema and `name` is unique while
+            // active, so look the seeded row up rather than inserting it again.
+            c.execute(
+                "UPDATE customers SET customer_type_id = (SELECT id FROM customer_types WHERE name = 'Contractor') WHERE id = 2",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO sales (no, customer_id, date, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at)
+                 VALUES ('INV-BD-0001', 2, '2026-06-20', 'final', 1, 700, 0, 700, 700, 0, 0)",
+                [],
+            )?;
+            let sale_id = c.last_insert_rowid();
+            c.execute(
+                "INSERT INTO sale_items (sale_id, kind, item_id, qty, price, unit_type, line_discount, line_order, created_at)
+                 VALUES (?1, 'item', NULL, 1, 700, 'pcs', 0, 0, 0)",
+                params![sale_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let rep = sales_breakdown(&db, "2026-06-19", "2026-06-20").expect("breakdown");
+
+        let asian = rep
+            .by_brand
+            .iter()
+            .find(|r| r.brand == "AsianPaints")
+            .expect("AsianPaints row");
+        assert_eq!(asian.total_value, 3500);
+        assert_eq!(asian.total_qty, 2.0);
+        let unbranded = rep
+            .by_brand
+            .iter()
+            .find(|r| r.brand == "Unbranded")
+            .expect("Unbranded row");
+        assert_eq!(unbranded.total_value, 700);
+
+        let walkin = rep
+            .by_customer_type
+            .iter()
+            .find(|r| r.type_name == "Walk-in")
+            .expect("Walk-in row");
+        assert_eq!(walkin.bill_count, 2);
+        assert_eq!(walkin.total_value, 3500);
+        let contractor = rep
+            .by_customer_type
+            .iter()
+            .find(|r| r.type_name == "Contractor")
+            .expect("Contractor row");
+        assert_eq!(contractor.bill_count, 1);
+        assert_eq!(contractor.total_value, 700);
+    }
+
+    #[test]
+    fn stock_groups_matches_stock_report_by_group() {
+        // `cmd_stock_group_summary` exists so the dashboard stops pulling the
+        // whole per-(item, location) ledger for this ~50-row rollup; the two
+        // must never drift apart.
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        seed(&db);
+        db.with_conn(|c| -> anyhow::Result<()> {
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, last_movement_id, updated_at)
+                 VALUES (1, 1, 3, NULL, 0)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, last_movement_id, updated_at)
+                 VALUES (2, 1, 2.5, NULL, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let groups = stock_groups(&db).expect("groups");
+        let full = stock_report(&db).expect("report");
+        assert_eq!(groups.len(), full.by_group.len());
+        for (a, b) in groups.iter().zip(full.by_group.iter()) {
+            assert_eq!(a.group, b.group);
+            assert_eq!(a.total_qty, b.total_qty);
+            assert_eq!(a.total_retail_value, b.total_retail_value);
+        }
+        let asian = groups
+            .iter()
+            .find(|g| g.group == "AsianPaints")
+            .expect("AsianPaints group");
+        // 3 × ₹100.00 + 2.5 × ₹150.00
+        assert_eq!(asian.total_retail_value, 3 * 10_000 + 37_500);
     }
 
     #[test]

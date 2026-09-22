@@ -16,8 +16,8 @@ import {
   deadStock,
   inventoryAging,
   inventoryTurnover,
+  stockGroupSummary,
   stockHealthSummary,
-  stockReport,
   topItemsPurchased,
   topItemsSold,
 } from "../../../pos/api";
@@ -51,9 +51,12 @@ export function InventoryTab() {
     enabled: canReadAnalytics,
   });
 
-  const stockReportQuery = useQuery({
-    queryKey: ["dashboard", "stockReport"],
-    queryFn: () => stockReport(),
+  // Only the brand/category rollup is rendered here. `stockReport` also
+  // carries one row per (item, location) with no LIMIT — tens of MB of JSON
+  // parsed on the UI thread twice a minute for a ~50-row chart.
+  const stockGroupsQuery = useQuery({
+    queryKey: ["dashboard", "stockGroups"],
+    queryFn: () => stockGroupSummary(),
     refetchInterval: STAGGER_INVENTORY,
     enabled: canReadAnalytics,
   });
@@ -106,7 +109,7 @@ export function InventoryTab() {
   });
 
   const health = stockHealth.data;
-  const byGroup = stockReportQuery.data?.by_group ?? [];
+  const byGroup = stockGroupsQuery.data ?? [];
   const maxGroupValue = Math.max(...byGroup.map((g) => g.total_retail_value), 1);
   const maxGroupQty = Math.max(...byGroup.map((g) => g.total_qty), 1);
   const aging = agingQuery.data;
@@ -329,7 +332,7 @@ export function InventoryTab() {
             )}
           </Card.Header>
           <Card.Body>
-            {stockReportQuery.isLoading ? (
+            {stockGroupsQuery.isLoading ? (
               <Skeleton className="h-24 w-full rounded-lg" />
             ) : byGroup.length === 0 ? (
               <EmptyState

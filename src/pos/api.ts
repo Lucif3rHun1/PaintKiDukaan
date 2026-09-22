@@ -27,6 +27,8 @@ import type {
   PurchaseCreated,
   PurchaseSummary,
   Sale,
+  SalesBreakdown,
+  StockGroupRow,
   StockHealthSummary,
   StockReport,
   TopCustomerRow,
@@ -117,6 +119,12 @@ export const stockReport = (): Promise<StockReport> =>
   isTauri()
     ? tauriInvoke<StockReport>("cmd_stock_report")
     : Promise.resolve({ by_location: [], low_stock: [], by_group: [] });
+export const stockGroupSummary = (): Promise<StockGroupRow[]> =>
+  isTauri() ? tauriInvoke<StockGroupRow[]>("cmd_stock_group_summary") : Promise.resolve([]);
+export const salesBreakdown = (fromDate: string, toDate: string): Promise<SalesBreakdown> =>
+  isTauri()
+    ? tauriInvoke<SalesBreakdown>("cmd_sales_breakdown", { from_date: fromDate, to_date: toDate })
+    : Promise.resolve({ by_brand: [], by_customer_type: [] });
 export const outstandingReport = (): Promise<OutstandingReport> =>
   isTauri()
     ? tauriInvoke<OutstandingReport>("cmd_outstanding_report")

@@ -277,6 +277,26 @@ export interface StockReport {
   by_group: StockGroupRow[];
 }
 
+export interface BrandSalesRow {
+  brand: string;
+  total_qty: number;
+  total_value: number;
+}
+
+export interface CustomerTypeSalesRow {
+  type_name: string;
+  bill_count: number;
+  total_value: number;
+}
+
+/** Server-side rollups for the Reports page. Replaces the old client-side
+ *  aggregation over a capped listSales()/listItems() hydration, which silently
+ *  reported a fraction of the range. */
+export interface SalesBreakdown {
+  by_brand: BrandSalesRow[];
+  by_customer_type: CustomerTypeSalesRow[];
+}
+
 /** Summary row for the outstanding report — distinct from domain CustomerOutstanding. */
 export interface OutstandingReportCustomer {
   customer_id: number;

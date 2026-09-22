@@ -44,7 +44,7 @@ import {
 import type { ColumnDef } from "../../components/ui";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { toast } from "../../lib/feedback/toast";
-import { invalidateList, invalidateListMetrics, invalidateStockViews } from "../../lib/query";
+import { invalidateList, invalidateStockViews } from "../../lib/query";
 import { adjustStock, getSetting, listBrands, listItemsPaged, listStockHealthSummary, normalizeItemNames, updateItem } from "./api";
 import { formatItemName } from "./display";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -235,16 +235,14 @@ export function ItemList({ role }: Props) {
     setMode("list");
     setEditing(null);
     void stockHealth.refetch();
-    void invalidateList(queryClient, "cmd_list_items_paged");
-    void invalidateListMetrics(queryClient, "stock_health_summary");
+    void invalidateStockViews(queryClient);
   }, [queryClient, stockHealth]);
 
   const handleArchive = useCallback(async (item: Item) => {
     try {
       await updateItem(item.id, { is_active: !item.is_active });
       toast.success(item.is_active ? "Archived" : "Restored");
-      void invalidateList(queryClient, "cmd_list_items_paged");
-      void invalidateListMetrics(queryClient, "stock_health_summary");
+      void invalidateStockViews(queryClient);
       void stockHealth.refetch();
     } catch (e) {
       toast.error(extractError(e));
@@ -274,17 +272,12 @@ export function ItemList({ role }: Props) {
   const handleBulkArchive = useCallback(async () => {
     if (selectedIds.size === 0) return;
     try {
-      const { listItems } = await import("./api");
-      const all = await listItems({ limit: 5000 });
       await Promise.all(
-        (all ?? [])
-          .filter((item) => selectedIds.has(item.id))
-          .map((item) => updateItem(item.id, { is_active: false }))
+        Array.from(selectedIds).map((id) => updateItem(id, { is_active: false }))
       );
       toast.success(`Archived ${selectedIds.size} item${selectedIds.size === 1 ? "" : "s"}`);
       setSelectedIds(new Set());
-      void invalidateList(queryClient, "cmd_list_items_paged");
-      void invalidateListMetrics(queryClient, "stock_health_summary");
+      void invalidateStockViews(queryClient);
       void stockHealth.refetch();
     } catch (e) {
       toast.error(extractError(e));
@@ -302,9 +295,15 @@ export function ItemList({ role }: Props) {
   ];
 
   const loadExportRows = useCallback(async (): Promise<(string | number)[][]> => {
-    const { listItems } = await import("./api");
-    const all = await listItems({ limit: 5000 });
-    return (all ?? []).map((item) => {
+    // list_items clamps to 500 rows, so page the server list instead — otherwise a
+    // large catalogue exports a silently truncated spreadsheet.
+    const all: Item[] = [];
+    for (let offset = 0; ; offset += ITEM_PAGE_SIZE) {
+      const page = await listItemsPaged({ limit: ITEM_PAGE_SIZE, offset });
+      all.push(...page.rows);
+      if (page.rows.length < ITEM_PAGE_SIZE || all.length >= page.total) break;
+    }
+    return all.map((item) => {
       const fullName = brandNameById.get(item.brand_id ?? -1) ?? item.brand ?? "";
       const prefix = brandPrefixById.get(item.brand_id ?? -1) ?? "";
       return [
@@ -470,6 +469,9 @@ export function ItemList({ role }: Props) {
         });
       }
       toast.success(`Stock adjusted for ${formatItemName(stockAdjustItem, brands)}`);
+      // Both branches below must refresh: the print branch navigates away and returns.
+      void stockHealth.refetch();
+      void invalidateStockViews(queryClient);
       if (print && stockAdjustItem.barcode) {
         const raw = await getSetting("shop_name").catch(() => "");
         const shopName = (() => { try { return JSON.parse(raw) as string; } catch { return raw; } })();
@@ -492,8 +494,6 @@ export function ItemList({ role }: Props) {
       setStockAdjustItem(null);
       setStockAdjustQty("");
       setStockAdjustDir("add");
-      void stockHealth.refetch();
-      void invalidateStockViews(queryClient);
     } catch (e) {
       toast.error(extractError(e));
     } finally {

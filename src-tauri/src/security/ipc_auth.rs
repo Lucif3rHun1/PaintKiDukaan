@@ -38,12 +38,12 @@ pub struct CommandAcl {
 /// Complete ACL table for every command registered in `invoke_handler` (205 total).
 ///
 /// Classification:
-/// - **Public** (6): callable before unlock — bootstrap, login, recovery, logging, session queries.
-/// - **Stocker+** (13): read-only reference data + touch_activity — items, brands, units, locations, types.
-/// - **Cashier+** (91): operational — sales, purchases, day-close, CRUD, reports, alerts.
-/// - **Owner-only** (46): admin — unlock, user mgmt, settings writes, backup, hardening, void, printers, import, PDE, categories, updater, app lifecycle.
+/// - **Public** (8): callable before unlock — bootstrap, login, recovery, logging, session queries, first-launch restore.
+/// - **Stocker+** (54): reference data, catalogue writes, label printing.
+/// - **Cashier+** (87): operational — sales, purchases, day-close, CRUD, reports, alerts.
+/// - **Owner-only** (56): admin — unlock, user mgmt, settings writes, backup, hardening, import, PDE, categories, app lifecycle.
 pub const COMMAND_ACL: &[CommandAcl] = &[
-    // ── Public (7) ─────────────────────────────────────────────────────
+    // ── Public (8) ─────────────────────────────────────────────────────
     CommandAcl {
         name: "log_frontend",
         min_role: Role::Public,
@@ -135,11 +135,11 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "restore_into_first_launch",
-        min_role: Role::Owner,
+        min_role: Role::Public,
     },
     CommandAcl {
         name: "cmd_pick_backup_file",
-        min_role: Role::Owner,
+        min_role: Role::Public,
     },
     CommandAcl {
         name: "test_restore",
@@ -177,10 +177,6 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     // Admin operations
     CommandAcl {
         name: "cmd_admin_reopen_day",
-        min_role: Role::Owner,
-    },
-    CommandAcl {
-        name: "cmd_void_sale",
         min_role: Role::Owner,
     },
     // ── Stocker+ (12) — read-only reference data ───────────────────────
@@ -633,6 +629,14 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Cashier,
     },
     CommandAcl {
+        name: "cmd_stock_group_summary",
+        min_role: Role::Cashier,
+    },
+    CommandAcl {
+        name: "cmd_sales_breakdown",
+        min_role: Role::Cashier,
+    },
+    CommandAcl {
         name: "cmd_outstanding_report",
         min_role: Role::Cashier,
     },
@@ -756,7 +760,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_print_raw",
-        min_role: Role::Owner,
+        min_role: Role::Stocker,
     },
     // ── PDE (S-5) ──────────────────────────────────────────────────────
     CommandAcl {
@@ -791,7 +795,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     // ── Printer CRUD (S-4) ─────────────────────────────────────────────
     CommandAcl {
         name: "cmd_list_printers",
-        min_role: Role::Owner,
+        min_role: Role::Stocker,
     },
     CommandAcl {
         name: "cmd_create_printer",
@@ -811,11 +815,11 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_get_default_printer",
-        min_role: Role::Cashier,
+        min_role: Role::Stocker,
     },
     CommandAcl {
         name: "get_printer_status",
-        min_role: Role::Owner,
+        min_role: Role::Cashier,
     },
     // ── Categories (S-15) ──────────────────────────────────────────────
     CommandAcl {
@@ -885,15 +889,11 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Stocker,
     },
     CommandAcl {
-        name: "update_check",
+        name: "cmd_update_apply",
         min_role: Role::Stocker,
     },
     CommandAcl {
-        name: "update_apply",
-        min_role: Role::Stocker,
-    },
-    CommandAcl {
-        name: "update_pending",
+        name: "cmd_update_pending",
         min_role: Role::Stocker,
     },
     CommandAcl {
@@ -1218,7 +1218,6 @@ mod tests {
             "revoke_device",
             "backup_now",
             "restore",
-            "restore_into_first_launch",
             "test_restore",
             "list_targets",
             "backup_status",
@@ -1229,7 +1228,6 @@ mod tests {
             "set_prevent_sleep",
             "bitlocker_status",
             "cmd_admin_reopen_day",
-            "cmd_void_sale",
         ];
         for name in &cmds {
             assert!(
@@ -1308,6 +1306,37 @@ mod tests {
             authorize("unlock", &state).is_err(),
             "inactive owner should be denied"
         );
+    }
+
+    // -- Idle timeout ------------------------------------------------------
+
+    #[test]
+    fn idle_session_expires_and_is_cleared() {
+        let state = make_state(Some("owner"));
+        state
+            .last_activity
+            .store(now_unix() - SESSION_TIMEOUT_SECS - 1, Ordering::Relaxed);
+        assert!(
+            authorize("cmd_create_sale", &state).is_err(),
+            "session idle past the timeout must be denied"
+        );
+        assert!(
+            state
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "expired session must be cleared, not merely denied"
+        );
+    }
+
+    #[test]
+    fn session_just_inside_idle_window_still_authorized() {
+        let state = make_state(Some("owner"));
+        state
+            .last_activity
+            .store(now_unix() - (SESSION_TIMEOUT_SECS - 1), Ordering::Relaxed);
+        assert!(authorize("cmd_create_sale", &state).is_ok());
     }
 
     // -- Role parsing ------------------------------------------------------
@@ -1394,6 +1423,45 @@ mod tests {
             assert!(
                 matches!(*role, "public" | "stocker" | "cashier" | "owner"),
                 "invalid role '{role}' for command '{name}'"
+            );
+        }
+    }
+
+    /// Command names as they appear in `lib.rs::invoke_handler`.
+    fn registered_commands() -> Vec<&'static str> {
+        let src = include_str!("../lib.rs");
+        let body = &src[src
+            .find("generate_handler![")
+            .expect("generate_handler! not found in lib.rs")..];
+        let body = &body[..body.find("])").expect("unterminated generate_handler!")];
+        body.lines()
+            .skip(1)
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .map(|l| l.trim_end_matches(',').rsplit("::").next().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn rbac_registration_matches_command_acl() {
+        let reg = registered_commands();
+        assert!(
+            reg.len() > 150,
+            "parsed only {} registered commands — the parser broke, not the ACL",
+            reg.len()
+        );
+        for name in &reg {
+            assert!(
+                COMMAND_ACL.iter().any(|e| e.name == *name),
+                "'{name}' is registered in invoke_handler but absent from COMMAND_ACL \
+                 (authorize() would default-deny it)"
+            );
+        }
+        for e in COMMAND_ACL {
+            assert!(
+                reg.contains(&e.name),
+                "'{}' is in COMMAND_ACL but registered nowhere in invoke_handler",
+                e.name
             );
         }
     }
