@@ -14,6 +14,7 @@ import {
 import { Badge, cn, EmptyState } from "../../components/ui";
 import { useSecurity, type Role } from "../../lib/security/state";
 import { SkeletonRow } from "../../components/ui/SkeletonRow";
+import { invalidateAlerts } from "../../lib/query";
 
 const severityClasses: Record<Severity, string> = {
   info: "bg-info/10",
@@ -99,7 +100,7 @@ export function AlertBell({ currentRole }: AlertBellProps) {
     return () => window.removeEventListener("open-alert-bell", handler);
   }, []);
 
-  const refresh = () => queryClient.invalidateQueries({ queryKey: ALERTS_QUERY_KEY });
+  const refresh = () => invalidateAlerts(queryClient);
 
   const handleMarkRead = async (id: number) => {
     await markAlertRead(id);

@@ -39,8 +39,9 @@ function ToastItem({ toast: t }: { toast: Toast }) {
 
   return (
     <div
+      aria-atomic="true"
       className={cn(
-        "surface-overlay flex items-center gap-2 rounded-lg border px-3 py-2 text-sm shadow-overlay transition-[transform,opacity] ease-standard motion-reduce:translate-x-0 motion-reduce:scale-100 motion-reduce:opacity-100 motion-reduce:transition-none",
+        "surface-overlay mt-2 flex items-center gap-2 rounded-lg border px-3 py-2 text-sm shadow-overlay transition-[transform,opacity] ease-standard motion-reduce:translate-x-0 motion-reduce:scale-100 motion-reduce:opacity-100 motion-reduce:transition-none",
         t.exiting
           ? "translate-x-0.5 scale-[0.98] opacity-0 duration-fast"
           : entered
@@ -73,16 +74,26 @@ function ToastItem({ toast: t }: { toast: Toast }) {
 
 export function Toaster() {
   const toasts = useToasts();
-  if (!toasts.length) return null;
+  // Both live regions stay mounted even while empty: a region created in the
+  // same commit as its first message is not announced by NVDA or JAWS, which
+  // is how a failed sale used to go by in silence. Spacing is per-toast
+  // (`mt-2`) rather than a container gap so the empty region costs no height.
   return createPortal(
-    <div
-      role="status"
-      aria-atomic="true"
-      className="fixed bottom-4 right-4 z-50 flex flex-col gap-2"
-    >
-      {toasts.map((t) => (
-        <ToastItem key={t.id} toast={t} />
-      ))}
+    <div className="fixed bottom-4 right-4 z-50 flex flex-col">
+      <div role="status" className="flex flex-col">
+        {toasts
+          .filter((t) => t.variant !== "error")
+          .map((t) => (
+            <ToastItem key={t.id} toast={t} />
+          ))}
+      </div>
+      <div role="alert" className="flex flex-col">
+        {toasts
+          .filter((t) => t.variant === "error")
+          .map((t) => (
+            <ToastItem key={t.id} toast={t} />
+          ))}
+      </div>
     </div>,
     document.body,
   );

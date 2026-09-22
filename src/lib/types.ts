@@ -577,21 +577,7 @@ export interface UseBarcodeScanOptions {
 
 // ── POS Search Types ─────────────────────────────────────────────────────────
 // Shared between domain and POS slices
-
-export interface ItemSearchHit {
-  id: number;
-  sku_code: string;
-  barcode: string | null;
-  name: string;
-  brand: string | null;
-  retail_price_paise: number;
-  cost_paise: number;
-  unit_code: string;
-  unit_label: string;
-  sell_unit: string;
-  current_qty: number;
-  min_stock?: number;
-}
+// (ItemSearchHit is declared above, with the other item types.)
 
 export type FormulaSearchHit = {
   kind: "formula";

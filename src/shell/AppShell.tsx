@@ -745,7 +745,7 @@ function AccountMenu({ user, shopName, collapsed, onLock, onLogout, onSwitchUser
             type="button"
             role="menuitem"
             onClick={() => { onLock(); closeMenu(); }}
-            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-foreground transition-colors hover:bg-muted focus:bg-muted focus:outline-none"
+            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-foreground transition-colors hover:bg-muted focus:bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
           >
             <Lock className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
             Lock
@@ -755,7 +755,7 @@ function AccountMenu({ user, shopName, collapsed, onLock, onLogout, onSwitchUser
               type="button"
               role="menuitem"
               onClick={() => { onSwitchUser(); closeMenu(); }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-foreground transition-colors hover:bg-muted focus:bg-muted focus:outline-none"
+              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-foreground transition-colors hover:bg-muted focus:bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
             >
               <UserCheck className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
               Switch User
@@ -765,7 +765,7 @@ function AccountMenu({ user, shopName, collapsed, onLock, onLogout, onSwitchUser
             type="button"
             role="menuitem"
             onClick={() => { onLogout(); closeMenu(); }}
-            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-destructive transition-colors hover:bg-destructive/10 focus:bg-destructive/10 focus:outline-none"
+            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-destructive transition-colors hover:bg-destructive/10 focus:bg-destructive/10 outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
           >
             <LogOut className="h-4 w-4" aria-hidden="true" />
             Logout

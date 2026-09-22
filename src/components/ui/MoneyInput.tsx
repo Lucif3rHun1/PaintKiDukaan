@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 
 import { tryParseRupeesToPaise } from "../../lib/money";
 import { cn } from "./cn";
@@ -32,6 +32,7 @@ export function MoneyInput({
   className,
   tone = "light",
 }: MoneyInputProps) {
+  const errorId = useId();
   const [focused, setFocused] = useState(false);
   const [invalid, setInvalid] = useState(false);
   const [display, setDisplay] = useState(() => formatEditableValue(value));
@@ -66,47 +67,57 @@ export function MoneyInput({
   }
 
   return (
-    <div className={cn("flex items-center justify-end gap-1.5", className)}>
-      <span
-        className={cn(
-          "shrink-0 text-sm tabular-nums",
-          tone === "dark" ? "text-muted-foreground" : "text-muted-foreground",
-        )}
-      >
-        ₹
-      </span>
-      <input
-        type="text"
-        inputMode="decimal"
-        value={display}
-        onChange={(event) => {
-          setDisplay(event.target.value);
-          if (invalid) setInvalid(false);
-        }}
-        onFocus={() => {
-          setFocused(true);
-          setDisplay(formatEditableValue(value));
-        }}
-        onBlur={() => {
-          setFocused(false);
-          commitValue();
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") event.currentTarget.blur();
-        }}
-        disabled={disabled}
-        required={required}
-        min={min}
-        aria-invalid={invalid || undefined}
-        title={invalid ? "Enter a valid amount" : undefined}
-        className={cn(
-          "min-h-10 w-full rounded border px-2 py-1.5 text-right text-sm tabular-nums outline-none transition-colors disabled:cursor-not-allowed",
-          invalid && "border-destructive text-destructive focus:border-destructive focus:ring-destructive/20",
-          tone === "dark"
-            ? "border-border bg-background text-foreground placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:opacity-50"
-            : "border-border bg-background text-foreground placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:bg-muted disabled:text-muted-foreground",
-        )}
-      />
+    <div className={className}>
+      <div className="flex items-center justify-end gap-1.5">
+        <span
+          className={cn(
+            "shrink-0 text-sm tabular-nums",
+            tone === "dark" ? "text-muted-foreground" : "text-muted-foreground",
+          )}
+        >
+          ₹
+        </span>
+        <input
+          type="text"
+          inputMode="decimal"
+          value={display}
+          onChange={(event) => {
+            setDisplay(event.target.value);
+            if (invalid) setInvalid(false);
+          }}
+          onFocus={() => {
+            setFocused(true);
+            setDisplay(formatEditableValue(value));
+          }}
+          onBlur={() => {
+            setFocused(false);
+            commitValue();
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") event.currentTarget.blur();
+          }}
+          disabled={disabled}
+          required={required}
+          min={min}
+          aria-invalid={invalid || undefined}
+          aria-describedby={invalid ? errorId : undefined}
+          className={cn(
+            "min-h-10 w-full rounded border px-2 py-1.5 text-right text-sm tabular-nums outline-none transition-colors disabled:cursor-not-allowed",
+            invalid && "border-destructive text-destructive focus:border-destructive focus:ring-destructive/20",
+            tone === "dark"
+              ? "border-border bg-background text-foreground placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:opacity-50"
+              : "border-border bg-background text-foreground placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:bg-muted disabled:text-muted-foreground",
+          )}
+        />
+      </div>
+      {/* A rejected amount is never written through, so it needs a message a
+          cashier can actually read — a `title` tooltip reaches neither
+          keyboard nor screen reader. */}
+      {invalid && (
+        <p id={errorId} role="alert" className="mt-1 text-right text-xs text-destructive">
+          Enter a valid amount
+        </p>
+      )}
     </div>
   );
 }

@@ -96,6 +96,15 @@ export function ActionMenu({ label, actions, items, className }: Props) {
     });
   }
 
+  // Arrow keys move real DOM focus, not just a highlight — the highlight alone
+  // was invisible to assistive tech, so Enter could fire an item the screen
+  // reader had never announced.
+  const focusItem = useCallback((index: number) => {
+    menuRef.current
+      ?.querySelector<HTMLElement>(`[data-menu-index="${index}"]`)
+      ?.focus();
+  }, []);
+
   function closeOnBlur(event: React.FocusEvent<HTMLElement>) {
     const next = event.relatedTarget;
     if (
@@ -149,7 +158,10 @@ export function ActionMenu({ label, actions, items, className }: Props) {
       setPos({ top, left, placement });
     }
     compute();
-    function dismissOnScroll() {
+    function dismissOnScroll(event: Event) {
+      // Scrolling the menu's own overflow (arrowing past the visible items)
+      // must not dismiss it — only the page moving out from under it does.
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
       closeMenu();
     }
     window.addEventListener("scroll", dismissOnScroll, true);
@@ -173,11 +185,15 @@ export function ActionMenu({ label, actions, items, className }: Props) {
       if (enabledActions.length === 0) return;
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setActiveIndex((i) => (i + 1) % enabledActions.length);
+        const next = (activeIndex + 1) % enabledActions.length;
+        setActiveIndex(next);
+        focusItem(next);
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
-        setActiveIndex((i) => (i - 1 + enabledActions.length) % enabledActions.length);
+        const next = (activeIndex - 1 + enabledActions.length) % enabledActions.length;
+        setActiveIndex(next);
+        focusItem(next);
       }
       if (e.key === "Enter" && enabledActions[activeIndex]) {
         e.preventDefault();
@@ -190,11 +206,13 @@ export function ActionMenu({ label, actions, items, className }: Props) {
     }
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [open, activeIndex, enabledActions, closeMenu]);
+  }, [open, activeIndex, enabledActions, closeMenu, focusItem]);
 
   useEffect(() => {
-    if (open) setActiveIndex(0);
-  }, [open]);
+    if (!open) return;
+    setActiveIndex(0);
+    focusItem(0);
+  }, [open, focusItem]);
 
   useEffect(() => {
     if (!isClosing) return;
@@ -277,6 +295,7 @@ export function ActionMenu({ label, actions, items, className }: Props) {
                   key={action.label}
                   type="button"
                   role="menuitem"
+                  data-menu-index={enabledIndex >= 0 ? enabledIndex : undefined}
                   className={cn(
                     "flex min-h-10 w-full items-center gap-2 px-3 py-2 text-left text-sm outline-none transition-colors duration-fast disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
                     action.danger

@@ -1,7 +1,7 @@
 import { ipc as shellIpc } from "./shell/lib/ipc";
 import { lock, logoutForSwitch as securityLogoutForSwitch, touchActivity } from "./lib/security/ipc";
 import { toast } from "./lib/feedback/toast";
-import { Button, PageHeader, SkeletonRow, Toaster } from "./components/ui";
+import { Button, EmptyState, PageHeader, SkeletonRow, Toaster } from "./components/ui";
 import { Alert } from "./components/ui/Alert";
 import logo from "./assets/logo-64.png";
 import { AlertTriangle } from "lucide-react";
@@ -25,12 +25,10 @@ import { CustomerPaymentForm } from "./domain/customers/CustomerPaymentForm";
 import { VendorForm } from "./domain/vendors/VendorForm";
 import { VendorPaymentForm } from "./domain/vendors/VendorPaymentForm";
 import { VendorDetail } from "./domain/vendors/VendorDetail";
-import { listItems } from "./domain/items/api";
-import { listCustomers } from "./domain/customers/api";
-import { listVendors } from "./domain/vendors/api";
 import { listCustomerTypes } from "./domain/customerTypes/api";
 /* ── POS UI (Slice C) ────────────────────────────────────── */
 import { AppShell, type AppShellTab } from "./shell/AppShell";
+import { roleCanAccessShellTarget } from "./shell/access";
 import { InlineDialog } from "./components/ui/InlineDialog";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { UnsavedChangesModal } from "./components/ui/UnsavedChangesModal";
@@ -143,20 +141,8 @@ const HASH_REDIRECTS: Record<string, string> = {
   "#/pos/day-close": "#/day-close",
   "#/pos/reports": "#/reports/sales",
   "#/sales-report": "#/reports/sales",
+  "#/items/barcodes": "#/barcodes",
 };
-
-// Restore hash from localStorage if the current hash is empty.
-// Called once before React reads window.location.hash on startup.
-function restoreLastHash(): void {
-  if (typeof window === "undefined") return;
-  if (window.location.hash) return; // already has a route
-  const saved = localStorage.getItem("pkb:lastHash");
-  if (saved && saved !== "#/" && saved !== "") {
-    setHash(saved);
-    localStorage.removeItem("pkb:lastHash");
-  }
-}
-restoreLastHash();
 
 function readTab(): AppShellTab {
   const h = typeof window !== "undefined" ? window.location.hash : "";
@@ -175,18 +161,21 @@ function readTab(): AppShellTab {
   return "dashboard";
 }
 
-function readSalesSubRoute(): "list" | "new" | "return" | "return-list" | "return-detail" | "sale-detail" | "edit" {
+type SalesSubRoute =
+  | "list" | "new" | "return" | "return-list" | "return-detail" | "sale-detail" | "edit" | "not-found";
+
+function readSalesSubRoute(): SalesSubRoute {
   const h = window.location.hash.split("?")[0];
   if (h === "#/sales/new") return "new";
   if (h === "#/sales/return/new") return "return";
-  const detailMatch = h.match(/^#\/sales\/return\/(.+)$/);
   if (h === "#/sales/return") return "return-list";
-  if (detailMatch) return "return-detail";
-  const editMatch = h.match(/^#\/sales\/edit\/(\d+)$/);
-  if (editMatch) return "edit";
-  const saleDetail = h.match(/^#\/sales\/(\d+)$/);
-  if (saleDetail) return "sale-detail";
-  return "list";
+  // Ids are numeric everywhere; anything else under #/sales is a broken deep
+  // link and must not silently fall through to the list with the bad URL left
+  // in the address bar.
+  if (/^#\/sales\/return\/\d+$/.test(h)) return "return-detail";
+  if (/^#\/sales\/edit\/\d+$/.test(h)) return "edit";
+  if (/^#\/sales\/\d+$/.test(h)) return "sale-detail";
+  return h === "#/sales" || h === "#/sales/" ? "list" : "not-found";
 }
 
 function readFormulasSubRoute(): "list" | "detail" {
@@ -224,7 +213,7 @@ export default function App() {
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [keystoreErrorReason, setKeystoreErrorReason] = useState<string | null>(null);
   const [tab, setTab] = useState<AppShellTab>(readTab);
-  const [salesRoute, setSalesRoute] = useState<"list" | "new" | "return" | "return-list" | "return-detail" | "sale-detail" | "edit">(readSalesSubRoute);
+  const [salesRoute, setSalesRoute] = useState<SalesSubRoute>(readSalesSubRoute);
   const [inwardRoute, setInwardRoute] = useState<"list" | "new" | "detail">(readInwardSubRoute);
   const [formulasRoute, setFormulasRoute] = useState<"list" | "detail">(readFormulasSubRoute);
   /* ── Vendor modal state ───────────────────────────────── */
@@ -253,11 +242,6 @@ export default function App() {
         // eslint-disable-next-line no-console
         console.error("[App] failed to load customer types", e);
       });
-      // ponytail: warm the umbrella invalidation caches so first paint is instant.
-      // Errors swallowed — individual pages re-fetch on mount if these fail.
-      void queryClient.prefetchQuery({ queryKey: ["items"], queryFn: () => listItems({ limit: 5000 }) });
-      void queryClient.prefetchQuery({ queryKey: ["customers"], queryFn: () => listCustomers() });
-      void queryClient.prefetchQuery({ queryKey: ["vendors"], queryFn: () => listVendors() });
     }
   }, [phase]);
 
@@ -279,7 +263,9 @@ export default function App() {
   /* ── Bootstrap ─────────────────────────────────────────── */
   useEffect(() => {
     let cancelled = false;
-    if (applyHashRedirect()) return;
+    // Rewrites the fragment in place (no document reload), so bootstrap must
+    // still run — returning here left `phase` stuck on "loading" forever.
+    applyHashRedirect();
     console.log("[BOOT] Calling app_bootstrap...");
 
     // Race the bootstrap against a timeout so the UI never hangs forever if
@@ -330,12 +316,18 @@ export default function App() {
 
   /* ── Hash routing ──────────────────────────────────────── */
   const prevHash = useRef(window.location.hash);
+  /* Every piece of route state is derived from the hash, so both writers —
+   * the hashchange handler and executeNav — must recompute all of it here.
+   * executeNav used to set only `tab`, which left the sub-route stale and
+   * trapped the user in the dirty-form guard. */
+  const syncRoutesFromHash = useCallback(() => {
+    setTab(readTab());
+    setSalesRoute(readSalesSubRoute());
+    setInwardRoute(readInwardSubRoute());
+    setFormulasRoute(readFormulasSubRoute());
+  }, []);
+
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    if (window.location.hash === "#/items/barcodes") {
-      window.location.replace("#/barcodes");
-      return;
-    }
     let suppressing = false;
     const onHash = () => {
       if (suppressing) { suppressing = false; return; }
@@ -344,20 +336,32 @@ export default function App() {
         const targetHash = window.location.hash;
         const targetTab = readTab();
         suppressing = true;
-        setHash(prevHash.current);
+        // replace(), not setHash(): this undoes a navigation, so it must not
+        // push an entry and eat the user's Back history.
+        window.location.replace(prevHash.current);
         setPendingNav({ tab: targetTab, hash: targetHash });
         setShowNavGuard(true);
         return;
       }
       prevHash.current = window.location.hash;
-      setTab(readTab());
-      setSalesRoute(readSalesSubRoute());
-      setInwardRoute(readInwardSubRoute());
-      setFormulasRoute(readFormulasSubRoute());
+      syncRoutesFromHash();
     };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+  }, [syncRoutesFromHash]);
+
+  /* ── Role downgrade: bounce off a tab this role cannot open ─ */
+  // The locked phase is an early return inside App, so `tab` survives a
+  // lock/unlock. A lower-privileged user unlocking on, say, #/reports/sales
+  // would otherwise get an empty content area (RoleGuard has no fallback) with
+  // no nav item to click away from. Same access table the sidebar filters by.
+  const activeRole = session.user?.role;
+  useEffect(() => {
+    if (phase !== "unlocked" || !activeRole) return;
+    if (roleCanAccessShellTarget(activeRole, tab)) return;
+    setHash("#/");
+    setTab("dashboard");
+  }, [phase, activeRole, tab]);
 
   /* ── Activity tracking + idle auto-lock ───────────────── */
   // Single combined effect: the previous split added 6 window listeners
@@ -428,13 +432,15 @@ export default function App() {
       setShowNavGuard(true);
       return;
     }
-    setTab(t);
-    setHash(hash ?? (t === "dashboard" ? "#/" : `#/${t}`));
+    executeNav(t, hash);
   }
 
   function executeNav(t: AppShellTab, hash?: string) {
-    setTab(t);
     setHash(hash ?? (t === "dashboard" ? "#/" : `#/${t}`));
+    // The hash is live immediately (only the event is async), and the queued
+    // hashchange is still blocked by the dirty flag when this runs from the
+    // nav guard — so derive every route state here rather than waiting for it.
+    syncRoutesFromHash();
   }
 
   const doWipe = useCallback(async () => {
@@ -658,6 +664,17 @@ export default function App() {
           </ErrorBoundary>
         );
       })() : null}
+      {tab === "sales" && salesRoute === "not-found" ? (
+        <EmptyState
+          title="Page not found"
+          description={`No sales page matches ${window.location.hash}.`}
+          primary={
+            <Button type="button" onClick={() => setHash("#/sales")}>
+              Back to sales
+            </Button>
+          }
+        />
+      ) : null}
         </RoleGuard>
       )}
       {tab === "inward" && (
@@ -969,15 +986,6 @@ export default function App() {
       <UnsavedChangesModal
         open={showNavGuard}
         onSaveDraft={() => {
-          const nav = pendingNav;
-          const shouldQuit = pendingQuit;
-          setShowNavGuard(false);
-          setPendingNav(null);
-          setPendingQuit(false);
-          if (shouldQuit) void getCurrentWindow().close();
-          if (nav) executeNav(nav.tab, nav.hash);
-        }}
-        onDiscard={() => {
           const nav = pendingNav;
           const shouldQuit = pendingQuit;
           setShowNavGuard(false);

@@ -20,13 +20,22 @@
   --muted-foreground: 215.4 16.3% 46.9%;
   --accent: 210 40% 96.1%;
   --accent-foreground: 222.2 47.4% 11.2%;
-  --destructive: 0 84.2% 60.2%;
+  /* Status tokens double as the text colour AND the tint fill (`text-success`
+   * on `bg-success/10`), so each one has to clear 4.5:1 against a 10% wash of
+   * itself, not just against white — a much darker bar. Lightening any of
+   * these re-breaks WCAG AA on every StockStatusBadge, Alert and Badge.
+   * Ratios (text on its own /10 tint over the white panel / over
+   * `--surface-sunken`, the darkest surface a badge sits on):
+   *   success 4.97 / 4.56 · warning 4.97 / 4.56
+   *   destructive 5.80 / 5.32 (and 6.25 on `--surface-risk`) · info 5.71 / 5.24
+   * Guarded by tests/frontend/clusterC-status-contrast.test.ts. */
+  --destructive: 0 74% 40%;
   --destructive-foreground: 210 40% 98%;
-  --success: 142 71% 38%;
+  --success: 142 71% 27%;
   --success-foreground: 210 40% 98%;
-  --warning: 38 82% 38%;
+  --warning: 38 82% 30%;
   --warning-foreground: 210 40% 98%;
-  --info: 199 80% 40%;
+  --info: 199 80% 30%;
   --info-foreground: 210 40% 98%;
   --page-blue: var(--primary);
   --page-green: var(--success);
@@ -117,14 +126,24 @@
   --muted-foreground: 215 20.2% 65.1%;
   --accent: 217.2 32.6% 17.5%;
   --accent-foreground: 210 40% 98%;
-  --destructive: 0 72% 51%;
-  --destructive-foreground: 210 40% 98%;
+  /* Dark inverts the constraint: the tint is dark, so the token has to be
+   * LIGHT to clear 4.5:1 on it. `--destructive` at 51% failed every tinted
+   * pairing (3.83 on /10, 3.52 on `--surface-risk`); at 72% it reads
+   * 6.54 / 5.53 on /10 and /20 over the panel, 5.39 / 4.52 over
+   * `--surface-sunken`, 6.41 on `--surface-risk`.
+   * A light fill needs a dark foreground — dark `--warning-foreground` was
+   * already the only one built that way, and near-white on the other three
+   * solid fills failed badly (destructive 4.58, success 2.19, info 2.72).
+   * All three now take the same dark ink as `--primary-foreground`:
+   * destructive 6.78, success 7.77, info 6.26. */
+  --destructive: 0 84% 72%;
+  --destructive-foreground: 222.2 47.4% 11.2%;
   --success: 142 71% 45%;
-  --success-foreground: 210 40% 98%;
+  --success-foreground: 222.2 47.4% 11.2%;
   --warning: 38 92% 50%;
   --warning-foreground: 20 30% 20%;
   --info: 199 89% 48%;
-  --info-foreground: 210 40% 98%;
+  --info-foreground: 222.2 47.4% 11.2%;
   --page-blue: var(--primary);
   --page-green: var(--success);
   --page-amber: var(--warning);

@@ -222,13 +222,17 @@ export function DatePicker({ value, onChange, placeholder = "Pick date", classNa
                   key={d}
                   type="button"
                   onClick={() => select(viewYear, viewMonth, d)}
-                  aria-current={isSelected ? "date" : undefined}
+                  aria-label={`${d} ${MONTHS[viewMonth]} ${viewYear}`}
+                  aria-current={isToday ? "date" : undefined}
+                  aria-pressed={isSelected}
                   className={cn(
                     "h-10 w-10 rounded text-sm transition-colors",
                     isSelected
                       ? "bg-primary text-primary-foreground font-medium"
                       : isToday
-                        ? "bg-accent text-accent-foreground font-medium"
+                        ? // Underline, not just the 1.10:1 accent tint — colour
+                          // must not be the only signal for "today".
+                          "bg-accent text-accent-foreground font-medium underline underline-offset-2"
                         : "text-foreground hover:bg-accent",
                   )}
                 >

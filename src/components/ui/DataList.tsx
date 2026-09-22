@@ -341,20 +341,20 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
   const onKeyDown = useCallback(
     (e: KeyboardEvent<HTMLDivElement>) => {
       if (dataRowIndices.length === 0) return;
-      if (e.key === "ArrowDown") {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
-        setFocusedIndex((cur) => {
-          if (cur === null) return dataRowIndices[0];
-          const pos = dataRowIndices.indexOf(cur);
-          return dataRowIndices[Math.min(dataRowIndices.length - 1, pos + 1)] ?? cur;
-        });
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setFocusedIndex((cur) => {
-          if (cur === null) return dataRowIndices[0];
-          const pos = dataRowIndices.indexOf(cur);
-          return dataRowIndices[Math.max(0, pos - 1)] ?? cur;
-        });
+        const pos = focusedIndex === null ? -1 : dataRowIndices.indexOf(focusedIndex);
+        const nextPos =
+          e.key === "ArrowDown"
+            ? Math.min(dataRowIndices.length - 1, pos + 1)
+            : Math.max(0, pos - 1);
+        const next = pos < 0 ? dataRowIndices[0] : dataRowIndices[nextPos];
+        setFocusedIndex(next);
+        // Move real DOM focus as well: the ring alone left the screen reader
+        // announcing one row while Enter opened another.
+        scrollerRef.current
+          ?.querySelector<HTMLElement>(`[data-row-index="${next}"]`)
+          ?.focus();
       } else if (e.key === "Enter" && focusedIndex !== null && onRowClick) {
         const row = rows[focusedIndex];
         if (row) {
@@ -483,47 +483,76 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
       >
         {caption ? <div className="sr-only">{caption}</div> : null}
         <div className="surface-translucent sticky top-0 z-10 flex [box-shadow:inset_0_-1px_0_0_theme(colors.border)] text-left text-xs uppercase text-muted-foreground" role="row">
-          {finalColumns.map((col, colIdx) => (
-            <div
-              key={col.id ?? (typeof col.header === "string" ? col.header : undefined) ?? `col-${colIdx}`}
-              role="columnheader"
-              style={cellStyle(col)}
-              className={cn(
-                "flex items-center px-3 py-2 font-medium transition-colors duration-fast motion-reduce:transition-none",
-                alignClass(col.align),
-                col.sortable && col.sortField && "cursor-pointer select-none hover:text-foreground hover:bg-muted/50",
-                col.className,
-              )}
-              onClick={
-                col.sortable && col.sortField
-                  ? () => {
-                      if (sortField !== col.sortField) {
-                        setSort(col.sortField!, "asc");
-                      } else if (sortDir === "asc") {
-                        setSort(col.sortField!, "desc");
-                      } else {
-                        setSort(null, null);
+          {finalColumns.map((col, colIdx) => {
+            const colSortField = col.sortable ? col.sortField : undefined;
+            const isSorted = colSortField != null && colSortField === sortField;
+            // A sortable header is a focusable grid cell: Tab reaches it and
+            // Enter/Space fire the same toggle as a click, and aria-sort tells
+            // assistive tech the direction the bare chevron only draws.
+            const toggleSort = colSortField
+              ? () => {
+                  if (sortField !== colSortField) {
+                    setSort(colSortField, "asc");
+                  } else if (sortDir === "asc") {
+                    setSort(colSortField, "desc");
+                  } else {
+                    setSort(null, null);
+                  }
+                }
+              : undefined;
+            return (
+              <div
+                key={col.id ?? (typeof col.header === "string" ? col.header : undefined) ?? `col-${colIdx}`}
+                role="columnheader"
+                aria-sort={
+                  colSortField
+                    ? isSorted && sortDir
+                      ? sortDir === "asc"
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                    : undefined
+                }
+                style={cellStyle(col)}
+                tabIndex={toggleSort ? 0 : undefined}
+                onClick={toggleSort}
+                onKeyDown={
+                  toggleSort
+                    ? (e) => {
+                        if (e.key !== "Enter" && e.key !== " ") return;
+                        // Stop here: the grid's own Enter handler would open
+                        // whichever row was last focused.
+                        e.preventDefault();
+                        e.stopPropagation();
+                        toggleSort();
                       }
-                    }
-                  : undefined
-              }
-            >
-              <span className="inline-flex items-center gap-1">
-                {col.header}
-                {col.sortable && col.sortField === sortField ? (
-                  sortDir === "asc" ? (
-                    <ChevronUp className="h-3 w-3" />
-                  ) : sortDir === "desc" ? (
-                    <ChevronDown className="h-3 w-3" />
-                  ) : (
-                    <X className="h-3 w-3 opacity-30" />
-                  )
-                ) : col.sortable && col.sortField ? (
-                  <ChevronsUpDown className="h-3 w-3 opacity-30" />
-                ) : null}
-              </span>
-            </div>
-          ))}
+                    : undefined
+                }
+                className={cn(
+                  "flex items-center px-3 py-2 font-medium transition-colors duration-fast motion-reduce:transition-none",
+                  alignClass(col.align),
+                  toggleSort &&
+                    "cursor-pointer select-none outline-none hover:text-foreground hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40",
+                  col.className,
+                )}
+              >
+                <span className="inline-flex items-center gap-1">
+                  {col.header}
+                  {isSorted ? (
+                    sortDir === "asc" ? (
+                      <ChevronUp className="h-3 w-3" aria-hidden="true" />
+                    ) : sortDir === "desc" ? (
+                      <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                    ) : (
+                      <X className="h-3 w-3 opacity-30" aria-hidden="true" />
+                    )
+                  ) : colSortField ? (
+                    <ChevronsUpDown className="h-3 w-3 opacity-30" aria-hidden="true" />
+                  ) : null}
+                </span>
+              </div>
+            );
+          })}
           {rowActions ? <div role="columnheader" className="ml-auto w-12 px-3 py-2" aria-label="Actions" /> : null}
         </div>
         <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative" }}>

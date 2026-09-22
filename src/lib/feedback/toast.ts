@@ -35,6 +35,7 @@ function getSnapshot() {
 
 // ponytail: cap at 8 to prevent unbounded growth on error loops
 const MAX_TOASTS = 8;
+const AUTO_DISMISS_MS = 4000;
 const EXIT_DURATION_MS = 120;
 
 function removeToast(id: string) {
@@ -55,9 +56,15 @@ function addToast(variant: ToastVariant, message: string, href?: string) {
   if (next.length > MAX_TOASTS) next.splice(0, next.length - MAX_TOASTS);
   toasts = next;
   emit();
-  setTimeout(() => {
-    removeToast(id);
-  }, 4000);
+  // Errors stay until dismissed. Four seconds is not enough for a cashier
+  // mid-bill to read one, and the only in-app log viewer that could recover
+  // the text afterwards is owner-gated. Toaster renders a Dismiss button on
+  // every toast, so a sticky one is still one click away.
+  if (variant !== "error") {
+    setTimeout(() => {
+      removeToast(id);
+    }, AUTO_DISMISS_MS);
+  }
 }
 
 export const toast = {

@@ -20,6 +20,7 @@ import {
   roleCanReadDayClose,
   type DashTab,
 } from "./dashboard/access";
+import { invalidateAlerts } from "../../lib/query";
 
 const BusinessTab = lazy(() =>
   import("./dashboard/BusinessTab").then((module) => ({ default: module.BusinessTab })),
@@ -111,7 +112,7 @@ export function Dashboard() {
 
   const handleDismissAlert = async (id: number) => {
     await markAlertRead(id);
-    void queryClient.invalidateQueries({ queryKey: ALERTS_QUERY_KEY });
+    void invalidateAlerts(queryClient);
   };
 
   return (
