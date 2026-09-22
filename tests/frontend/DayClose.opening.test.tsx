@@ -92,7 +92,9 @@ describe("DayClosePage opening cash", () => {
     const dialog = await screen.findByRole("dialog", { name: /choose date/i });
     const todayDay = new Date().getDate();
     const targetDay = todayDay === 1 ? "2" : "1";
-    await ue.click(within(dialog).getByRole("button", { name: targetDay }));
+    // Day buttons are labelled with the full date ("1 Sep 2026") for screen
+    // readers, so anchor on the day number followed by a space.
+    await ue.click(within(dialog).getByRole("button", { name: new RegExp(`^${targetDay} `) }));
 
     await waitFor(() =>
       expect(mockedLastOpening.mock.calls.length).toBeGreaterThan(callsBefore),

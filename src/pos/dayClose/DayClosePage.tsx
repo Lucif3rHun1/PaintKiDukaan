@@ -11,7 +11,7 @@ const VARIANCE_TOLERANCE_PAISE = 500; // ₹5
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, CheckCircle2 } from "lucide-react";
-import { invalidateList } from "@/lib/query/invalidateList";
+import { invalidateDashboard, invalidateList } from "@/lib/query/invalidateList";
 import {
   Alert,
   Button,
@@ -295,7 +295,7 @@ export default function DayClosePage({ user }: Props) {
         notes: notes || null,
         backup_decision: decision,
       });
-      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void invalidateDashboard(queryClient);
       void invalidateList(queryClient, "cmd_list_day_close_paged");
       setPreview(pv);
       void resetDraft();
@@ -573,18 +573,23 @@ export default function DayClosePage({ user }: Props) {
                 }
               />
             </div>
+            {formError && (
+              <div className="rounded-lg bg-destructive/10 px-4 py-2 text-sm text-destructive" role="alert" aria-live="assertive">
+                {formError}
+              </div>
+            )}
             <div ref={confirmActionsRef} className="flex flex-wrap justify-end gap-2 border-t border-border pt-4">
               {gate?.needs_prompt ? (
                 <>
-                  <Button onClick={() => submit("back_up")} loading={submitting}>
+                  <Button onClick={() => submit("back_up")} loading={submitting} disabled={alreadyClosed}>
                     Back up &amp; close
                   </Button>
-                  <Button variant="secondary" onClick={() => submit("skip")} loading={submitting}>
+                  <Button variant="secondary" onClick={() => submit("skip")} loading={submitting} disabled={alreadyClosed}>
                     Skip backup &amp; close
                   </Button>
                 </>
               ) : (
-                <Button onClick={() => submit("fresh")} loading={submitting} data-testid="close-day">
+                <Button onClick={() => submit("fresh")} loading={submitting} disabled={alreadyClosed} data-testid="close-day">
                   Confirm close
                 </Button>
               )}

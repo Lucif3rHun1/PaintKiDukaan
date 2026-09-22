@@ -8,8 +8,8 @@
 
 use crate::common::*;
 use paintkiduakan_lib::commands::day_close::{
-    self, cash_sales_for, count_active_cashiers, trigger_day_close, trigger_day_close_auto_mode,
-    trigger_day_close_shop, DayCloseError, DayCloseMode,
+    self, cash_sales_for, count_active_cashiers, last_opening_for, trigger_day_close,
+    trigger_day_close_auto_mode, trigger_day_close_shop, DayCloseError, DayCloseMode,
 };
 use paintkiduakan_lib::commands::sales::{
     create_final_bill, create_quotation, create_sale_return, CreateSaleReturnLine,
@@ -259,13 +259,19 @@ fn trigger_day_close_carries_over_opening_from_previous_close() {
         )
         .expect("yesterday close");
     });
-    // Today: opening_cash=0 → falls back to yesterday's actual (1000).
+    // The carry-forward is a form prefill, not a backend substitution: a
+    // literal 0 is honored (shops that bank the drawer nightly open at ₹0),
+    // so `last_opening_for` is what offers yesterday's actual to the operator.
+    assert_eq!(
+        last_opening_for(&fx.db, OWNER_ID, TEST_DAY).expect("prefill"),
+        1000
+    );
     let id = trigger_day_close(
         &fx.db,
         OWNER_ID,
         day_close::NewDayClose {
             date: Some(TEST_DAY.into()),
-            opening_cash: 0,
+            opening_cash: 1000,
             cash_in: 0,
             cash_out: 0,
             counted_cash: 1000,
