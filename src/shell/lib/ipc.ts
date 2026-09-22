@@ -206,12 +206,12 @@ export const ipc = {
   backupNow: (passphrase: string) =>
     invoke<BackupMetadata>("backup_now", { passphrase }),
   restore: (path: string, passphrase: string) =>
-    invoke<void>("restore", { path }),
+    invoke<void>("restore", { path, passphrase }),
   testRestore: (path: string, passphrase: string) =>
-    invoke<TestRestoreResult>("test_restore", { path }),
+    invoke<TestRestoreResult>("test_restore", { path, passphrase }),
   backupStatus: () => invoke<BackupStatus>("backup_status"),
   restoreIntoFirstLaunch: (envelopePath: string, passphrase: string) =>
-    invoke<void>("restore_into_first_launch", { path: envelopePath }),
+    invoke<void>("restore_into_first_launch", { path: envelopePath, passphrase }),
   pickBackupFile: () => invoke<string | null>("cmd_pick_backup_file"),
   discoverSystemPrinters: () => invoke<DiscoveredPrinter[]>("discover_system_printers"),
   printEscPosReceipt: (printerName: string, receiptData: Record<string, unknown>) =>

@@ -9,12 +9,14 @@
 //! `AppState.recovery_passphrase` is `None` (the in-memory-only field is `None`
 //! after every app restart). That fallback keeps *manual* and *day-close*
 //! backups working, but the resulting envelope can only be opened with the DEK
-//! hex — and `restore` / `test_restore` only ever offer
-//! `state.recovery_passphrase`. An unattended backup nobody can restore is
+//! hex, which exists on this machine alone — so it is worthless in the disaster
+//! backups exist for. An unattended backup nobody can restore off-machine is
 //! worse than no backup, so the scheduler refuses to run without a real
-//! passphrase in memory and lets the backup show as overdue in the UI instead.
+//! passphrase in memory, warns once when it does, and lets the backup show as
+//! overdue in the UI instead.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Default gap between automatic backups, in hours.
@@ -26,6 +28,11 @@ pub const DEFAULT_RETENTION_COUNT: i64 = 7;
 /// How often the background task wakes up to re-evaluate. Short relative to
 /// the interval so a mid-session settings change takes effect quickly.
 const TICK: Duration = Duration::from_secs(15 * 60);
+
+/// Set once the "backups are paused" warning has been logged, so the
+/// 15-minute tick does not repeat the same line every quarter hour. Cleared
+/// again as soon as a backup runs, so a later pause is reported afresh.
+static WARNED_NO_PASSPHRASE: AtomicBool = AtomicBool::new(false);
 
 /// Why a scheduler tick did or did not take a backup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,8 +156,20 @@ fn tick<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         now,
         cfg.interval_hours,
     ) {
-        Decision::SkipNoPassphrase | Decision::SkipNotDue => return,
-        Decision::Run => {}
+        Decision::SkipNoPassphrase => {
+            // Silence here is how a shop ends up six months later with one
+            // envelope from the day it was set up: the passphrase is
+            // in-memory only, so every restart pauses automatic backups.
+            if !WARNED_NO_PASSPHRASE.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "[backup] automatic backups paused: no recovery passphrase in memory. \
+                     Re-enter it in Settings to resume."
+                );
+            }
+            return;
+        }
+        Decision::SkipNotDue => return,
+        Decision::Run => WARNED_NO_PASSPHRASE.store(false, Ordering::Relaxed),
     }
 
     match crate::commands::backup::do_backup(state, app, None) {

@@ -259,7 +259,7 @@ pub fn encrypt_snapshot(
     rand_core::OsRng.fill_bytes(&mut salt);
     rand_core::OsRng.fill_bytes(&mut nonce_prefix);
 
-    let mut key = kdf::derive_backup_key(recovery_passphrase, &salt);
+    let mut key = kdf::derive_backup_key(recovery_passphrase, &salt)?;
 
     let created_at_unix_ms = now_unix_ms();
     let header = Pkb1Header {
@@ -345,7 +345,7 @@ pub fn decrypt_and_verify(
         header.argon2_m_cost_kib,
         header.argon2_t_cost,
         header.argon2_p_cost,
-    );
+    )?;
     // body if it fits in a single chunk). The manifest lives at the start of
     // that first plaintext chunk, so we must decrypt the full chunk before we
     // can know how much DB/wrapper data follows.
@@ -415,20 +415,18 @@ pub fn decrypt_and_verify(
 
 /// Atomically replace `live_db` with `new_db`.
 ///
-/// The existing live database is moved to `<live_db>.prev`. The new database is
-/// then moved into place. If `live_db` and `new_db` live on different
+/// The existing live database is moved to `<live_db>.<unix_ms>.prev`. The
+/// timestamp matters: a second restore must not delete the rollback copy the
+/// first one made, which is the shop's only pre-restore data. The new database
+/// is then moved into place. If `live_db` and `new_db` live on different
 /// filesystems, the fallback copies `new_db` into place and removes the source
 /// so the restore still succeeds.
 ///
 /// Returns the path to the `.prev` file so callers can roll back on error.
 pub fn atomic_swap(live_db: &Path, new_db: &Path) -> BackupResult<std::path::PathBuf> {
-    let prev_path = live_db.with_extension("prev");
-    // ponytail: remove stale .prev if present — rename fails if dest exists
-    if prev_path.exists() {
-        log::warn!("removing stale .prev: {}", prev_path.display());
-        fs::remove_file(&prev_path)?;
-    }
+    let prev_path = live_db.with_extension(format!("{}.prev", now_unix_ms()));
     fs::rename(live_db, &prev_path)?;
+    log::info!("previous database preserved at {}", prev_path.display());
 
     // Prefer atomic rename; fall back to copy+delete so a cross-filesystem
     // restore still succeeds.
@@ -436,6 +434,25 @@ pub fn atomic_swap(live_db: &Path, new_db: &Path) -> BackupResult<std::path::Pat
         fs::copy(new_db, live_db)?;
         fs::remove_file(new_db)?;
     }
+
+    // The live DB runs in WAL mode, so `-wal`/`-shm` beside it hold frames
+    // belonging to the database we just moved aside. SQLite never cross-checks
+    // a WAL against its main file, so left in place they would replay
+    // pre-restore pages into the restored one. Move them with the rollback
+    // copy, which both clears the live path and keeps `.prev` complete.
+    for (ext, suffix) in [("db-wal", "-wal"), ("db-shm", "-shm")] {
+        let from = live_db.with_extension(ext);
+        if !from.exists() {
+            continue;
+        }
+        let mut to = prev_path.clone().into_os_string();
+        to.push(suffix);
+        if let Err(e) = fs::rename(&from, std::path::PathBuf::from(to)) {
+            log::warn!("could not move {} aside ({e}); deleting it", from.display());
+            fs::remove_file(&from)?;
+        }
+    }
+
     Ok(prev_path)
 }
 
@@ -545,8 +562,8 @@ mod tests {
     #[test]
     fn kdf_derive_is_deterministic() {
         let salt = [7u8; 16];
-        let k1 = kdf::derive_backup_key("correct horse battery staple", &salt);
-        let k2 = kdf::derive_backup_key("correct horse battery staple", &salt);
+        let k1 = kdf::derive_backup_key("correct horse battery staple", &salt).unwrap();
+        let k2 = kdf::derive_backup_key("correct horse battery staple", &salt).unwrap();
         assert_eq!(k1, k2);
     }
 
@@ -554,8 +571,8 @@ mod tests {
     fn kdf_different_salts_differ() {
         let salt1 = [7u8; 16];
         let salt2 = [8u8; 16];
-        let k1 = kdf::derive_backup_key("correct horse battery staple", &salt1);
-        let k2 = kdf::derive_backup_key("correct horse battery staple", &salt2);
+        let k1 = kdf::derive_backup_key("correct horse battery staple", &salt1).unwrap();
+        let k2 = kdf::derive_backup_key("correct horse battery staple", &salt2).unwrap();
         assert_ne!(k1, k2);
     }
 
@@ -674,6 +691,41 @@ mod tests {
         let result = test_restore(&envelope, "p")?;
         assert!(result.ok);
         assert_eq!(result.db_quick_check, "ok");
+        Ok(())
+    }
+
+    /// Regression: the live DB runs in WAL mode. Leaving `-wal`/`-shm` beside
+    /// the restored file lets SQLite replay pre-restore pages into it, and a
+    /// second restore must not delete the first one's rollback copy.
+    #[test]
+    fn atomic_swap_moves_wal_sidecars_and_keeps_every_rollback() -> BackupResult<()> {
+        let dir = tempfile::tempdir()?;
+        let live = dir.path().join("live.db");
+
+        fs::write(&live, b"first")?;
+        fs::write(dir.path().join("live.db-wal"), b"stale-wal")?;
+        fs::write(dir.path().join("live.db-shm"), b"stale-shm")?;
+        let incoming = dir.path().join("incoming-1.db");
+        fs::write(&incoming, b"second")?;
+        let prev1 = atomic_swap(&live, &incoming)?;
+
+        assert_eq!(fs::read(&live)?, b"second");
+        assert_eq!(fs::read(&prev1)?, b"first");
+        assert!(!dir.path().join("live.db-wal").exists());
+        assert!(!dir.path().join("live.db-shm").exists());
+        // The rollback copy keeps its own frames, so `.prev` is still complete.
+        let mut wal = prev1.clone().into_os_string();
+        wal.push("-wal");
+        assert_eq!(fs::read(std::path::PathBuf::from(wal))?, b"stale-wal");
+
+        // A second restore must not destroy the first rollback copy.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let incoming2 = dir.path().join("incoming-2.db");
+        fs::write(&incoming2, b"third")?;
+        let prev2 = atomic_swap(&live, &incoming2)?;
+        assert_ne!(prev1, prev2);
+        assert_eq!(fs::read(&prev1)?, b"first");
+        assert_eq!(fs::read(&prev2)?, b"second");
         Ok(())
     }
 }

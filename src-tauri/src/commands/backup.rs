@@ -23,50 +23,20 @@ use crate::security::ipc_auth;
 
 const PKB1_MAGIC: &[u8; 4] = b"PKB1";
 
-fn canonicalize_and_validate_path<R: tauri::Runtime>(
-    raw: &str,
-    app: &tauri::AppHandle<R>,
-) -> Result<PathBuf, String> {
-    let path = PathBuf::from(raw);
-    let canonical =
-        dunce::canonicalize(&path).map_err(|e| format!("path not found or inaccessible: {e}"))?;
-
-    if canonical != dunce::canonicalize(&canonical).unwrap_or(canonical.clone()) {
-        return Err("path canonicalization failed".into());
+/// Canonicalise a caller-supplied envelope path.
+///
+/// There is deliberately no directory allowlist. The owner picks the file
+/// through `cmd_pick_backup_file`, and the backups that survive a dead machine
+/// live on a USB stick, the Desktop or a synced folder — never in the app's own
+/// `backups` directory, which is empty on the replacement PC. What makes a
+/// restore safe is the PKB1 magic check plus AES-256-GCM authentication
+/// against a key the caller must supply, not where the file sits.
+fn canonicalize_and_validate_path(raw: &str) -> Result<PathBuf, String> {
+    let canonical = dunce::canonicalize(PathBuf::from(raw))
+        .map_err(|e| format!("path not found or inaccessible: {e}"))?;
+    if !canonical.is_file() {
+        return Err("backup path is not a file".into());
     }
-
-    // Resolve configured backup targets — the canonical path MUST live
-    // inside one of these directories (or the OS temp dir for test-restore).
-    let live_db_dir = resolve_live_db_path(app)
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_default();
-
-    let targets = crate::backup::list_backup_targets()
-        .map_err(|e| format!("cannot resolve backup targets: {e}"))?;
-    let mut allowed_dirs: Vec<PathBuf> = targets
-        .iter()
-        .map(|t| PathBuf::from(&t.path))
-        .chain(std::iter::once(live_db_dir))
-        .chain(std::iter::once(std::env::temp_dir()))
-        .collect();
-    allowed_dirs.dedup();
-
-    let is_allowed = allowed_dirs.iter().any(|dir| {
-        if let Ok(canon_dir) = dunce::canonicalize(dir) {
-            canonical.starts_with(&canon_dir)
-        } else {
-            false
-        }
-    });
-
-    if !is_allowed {
-        return Err(format!(
-            "path not in allowed backup directory: {}",
-            canonical.display()
-        ));
-    }
-
     Ok(canonical)
 }
 
@@ -295,18 +265,27 @@ pub(crate) fn do_backup<R: tauri::Runtime>(
     result
 }
 
-/// Candidate envelope keys for a restore, in the same order `do_backup`
-/// picks one: the in-memory recovery passphrase first, then the SQLCipher
-/// DEK hex it falls back to when the passphrase is not in memory (which is
-/// every day-close backup after an app restart).
+/// Candidate envelope keys for a restore: what the caller just typed in the
+/// restore dialog first, then the same two `do_backup` picks from — the
+/// in-memory recovery passphrase, then the SQLCipher DEK hex it falls back to
+/// when the passphrase is not in memory (which is every day-close backup after
+/// an app restart).
+///
+/// The caller-supplied passphrase has to come first and has to exist at all:
+/// `state.recovery_passphrase` is in-memory only and is `None` after every
+/// restart, and on a replacement machine there is no DEK either, so it is the
+/// only key a portable envelope can ever be opened with.
 ///
 /// RESIDUAL RISK: a DEK-keyed envelope is machine-bound. The DEK only exists
 /// on this machine, so such a backup will NOT open after a drive or machine
 /// replacement — exactly the disaster backups exist for. Only a
 /// passphrase-keyed backup is portable; `BackupStatus.last_backup_portable`
 /// surfaces which kind the last backup was.
-fn restore_key_candidates(state: &AppState) -> Vec<Zeroizing<String>> {
+fn restore_key_candidates(state: &AppState, supplied: Option<String>) -> Vec<Zeroizing<String>> {
     let mut keys: Vec<Zeroizing<String>> = Vec::new();
+    if let Some(p) = supplied.filter(|p| !p.is_empty()) {
+        keys.push(Zeroizing::new(p));
+    }
     if let Ok(g) = state.recovery_passphrase.lock() {
         if let Some(p) = g.clone() {
             keys.push(p);
@@ -325,10 +304,11 @@ fn restore_key_candidates(state: &AppState) -> Vec<Zeroizing<String>> {
 /// Run `op` against each candidate key until one opens the envelope.
 fn with_restore_keys<T>(
     state: &AppState,
+    supplied: Option<String>,
     what: &str,
     mut op: impl FnMut(&str) -> Result<T, BackupError>,
 ) -> Result<T, String> {
-    let keys = restore_key_candidates(state);
+    let keys = restore_key_candidates(state, supplied);
     let mut last: Option<BackupError> = None;
     for key in &keys {
         match op(key) {
@@ -373,11 +353,12 @@ pub fn restore<R: tauri::Runtime>(
     state: State<'_, AppState>,
     app: tauri::AppHandle<R>,
     path: String,
+    passphrase: Option<String>,
 ) -> Result<(), String> {
     if let Err(e) = ipc_auth::authorize_err("restore", state.inner()) {
         return Err(e.to_string());
     }
-    let canonical = canonicalize_and_validate_path(&path, &app)?;
+    let canonical = canonicalize_and_validate_path(&path)?;
     validate_envelope_magic(&canonical)?;
 
     let live_db = resolve_live_db_path(&app);
@@ -385,9 +366,25 @@ pub fn restore<R: tauri::Runtime>(
     let temp_plaintext = NamedTempFile::new().map_err(|e| err_str(BackupError::Io(e)))?;
     let temp_path = temp_plaintext.path().to_path_buf();
 
-    with_restore_keys(state.inner(), "restore", |key| {
+    with_restore_keys(state.inner(), passphrase, "restore", |key| {
         decrypt_and_verify(&canonical, key, &temp_path)
     })?;
+
+    // AEAD only proves the envelope round-tripped intact; it says nothing
+    // about whether the pages inside were healthy when the snapshot was taken.
+    // Gate the swap the same way `test_restore` does, so a corrupt snapshot
+    // never replaces a live database that was fine.
+    {
+        let conn = rusqlite::Connection::open(&temp_path).map_err(|e| err_str(e.into()))?;
+        let quick_check: String = conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| err_str(e.into()))?;
+        if !quick_check.eq_ignore_ascii_case("ok") {
+            return Err(format!(
+                "restore failed: database quick_check reported: {quick_check}"
+            ));
+        }
+    }
 
     atomic_swap(&live_db, &temp_path).map_err(err_str)?;
 
@@ -402,32 +399,44 @@ pub fn restore<R: tauri::Runtime>(
 }
 
 /// Decrypt a `.pkb1` envelope directly into the first-launch target location.
+///
+/// This is the only route a backup has onto a replacement machine, so it runs
+/// before any session can exist and is ACL'd `public`. The bootstrap-only
+/// window is enforced by state instead: `app_bootstrap` calls it first launch
+/// exactly when the live database file is absent, so once that file exists the
+/// shop is set up and the owner-gated `restore` is the way back.
 #[tauri::command(rename_all = "snake_case")]
 pub fn restore_into_first_launch<R: tauri::Runtime>(
     state: State<'_, AppState>,
     app: tauri::AppHandle<R>,
     path: String,
+    passphrase: Option<String>,
 ) -> Result<(), String> {
     if let Err(e) = ipc_auth::authorize_err("restore_into_first_launch", state.inner()) {
         return Err(e.to_string());
     }
-    let canonical = canonicalize_and_validate_path(&path, &app)?;
-    validate_envelope_magic(&canonical)?;
 
     let target_db = app
         .path()
         .app_data_dir()
         .map(|d| d.join(obs!("paintkiduakan.db")))
         .unwrap_or_else(|_| PathBuf::from(obs!("paintkiduakan.db")));
+    if target_db.exists() {
+        return Err("restore failed: this app is already set up".into());
+    }
 
+    let canonical = canonicalize_and_validate_path(&path)?;
+    validate_envelope_magic(&canonical)?;
+
+    // Clears a keystore or sidecars left behind by a crashed setup attempt.
     wipe_existing_setup(&target_db).map_err(|e| e.to_string())?;
 
     let temp_plaintext = NamedTempFile::new().map_err(|e| err_str(BackupError::Io(e)))?;
     let temp_path = temp_plaintext.path().to_path_buf();
 
-    // On first launch there is usually no open DB, so this degrades to the
-    // recovery passphrase alone — a DEK-keyed envelope cannot be opened here.
-    with_restore_keys(state.inner(), "restore", |key| {
+    // There is no open DB and no in-memory passphrase here, so the one the
+    // owner just typed is the only key that can open the envelope.
+    with_restore_keys(state.inner(), passphrase, "restore", |key| {
         decrypt_and_verify(&canonical, key, &temp_path)
     })?;
 
@@ -446,16 +455,17 @@ pub fn restore_into_first_launch<R: tauri::Runtime>(
 #[tauri::command(rename_all = "snake_case")]
 pub fn test_restore<R: tauri::Runtime>(
     state: State<'_, AppState>,
-    app: tauri::AppHandle<R>,
+    _app: tauri::AppHandle<R>,
     path: String,
+    passphrase: Option<String>,
 ) -> Result<TestRestoreResult, String> {
     if let Err(e) = ipc_auth::authorize_err("test_restore", state.inner()) {
         return Err(e.to_string());
     }
-    let canonical = canonicalize_and_validate_path(&path, &app)?;
+    let canonical = canonicalize_and_validate_path(&path)?;
     validate_envelope_magic(&canonical)?;
 
-    let result = with_restore_keys(state.inner(), "test-restore", |key| {
+    let result = with_restore_keys(state.inner(), passphrase, "test-restore", |key| {
         crate::backup::test_restore(&canonical, key)
     })?;
 
@@ -551,7 +561,7 @@ mod tests {
         encrypt_snapshot(&plain, &envelope, &dek_hex).expect("encrypt");
 
         let restored = dir.path().join("restored.db");
-        with_restore_keys(&state, "restore", |key| {
+        with_restore_keys(&state, None, "restore", |key| {
             decrypt_and_verify(&envelope, key, &restored)
         })
         .expect("DEK-keyed envelope must reopen on the machine that wrote it");
@@ -559,6 +569,45 @@ mod tests {
             std::fs::read(&restored).unwrap(),
             std::fs::read(&plain).unwrap()
         );
+    }
+
+    /// Regression: a backup keyed with a passphrase the owner typed must be
+    /// openable by typing that same passphrase back on a machine that has
+    /// neither the passphrase in memory nor the DEK — the disaster-recovery
+    /// case the whole backup feature exists for.
+    #[test]
+    fn typed_passphrase_reopens_envelope_on_a_bare_machine() {
+        let state = AppState::default();
+        assert!(state.db.lock().unwrap().is_none());
+        assert!(state.recovery_passphrase.lock().unwrap().is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("snapshot.db");
+        std::fs::write(&plain, b"SQLite format 3\0 plausible snapshot bytes").unwrap();
+        let envelope = dir.path().join("backup.pkb1");
+        encrypt_snapshot(&plain, &envelope, "paint-shop-2026-key").expect("encrypt");
+
+        // No key candidates at all without the typed passphrase.
+        let restored = dir.path().join("restored.db");
+        assert!(with_restore_keys(&state, None, "restore", |key| {
+            decrypt_and_verify(&envelope, key, &restored)
+        })
+        .is_err());
+
+        with_restore_keys(&state, Some("paint-shop-2026-key".into()), "restore", |key| {
+            decrypt_and_verify(&envelope, key, &restored)
+        })
+        .expect("the passphrase the owner typed must open the envelope");
+        assert_eq!(
+            std::fs::read(&restored).unwrap(),
+            std::fs::read(&plain).unwrap()
+        );
+
+        // A wrong passphrase must still fail rather than fall through.
+        assert!(with_restore_keys(&state, Some("wrong-passphrase".into()), "restore", |key| {
+            decrypt_and_verify(&envelope, key, &restored)
+        })
+        .is_err());
     }
 
     #[test]
@@ -618,10 +667,11 @@ mod poc_tests {
             state.clone(),
             app.handle().clone(),
             "../../../etc/passwd".into(),
+            None,
         )
         .unwrap_err();
         assert!(
-            err.contains("path not found") || err.contains("not in allowed"),
+            err.contains("path not found") || err.contains("bad magic bytes"),
             "traversal path should be rejected: {}",
             err
         );
@@ -645,6 +695,7 @@ mod poc_tests {
             state.clone(),
             app.handle().clone(),
             probe.to_string_lossy().into_owned(),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -669,6 +720,7 @@ mod poc_tests {
             state,
             app.handle().clone(),
             missing.to_string_lossy().into_owned(),
+            None,
         )
         .unwrap_err();
         assert!(
