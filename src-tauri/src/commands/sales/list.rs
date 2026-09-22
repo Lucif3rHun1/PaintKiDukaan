@@ -6,7 +6,7 @@ use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQu
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
 use super::helpers::*;
-use super::return_sale::{row_to_sale_return, SaleReturn, SaleReturnHeader};
+use super::return_sale::{SaleReturn, SaleReturnHeader};
 
 const SALES_SORT_WHITELIST: &[&str] =
     &["date", "no", "total", "subtotal", "paid_amount", "customer_name", "created_at"];
@@ -179,11 +179,27 @@ pub fn cmd_list_sale_returns_paged(
             },
         )?;
 
-        let mut out = Vec::with_capacity(headers.len());
-        for h in headers {
-            out.push(row_to_sale_return(c, &h)?);
-        }
-        Ok(ListPage { rows: out, total })
+        // The list view renders date / no / reason / refund_total only (see
+        // ReturnListPage's column defs), but hydrating each row cost two extra
+        // prepares + executions — 201 statements for a 100-row page. Return
+        // bare headers, exactly like cmd_list_purchases_paged; the detail page
+        // still calls cmd_get_sale_return for the lines.
+        let rows: Vec<SaleReturn> = headers
+            .into_iter()
+            .map(|h| SaleReturn {
+                id: h.id,
+                no: h.no,
+                sale_id: h.sale_id,
+                date: h.date,
+                reason: h.reason,
+                refund_total: h.refund_total,
+                payment_modes: Vec::new(),
+                lines: Vec::new(),
+                created_at: h.created_at,
+                created_by: h.created_by,
+            })
+            .collect();
+        Ok(ListPage { rows, total })
     })
 }
 
@@ -320,13 +336,11 @@ pub fn cmd_record_sale_payment(
     Err(AppError::Internal("not implemented".into()))
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn cmd_void_sale(
-    state: tauri::State<'_, AppState>,
-    _sale_id: i64,
-    _pin: String,
-) -> AppResult<()> {
-    ipc_auth::authorize_err("cmd_void_sale", state.inner())?;
-    Err(AppError::Internal("not implemented".into()))
-}
+// audit M56: `cmd_void_sale` was a registered, owner-gated IPC command whose
+// body always returned `AppError::Internal("not implemented")`. A command the
+// UI can offer and the backend always refuses is worse than no command, so it
+// was removed outright — body, `commands.toml` ACL row and the `lib.rs`
+// `invoke_handler!` registration. The real reversal path is
+// `sales::create_sale_return` (linked, idempotent on quantity, owner PIN
+// enforced by the command body); formula lines stay non-returnable by ADR-013.
 

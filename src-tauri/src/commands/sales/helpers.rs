@@ -119,6 +119,8 @@ pub enum SaleError {
     QuotationNotFound(i64),
     #[error("only quotations can be converted (sale {0} is {1})")]
     NotAQuotation(i64, String),
+    #[error("quotation {quotation_id} was already converted to bill #{sale_id}")]
+    AlreadyConverted { quotation_id: i64, sale_id: i64 },
     #[error("invalid kind: {0} (expected 'quotation', 'final', or 'fbill')")]
     InvalidKind(String),
     #[error("insufficient stock for item '{item_name}' (id={item_id}): available {available}, need {requested}")]
@@ -150,6 +152,7 @@ impl From<SaleError> for AppError {
             | SaleError::MustAcknowledgeFlag
             | SaleError::QuotationNotFound(_)
             | SaleError::NotAQuotation(_, _)
+            | SaleError::AlreadyConverted { .. }
             | SaleError::InvalidKind(_) => AppError::Validation(e.to_string()),
             SaleError::InsufficientStock {
                 item_name,
@@ -395,32 +398,134 @@ impl<'a> From<&'a CartLine> for StockLineRef<'a> {
     }
 }
 
+/// Smallest quantity treated as real stock. `stock_balances.qty` is REAL and
+/// the pick planner drains bins by subtraction, so a line whose bins sum to it
+/// only in decimal can leave binary residue (`0.3 - 0.1 - 0.2` is not exactly
+/// zero). Residue under this is float noise, not goods: it must never become a
+/// `stock_movements` row (the schema bans `qty = 0` but not `qty = 1e-16`) and
+/// must never make the planner reach for another bin. Six orders of magnitude
+/// below the smallest quantity this shop can physically sell.
+const QTY_EPSILON: f64 = 1e-9;
+
+/// Plan the bins a sale line of `requested` units is drawn from, in the shop's
+/// picking preference: an open bin before a closed one, then a bin that can
+/// serve the whole line, then the item's primary bin, then the fullest.
+/// Returns `(location_id, qty_to_take)` pairs summing to `requested`.
+///
+/// The availability check and the movements must address the SAME stock, or
+/// `stock_balances` drifts: the bin we always wrote to goes permanently
+/// negative while the bin that actually held the goods keeps phantom stock,
+/// and no physical count can reconcile either. When a single bin can serve the
+/// line this returns exactly one pair — the common case, and the only case the
+/// old single-bin picker got right. When the goods are spread across bins it
+/// splits the line rather than driving the first bin negative.
+///
+/// A deactivated bin is drawn from only once every open one is exhausted.
+/// Closing a location does not make the goods in it vanish — every stock
+/// figure the shop sees sums that bin, and so does the availability check
+/// below — so skipping it would let a line clear that check and then land on a
+/// bin holding nothing, driving it negative.
+///
+/// `fallback_location` carries the whole line when the item has no positive
+/// balance anywhere, which the availability check already refuses; it stays as
+/// the guard against indexing an empty plan.
+fn plan_stock_picks(
+    tx: &rusqlite::Connection,
+    item_id: i64,
+    requested: f64,
+    fallback_location: i64,
+) -> Result<Vec<(i64, f64)>, rusqlite::Error> {
+    let mut stmt = tx.prepare(
+        "SELECT sb.location_id, sb.qty
+           FROM stock_balances sb
+           JOIN locations l ON l.id = sb.location_id
+          WHERE sb.item_id = ?1 AND sb.qty > 0
+          ORDER BY l.is_active DESC,
+                   (sb.qty >= ?2) DESC,
+                   (sb.location_id = (SELECT primary_location_id FROM items WHERE id = ?1)) DESC,
+                   sb.qty DESC",
+    )?;
+    let bins: Vec<(i64, f64)> = stmt
+        .query_map(params![item_id, requested], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Bounded by the bin list, so it cannot spin: every iteration either takes
+    // from one bin or skips it, and `remaining` never grows.
+    let mut picks: Vec<(i64, f64)> = Vec::new();
+    let mut remaining = requested;
+    for (location_id, qty) in bins {
+        if remaining <= QTY_EPSILON {
+            break;
+        }
+        let take = remaining.min(qty);
+        if take <= QTY_EPSILON {
+            continue;
+        }
+        picks.push((location_id, take));
+        remaining -= take;
+    }
+
+    // Anything still unplaced. Every bin holding a positive balance is a
+    // candidate now, and the availability check sums no more than those, so a
+    // line that clears the check is always coverable here and `remaining` can
+    // only be binary residue. Park it on the preferred bin so the item total
+    // stays honest if that ever stops holding.
+    if remaining > QTY_EPSILON {
+        if picks.is_empty() {
+            picks.push((fallback_location, remaining));
+        } else {
+            picks[0].1 += remaining;
+        }
+    }
+    Ok(picks)
+}
+
+/// Check availability for one item and write the deduction as one movement per
+/// bin drawn from. Shared by the plain-item and formula-base-item paths.
+fn deduct_item_stock(
+    tx: &rusqlite::Connection,
+    item_id: i64,
+    requested: f64,
+    fallback_location: i64,
+    sale_id: i64,
+    user_id: i64,
+) -> Result<(), SaleError> {
+    let available: f64 = tx
+        .query_row(
+            "SELECT COALESCE(SUM(qty), 0.0) FROM stock_balances WHERE item_id = ?1",
+            params![item_id], |r| r.get(0),
+        )
+        .unwrap_or(0.0);
+    if available < requested {
+        let item_name: String = tx
+            .query_row(
+                "SELECT COALESCE(b.name || ' · ' || i.name, i.name) FROM items i LEFT JOIN brands b ON b.id = i.brand_id WHERE i.id = ?1",
+                params![item_id], |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "unknown".into());
+        return Err(SaleError::InsufficientStock { item_id, item_name, available, requested });
+    }
+    // One timestamp for the whole line: the split is a bookkeeping detail, not
+    // several picks at different moments.
+    let created_at = now_epoch_ms();
+    for (location_id, qty) in plan_stock_picks(tx, item_id, requested, fallback_location)? {
+        insert_stock_movement(tx, item_id, location_id, -qty,
+            StockMovementKind::Sale, Some(sale_id), None, created_at, user_id)?;
+    }
+    Ok(())
+}
+
 pub fn deduct_stock_for_line(
     tx: &rusqlite::Connection,
     line: StockLineRef<'_>,
-    default_location: i64,
+    fallback_location: i64,
     sale_id: i64,
     user_id: i64,
 ) -> Result<(), SaleError> {
     if let Some(item_id) = line.item_id {
-        let requested = line.qty;
-        let available: f64 = tx
-            .query_row(
-                "SELECT COALESCE(SUM(qty), 0.0) FROM stock_balances WHERE item_id = ?1",
-                params![item_id], |r| r.get(0),
-            )
-            .unwrap_or(0.0);
-        if available < requested {
-            let item_name: String = tx
-                .query_row(
-                    "SELECT COALESCE(b.name || ' · ' || i.name, i.name) FROM items i LEFT JOIN brands b ON b.id = i.brand_id WHERE i.id = ?1",
-                    params![item_id], |r| r.get(0),
-                )
-                .unwrap_or_else(|_| "unknown".into());
-            return Err(SaleError::InsufficientStock { item_id, item_name, available, requested });
-        }
-        insert_stock_movement(tx, item_id, default_location, -requested,
-            StockMovementKind::Sale, Some(sale_id), None, now_epoch_ms(), user_id)?;
+        deduct_item_stock(tx, item_id, line.qty, fallback_location, sale_id, user_id)?;
     } else if line.kind == "formula" {
         if let Some(fid) = line.formula_id {
             // `base_item_id` is NULL for every without-base formula. Reading it
@@ -434,22 +539,7 @@ pub fn deduct_stock_for_line(
                 .optional()?
                 .flatten();
             if let Some(base_id) = base_item_id {
-                let requested = line.qty;
-                let available: f64 = tx
-                    .query_row("SELECT COALESCE(SUM(qty), 0.0) FROM stock_balances WHERE item_id = ?1",
-                        params![base_id], |r| r.get(0))
-                    .unwrap_or(0.0);
-                if available < requested {
-                    let item_name: String = tx
-                        .query_row(
-                            "SELECT COALESCE(b.name || ' · ' || i.name, i.name) FROM items i LEFT JOIN brands b ON b.id = i.brand_id WHERE i.id = ?1",
-                            params![base_id], |r| r.get(0),
-                        )
-                        .unwrap_or_else(|_| "unknown".into());
-                    return Err(SaleError::InsufficientStock { item_id: base_id, item_name, available, requested });
-                }
-                insert_stock_movement(tx, base_id, default_location, -requested,
-                    StockMovementKind::Sale, Some(sale_id), None, now_epoch_ms(), user_id)?;
+                deduct_item_stock(tx, base_id, line.qty, fallback_location, sale_id, user_id)?;
             }
         }
     }

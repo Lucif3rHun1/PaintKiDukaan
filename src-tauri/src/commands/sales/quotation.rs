@@ -141,6 +141,27 @@ pub fn convert_quotation(db: &Db, user_id: i64, req: ConvertQuotation) -> Result
             if status != "quotation" {
                 return Err(SaleError::NotAQuotation(qid, status));
             }
+            // One quotation → one invoice. `sales.status` has no 'converted'
+            // state, so the source row still reads 'quotation' afterwards and
+            // the Convert button stays live; the invoice's back-link is what
+            // marks the quotation consumed. Without this, a re-click mints a
+            // second bill, a second tender and a second stock deduction for
+            // goods that left the shop once. Checked inside the same BEGIN
+            // IMMEDIATE transaction, so a concurrent double-invoke serialises
+            // and the loser sees the row.
+            let already_converted: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM sales WHERE converted_from_id = ?1 LIMIT 1",
+                    params![qid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(existing) = already_converted {
+                return Err(SaleError::AlreadyConverted {
+                    quotation_id: qid,
+                    sale_id: existing,
+                });
+            }
             let customer = match cust {
                 Some(id) => Some(
                     customers::get_by_id(c, id)
@@ -194,6 +215,18 @@ pub fn convert_quotation(db: &Db, user_id: i64, req: ConvertQuotation) -> Result
                 ],
                 |r| r.get(0),
             )?;
+            // Day close reads tenders from `sale_payments` only. Every other
+            // final-sale path writes them; this one used to skip it, so the
+            // whole converted tender vanished from cash_sales and the drawer
+            // reported a phantom surplus.
+            let now_epoch = now_epoch_ms();
+            for pm in &req.payment_modes {
+                c.execute(
+                    "INSERT INTO sale_payments (sale_id, mode, amount_paise, created_at, created_by) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![new_id, pm.mode, pm.amount, now_epoch, user_id],
+                )?;
+            }
             let mut stmt = c.prepare(
                 "SELECT kind,item_id,formula_id,display_name,qty,price,unit_type,line_discount,shade_note,line_order
              FROM sale_items WHERE sale_id = ?1 ORDER BY line_order",

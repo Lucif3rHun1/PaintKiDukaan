@@ -46,3 +46,9 @@ mod backup_scheduler;
 
 #[path = "rust/db_migration_roundtrip.rs"]
 mod db_migration_roundtrip;
+
+#[path = "rust/db_migrations_rebuild.rs"]
+mod db_migrations_rebuild;
+
+#[path = "rust/items_stock_regressions.rs"]
+mod items_stock_regressions;

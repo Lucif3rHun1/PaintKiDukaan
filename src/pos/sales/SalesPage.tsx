@@ -19,6 +19,7 @@ import {
   Button,
   Card,
   EmptyState,
+  InlineDialog,
   Money,
   MoneyInput,
   MoneyStatic,
@@ -31,18 +32,18 @@ import { ItemSearchInput } from "@/components/ui/ItemSearchInput";
 import { Cart } from "./Cart";
 import { PaymentStrip } from "./PaymentStrip";
 import { SaleDialogs, useSaleDialogs } from "./SaleDialogs";
-import { useSaleDraft, type SaleKind } from "./useSaleDraft";
+import { canConvertQuotation, useSaleDraft, type SaleKind } from "./useSaleDraft";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { saleStatus } from "./saleStatus";
 import { useQueryClient } from "@tanstack/react-query";
-import { invalidateList, invalidateStockViews } from "@/lib/query/invalidateList";
+import { invalidateList, invalidateListMetrics, invalidateStockViews } from "@/lib/query/invalidateList";
 import { useSecurity } from "../../lib/security/state";
 import { useFormShortcuts } from "../../lib/shortcuts/useFormShortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
 import { toTitleCase } from "../../lib/format/titleCase";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
-import { editSale } from "../../domain/ipc";
+import { editSale, getCustomer } from "../../domain/ipc";
 import {
   convertQuotation,
   createSale,
@@ -59,7 +60,7 @@ import {
   type ReceiptPrintSettings,
 } from "./printReceipt";
 import { loadString } from "../../shell/routes/settings/components/SettingsFields";
-import type { NewSale, Sale } from "../types";
+import type { NewSale, PaymentSplit, Sale } from "../types";
 import type { Customer, SaleUnit } from "../../domain/types";
 import { listSaleUnits } from "../../domain/units/api";
 import { setHash } from "../../lib/navigate";
@@ -102,15 +103,27 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [saleUnits, setSaleUnits] = useState<SaleUnit[]>([]);
 
+  // Convert-to-invoice confirm. The tender is chosen here, not assumed:
+  // hardcoding a full cash payment put money in the drawer report that was
+  // never taken.
+  const [convertSale, setConvertSale] = useState<Sale | null>(null);
+  const [convertSplits, setConvertSplits] = useState<PaymentSplit[]>([]);
+  const [convertCustomer, setConvertCustomer] = useState<Customer | null>(null);
+  const [convertAck, setConvertAck] = useState(false);
+
   const [showExitModal, setShowExitModal] = useState(false);
   const [pendingExit, setPendingExit] = useState<(() => void) | null>(null);
   const [pendingTabSwitch, setPendingTabSwitch] = useState<SaleKind | null>(null);
   const editMode = editSaleId != null;
 
   const clearDraft = useCallback(() => {
-    draft.resetCart();
     setError(null);
-  }, [draft.resetCart]);
+    if (lines.length === 0) return;
+    // Esc used to wipe a loaded cart outright, and it fires from any button.
+    // Route it through the same confirm the Back button uses.
+    setPendingExit(() => draft.resetCart);
+    setShowExitModal(true);
+  }, [lines.length, draft.resetCart]);
 
   // ---- Shortcuts ----
   // Form already has native <form onSubmit>, so Enter is handled by the browser —
@@ -135,6 +148,23 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
       .then((rows) => setSaleUnits(rows.filter((u) => u.is_active)))
       .catch(() => setSaleUnits([]));
   }, []);
+
+  const customLines = lines.filter((l) => l.item_id === null && l.formula_id === null);
+  const customLineNames = customLines
+    .map((l) => (l.item_name ?? "").trim() || "untitled")
+    .join(", ");
+
+  const convertPaid = convertSplits.reduce((sum, p) => sum + p.amount, 0);
+  const convertBalance = (convertSale?.total ?? 0) - convertPaid;
+  const canConvert =
+    convertSale !== null &&
+    canConvertQuotation({
+      total: convertSale.total,
+      paid: convertPaid,
+      hasCustomer: convertSale.customer_id !== null,
+      flagged: isFlagged(convertCustomer),
+      acknowledged: convertAck,
+    });
 
   // ---- Save sale / quotation ----
   const walkInUnpaid = kind !== "quotation" && customer === null && balance > 0;
@@ -180,6 +210,8 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
       })
         .then(() => {
           toast.success("FBill updated");
+          void invalidateList(queryClient, "cmd_list_sales_paged");
+          void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
           resetDraft();
           resetDirty();
           onExit();
@@ -210,6 +242,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
           void refreshRecent();
           void invalidateStockViews(queryClient);
           void invalidateList(queryClient, "cmd_list_sales_paged");
+          void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
           void resetDraft();
           resetDirty();
           if (shouldPrintAfterSaveRef.current) {
@@ -283,19 +316,41 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
   }
 
   // ---- Convert quotation ----
-  function handleConvert(sale: Sale) {
+  function openConvert(sale: Sale) {
     if (sale.status !== "quotation") return;
+    setConvertSale(sale);
+    setConvertSplits([{ mode: "cash", amount: sale.total }]);
+    setConvertAck(false);
+    setConvertCustomer(null);
+    if (sale.customer_id) {
+      getCustomer(sale.customer_id)
+        .then((c) => setConvertCustomer(c))
+        // Flag state unknown — leaving `convertAck` false makes the server
+        // guard reject a flagged customer rather than wave one through.
+        .catch(() => { /* non-critical */ });
+    }
+  }
+
+  function confirmConvert() {
+    const sale = convertSale;
+    if (!sale || !canConvert || busy) return;
+    const modes = convertSplits.filter((s) => s.amount > 0);
     setBusy(true);
     convertQuotation({
       quotation_id: sale.id,
-      paid_amount: sale.total,
-      payment_modes: [{ mode: "cash", amount: sale.total }],
-      acknowledge_flag: true,
+      paid_amount: modes.reduce((sum, p) => sum + p.amount, 0),
+      payment_modes: modes,
+      acknowledge_flag: convertAck,
     })
       .then((newId) => {
+        setConvertSale(null);
         toast.success(`Quotation ${sale.no} → Bill #${newId}`);
         void refreshRecent();
-        void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+        // Converting deducts stock and mints a bill — same invalidations the
+        // create path runs, not just the dashboard.
+        void invalidateStockViews(queryClient);
+        void invalidateList(queryClient, "cmd_list_sales_paged");
+        void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
       })
       .catch((e: unknown) => toast.error(extractError(e)))
       .finally(() => setBusy(false));
@@ -318,6 +373,13 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
     resetDirty();
     setShowExitModal(false);
     if (pendingTabSwitch) {
+      // Custom lines have no catalogue row to carry across. Say which ones
+      // went — this used to drop real money off the bill in silence.
+      if (customLines.length > 0) {
+        toast.info(
+          `Removed ${customLines.length} custom ${customLines.length === 1 ? "line" : "lines"}: ${customLineNames}`,
+        );
+      }
       draft.dropCustomLines();
       setKind(pendingTabSwitch);
       setPendingTabSwitch(null);
@@ -325,7 +387,9 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
     }
     const exit = pendingExit ?? onExit;
     setPendingExit(null);
-    exit();
+    // The 2 s autosave debounce is cancelled by the unmount `exit()` causes,
+    // so the draft has to be written here or this button saves nothing.
+    void draft.saveDraftNow().then(exit);
   }
 
   function handleDiscardAndExit() {
@@ -379,7 +443,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
         </div>
         <div className="inline-flex rounded-md border border-border bg-card p-0.5 text-sm">
           {(["final", "fbill", "quotation"] as const).map((k) => {
-            const hasCustomLines = kind === "fbill" && lines.some((l) => l.item_id === null && l.formula_id === null);
+            const hasCustomLines = kind === "fbill" && customLines.length > 0;
             const isGuarded = hasCustomLines && k !== kind;
             return (
               <button
@@ -741,7 +805,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
                           <div className="px-3 pb-2">
                             <button
                               type="button"
-                              onClick={() => handleConvert(s)}
+                              onClick={() => openConvert(s)}
                               className="rounded px-2 py-0.5 text-xs text-primary hover:bg-primary/10 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                             >
                               Convert to invoice
@@ -766,12 +830,76 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
         onFormulaCreated={draft.addFormulaLine}
       />
 
+      <InlineDialog
+        open={convertSale !== null}
+        onClose={() => setConvertSale(null)}
+        title="Convert to invoice"
+        description={
+          convertSale
+            ? `${convertSale.no} · ${convertSale.customer_name ? toTitleCase(convertSale.customer_name) : "Walk-in"}`
+            : undefined
+        }
+        size="sm"
+      >
+        {convertSale ? (
+          <div className="space-y-3 text-sm">
+            <div className="grid grid-cols-[1fr_8rem] items-center gap-3 text-base font-semibold">
+              <span>Total</span>
+              <MoneyStatic paise={convertSale.total} className="text-base font-semibold" />
+            </div>
+            <PaymentStrip
+              total={convertSale.total}
+              splits={convertSplits}
+              onChange={setConvertSplits}
+              paid={convertPaid}
+              balance={convertBalance}
+            />
+            {isFlagged(convertCustomer) ? (
+              <Alert title="Flagged customer">
+                This customer is flagged. Acknowledge before converting.
+                <label className="mt-2 flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={convertAck}
+                    onChange={(e) => setConvertAck(e.target.checked)}
+                  />
+                  I have verified the customer and wish to proceed.
+                </label>
+              </Alert>
+            ) : null}
+            {convertSale.customer_id === null && convertBalance !== 0 ? (
+              <p className="text-xs text-muted-foreground">
+                Walk-in invoices must be paid in full.
+              </p>
+            ) : null}
+            <div className="flex justify-end gap-2 pt-1">
+              <Button type="button" variant="secondary" onClick={() => setConvertSale(null)}>
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                loading={busy}
+                disabled={!canConvert || busy}
+                onClick={confirmConvert}
+              >
+                Convert
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </InlineDialog>
+
       <UnsavedChangesModal
         open={showExitModal}
         onSaveDraft={handleSaveDraftAndExit}
         onDiscard={handleDiscardAndExit}
         onCancel={handleCancelExit}
-        description={pendingTabSwitch ? "Your FBill has custom items that can't transfer to a Bill. Save or discard to switch." : undefined}
+        description={
+          pendingTabSwitch
+            ? `${customLineNames} can't transfer. "Save as Draft" keeps the catalogued items and removes ${customLines.length === 1 ? "it" : "them"}; "Discard" clears the whole cart.`
+            : undefined
+        }
       />
 
     </div>

@@ -27,7 +27,7 @@ import {
   Money,
 } from "../../components/ui";
 import type { ColumnDef } from "../../components/ui";
-import { invalidateList, invalidateListMetrics } from "../../lib/query";
+import { invalidateDashboard, invalidateList, invalidateListMetrics } from "../../lib/query";
 import { getDraft, convertToFbill, listSalesPaged, salesPeriodSummary } from "../api";
 import { useShortcut } from "../../lib/shortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
@@ -213,7 +213,7 @@ export function SalesListPage({ onCreate }: Props) {
                   try {
                     const newId = await convertToFbill(s.id);
                     toast.success("Bill converted successfully");
-                    void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+                    void invalidateDashboard(queryClient);
                     void invalidateList(queryClient, "cmd_list_sales_paged");
                     void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
                     setHash(`#/sales/edit/${newId}`);

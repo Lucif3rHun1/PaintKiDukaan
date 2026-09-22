@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cartSubtotal, cartTotal, type CartMathLine } from "@/lib/cartMath";
 import { useAutosave, useDirtyForm } from "../hooks";
-import { getSale } from "../api";
+import { getSale, saveDraft } from "../api";
 import { getCustomer } from "../../domain/ipc";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
@@ -35,6 +35,27 @@ export function hasMeaningfulDraftContent(lines: readonly CartLine[]): boolean {
       l.formula_id != null ||
       (l.item_name ?? l.display_name ?? "").trim().length > 0,
   );
+}
+
+/**
+ * Mirror of the server rules `convert_quotation` enforces before it mints a
+ * bill (`src-tauri/src/commands/sales/{quotation,helpers}.rs`): the tender may
+ * not exceed the total, a walk-in pays in full, and a flagged customer needs
+ * an explicit acknowledgement. Used to disable Convert instead of
+ * round-tripping a rejection. All amounts are paise.
+ */
+export function canConvertQuotation(q: {
+  total: number;
+  paid: number;
+  hasCustomer: boolean;
+  flagged: boolean;
+  acknowledged: boolean;
+}): boolean {
+  const balance = q.total - q.paid;
+  if (balance < 0) return false;
+  if (!q.hasCustomer && balance !== 0) return false;
+  if (q.flagged && !q.acknowledged) return false;
+  return true;
 }
 
 function toMathLine(l: CartLine): CartMathLine {
@@ -72,7 +93,14 @@ export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) 
     if (!editSaleId) return;
     let cancelled = false;
     getSale(editSaleId).then((sale) => {
-      if (cancelled || !sale) return;
+      if (cancelled) return;
+      // A missing id resolves to null rather than rejecting, so the .catch
+      // below never fired and the page sat on an empty "Edit FBill" form.
+      if (!sale) {
+        toast.error(`Sale #${editSaleId} not found.`);
+        onLoadFailed();
+        return;
+      }
       setKind(sale.status as SaleKind);
       setLines(
         sale.items.map((item) => ({
@@ -171,6 +199,20 @@ export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) 
       }));
     };
   }, [draftStatus, draft]);
+
+  /**
+   * Write the cart now instead of waiting for the 2 s autosave debounce.
+   * "Save as Draft" navigates away, and that unmount cancels the timer — so
+   * the button has to write here or it saves nothing.
+   */
+  const saveDraftNow = useCallback(async () => {
+    if (!hasMeaningfulDraftContent(lines)) return;
+    try {
+      await saveDraft("sale", JSON.stringify(draftData));
+    } catch (e: unknown) {
+      toast.error(extractError(e));
+    }
+  }, [draftData, lines]);
 
   // ---- Computed totals ----
   const mathLines = useMemo(() => lines.map(toMathLine), [lines]);
@@ -343,7 +385,7 @@ export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) 
     handleQtyChange, handleAmountChange, handleItemPick,
     resetCart, clearLines, dropCustomLines,
     // draft / dirty
-    draft, draftStatus, resetDraft,
+    draft, draftStatus, resetDraft, saveDraftNow,
     isDirty, resetDirty,
   };
 }

@@ -25,6 +25,7 @@ import { InvoiceSearchInput } from "./InvoiceSearchInput";
 import { SplitPayment } from "./SplitPayment";
 import { extractError } from "../../lib/extractError";
 import { computeLineValue } from "@/lib/cartMath";
+import { clampQty, isDecimalUnit } from "./useSaleDraft";
 import { findSourceSaleItem, deriveSaleIdForReturn } from "./refundable";
 import { RETURN_DRAFT_KEY, type ReturnDraft } from "./ReturnBillSelectModal";
 
@@ -63,6 +64,21 @@ export default function ReturnPage({ user, onBack }: Props) {
           display_name: item.display_name,
         });
       }
+    }
+    return map;
+  }, [linkedInvoices]);
+
+  /**
+   * sale_item_id → the unit_type it was sold under. Whole-unit SKUs ('pcs')
+   * must be returned in whole units; only 'mtr'/'kg' are measured
+   * continuously. Undefined when the bill isn't linked (restored draft) — the
+   * backend rejects a fractional whole-unit return either way, so the UI only
+   * rounds when it actually knows the unit.
+   */
+  const unitTypeBySaleItemId = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const sale of linkedInvoices) {
+      for (const item of sale.items) map.set(item.id, item.unit_type);
     }
     return map;
   }, [linkedInvoices]);
@@ -196,6 +212,24 @@ export default function ReturnPage({ user, onBack }: Props) {
       );
       return;
     }
+    // Refund at the price actually charged on this bill, not the item master's
+    // CURRENT retail — any price change between sale and return would
+    // otherwise short-refund the customer (or get the line rejected by the
+    // backend cap). `line_discount` is a whole-line amount, so divide the NET
+    // line value back out per unit and floor it, keeping the line refund at or
+    // under what actually reached the drawer.
+    const sourceLine = source
+      ? linkedInvoices
+          .find((s) => s.id === source.sale_id)
+          ?.items.find((it) => it.id === source.sale_item_id)
+      : undefined;
+    const unitPrice =
+      sourceLine && sourceLine.qty > 0
+        ? Math.floor(
+            computeLineValue(sourceLine.qty, sourceLine.price, sourceLine.line_discount) /
+              sourceLine.qty,
+          )
+        : item.retail_price_paise;
     setLines((prev) => {
       const existing = prev.find((line) => line.item_id === item.id);
       if (existing) {
@@ -210,7 +244,7 @@ export default function ReturnPage({ user, onBack }: Props) {
           item_id: item.id,
           item_name: formatHitName(item),
           qty: 1,
-          price: item.retail_price_paise,
+          price: unitPrice,
           unit_code: item.unit_code,
           sale_id: source?.sale_id ?? null,
           reason: null,
@@ -237,7 +271,12 @@ export default function ReturnPage({ user, onBack }: Props) {
         if (i !== index) return line;
         // ponytail: 9999 cap for unscoped returns (no linked invoice). Upgrades to original_qty when scoped.
         const maxQty = line.original_qty ?? 9999;
-        return { ...line, qty: Math.min(Math.max(0, nextQty), maxQty) };
+        // A half tin cannot be restocked — round whole-unit SKUs the same way
+        // the sale cart does. 0 stays 0: that's the row's deselected state.
+        const unitType = unitTypeBySaleItemId.get(line.sale_item_id);
+        const stepped =
+          nextQty <= 0 ? 0 : unitType ? clampQty(unitType, nextQty) : nextQty;
+        return { ...line, qty: Math.min(Math.max(0, stepped), maxQty) };
       }),
     );
     setFormError(null);
@@ -488,7 +527,11 @@ export default function ReturnPage({ user, onBack }: Props) {
                           <div className="flex flex-col gap-1">
                             <QtyInput
                               value={line.qty}
-                              step={0.5}
+                              step={
+                                isDecimalUnit(unitTypeBySaleItemId.get(line.sale_item_id) ?? "")
+                                  ? 0.001
+                                  : 1
+                              }
                               onChange={(v) => updateLineQty(index, v)}
                             />
                             {line.unit_code ? (

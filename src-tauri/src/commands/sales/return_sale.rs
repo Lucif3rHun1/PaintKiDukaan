@@ -89,8 +89,16 @@ pub enum ReturnError {
     /// was deducted at sale time never comes back. Reject, don't restock.
     #[error("formula lines are not returnable")]
     FormulaNotReturnable,
-    #[error("line {line}: refund {refund} per unit exceeds the price charged on the bill ({price})")]
-    RefundExceedsPrice { line: usize, refund: i64, price: i64 },
+    #[error(
+        "line {line}: refund {refund} exceeds the {allowed} actually charged for this line after discount"
+    )]
+    RefundExceedsPrice { line: usize, refund: i64, allowed: i64 },
+    #[error("line {line}: '{unit_type}' items must be returned in whole units (got {qty})")]
+    FractionalQty {
+        line: usize,
+        qty: f64,
+        unit_type: String,
+    },
     #[error("sale {0} not found")]
     SaleNotFound(i64),
     #[error("sale {0} is not a final bill (status: {1})")]
@@ -115,6 +123,7 @@ impl From<ReturnError> for AppError {
             | ReturnError::StandaloneNotSupported
             | ReturnError::FormulaNotReturnable
             | ReturnError::RefundExceedsPrice { .. }
+            | ReturnError::FractionalQty { .. }
             | ReturnError::BadPaymentAmount(_) => AppError::Validation(e.to_string()),
             ReturnError::SaleNotFound(_) => AppError::NotFound("Sale not found".into()),
             ReturnError::Db(inner) => AppError::from(inner),
@@ -197,13 +206,33 @@ pub fn create_sale_return(
 
         // Per-line validation: each sale_item_id must belong to the original
         // sale, requested qty must not exceed (sold - already_returned), and
-        // the per-unit refund must not exceed the per-unit price charged (B4).
+        // the refund must not exceed the line's NET value after discount (B4).
+        //
+        // Qty already claimed by EARLIER lines of this same payload. Nothing
+        // is written until validation passes, so the `sale_return_lines` query
+        // below cannot see them.
+        let mut claimed: std::collections::HashMap<i64, f64> = std::collections::HashMap::new();
         for (i, l) in payload.lines.iter().enumerate() {
-            let (sale_id_of_item, sold_qty, price): (i64, f64, i64) = c
+            let (sale_id_of_item, sold_qty, price, line_discount, unit_type): (
+                i64,
+                f64,
+                i64,
+                i64,
+                String,
+            ) = c
                 .query_row(
-                    "SELECT sale_id, qty, price FROM sale_items WHERE id = ?1",
+                    "SELECT sale_id, qty, price, line_discount, unit_type
+                     FROM sale_items WHERE id = ?1",
                     params![l.sale_item_id],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, f64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    },
                 )
                 .optional()?
                 .ok_or(ReturnError::SaleItemMismatch(
@@ -218,19 +247,48 @@ pub fn create_sale_return(
                     payload.sale_id,
                 ));
             }
-            if l.refund_paise > price {
-                return Err(ReturnError::RefundExceedsPrice {
+            // Whole-unit SKUs cannot come back in halves: the restock movement
+            // would leave a fraction in `stock_balances` that no physical
+            // count can reconcile. Only 'mtr'/'kg' are measured continuously —
+            // same split `clampQty` applies on the sale side.
+            if unit_type != "mtr" && unit_type != "kg" && l.qty.fract() != 0.0 {
+                return Err(ReturnError::FractionalQty {
                     line: i,
-                    refund: l.refund_paise,
-                    price,
+                    qty: l.qty,
+                    unit_type,
                 });
             }
-            let already: f64 = c.query_row(
+            // B4 (refund cap). `price` is the GROSS unit price and
+            // `line_discount` is a whole-line amount, so what the customer
+            // actually paid for this line is `round(qty × price) −
+            // line_discount`. Capping against the gross price let a discounted
+            // line refund more than ever reached the drawer, so cap against the
+            // line's NET value, pro-rated by the share being returned.
+            let net_line_value =
+                ((sold_qty * price as f64).round() as i64 - line_discount).max(0);
+            let refund_for_line = (l.qty * l.refund_paise as f64).round() as i64;
+            let allowed = (net_line_value as f64 * (l.qty / sold_qty)).round() as i64;
+            if refund_for_line > allowed {
+                return Err(ReturnError::RefundExceedsPrice {
+                    line: i,
+                    refund: refund_for_line,
+                    allowed,
+                });
+            }
+            let returned_before: f64 = c.query_row(
                 "SELECT COALESCE(SUM(qty), 0.0) FROM sale_return_lines
                      WHERE sale_item_id = ?1",
                 params![l.sale_item_id],
                 |r| r.get(0),
             )?;
+            // Two lines naming the same sale_item_id used to pass this cap
+            // independently, because each saw `returned_before` at its
+            // pre-payload value. The pair then refunded more than the line
+            // ever sold, and the restock plan pushed a bin past the headroom
+            // it is documented never to exceed. The UI merges by item so it
+            // cannot send duplicates, but `cmd_create_sale_return` is a
+            // cashier-level IPC command and takes the payload as given.
+            let already = returned_before + claimed.get(&l.sale_item_id).copied().unwrap_or(0.0);
             if l.qty + already > sold_qty {
                 return Err(ReturnError::QtyExceedsSold {
                     line: i,
@@ -239,6 +297,7 @@ pub fn create_sale_return(
                     sold: sold_qty,
                 });
             }
+            *claimed.entry(l.sale_item_id).or_insert(0.0) += l.qty;
         }
 
         let refund_total: i64 = payload
@@ -306,15 +365,6 @@ pub fn create_sale_return(
                     "No active location. Create one under Settings → Locations first."
                 ))
             })?;
-        let sale_location: i64 = c
-            .query_row(
-                "SELECT location_id FROM stock_movements \
-                 WHERE ref_kind = 'sale' AND ref_id = ?1 LIMIT 1",
-                params![payload.sale_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(default_location);
-
         let created_at = now_epoch_ms();
         let reason = payload.reason.clone();
 
@@ -353,17 +403,24 @@ pub fn create_sale_return(
             )?;
             let resolved_item_id = sale_item_id_to_item_id(c, l.sale_item_id)?;
             if let Some(item_id) = resolved_item_id {
-                insert_stock_movement(
-                    c,
-                    item_id,
-                    sale_location,
-                    l.qty,
-                    StockMovementKind::Return,
-                    Some(return_id),
-                    None,
-                    created_at,
-                    user_id,
-                )?;
+                // Planned AFTER this return's header row exists, so a payload
+                // with two lines of the same item sees its own earlier lines'
+                // movements as already-restocked and does not double-book a bin.
+                for (location_id, qty) in
+                    plan_return_restocks(c, payload.sale_id, item_id, l.qty, default_location)?
+                {
+                    insert_stock_movement(
+                        c,
+                        item_id,
+                        location_id,
+                        qty,
+                        StockMovementKind::Return,
+                        Some(return_id),
+                        None,
+                        created_at,
+                        user_id,
+                    )?;
+                }
             }
         }
 
@@ -412,6 +469,98 @@ pub fn create_sale_return(
         Ok(return_id)
     })?;
     Ok(new_id)
+}
+
+/// Smallest quantity treated as real stock. Mirrors the sale side's
+/// `helpers::QTY_EPSILON` (private there): splitting a restock across bins
+/// leaves the same binary residue subtraction does, and `stock_movements`
+/// bans `qty = 0` but not `qty = 1e-16`.
+const QTY_EPSILON: f64 = 1e-9;
+
+/// Plan the bins a returned line goes back into: the bins this SALE actually
+/// took the item from, less whatever earlier returns against the same sale
+/// already put back. Returns `(location_id, qty_to_add)` pairs summing to
+/// `requested`.
+///
+/// Sale picking is per-ITEM and one line can drain several bins, so the old
+/// single `LIMIT 1` location restocked goods into bins they were never in:
+/// one bin grew phantom stock, the other stayed short, and the item total
+/// stayed right so nothing alerted.
+///
+/// PARTIAL returns drain the largest outstanding sale movement first. Because
+/// each plan subtracts what prior returns already restocked, repeated partials
+/// compose: two returns of 5 against a sale of 10 put back exactly 10, and a
+/// bin can never take back more than it gave out.
+///
+/// An empty plan — no sale movements for this item, i.e. a sale predating this
+/// change or one written while stock tracking was off — falls through to
+/// `fallback_location`, preserving the pre-existing behaviour rather than
+/// failing the return.
+///
+/// ponytail: the pool is keyed on (sale_id, item_id) because `stock_movements`
+/// carries no `sale_item_id`. One invoice holding both a tinting formula whose
+/// base is item X and a plain line of X therefore shares one pool, so returning
+/// the plain line can refill the bin the formula drew from instead of its own.
+/// Formula lines are never returnable (ADR-013), so that share is permanent.
+/// The item total stays correct either way; only the per-bin split is wrong.
+/// Upgrade path: add `sale_item_id` to `stock_movements` and key the pool on it.
+fn plan_return_restocks(
+    c: &rusqlite::Connection,
+    sale_id: i64,
+    item_id: i64,
+    requested: f64,
+    fallback_location: i64,
+) -> Result<Vec<(i64, f64)>, rusqlite::Error> {
+    let mut stmt = c.prepare(
+        "SELECT sm.location_id,
+                -SUM(sm.qty),
+                COALESCE((SELECT SUM(rm.qty) FROM stock_movements rm
+                           WHERE rm.ref_kind = 'return'
+                             AND rm.item_id = ?2
+                             AND rm.location_id = sm.location_id
+                             AND rm.ref_id IN
+                                 (SELECT id FROM sale_returns WHERE sale_id = ?1)), 0.0)
+           FROM stock_movements sm
+          WHERE sm.ref_kind = 'sale' AND sm.ref_id = ?1 AND sm.item_id = ?2
+          GROUP BY sm.location_id",
+    )?;
+    let mut bins: Vec<(i64, f64)> = stmt
+        .query_map(params![sale_id, item_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, f64>(1)? - r.get::<_, f64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    // Headroom under the epsilon is float residue, not goods.
+    bins.retain(|(_, headroom)| *headroom > QTY_EPSILON);
+    bins.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut picks: Vec<(i64, f64)> = Vec::new();
+    let mut remaining = requested;
+    for (location_id, headroom) in bins {
+        if remaining <= QTY_EPSILON {
+            break;
+        }
+        let put = remaining.min(headroom);
+        if put <= QTY_EPSILON {
+            continue;
+        }
+        picks.push((location_id, put));
+        remaining -= put;
+    }
+
+    // Anything still unplaced. The qty cap above (`qty + already <= sold`)
+    // keeps a return inside what the sale movements took, so this is either
+    // binary residue or a sale with no movements for this item at all.
+    if remaining > QTY_EPSILON {
+        if picks.is_empty() {
+            picks.push((fallback_location, remaining));
+        } else {
+            picks[0].1 += remaining;
+        }
+    }
+    Ok(picks)
 }
 
 fn sale_item_id_to_item_id(

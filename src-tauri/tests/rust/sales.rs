@@ -356,34 +356,16 @@ fn customer_ledger_read_summarises_sale_and_payment_rows() {
 }
 
 // ============================================================================
-// void_sale (cmd_void_sale)
+// void (create_sale_return)
 // ============================================================================
 //
-// `cmd_void_sale` is declared in lib.rs but its body returns
-// `AppError::Internal("not implemented")` — see commands/sales.rs:2667-2675.
-// The "void-shaped" real path today is `sales::create_sale_return`, which
-// issues a linked return against a finalized sale (idempotent on quantity,
-// carries a payment_modes split). Owner PIN is enforced by the Tauri command
-// body, not by `create_sale_return` directly; the real implementation lives
-// in the production code.
-
-#[test]
-fn void_sale_stub_is_documented_as_not_implemented() {
-    // The Tauri command body is `Err(AppError::Internal("not implemented"))`.
-    // We can't invoke it without a `tauri::State`, so this test pins the
-    // contract for the day a real implementation lands.
-    let fx = setup();
-    let _ = fx.db;
-    let acl_entry = paintkiduakan_lib::security::ipc_auth::COMMAND_ACL
-        .iter()
-        .find(|e| e.name == "cmd_void_sale")
-        .expect("cmd_void_sale should be in the ACL");
-    assert_eq!(
-        acl_entry.min_role,
-        paintkiduakan_lib::security::ipc_auth::Role::Owner,
-        "void must remain owner-only"
-    );
-}
+// `cmd_void_sale` was a registered stub whose body always returned
+// `AppError::Internal("not implemented")`; audit M56 removed it from
+// commands.toml and `invoke_handler!` so the UI cannot offer an action the
+// backend refuses. The "void-shaped" real path is `sales::create_sale_return`,
+// which issues a linked return against a finalized sale (idempotent on
+// quantity, carries a payment_modes split). Owner PIN is enforced by the Tauri
+// command body, not by `create_sale_return` directly.
 
 #[test]
 fn void_sale_real_equivalent_create_sale_return_restores_stock() {

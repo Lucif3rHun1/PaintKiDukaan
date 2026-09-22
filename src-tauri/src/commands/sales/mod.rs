@@ -81,9 +81,21 @@ mod tests {
     }
 
     #[test]
+    fn line_value_rounds_fractional_qty_to_the_nearest_paise() {
+        // A bare truncation here loses up to 99 paise on every fractional
+        // line; every other case in this file is an exact integer product.
+        assert_eq!(line_value(&line(1.5, 3333, 0)), 5000);
+        assert_eq!(line_value(&line(0.333, 10_000, 0)), 3330);
+        assert_eq!(line_value(&line(2.5, 999, 0)), 2498);
+    }
+
+    #[test]
     fn walkin_must_pay_full() {
         let err = validate_paid(900, 1000, None).unwrap_err();
-        matches!(err, SaleError::WalkinMustPayFull { .. });
+        assert!(matches!(
+            err,
+            SaleError::WalkinMustPayFull { paid: 900, total: 1000 }
+        ));
         assert!(validate_paid(1000, 1000, None).is_ok());
     }
 
@@ -110,16 +122,22 @@ mod tests {
     #[test]
     fn paid_over_total_blocked() {
         let err = validate_paid(2000, 1000, None).unwrap_err();
-        matches!(err, SaleError::PaidExceedsTotal { .. });
+        assert!(matches!(
+            err,
+            SaleError::PaidExceedsTotal { paid: 2000, total: 1000 }
+        ));
     }
 
+    /// Only the sum itself — the modes-vs-paid comparison is driven end to end
+    /// by `finalize_sale_rejects_modes_sum_mismatch` in tests/rust/sales.rs.
     #[test]
-    fn payment_modes_sum_must_match_paid() {
+    fn modes_sum_totals_the_splits() {
         let modes = vec![
             PaymentSplit { mode: "cash".into(), amount: 500 },
             PaymentSplit { mode: "upi".into(), amount: 500 },
         ];
         assert_eq!(modes_sum(&modes), 1000);
+        assert_eq!(modes_sum(&[]), 0);
     }
 
     fn ret_line(sale_item_id: i64, qty: f64, refund_paise: i64) -> CreateSaleReturnLine {
@@ -394,5 +412,195 @@ mod tests {
         create_sale_return(&db, 1, make(7.0)).unwrap();
         let err = create_sale_return(&db, 1, make(5.0)).unwrap_err();
         assert!(matches!(err, ReturnError::QtyExceedsSold { requested, already, sold, .. } if requested == 5.0 && already == 7.0 && sold == 10.0));
+    }
+
+    fn ret_payload(refund_paise: i64, qty: f64, tender: i64) -> CreateSaleReturnPayload {
+        CreateSaleReturnPayload {
+            sale_id: 1,
+            date: None,
+            customer_id: None,
+            reason: None,
+            payment_modes: vec![PaymentSplit { mode: "cash".into(), amount: tender }],
+            owner_pin: String::new(),
+            lines: vec![ret_line(1, qty, refund_paise)],
+        }
+    }
+
+    /// `sale_items.price` is the GROSS unit price. A line sold at ₹100/unit
+    /// with a ₹500 whole-line discount brought in ₹500, not ₹1000 — refunding
+    /// at the gross price handed back money that never reached the drawer.
+    #[test]
+    fn sale_return_caps_refund_at_the_net_line_value() {
+        let db = Db::open_in_memory().unwrap();
+        seed_standalone_returns_env(&db);
+        db.with_raw(|c| {
+            c.execute(
+                "INSERT INTO sales (no, status, date, subtotal, bill_discount, total, paid_amount, user_id) \
+                 VALUES ('INV-D', 'final', 1735689600000, 50000, 0, 50000, 50000, 1)", [],
+            ).unwrap();
+            // 10 pcs @ 10000 gross, less a 50000 whole-line discount → net 50000.
+            c.execute(
+                "INSERT INTO sale_items (sale_id, item_id, qty, price, unit_type, line_discount, line_order) \
+                 VALUES (1, 1, 10, 10000, 'pcs', 50000, 0)", [],
+            ).unwrap();
+        });
+        let err = create_sale_return(&db, 1, ret_payload(10_000, 10.0, 100_000)).unwrap_err();
+        assert!(matches!(
+            err,
+            ReturnError::RefundExceedsPrice { refund: 100_000, allowed: 50_000, .. }
+        ));
+        // The net per-unit price refunds exactly what was paid, and is accepted.
+        create_sale_return(&db, 1, ret_payload(5_000, 10.0, 50_000)).unwrap();
+    }
+
+    /// A 'pcs' SKU returned at 2.5 wrote a fractional `stock_balances` row that
+    /// no physical count can reconcile. Only 'mtr'/'kg' are continuous.
+    #[test]
+    fn sale_return_rejects_fractional_qty_on_whole_unit_items() {
+        let db = Db::open_in_memory().unwrap();
+        seed_standalone_returns_env(&db);
+        db.with_raw(|c| {
+            c.execute(
+                "INSERT INTO sales (no, status, date, subtotal, bill_discount, total, paid_amount, user_id) \
+                 VALUES ('INV-F', 'final', 1735689600000, 50000, 0, 50000, 50000, 1)", [],
+            ).unwrap();
+            c.execute(
+                "INSERT INTO sale_items (sale_id, item_id, qty, price, unit_type, line_discount, line_order) \
+                 VALUES (1, 1, 5, 10000, 'pcs', 0, 0)", [],
+            ).unwrap();
+        });
+        let err = create_sale_return(&db, 1, ret_payload(10_000, 2.5, 25_000)).unwrap_err();
+        assert!(matches!(err, ReturnError::FractionalQty { line: 0, .. }));
+    }
+
+    fn item_stock(db: &Db, location_id: i64) -> f64 {
+        db.with_raw(|c| {
+            c.query_row(
+                "SELECT COALESCE(SUM(qty), 0.0) FROM stock_balances \
+                 WHERE item_id = 1 AND (?1 = 0 OR location_id = ?1)",
+                rusqlite::params![location_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0.0)
+        })
+    }
+
+    /// Availability was summed across every bin but the movement always landed
+    /// on the lowest-id active location, driving that bin permanently negative
+    /// while the bin holding the goods kept phantom stock.
+    #[test]
+    fn sale_deducts_from_the_bin_that_actually_holds_the_stock() {
+        let db = Db::open_in_memory().unwrap();
+        seed_standalone_returns_env(&db);
+        db.with_raw(|c| {
+            c.execute(
+                "INSERT INTO locations (name, is_active, created_at, updated_at) \
+                 VALUES ('Godown', 1, 0, 0)", [],
+            ).unwrap();
+            // Every unit sits in Godown (id 2); 'Main Shop' (id 1) is empty.
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, updated_at) \
+                 VALUES (1, 2, 100, 0)", [],
+            ).unwrap();
+        });
+        create_final_bill(
+            &db,
+            1,
+            NewSale {
+                customer_id: None,
+                kind: "final".into(),
+                date: None,
+                bill_discount: 0,
+                paid_amount: 100_000,
+                payment_modes: vec![PaymentSplit { mode: "cash".into(), amount: 100_000 }],
+                validity_days: None,
+                acknowledge_flag: false,
+                lines: vec![line(10.0, 10_000, 0)],
+            },
+        )
+        .unwrap();
+        assert_eq!(item_stock(&db, 1), 0.0, "the empty bin must not go negative");
+        assert_eq!(item_stock(&db, 2), 90.0);
+    }
+
+    /// One quotation → one invoice. The source row's status never changes, so
+    /// the invoice's back-link is the guard; without it a re-click minted a
+    /// second bill, a second tender and a second stock deduction. The tender
+    /// must also land in `sale_payments` — the only table day close reads.
+    #[test]
+    fn convert_quotation_is_single_use_and_records_the_tender() {
+        let db = Db::open_in_memory().unwrap();
+        seed_standalone_returns_env(&db);
+        db.with_raw(|c| {
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, updated_at) \
+                 VALUES (1, 1, 100, 0)", [],
+            ).unwrap();
+        });
+        let q_id = create_quotation(
+            &db,
+            1,
+            NewSale {
+                customer_id: None,
+                kind: "quotation".into(),
+                date: None,
+                bill_discount: 0,
+                paid_amount: 0,
+                payment_modes: vec![],
+                validity_days: None,
+                acknowledge_flag: false,
+                lines: vec![line(5.0, 10_000, 0)],
+            },
+        )
+        .unwrap();
+        let req = || ConvertQuotation {
+            quotation_id: q_id,
+            paid_amount: 50_000,
+            payment_modes: vec![PaymentSplit { mode: "cash".into(), amount: 50_000 }],
+            acknowledge_flag: false,
+        };
+
+        let inv_id = convert_quotation(&db, 1, req()).unwrap();
+        let tender: i64 = db.with_raw(|c| {
+            c.query_row(
+                "SELECT COALESCE(SUM(amount_paise), 0) FROM sale_payments WHERE sale_id = ?1",
+                rusqlite::params![inv_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(tender, 50_000, "day close reads tenders from sale_payments only");
+        assert_eq!(item_stock(&db, 0), 95.0);
+
+        let err = convert_quotation(&db, 1, req()).unwrap_err();
+        assert!(matches!(err, SaleError::AlreadyConverted { sale_id, .. } if sale_id == inv_id));
+        assert_eq!(item_stock(&db, 0), 95.0, "a refused convert must not deduct again");
+    }
+
+    /// `convert_to_fbill` copies the whole money row by position — a
+    /// transposed param would silently move `subtotal` into `total` and leave
+    /// the customer showing an outstanding balance on a settled bill.
+    #[test]
+    fn convert_to_fbill_copies_the_money_exactly() {
+        let db = Db::open_in_memory().unwrap();
+        seed_standalone_returns_env(&db);
+        db.with_raw(|c| {
+            c.execute(
+                "INSERT INTO sales (no, status, date, subtotal, bill_discount, total, \
+                                    paid_amount, payment_modes_json, user_id) \
+                 VALUES ('INV-M', 'final', '2026-01-01', 500000, 50000, 450000, 450000, \
+                         '[{\"mode\":\"cash\",\"amount\":450000}]', 1)", [],
+            ).unwrap();
+        });
+        let new_id = convert_to_fbill(&db, 1, 1).unwrap();
+        let money: (i64, i64, i64, i64) = db.with_raw(|c| {
+            c.query_row(
+                "SELECT subtotal, bill_discount, total, paid_amount FROM sales WHERE id = ?1",
+                rusqlite::params![new_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        });
+        assert_eq!(money, (500_000, 50_000, 450_000, 450_000));
     }
 }
