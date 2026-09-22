@@ -177,7 +177,7 @@ describe("useLabelBatch — printing", () => {
     expect(result.current.actionMsg).toBe("Sent 4 label(s) to TSC TE244.");
   });
 
-  it("sends one job per strip when printing two labels across", async () => {
+  it("sends a multi-column batch as one job, not one per strip", async () => {
     const { result } = setup({
       defaultPrinterName: "TSC TE244", sizeChoice: "100x50", labelsPerRow: 2, cols: 2,
     });
@@ -185,7 +185,10 @@ describe("useLabelBatch — printing", () => {
 
     await act(async () => { await result.current.handlePrint(); });
 
-    expect(ipc.printRaw).toHaveBeenCalledTimes(3); // 2 + 2 + 1
+    // 5 labels, 2 across = 3 strips — but a printRaw per strip floods the
+    // spooler and the labels come out blank, so all 3 ride in one job.
+    expect(ipc.printRaw).toHaveBeenCalledTimes(1);
+    expect(result.current.actionMsg).toBe("Sent 5 label(s) to TSC TE244.");
   });
 
   it("falls back to a PDF when the selected size is not a thermal size", async () => {

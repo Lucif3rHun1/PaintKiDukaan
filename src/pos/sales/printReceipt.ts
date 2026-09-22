@@ -35,7 +35,7 @@ export function buildReceiptData(sale: Sale, settings: ReceiptPrintSettings) {
     return {
       shop_name: settings.shopName,
       sale_number: "—",
-      created_at: "",
+      created_at: 0,
       customer_name: null,
       items: [],
       subtotal: "0",
@@ -62,7 +62,9 @@ export function buildReceiptData(sale: Sale, settings: ReceiptPrintSettings) {
       ? settings.receiptPaperSize
       : undefined,
     sale_number: sale.no ?? "—",
-    created_at: sale.date ?? "",
+    // Epoch ms — the Rust `ReceiptData.created_at` is an i64 and serde rejects
+    // the whole command payload if this is a date string.
+    created_at: sale.created_at ?? 0,
     customer_name: sale.customer_name ? toTitleCase(sale.customer_name) : null,
     items: (sale.items ?? []).map((it) => ({
       name: toTitleCase(it.display_name ?? "Item"),
@@ -135,6 +137,7 @@ export async function printSaleReceipt(
   }
 
   let devPdfPath: string | undefined;
+  let printErr: unknown;
   try {
     await printReceiptPdf({
       shop_name: settings.shopName,
@@ -147,8 +150,9 @@ export async function printSaleReceipt(
       terms: settings.receiptTerms,
       sale,
     });
-  } catch {
+  } catch (e) {
     // ponytail: browser print failed (e.g. popup blocked) — fall back to dev PDF on non-Windows
+    printErr = e;
     if (!isWindows()) {
       try {
         const blob = await buildReceiptPdfBlob({
@@ -164,11 +168,16 @@ export async function printSaleReceipt(
         });
         const base64 = await blobToBase64(blob);
         devPdfPath = await ipc.printReceiptDev(sale.id, base64);
-      } catch {
-        devPdfPath = undefined;
+        printErr = undefined;
+      } catch (fallbackErr) {
+        printErr = fallbackErr;
       }
     }
   }
+
+  // Nothing printed and nothing written to disk — reject so the caller's
+  // "Receipt not printed" toast fires instead of a silent success.
+  if (printErr) throw printErr;
 
   return { destination: "pdf", devPdfPath };
 }
@@ -218,7 +227,7 @@ export function buildReturnReceiptData(ret: SaleReturn, settings: ReceiptPrintSe
       ? settings.receiptPaperSize
       : undefined,
     sale_number: `RET ${ret.no}`,
-    created_at: ret.date,
+    created_at: ret.created_at ?? 0,
     customer_name: null,
     items: ret.lines.map((it) => ({
       name: toTitleCase(it.item_name),

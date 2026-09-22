@@ -177,23 +177,35 @@ export function useLabelBatch(settings: BatchPrintSettings) {
     // from this page's size dropdown, not from the printer record, because the
     // user picks the label size here.
     if (isTauriApp && defaultPrinterName) {
+      let jobs: number[][] | null = null;
       try {
         const selectedSize = THERMAL_SIZES[sizeChoice as ThermalSize];
         if (!selectedSize) throw new Error(`Unknown label size: ${sizeChoice}`);
-        const jobs = buildTsplJobs(
+        jobs = buildTsplJobs(
           batch.map((r) => r.label),
           cols, selectedSize.w, selectedSize.h, tsplConfig,
         );
-        for (const bytes of jobs) await ipc.printRaw(defaultPrinterName, bytes);
+      } catch (buildErr) {
+        // Nothing reached the printer yet, so the PDF below is still safe.
+        console.warn("TSPL build failed, falling back to PDF:", buildErr);
+      }
+      if (jobs) {
+        try {
+          for (const bytes of jobs) await ipc.printRaw(defaultPrinterName, bytes);
+        } catch (rawErr) {
+          // Name the real cause (an Unauthorized role, a dead printer) and
+          // stop: labels may already be on the roll, so quietly reprinting the
+          // whole batch as a PDF would double-label the items already done.
+          setActionMsg(`Print failed on ${defaultPrinterName}: ${extractError(rawErr)}`);
+          return;
+        }
         await markPrinted();
         setActionMsg(`Sent ${batch.length} label(s) to ${defaultPrinterName}.`);
         return;
-      } catch (rawErr) {
-        console.warn("TSPL raw print failed, falling back to PDF:", rawErr);
       }
     }
 
-    // Fallback — PDF (also used when there is no default label printer).
+    // PDF — no default label printer, or not running in the desktop app.
     await downloadPdf();
     setActionMsg(
       defaultPrinterName

@@ -147,9 +147,13 @@ export function chunkStrips(labels: BatchLabel[], cols: number): BatchLabel[][] 
 /**
  * The raw TSPL byte payloads to send, one array per `printRaw` call.
  *
- * Single-column batches become ONE job: identical consecutive labels are
- * run-length encoded into `PRINT qty` so the spooler is not flooded (flooding
- * causes blank labels). Multi-column batches emit one job per strip.
+ * Always ONE job, whatever the column count — a job per strip floods the
+ * spooler and that is what makes labels come out blank. Single-column batches
+ * additionally run-length encode identical consecutive labels into `PRINT qty`.
+ *
+ * ponytail: multi-column batches repeat each strip's commands verbatim, so the
+ * payload grows with the label count (~500 B per strip, against the 1 MB cap in
+ * `cmd_print_raw`). Run-length encode strips too if batches ever get that big.
  */
 export function buildTsplJobs(
   labels: BatchLabel[],
@@ -170,9 +174,7 @@ export function buildTsplJobs(
       ),
     ];
   }
-  return chunkStrips(labels, cols).map((strip) =>
-    buildTsplBytes(strip, widthMm, heightMm, cols, 1, config),
-  );
+  return [buildTsplBytes(labels, widthMm, heightMm, cols, 1, config)];
 }
 
 /**

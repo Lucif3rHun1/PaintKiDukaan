@@ -220,12 +220,15 @@ describe("buildTsplJobs", () => {
     expect(tspl).not.toContain("PRINT 1,1\r\nPRINT 1,1");
   });
 
-  it("emits one job per strip when printing multiple columns", () => {
+  it("keeps a multi-column batch in ONE job, with every strip inside it", () => {
     const jobs = buildTsplJobs(
       [label(1), label(2), label(3), label(4), label(5)],
       2, 100, 50, DEFAULT_TSPL_CONFIG,
     );
-    expect(jobs).toHaveLength(3); // 2 + 2 + 1
+    expect(jobs).toHaveLength(1);
+    // 5 labels across 2 columns is 3 strips (2 + 2 + 1); each ends in its own
+    // PRINT, so no label is dropped by batching them into a single payload.
+    expect(decode(jobs[0]).match(/PRINT 1,1/g)).toHaveLength(3);
   });
 
   it("keeps SIZE at the physical roll width when splitting into columns", () => {

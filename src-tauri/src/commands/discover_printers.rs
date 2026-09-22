@@ -140,18 +140,10 @@ fn classify_printer(
     classify_from_type(type_field).unwrap_or_else(|| classify_connection(port, driver))
 }
 
-#[cfg(target_os = "windows")]
-fn mask_printer_name(name: &str) -> String {
-    if name.contains('\\') || name.contains('/') {
-        let parts: Vec<&str> = name.split(|c| c == '\\' || c == '/').collect();
-        if parts.len() >= 2 {
-            // UNC paths like \\SERVER\Printer split to ["", "", "SERVER", "Printer"]
-            // Always mask both server and printer name for network paths
-            return "***\\***".to_string();
-        }
-    }
-    name.to_string()
-}
+// Discovery reports the real queue name. Masking a share path to "***\***"
+// made every shared printer indistinguishable in the picker AND saved a name
+// that printing::validate_printer_name then rejects at the counter. The names
+// are the owner's own printers on the owner's own machine — not a disclosure.
 
 #[cfg(target_os = "windows")]
 const PS_TIMEOUT_SECS: u64 = 5;
@@ -237,7 +229,7 @@ fn try_get_printer() -> Vec<DiscoveredPrinter> {
                 let connection_type =
                     classify_printer(&p.printer_type, &p.port_name, &p.driver_name);
                 Some(DiscoveredPrinter {
-                    name: mask_printer_name(&name),
+                    name,
                     driver_name: p.driver_name,
                     port_name: p.port_name,
                     connection_type,
@@ -281,7 +273,7 @@ fn try_cim_discover() -> Vec<DiscoveredPrinter> {
                     classify_connection(&p.port_name, &p.driver_name)
                 };
                 Some(DiscoveredPrinter {
-                    name: mask_printer_name(&name),
+                    name,
                     driver_name: p.driver_name,
                     port_name: p.port_name,
                     connection_type,
@@ -688,19 +680,6 @@ mod tests {
     }
 
     // ── Existing tests preserved ───────────────────────────────────────
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn mask_printer_name_masks_share_path() {
-        assert_eq!(mask_printer_name("\\\\SERVER\\HP-LaserJet"), "***\\***");
-        assert_eq!(mask_printer_name("//server/printer"), "***\\***");
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn mask_printer_name_preserves_local_name() {
-        assert_eq!(mask_printer_name("HP LaserJet Pro"), "HP LaserJet Pro");
-    }
 
     #[cfg(target_os = "windows")]
     #[test]

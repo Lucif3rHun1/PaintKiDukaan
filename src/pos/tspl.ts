@@ -148,8 +148,20 @@ export function calcOptimalFontFill(
   return best;
 }
 
-export function estimateCode128Dots(barcode: string): number {
-  return (barcode.length + 3) * 11 * NARROW + 20;
+export function estimateCode128Dots(barcode: string, narrow: number = NARROW): number {
+  return (barcode.length + 3) * 11 * narrow + 20;
+}
+
+/**
+ * Widest bar module (dots) whose Code128 still fits `usableWidth`.
+ *
+ * A 10-char SKU at narrow=2 is ~38 mm, which does not fit a 25 mm label or any
+ * 2-up cell. `centerX` would pin such a barcode to the left margin and the stop
+ * pattern plus right quiet zone would run off the label — 100% unscannable.
+ * Halving the module keeps the whole symbol on the label.
+ */
+export function fitNarrowModule(barcode: string, usableWidth: number): number {
+  return estimateCode128Dots(barcode, NARROW) <= usableWidth ? NARROW : 1;
 }
 
 function fit(text: string, maxDots: number, charW: number): string {
@@ -159,6 +171,7 @@ function fit(text: string, maxDots: number, charW: number): string {
 
 function esc(s: string): string {
   // Strip all control chars (CR/LF would inject TSPL commands into barcode data)
+  // eslint-disable-next-line no-control-regex -- matching control chars is the point
   return s.replace(/[\x00-\x1f]/g, "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
@@ -274,9 +287,10 @@ export function buildTsplBytes(
       }
 
       if (label.barcode) {
-        const barcodeW = estimateCode128Dots(label.barcode);
+        const narrow = fitNarrowModule(label.barcode, usableW);
+        const barcodeW = estimateCode128Dots(label.barcode, narrow);
         const barcodeX = centerX(barcodeW, xOrig, cellW, SIDE);
-        out.push(`BARCODE ${barcodeX},${y},"128",${BAR_HEIGHT},0,0,${NARROW},${NARROW},"${esc(label.barcode)}"`);
+        out.push(`BARCODE ${barcodeX},${y},"128",${BAR_HEIGHT},0,0,${narrow},${narrow},"${esc(label.barcode)}"`);
 
         const skuText = label.sku || label.barcode;
         const skuT = fit(skuText, usableW, sf.w);

@@ -46,6 +46,9 @@ fn validate(input: &NewPrinter) -> AppResult<()> {
     if name.is_empty() {
         return Err(AppError::Validation("printer name is required".into()));
     }
+    // One name policy, enforced where the name is saved rather than only when
+    // a customer is waiting at the counter — see printing::validate_printer_name.
+    crate::commands::printing::validate_printer_name(name)?;
     let use_case = input.use_case.to_lowercase();
     if !ALLOWED_USE_CASES.contains(&use_case.as_str()) {
         return Err(AppError::Validation(format!(
@@ -123,8 +126,7 @@ pub fn cmd_list_printers(
     use_case: Option<String>,
 ) -> AppResult<Vec<Printer>> {
     ipc_auth::authorize("cmd_list_printers", state.inner())?;
-    let user = require_auth("cmd_list_printers", state.inner())?;
-    require_role(&user, &[Role::Owner, Role::Cashier, Role::Stocker])?;
+    let _ = require_auth("cmd_list_printers", state.inner())?;
     let guard = state
         .db
         .lock()

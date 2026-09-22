@@ -81,8 +81,12 @@ impl EscPosBuilder {
     }
 
     fn text(&mut self, s: &str) {
-        // Most thermal printers default to code page 437; plain ASCII is safe.
-        self.buf.extend_from_slice(s.as_bytes());
+        // The head was switched to code page 437, whose low half is ASCII.
+        // Fold one char to exactly one ASCII byte so the byte count equals the
+        // char count every column calculation here assumed — otherwise a
+        // Devanagari shop name or a pasted en dash silently pushes the amount
+        // column right and wraps the line.
+        self.buf.extend(s.chars().map(|c| fold_to_ascii(c) as u8));
     }
 
     fn line(&mut self, s: &str) {
@@ -129,6 +133,21 @@ impl EscPosBuilder {
         let left_len = left.chars().count();
         let gap = self.width.saturating_sub(left_len + right_len);
         self.line(&format!("{}{}{}", left, " ".repeat(gap), right));
+    }
+}
+
+/// Map one char to one printable ASCII char. Typographic punctuation the shop
+/// gets from Windows autocorrect and pasted supplier catalogues keeps its
+/// meaning; anything else outside ASCII becomes '?' rather than mojibake.
+fn fold_to_ascii(c: char) -> char {
+    match c {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-', // ‐ – — −
+        '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{2032}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{2033}' => '"',
+        '\u{2026}' => '.', // …
+        '\u{00A0}' | '\u{2007}' | '\u{202F}' => ' ',
+        c if c.is_ascii() => c,
+        _ => '?',
     }
 }
 
@@ -190,17 +209,21 @@ fn to_title_case(input: &str) -> String {
     output
 }
 
-/// Validate printer name: alphanumeric + space _ . - only, 1-64 chars, no path separators.
-fn validate_printer_name(name: &str) -> AppResult<()> {
+/// Validate printer name: 1-64 chars, no path separators, and only the
+/// punctuation Windows actually puts in a queue name ("XP-80C (Copy 1)",
+/// "EPSON TM-T82 Receipt(Network)", "Brother HL-L2350DW #2").
+///
+/// This is the single name policy: `printers.rs::validate` calls it too, so a
+/// name that cannot be printed to cannot be saved in the first place.
+pub fn validate_printer_name(name: &str) -> AppResult<()> {
     if name.contains('\\') || name.contains('/') || name.contains('\0') || name.contains("..") {
         return Err(AppError::Validation(format!(
             "invalid printer_name: {name}"
         )));
     }
-    let valid = name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '_' || c == '.' || c == '-')
-        && (1..=64).contains(&name.len());
+    let valid = name.chars().all(|c| {
+        c.is_ascii_alphanumeric() || " _.-()#&+,'".contains(c)
+    }) && (1..=64).contains(&name.len());
     if !valid {
         return Err(AppError::Validation(format!(
             "invalid printer_name: {name}"
@@ -677,6 +700,59 @@ mod tests {
         assert!(validate_printer_name("XP-80").is_ok());
         assert!(validate_printer_name("HP LaserJet Pro").is_ok());
         assert!(validate_printer_name("TSC_TE210").is_ok());
+    }
+
+    #[test]
+    fn validate_printer_name_accepts_the_punctuation_windows_produces() {
+        assert!(validate_printer_name("Xprinter XP-80C (Copy 1)").is_ok());
+        assert!(validate_printer_name("EPSON TM-T82 Receipt(Network)").is_ok());
+        assert!(validate_printer_name("Brother HL-L2350DW #2").is_ok());
+        assert!(validate_printer_name("Canon G&G, Ltd's").is_ok());
+        // Still no share paths, and no name that discovery used to mask.
+        assert!(validate_printer_name("***\\***").is_err());
+    }
+
+    /// ESC/POS commands and the LF-separated printable text share one buffer;
+    /// drop the control sequences so a line's column count can be measured.
+    fn strip_esc(line: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < line.len() {
+            match line[i] {
+                ESC => i += if line.get(i + 1) == Some(&b'@') { 2 } else { 3 },
+                GS => i += 4, // GS V m n
+                b => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn non_ascii_text_is_folded_so_columns_stay_honest() {
+        let mut data = minimal_receipt_data();
+        data.paper_size = Some("thermal-58mm".into());
+        data.shop_name = "श्री पेंट्स".into();
+        data.items[0].name = "Asian Paints Royale – Ultra".into();
+        let bytes = build_receipt(data);
+
+        // A CP437 head cannot render UTF-8, so nothing above ASCII may be sent.
+        assert!(
+            bytes.iter().all(|b| *b < 0x80),
+            "receipt must be pure ASCII under ESC t 0"
+        );
+
+        for line in bytes.split(|b| *b == LF) {
+            let printable = strip_esc(line);
+            assert!(
+                printable.len() <= WIDTH_58MM,
+                "line {:?} is {} columns, over {WIDTH_58MM}",
+                String::from_utf8_lossy(&printable),
+                printable.len()
+            );
+        }
     }
 
     #[test]

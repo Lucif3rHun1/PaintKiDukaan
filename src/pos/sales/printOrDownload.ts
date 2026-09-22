@@ -48,7 +48,9 @@ export async function printSaleById(saleId: number): Promise<void> {
   if (result.destination === "pdf" && result.devPdfPath) {
     toast.success(`Receipt PDF saved: ${result.devPdfPath}`);
   } else if (result.destination === "thermal") {
-    toast.success(`Receipt sent to ${settings.receiptPrinter ?? "thermal printer"}`);
+    // "Queued", not "sent": the IPC resolves once the Windows spooler accepts
+    // the job, which it does happily with the roll empty or the cable out.
+    toast.success(`Receipt queued to ${settings.receiptPrinter ?? "thermal printer"}`);
   }
 }
 
