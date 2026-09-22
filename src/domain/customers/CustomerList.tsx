@@ -2,7 +2,7 @@
  * CustomerList — searchable list with flag indicator + role-gated actions.
  * Renders via <DataList> server source (cmd_list_customers_paged).
  */
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Archive, Flag, Phone, UserPlus, Banknote } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
@@ -11,6 +11,7 @@ import type { ColumnDef } from "../../components/ui";
 import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
+import { invalidateList, invalidateListMetrics } from "../../lib/query/invalidateList";
 import { listCustomersPaged, listCustomerMetrics, updateCustomer } from "./api";
 import type { Customer } from "../types";
 import { useShortcut } from "../../lib/shortcuts";
@@ -50,7 +51,7 @@ export function CustomerList({
     try {
       await updateCustomer(customer.id, { is_active: !customer.is_active });
       toast.success(customer.is_active ? "Archived" : "Restored");
-      void queryClient.invalidateQueries({ queryKey: ["list", "cmd_list_customers_paged"] });
+      void invalidateList(queryClient, "cmd_list_customers_paged");
       void customerMetrics.refetch();
     } catch (e) {
       toast.error(extractError(e));
@@ -62,7 +63,15 @@ export function CustomerList({
     pageSize: PAGE_SIZE,
     initialSort: { field: "name", dir: "asc" as const },
     clientFn: listCustomersPaged,
-  }), [refreshKey]);
+  }), []);
+
+  // App.tsx bumps refreshKey after create/edit/payment. useServerListQuery does
+  // not put it in the query key, so the bump has to invalidate the cache itself.
+  useEffect(() => {
+    if (!refreshKey) return;
+    void invalidateList(queryClient, "cmd_list_customers_paged");
+    void invalidateListMetrics(queryClient, "cmd_customer_metrics");
+  }, [refreshKey, queryClient]);
 
   function handlePay(c: Customer) {
     if (onRecordPayment) {

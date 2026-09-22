@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Alert,
   Button,
@@ -43,6 +43,7 @@ export function CustomerPaymentForm({ customer, onSaved, onCancel }: Props) {
   const [outstanding, setOutstanding] = useState<CustomerOutstanding | null>(
     null,
   );
+  const queryClient = useQueryClient();
   const {
     data: currentBalance,
     isPending: isBalancePending,
@@ -75,6 +76,10 @@ export function CustomerPaymentForm({ customer, onSaved, onCancel }: Props) {
           error: (e) => extractError(e),
         },
       );
+      // The command returns the recomputed balance; write it back so the
+      // shared ["customer-outstanding", id] cache does not serve the pre-payment
+      // figure to CustomerDetail for the rest of the staleTime window.
+      queryClient.setQueryData(["customer-outstanding", customer.id], out);
       setOutstanding(out);
       setPref("customerPayment:lastMode", mode);
       onSaved?.(out);

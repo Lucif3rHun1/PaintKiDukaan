@@ -68,8 +68,11 @@ pub fn customer_ledger_impl(db: &Db, customer_id: i64, limit: i64) -> AppResult<
             |r| r.get(0),
         )?;
 
+        // Debit the unpaid remainder, not the bill total: money taken at the
+        // counter lives in `sales.paid_amount`, never in `customer_payments`.
+        // Keeps the closing balance equal to `customer_outstanding_impl`.
         let mut stmt = c.prepare(
-            "SELECT id, no, created_at, total, COALESCE(total - paid_amount, 0)
+            "SELECT id, no, created_at, COALESCE(total - paid_amount, 0)
              FROM sales
              WHERE customer_id = ?1 AND status = 'final'
              ORDER BY created_at ASC, id ASC",
@@ -406,5 +409,33 @@ mod tests {
         assert_eq!(out.total_paid, 400);
         assert_eq!(out.total_payments, 200);
         assert_eq!(out.outstanding, 900);
+    }
+
+    #[test]
+    fn ledger_closing_matches_outstanding_for_partly_paid_sale() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_raw(|c| {
+            c.execute("INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 0, 0)", []).unwrap();
+            c.execute("INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('X', '9876543210', 0, 0, 0)", []).unwrap();
+            // Paid in full at the counter — must leave the ledger flat.
+            c.execute("INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at) \
+                 VALUES ('INV-1', 1, 'final', 1, 10000000, 0, 10000000, 10000000, 1736503200000, 1736503200000)", []).unwrap();
+            // Half at the counter, half still owed.
+            c.execute("INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at) \
+                 VALUES ('INV-2', 1, 'final', 1, 4000, 0, 4000, 1500, 1736506800000, 1736506800000)", []).unwrap();
+            c.execute("INSERT INTO customer_payments (customer_id, sale_id, mode, amount_paise, created_at, created_by) VALUES (1, NULL, 'upi', 500, 1736510400000, 1)", []).unwrap();
+        });
+
+        let ledger = customer_ledger_impl(&db, 1, 200).unwrap();
+        let outstanding = customer_outstanding_impl(&db, 1).unwrap();
+        assert_eq!(ledger.closing_balance_paise, outstanding.outstanding);
+        assert_eq!(ledger.closing_balance_paise, 2000);
+        // The fully-paid bill debits nothing.
+        let inv1 = ledger
+            .rows
+            .iter()
+            .find(|r| r.ref_no.as_deref() == Some("INV-1"))
+            .unwrap();
+        assert_eq!(inv1.debit_paise, 0);
     }
 }

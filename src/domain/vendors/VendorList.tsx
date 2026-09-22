@@ -10,6 +10,7 @@ import { ActionMenu, Button, DataList, EmptyState, MetricCard, Money } from '../
 import type { ColumnDef } from "../../components/ui";
 import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { toast } from "../../lib/feedback/toast";
+import { invalidateList, invalidateListMetrics } from "../../lib/query/invalidateList";
 import { listVendorsPaged, listVendorMetrics, updateVendor } from "./api";
 import { outstandingReport } from "../../pos/api";
 import { type Vendor } from "../types";
@@ -37,7 +38,6 @@ export function VendorList({
   refreshKey,
   role,
 }: Props) {
-  const [outstandings, setOutstandings] = useState<Record<number, number>>({});
   const canEdit = role === "owner";
   const queryClient = useQueryClient();
   const [archiveConfirmVendor, setArchiveConfirmVendor] = useState<Vendor | null>(null);
@@ -51,7 +51,7 @@ export function VendorList({
     try {
       await updateVendor(vendor.id, { is_active: !vendor.is_active });
       toast.success(vendor.is_active ? "Archived" : "Restored");
-      void queryClient.invalidateQueries({ queryKey: ["list", "cmd_list_vendors_paged"] });
+      void invalidateList(queryClient, "cmd_list_vendors_paged");
       void vendorMetrics.refetch();
     } catch (e) {
       toast.error(extractError(e));
@@ -63,35 +63,30 @@ export function VendorList({
     pageSize: PAGE_SIZE,
     initialSort: { field: "name", dir: "asc" as const },
     clientFn: listVendorsPaged,
-  }), [refreshKey]);
+  }), []);
 
-  // Batch fetch outstanding report when total changes (so we have vendor IDs).
-  const totalVendors = vendorMetrics.data?.total ?? 0;
-  useEffect(() => {
-    let cancelled = false;
-    if (totalVendors === 0) {
-      setOutstandings({});
-      return;
+  // Payables live in the query cache, not component state, so a vendor payment
+  // can invalidate them. Held outside, they only ever refreshed on a count change.
+  const outstandingQuery = useQuery({
+    queryKey: ["list-metrics", "vendor_outstanding_report"],
+    queryFn: outstandingReport,
+  });
+  const outstandings = useMemo(() => {
+    const map: Record<number, number> = {};
+    for (const v of outstandingQuery.data?.vendors ?? []) {
+      map[v.vendor_id] = v.outstanding;
     }
-    outstandingReport()
-      .then((report) => {
-        if (cancelled) return;
-        const map: Record<number, number> = {};
-        for (const v of report.vendors) {
-          map[v.vendor_id] = v.outstanding;
-        }
-        setOutstandings(map);
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) {
-          toast.warning(extractError(e));
-          setOutstandings({});
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [totalVendors]);
+    return map;
+  }, [outstandingQuery.data]);
+
+  // App.tsx bumps refreshKey after create/edit/payment. useServerListQuery does
+  // not put it in the query key, so the bump has to invalidate the cache itself.
+  useEffect(() => {
+    if (!refreshKey) return;
+    void invalidateList(queryClient, "cmd_list_vendors_paged");
+    void invalidateListMetrics(queryClient, "cmd_vendor_metrics");
+    void invalidateListMetrics(queryClient, "vendor_outstanding_report");
+  }, [refreshKey, queryClient]);
 
   function handlePay(v: Vendor) {
     if (onRecordPayment) {

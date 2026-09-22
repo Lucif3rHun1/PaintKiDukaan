@@ -38,6 +38,19 @@ pub struct Vendor {
     pub updated_at: i64,
 }
 
+impl Vendor {
+    /// `get_vendor` and `list_vendors` are owner+cashier only, so the stocker-
+    /// writable `update_vendor` must not echo the payable and contact details
+    /// straight back. Mirrors `items::Item::strip_sensitive_for_role`.
+    pub fn strip_sensitive_for_role(&mut self, role: &Role) {
+        if !matches!(role, Role::Owner | Role::Cashier) {
+            self.opening_balance = 0;
+            self.phone = None;
+            self.notes = None;
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct VendorOutstanding {
     pub vendor_id: i64,
@@ -212,7 +225,7 @@ pub fn update_vendor(
         validate_phone(phone)?;
     }
     let now = chrono::Utc::now().timestamp_millis();
-    db.with_tx(|tx| {
+    let mut vendor = db.with_tx(|tx| {
         let mut sets: Vec<&'static str> = Vec::new();
         let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         macro_rules! add {
@@ -259,7 +272,9 @@ pub fn update_vendor(
         rows.next()
             .ok_or_else(|| AppError::NotFound(format!("vendor {id}")))?
             .map_err(Into::into)
-    })
+    })?;
+    vendor.strip_sensitive_for_role(&user.role);
+    Ok(vendor)
 }
 
 #[cfg(test)]
@@ -306,6 +321,29 @@ mod tests {
             tp - tpay
         });
         assert_eq!(out, 3000, "got {out}");
+    }
+
+    #[test]
+    fn update_vendor_strips_payable_for_stocker() {
+        let mut v = Vendor {
+            id: 1,
+            name: "Berger".into(),
+            phone: Some("9876543210".into()),
+            opening_balance: 4_000_000,
+            notes: Some("credit terms".into()),
+            is_active: true,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let mut owner_view = v.clone();
+        owner_view.strip_sensitive_for_role(&Role::Owner);
+        assert_eq!(owner_view.opening_balance, 4_000_000);
+        assert!(owner_view.phone.is_some());
+
+        v.strip_sensitive_for_role(&Role::Stocker);
+        assert_eq!(v.opening_balance, 0);
+        assert!(v.phone.is_none());
+        assert!(v.notes.is_none());
     }
 
     #[test]
