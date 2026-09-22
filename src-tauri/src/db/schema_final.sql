@@ -1,18 +1,17 @@
 -- =====================================================================
 -- PaintKiDukaan Master — canonical final schema
 -- =====================================================================
--- THIS IS the single source of truth for a fresh database.  Every table,
--- index, and seed row that any Rust command expects lives here.
+-- THIS IS the single source of truth for a fresh database, and the only
+-- schema the binary embeds.  Every table, index, and seed row that any Rust
+-- command expects lives here.
 --
--- How this differs from schema.sql (the intermediate baseline):
---   * units has a `dimension` column (was M002)
---   * sales / sale_items / customers use the flat, Rust-expected shape
---     (was M009 — payment_modes_json, not payment_modes; price, not
---      unit_price_paise; no email/address on customers; …)
---   * sale_returns has a `no` column (was M007)
---   * daily_counters / sale_return_payments / printers / printer_mappings
---     are inlined (were M005 / M008)
---   * All other tables and seed data match schema.sql
+-- A schema change goes HERE plus an `M-INLINE-NNN` catch-up in
+-- `db/mod.rs::run_inline_migrations`, so a fresh install and an upgraded one
+-- end up with the same shape.  Nothing else is executed: the pre-cutover
+-- `schema.sql` and the `schema_v{1,2,4}.sql` fragments were deleted (they are
+-- in git history and `docs/schema-archive/legacy/`) precisely because their
+-- presence invited edits that reached no database.  `xtask -- check --sql`
+-- validates Rust column references against THIS file.
 -- =====================================================================
 --
 -- Design axioms (locked in the schema redesign grilling sessions):
@@ -430,6 +429,26 @@ BEGIN
     qty            = stock_balances.qty + excluded.qty,
     last_movement_id = excluded.last_movement_id,
     updated_at     = excluded.updated_at;
+
+  -- Non-negative guard on `stock_balances.qty`. This trigger is the only
+  -- production writer of that table, so this IS its CHECK(qty >= 0).
+  --
+  -- It lives here and not on the table because installing a table constraint
+  -- means rebuilding `stock_balances`, and a shop whose old single-bin sale
+  -- code already drove a bin negative would fail that rebuild inside
+  -- `Db::open` and never open its database again. Replacing a trigger is pure
+  -- DDL: it cannot fail on data, so those historical negative rows keep the
+  -- app opening and are left exactly as they are. They are evidence of a real
+  -- past bug; clamping them away would destroy it.
+  --
+  -- Only an outward movement can breach the invariant, and only when it leaves
+  -- the bin below zero, so an inward movement is never blocked: the owner can
+  -- still receive goods into — and so repair — an already-negative bin.
+  -- Mirrored in `db/mod.rs` M-INLINE-044, which installs it on existing DBs.
+  SELECT RAISE(ABORT, 'stock would go negative at this location - recount the item before recording this movement')
+   WHERE NEW.qty < 0
+     AND (SELECT qty FROM stock_balances
+           WHERE item_id = NEW.item_id AND location_id = NEW.location_id) < 0;
 END;
 
 -- Block UPDATE on the ledger
@@ -529,7 +548,7 @@ CREATE INDEX idx_vendor_payments_purchase_id ON vendor_payments(purchase_id) WHE
 -- G1. Sales (quotations + invoices in one table)
 -- NOTE: This uses the FLAT shape the Rust code expects (M009):
 --   - `no` (not `sale_number`)
---   - `status` is 'quotation'|'final' (NOT the schema.sql multi-value enum)
+--   - `status` is 'quotation'|'final' (NOT the pre-cutover multi-value enum)
 --   - `payment_modes_json` TEXT (not `payment_modes` — the Rust INSERT/SELECT
 --     consistently use `payment_modes_json`)
 --   - integer columns without `_paise` suffix: subtotal, bill_discount, etc.
@@ -720,7 +739,18 @@ CREATE TABLE day_close (
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL,
   created_by          INTEGER REFERENCES users(id) ON DELETE NO ACTION,
-  updated_by          INTEGER REFERENCES users(id) ON DELETE NO ACTION
+  updated_by          INTEGER REFERENCES users(id) ON DELETE NO ACTION,
+  -- M-INLINE-021 (kept here so this file matches a fresh DB; the migration is
+  -- now a no-op catch-up for installs that predate it). Column order matches
+  -- what its two ALTERs produce, so any table rebuild lines up either way.
+  cash_in_paise       INTEGER NOT NULL DEFAULT 0,
+  cash_out_paise      INTEGER NOT NULL DEFAULT 0,
+  -- M-INLINE-042. Owner re-open supersedes a close instead of deleting it:
+  -- the counted cash and the variance that justified the re-open survive.
+  -- A stamped row is invisible to every "is this day closed?" query and to
+  -- the partial unique indexes below, so the day can be closed again.
+  reopened_at         INTEGER,
+  reopened_by         INTEGER REFERENCES users(id) ON DELETE NO ACTION
 );
 
 -- serves: "show day-close history for this location"
@@ -733,8 +763,10 @@ CREATE INDEX idx_day_close_user_id ON day_close(user_id);
 -- UNIQUE(day, location_id). They let shop-level (user_id IS NULL) and
 -- per-cashier (user_id IS NOT NULL) close rows coexist on the same
 -- (day, location_id) without conflict.
-CREATE UNIQUE INDEX day_close_shop_uniq ON day_close(day, location_id) WHERE user_id IS NULL;
-CREATE UNIQUE INDEX day_close_user_uniq ON day_close(day, location_id, user_id) WHERE user_id IS NOT NULL;
+-- `reopened_at IS NULL` keeps a superseded row out of the uniqueness scope so
+-- a re-close can coexist with the record of the close it replaced.
+CREATE UNIQUE INDEX day_close_shop_uniq ON day_close(day, location_id) WHERE user_id IS NULL AND reopened_at IS NULL;
+CREATE UNIQUE INDEX day_close_user_uniq ON day_close(day, location_id, user_id) WHERE user_id IS NOT NULL AND reopened_at IS NULL;
 
 -- =====================================================================
 -- SECTION J — Daily counters (M005)
@@ -778,8 +810,11 @@ CREATE INDEX idx_alerts_kind_entity ON alerts(kind, entity_kind, entity_id) WHER
 CREATE INDEX idx_alerts_resolved ON alerts(resolved_at) WHERE resolved_at IS NOT NULL;
 
 -- K2. Alert visibility per role
+-- CASCADE, not NO ACTION: alerts are the one table the retention GC really
+-- deletes from (commands/alerts.rs::cleanup_resolved_alerts), and a surviving
+-- satellite row would abort that DELETE and roll back the whole refresh.
 CREATE TABLE alert_roles (
-  alert_id INTEGER NOT NULL REFERENCES alerts(id) ON DELETE NO ACTION,
+  alert_id INTEGER NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
   role     TEXT    NOT NULL CHECK(role IN ('owner','cashier','stocker')),
   PRIMARY KEY (alert_id, role)
 );
@@ -789,7 +824,7 @@ CREATE INDEX idx_alert_roles_role ON alert_roles(role);
 
 -- K3. Per-user read receipts
 CREATE TABLE alert_reads (
-  alert_id INTEGER NOT NULL REFERENCES alerts(id) ON DELETE NO ACTION,
+  alert_id INTEGER NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
   user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE NO ACTION,
   read_at  INTEGER NOT NULL,
   PRIMARY KEY (alert_id, user_id)
@@ -1141,6 +1176,14 @@ BEGIN
     qty            = stock_balances.qty + excluded.qty,
     last_movement_id = excluded.last_movement_id,
     updated_at     = excluded.updated_at;
+
+  -- Same non-negative guard as the canonical `stock_movements_ai` above; see
+  -- there for why it is a trigger and not a table CHECK. Keep the two bodies
+  -- identical — this is the one a fresh install actually ends up running.
+  SELECT RAISE(ABORT, 'stock would go negative at this location - recount the item before recording this movement')
+   WHERE NEW.qty < 0
+     AND (SELECT qty FROM stock_balances
+           WHERE item_id = NEW.item_id AND location_id = NEW.location_id) < 0;
 END;
 
 -- Recreate the append-only triggers
@@ -1217,7 +1260,10 @@ CREATE INDEX IF NOT EXISTS idx_items_category ON items(category) WHERE is_active
 CREATE INDEX IF NOT EXISTS idx_items_retail_price ON items(retail_price_paise) WHERE is_active = 1;
 CREATE INDEX IF NOT EXISTS idx_items_cost_price ON items(cost_paise) WHERE is_active = 1;
 CREATE INDEX IF NOT EXISTS idx_items_created_at ON items(created_at DESC) WHERE is_active = 1;
-CREATE INDEX IF NOT EXISTS idx_sales_date ON sales(date DESC) WHERE status != 'cancelled';
+-- Unpartitioned on purpose: the old `WHERE status != 'cancelled'` predicate
+-- excluded nothing ('cancelled' is not a legal status) but stopped SQLite from
+-- ever using the index, so date-ranged sales queries full-scanned.
+CREATE INDEX IF NOT EXISTS idx_sales_date ON sales(date DESC);
 CREATE INDEX IF NOT EXISTS idx_sales_total ON sales(total DESC) WHERE status = 'final';
 CREATE INDEX IF NOT EXISTS idx_sale_returns_date ON sale_returns(date DESC) WHERE date IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_sale_returns_refund ON sale_returns(refund_total_paise DESC);

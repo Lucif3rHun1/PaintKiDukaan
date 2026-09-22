@@ -5,14 +5,19 @@
 //!   1. arg-shape: cross-references `#[tauri::command]` Rust signatures vs
 //!      `invoke<T>(...)` TypeScript call sites.
 //!   2. SQL columns: extracts column refs from Rust SQL strings and verifies
-//!      they exist in canonical schema.sql.
+//!      they exist in schema_final.sql — the schema `db::Db::open` actually
+//!      executes, and now the only schema file in the tree. (This used to read
+//!      the pre-cutover `schema.sql`, which produced both false positives and
+//!      silent skips; that file and the `schema_v{1,2,4}.sql` fragments have
+//!      since been deleted so nothing can point at them again.)
 //!
 //! Usage:
 //!   cargo run -p xtask -- check    (run all drift checks, exit 1 on mismatch)
 //!   cargo run -p xtask -- check --arg-shape
 //!   cargo run -p xtask -- check --sql
 //!
-//! Wired into CI via .github/workflows/drift.yml.
+//! Not wired into CI — run it by hand. Tables missing from the schema are
+//! still skipped silently, so a green run is not proof of full coverage.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -23,7 +28,7 @@ use walkdir::WalkDir;
 
 const RUST_SRC: &str = "src-tauri/src/commands";
 const FRONTEND_SRC: &str = "src";
-const SCHEMA_PATH: &str = "src-tauri/src/db/schema.sql";
+const SCHEMA_PATH: &str = "src-tauri/src/db/schema_final.sql";
 
 fn project_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

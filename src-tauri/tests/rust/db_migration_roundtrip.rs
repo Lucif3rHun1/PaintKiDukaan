@@ -7,8 +7,17 @@
 //! pre-migration schema state, seed it, run the real chain, and check both the
 //! data and the resulting shape.
 //!
-//! One representative old state is enough — reproducing every historical
-//! version buys nothing the chain itself does not already guarantee.
+//! Coverage is partial and deliberately so. The aging below reaches back to
+//! M-INLINE-024, which is the oldest migration that moves *money* (it renames
+//! `vendors.credit_limit_paise` to `opening_balance_paise`). It does NOT cover
+//! the table-rebuild migrations — M-INLINE-004 (sale_items), 015 (sales), 017
+//! (drop legacy unit_id), 022 (day_close re-model) — each of which does
+//! `CREATE TABLE x_new; INSERT INTO x_new SELECT ...; DROP TABLE x` and would
+//! lose a column's data on a customer's machine if the SELECT list ever went
+//! stale. Reproducing those shapes by hand is guesswork; the real fix is a
+//! byte-frozen `.db` captured from the oldest schema still in the field,
+//! checked into `src-tauri/tests/fixtures/` and opened the same way this test
+//! opens its hand-built one.
 
 use paintkiduakan_lib::db::Db;
 use rusqlite::Connection;
@@ -31,8 +40,9 @@ fn keyed(path: &std::path::Path) -> Connection {
 
 /// Build a database at an old schema state and seed it with real rows.
 ///
-/// "Old" = before M-INLINE-039 (TEXT timestamps) and M-INLINE-040 (scheduled
-/// backup knobs). The `_schema_final_applied` marker is present, which is what
+/// "Old" = before M-INLINE-024 (vendor balance column rename), M-INLINE-039
+/// (TEXT timestamps) and M-INLINE-040 (scheduled backup knobs). The
+/// `_schema_final_applied` marker is present, which is what
 /// makes `Db::open` take the migrate path instead of the wipe-and-rebootstrap
 /// path — exactly the situation of an already-installed shop.
 fn build_old_schema_db(path: &std::path::Path) {
@@ -62,6 +72,12 @@ fn build_old_schema_db(path: &std::path::Path) {
          );",
     )
     .expect("un-apply M-INLINE-039");
+    // M-INLINE-024: the vendor opening balance lived in `credit_limit_paise`.
+    // SQLite rewrites the CHECK and the partial index along with the rename.
+    c.execute_batch(
+        "ALTER TABLE vendors RENAME COLUMN opening_balance_paise TO credit_limit_paise;",
+    )
+    .expect("un-apply M-INLINE-024");
 
     // -- Seed real rows ----------------------------------------------------
     c.execute_batch(
@@ -73,6 +89,9 @@ fn build_old_schema_db(path: &std::path::Path) {
            VALUES (1,'Paint Ki Dukaan',0,0);
          INSERT INTO customers (id, name, phone, created_at, updated_at)
            VALUES (1,'Ramesh','9876543210',1700000000000,1700000000000);
+         INSERT INTO vendors (id, name, phone, credit_limit_paise, is_active,
+                              created_at, updated_at)
+           VALUES (1,'Acme Paints','9876501234',5000000,1,0,0);
          INSERT INTO items (id, sku_code, barcode, name, unit_code, unit_label,
                             retail_price_paise, cost_paise, created_at, updated_at)
            VALUES (1,'SKU-1','111','Red Emulsion','pc','Piece',25000,15000,0,0);
@@ -117,6 +136,16 @@ fn old_schema_database_migrates_forward_without_losing_data() {
             })
             .expect("customer survived");
         assert_eq!((name.as_str(), phone.as_str()), ("Ramesh", "9876543210"));
+
+        // ₹50,000 of vendor opening balance crossed the column rename intact.
+        let opening: i64 = c
+            .query_row(
+                "SELECT opening_balance_paise FROM vendors WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("vendor balance survived M-INLINE-024");
+        assert_eq!(opening, 5_000_000);
 
         let (sku, price): (String, i64) = c
             .query_row(

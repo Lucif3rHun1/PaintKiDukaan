@@ -4,9 +4,16 @@ pub mod keywrap;
 pub mod list;
 pub mod migrations;
 
-/// Canonical final schema for a fresh database — absorbs every table, index,
-/// and seed row from schema.sql plus migrations 001–009 so that a new DB
-/// needs zero migrations.
+/// Canonical final schema for a fresh database — the only schema the binary
+/// embeds, and the one every install actually has. It *replaced* the older
+/// `schema.sql` + migrations 001–009 chain rather than absorbing it: several
+/// columns were renamed on the way (`sale_number`→`no`, `total_paise`→`total`,
+/// `paid_paise`→`paid_amount`) and `sales.status` changed values entirely.
+/// Those superseded files (`schema.sql`, `schema_v{1,2,4}.sql`) have been
+/// deleted — they are in git history and `docs/schema-archive/legacy/` — so
+/// this is now the one file that claims to be the schema.
+/// A schema change belongs here plus an `M-INLINE-NNN` catch-up in
+/// [`Db::run_inline_migrations`].
 pub(crate) const SCHEMA_FINAL: &str = include_str!("schema_final.sql");
 
 use std::path::Path;
@@ -31,6 +38,10 @@ impl std::fmt::Debug for Db {
 }
 
 pub struct Db {
+    /// Locked with `unwrap_or_else(|e| e.into_inner())` everywhere: a panic
+    /// inside a caller's closure leaves the transaction already committed or
+    /// rolled back, so the `Connection` is usable — treating the poison as
+    /// fatal would take the whole shop offline until the app is restarted.
     conn: Mutex<Connection>,
     /// Data Encryption Key (32 random bytes) — zeroized on drop.
     dek: Zeroizing<[u8; 32]>,
@@ -52,8 +63,12 @@ impl Db {
         let conn = Connection::open(path)?;
 
         // -- Key material --------------------------------------------------
-        let key_hex = hex::encode(dek);
-        conn.execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))?;
+        // Both the hex and the PRAGMA text hold the full DEK; `Zeroizing`
+        // scrubs them on drop so no copy is left in freed heap (and from
+        // there in swap or a core dump).
+        let key_hex = Zeroizing::new(hex::encode(dek));
+        let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", key_hex.as_str()));
+        conn.execute_batch(pragma.as_str())?;
 
         // -- Cipher settings (BEFORE any schema reads) --------------------
         conn.execute_batch(
@@ -79,6 +94,10 @@ impl Db {
         Self::run_inline_migrations(&conn)?;
 
         // -- Performance / safety (AFTER schema, outside txn) ------------
+        // `synchronous = FULL` (not NORMAL): in WAL mode NORMAL skips the
+        // fsync at COMMIT, so a mains cut on an Indian shop floor loses every
+        // bill committed since the last checkpoint. Same reason the keystore
+        // runs FULL (commands/auth/keystore.rs).
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;\
               PRAGMA journal_mode = WAL;\
@@ -86,7 +105,7 @@ impl Db {
               PRAGMA cache_size = -64000;\
               PRAGMA mmap_size = 268435456;\
               PRAGMA temp_store = MEMORY;\
-              PRAGMA synchronous = NORMAL;\
+              PRAGMA synchronous = FULL;\
               PRAGMA auto_vacuum = INCREMENTAL;\
               PRAGMA secure_delete = OFF;",
         )?;
@@ -101,6 +120,12 @@ impl Db {
     ///
     /// Shared by [`Db::open`] and [`Db::open_in_memory`] so tests run against
     /// the same schema a real installation has. Every migration is idempotent.
+    ///
+    /// A table rebuild here MUST name its columns on both sides of the copy.
+    /// `INSERT INTO t_new SELECT * FROM t` reads the live table, which an
+    /// earlier migration in this same chain may already have widened — the
+    /// count then mismatches, `Db::open` returns Err, and the shop's app never
+    /// opens its database again.
     fn run_inline_migrations(conn: &Connection) -> rusqlite::Result<()> {
         // -- Inline migrations for marker-DBs --------------------------------
         // Marker-DBs skipped the wipe-and-rebootstrap above, so they keep
@@ -150,7 +175,10 @@ impl Db {
                          (label_width_mm IS NULL AND label_height_mm IS NULL AND paper_size IS NULL)\
                        )\
                      );\
-                     INSERT INTO printer_mappings_new SELECT * FROM printer_mappings;\
+                     INSERT INTO printer_mappings_new \
+                         (id, printer_id, label_width_mm, label_height_mm, paper_size, created_at, updated_at)\
+                       SELECT id, printer_id, label_width_mm, label_height_mm, paper_size, created_at, updated_at \
+                       FROM printer_mappings;\
                      DROP TABLE IF EXISTS printer_mappings;\
                      ALTER TABLE printer_mappings_new RENAME TO printer_mappings;",
                 )?;
@@ -484,6 +512,15 @@ impl Db {
                     "ALTER TABLE sale_returns ADD COLUMN date TEXT;",
                 )?;
             }
+            // Backfill from the epoch-ms `created_at`. Unconditional because
+            // the original ALTER shipped without it: rows added before this
+            // line existed still carry NULL, which renders as "—" in the list
+            // and sorts INTEGER-before-TEXT against real 'YYYY-MM-DD' dates.
+            conn.execute_batch(
+                "UPDATE sale_returns \
+                 SET date = date(created_at / 1000, 'unixepoch', 'localtime') \
+                 WHERE date IS NULL;",
+            )?;
         }
 
         // M-INLINE-011: add `shade_note` column to `sale_return_lines` so
@@ -590,7 +627,16 @@ impl Db {
                         created_by         INTEGER REFERENCES users(id) ON DELETE NO ACTION,
                         updated_by         INTEGER REFERENCES users(id) ON DELETE NO ACTION
                      );
-                     INSERT INTO sales_new SELECT * FROM sales;
+                     INSERT INTO sales_new
+                         (id, no, customer_id, date, status, subtotal, bill_discount,
+                          total, paid_amount, payment_modes_json, validity_days,
+                          converted_from_id, user_id, created_at, updated_at,
+                          created_by, updated_by)
+                         SELECT id, no, customer_id, date, status, subtotal, bill_discount,
+                                total, paid_amount, payment_modes_json, validity_days,
+                                converted_from_id, user_id, created_at, updated_at,
+                                created_by, updated_by
+                         FROM sales;
                      DROP TABLE IF EXISTS sales;
                      ALTER TABLE sales_new RENAME TO sales;
                      CREATE INDEX IF NOT EXISTS idx_sales_user_created ON sales(user_id, created_at DESC);
@@ -743,6 +789,10 @@ impl Db {
                 )
                 .unwrap_or(false);
             if needs_unit_rename {
+                // `PRAGMA foreign_keys` is a no-op inside a transaction, so it
+                // must be set before BEGIN — the rebuild below drops
+                // `sale_items`, which `sale_return_lines` references.
+                conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
                 conn.execute_batch("BEGIN")?;
                 let result: Result<(), rusqlite::Error> = (|| {
                     conn.execute_batch(
@@ -751,8 +801,7 @@ impl Db {
                     )?;
                     // Recreate sale_items with updated CHECK constraint
                     conn.execute_batch(
-                        "PRAGMA foreign_keys = OFF;
-                         CREATE TABLE sale_items_new (
+                        "CREATE TABLE sale_items_new (
                                      id            INTEGER PRIMARY KEY AUTOINCREMENT,
                                      sale_id       INTEGER NOT NULL REFERENCES sales(id) ON DELETE NO ACTION,
                                      kind          TEXT    NOT NULL DEFAULT 'item' CHECK(kind IN ('item','formula')),
@@ -777,8 +826,7 @@ impl Db {
                                  ALTER TABLE sale_items_new RENAME TO sale_items;
                                  CREATE INDEX IF NOT EXISTS idx_sale_items_sale_id ON sale_items(sale_id);
                                  CREATE INDEX IF NOT EXISTS idx_sale_items_item_id ON sale_items(item_id);
-                                 CREATE INDEX IF NOT EXISTS idx_sale_items_formula_id ON sale_items(formula_id);
-                                 PRAGMA foreign_keys = ON;",
+                                 CREATE INDEX IF NOT EXISTS idx_sale_items_formula_id ON sale_items(formula_id);",
                     )?;
                     Ok(())
                 })();
@@ -787,9 +835,11 @@ impl Db {
                     Err(e) => {
                         // Best-effort rollback; surface the original error either way.
                         let _ = conn.execute_batch("ROLLBACK");
+                        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
                         return Err(e);
                     }
                 }
+                conn.execute_batch("PRAGMA foreign_keys = ON;")?;
             }
         }
 
@@ -822,111 +872,6 @@ impl Db {
             }
         }
 
-        // M-INLINE-022: Add day_close re-model tables (header, lines, audit, categories).
-        // Old `day_close` table remains untouched and in use; new tables are empty placeholders
-        // for #6 and #7 to fill. Rename old -> _day_close_legacy and day_close_v2 -> day_close
-        // happens in a later migration once all queries are rewritten.
-        {
-            let has_categories: bool = conn
-                .query_row(
-                    "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='cash_movement_categories'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if !has_categories {
-                conn.execute_batch(
-                    "CREATE TABLE cash_movement_categories (\
-                         id INTEGER PRIMARY KEY AUTOINCREMENT,\
-                         name TEXT UNIQUE NOT NULL,\
-                         kind TEXT NOT NULL CHECK (kind IN ('expense','cash_in','cash_out')),\
-                         active INTEGER NOT NULL DEFAULT 1,\
-                         created_at INTEGER NOT NULL\
-                     );",
-                )?;
-            }
-
-            let has_dcv2: bool = conn
-                .query_row(
-                    "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='day_close_v2'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if !has_dcv2 {
-                conn.execute_batch(
-                    "CREATE TABLE day_close_v2 (\
-                         id INTEGER PRIMARY KEY AUTOINCREMENT,\
-                         business_day TEXT NOT NULL,\
-                         location_id INTEGER NOT NULL,\
-                         status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','submitted','amended','voided')),\
-                         opened_by INTEGER NOT NULL,\
-                         opened_at INTEGER NOT NULL,\
-                         closed_by INTEGER,\
-                         closed_at INTEGER,\
-                         opening_cash_paise INTEGER NOT NULL,\
-                         closing_cash_paise INTEGER NOT NULL,\
-                         actual_cash_paise INTEGER NOT NULL,\
-                         variance_paise INTEGER NOT NULL,\
-                         note TEXT,\
-                         backup_id TEXT,\
-                         created_at INTEGER NOT NULL,\
-                         updated_at INTEGER NOT NULL,\
-                         UNIQUE (business_day, location_id)\
-                     );\
-                     CREATE INDEX idx_day_close_v2_business_day ON day_close_v2(business_day);\
-                     CREATE INDEX idx_day_close_v2_location_day ON day_close_v2(location_id, business_day DESC);",
-                )?;
-            }
-
-            let has_lines: bool = conn
-                .query_row(
-                    "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='day_close_lines'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if !has_lines {
-                conn.execute_batch(
-                    "CREATE TABLE day_close_lines (\
-                         id INTEGER PRIMARY KEY AUTOINCREMENT,\
-                         day_close_id INTEGER NOT NULL REFERENCES day_close_v2(id) ON DELETE CASCADE,\
-                         kind TEXT NOT NULL CHECK (kind IN ('cash_in','cash_out','expense','held_bill','return','credit','stock_ack')),\
-                         category_id INTEGER REFERENCES cash_movement_categories(id),\
-                         amount_paise INTEGER NOT NULL,\
-                         reference_id INTEGER,\
-                         reference_type TEXT,\
-                         note TEXT,\
-                         created_by INTEGER NOT NULL,\
-                         created_at INTEGER NOT NULL\
-                     );\
-                     CREATE INDEX idx_day_close_lines_close ON day_close_lines(day_close_id);\
-                     CREATE INDEX idx_day_close_lines_kind ON day_close_lines(kind);",
-                )?;
-            }
-
-            let has_audit: bool = conn
-                .query_row(
-                    "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='day_close_audit'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if !has_audit {
-                conn.execute_batch(
-                    "CREATE TABLE day_close_audit (\
-                         id INTEGER PRIMARY KEY AUTOINCREMENT,\
-                         day_close_id INTEGER NOT NULL REFERENCES day_close_v2(id) ON DELETE CASCADE,\
-                         action TEXT NOT NULL CHECK (action IN ('open','submit','amend','void','reopen')),\
-                         actor_user_id INTEGER NOT NULL,\
-                         payload_json TEXT,\
-                         created_at INTEGER NOT NULL\
-                     );\
-                     CREATE INDEX idx_day_close_audit_close ON day_close_audit(day_close_id);",
-                )?;
-            }
-        }
-
         // M-INLINE-023: Relax drafts CHECK constraint to accept sale-final/fbill/quotation.
         // SalesPage uses useAutosave(`sale-${kind}`, ...) sending form_type values like
         // "sale-final", "sale-fbill", "sale-quotation" which the old CHECK rejected.
@@ -949,7 +894,10 @@ impl Db {
                         updated_at INTEGER NOT NULL,
                         UNIQUE(user_id, form_type)
                     );
-                    INSERT INTO drafts_new SELECT * FROM drafts;
+                    INSERT INTO drafts_new
+                        (id, user_id, form_type, data_json, created_at, updated_at)
+                        SELECT id, user_id, form_type, data_json, created_at, updated_at
+                        FROM drafts;
                     DROP TABLE IF EXISTS drafts;
                     ALTER TABLE drafts_new RENAME TO drafts;
                     CREATE INDEX IF NOT EXISTS idx_drafts_user ON drafts(user_id);",
@@ -978,13 +926,30 @@ impl Db {
         // M-INLINE-025: Indexes for unified list display system (PR-1).
         // All filters/sorts/searches on the 12 list endpoints must use indexes.
         {
+            // `idx_sales_date` originally carried `WHERE status != 'cancelled'`.
+            // 'cancelled' is not a legal `sales.status`, so the predicate
+            // excludes nothing — but SQLite cannot prove it for a query that
+            // never repeats the literal, so every date-ranged sales query
+            // full-scanned instead. Drop the stale one; the batch below
+            // recreates it unpartitioned.
+            let stale_sales_date: bool = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_sales_date'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .map(|s| s.contains("'cancelled'"))
+                .unwrap_or(false);
+            if stale_sales_date {
+                conn.execute_batch("DROP INDEX IF EXISTS idx_sales_date;")?;
+            }
             conn.execute_batch(
                 "\
                 CREATE INDEX IF NOT EXISTS idx_items_category ON items(category) WHERE is_active = 1;\
                 CREATE INDEX IF NOT EXISTS idx_items_retail_price ON items(retail_price_paise) WHERE is_active = 1;\
                 CREATE INDEX IF NOT EXISTS idx_items_cost_price ON items(cost_paise) WHERE is_active = 1;\
                 CREATE INDEX IF NOT EXISTS idx_items_created_at ON items(created_at DESC) WHERE is_active = 1;\
-                CREATE INDEX IF NOT EXISTS idx_sales_date ON sales(date DESC) WHERE status != 'cancelled';\
+                CREATE INDEX IF NOT EXISTS idx_sales_date ON sales(date DESC);\
                 CREATE INDEX IF NOT EXISTS idx_sales_total ON sales(total DESC) WHERE status = 'final';\
                 CREATE INDEX IF NOT EXISTS idx_sale_returns_date ON sale_returns(date DESC) WHERE date IS NOT NULL;\
                 CREATE INDEX IF NOT EXISTS idx_sale_returns_refund ON sale_returns(refund_total_paise DESC);\
@@ -1023,7 +988,8 @@ impl Db {
                 .unwrap_or(false);
             if !has_shop_uniq {
                 conn.execute_batch(
-                    "CREATE TABLE day_close_new (
+                    "DROP TABLE IF EXISTS day_close_new;
+                     CREATE TABLE day_close_new (
                        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
                        day                 TEXT    NOT NULL,
                        location_id         INTEGER NOT NULL REFERENCES locations(id) ON DELETE NO ACTION,
@@ -1040,9 +1006,22 @@ impl Db {
                        created_at          INTEGER NOT NULL,
                        updated_at          INTEGER NOT NULL,
                        created_by          INTEGER REFERENCES users(id) ON DELETE NO ACTION,
-                       updated_by          INTEGER REFERENCES users(id) ON DELETE NO ACTION
+                       updated_by          INTEGER REFERENCES users(id) ON DELETE NO ACTION,
+                       cash_in_paise       INTEGER NOT NULL DEFAULT 0,
+                       cash_out_paise      INTEGER NOT NULL DEFAULT 0
                      );
-                     INSERT INTO day_close_new SELECT * FROM day_close;
+                     INSERT INTO day_close_new
+                         (id, day, location_id, user_id, opening_cash_paise,
+                          cash_sales_paise, card_sales_paise, upi_sales_paise,
+                          expenses_paise, closing_cash_paise, actual_cash_paise,
+                          variance_paise, note, created_at, updated_at,
+                          created_by, updated_by, cash_in_paise, cash_out_paise)
+                         SELECT id, day, location_id, user_id, opening_cash_paise,
+                                cash_sales_paise, card_sales_paise, upi_sales_paise,
+                                expenses_paise, closing_cash_paise, actual_cash_paise,
+                                variance_paise, note, created_at, updated_at,
+                                created_by, updated_by, cash_in_paise, cash_out_paise
+                         FROM day_close;
                      DROP TABLE IF EXISTS day_close;
                      ALTER TABLE day_close_new RENAME TO day_close;
                      CREATE INDEX IF NOT EXISTS idx_day_close_location_day ON day_close(location_id, day DESC);
@@ -1286,6 +1265,178 @@ impl Db {
                 conn.execute_batch(ddl)?;
             }
         }
+
+        // M-INLINE-041: alert satellites must cascade with their parent alert.
+        // With `ON DELETE NO ACTION` the retention GC in
+        // `cleanup_resolved_alerts` raises FOREIGN KEY constraint failed, and
+        // because it runs last inside `cmd_refresh_alerts`'s transaction it
+        // rolls back the whole refresh — the alert panel stops updating for
+        // good once the first resolved alert ages past the cutoff.
+        for (table, cols, ddl, index_sql) in [
+            (
+                "alert_roles",
+                "alert_id, role",
+                "alert_id INTEGER NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,\
+                 role     TEXT    NOT NULL CHECK(role IN ('owner','cashier','stocker')),\
+                 PRIMARY KEY (alert_id, role)",
+                "CREATE INDEX IF NOT EXISTS idx_alert_roles_role ON alert_roles(role);",
+            ),
+            (
+                "alert_reads",
+                "alert_id, user_id, read_at",
+                "alert_id INTEGER NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,\
+                 user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE NO ACTION,\
+                 read_at  INTEGER NOT NULL,\
+                 PRIMARY KEY (alert_id, user_id)",
+                "CREATE INDEX IF NOT EXISTS idx_alert_reads_user ON alert_reads(user_id);",
+            ),
+        ] {
+            let cascades: bool = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
+                    [table],
+                    |r| r.get::<_, String>(0),
+                )
+                .map(|s| s.contains("ON DELETE CASCADE"))
+                // Missing table (or unreadable DDL) — nothing to rebuild.
+                .unwrap_or(true);
+            if !cascades {
+                // Orphans first: the copy enforces the new FK, and one stale
+                // row would abort `Db::open` on every launch from here on.
+                conn.execute_batch(&format!(
+                    "DELETE FROM {table} WHERE alert_id NOT IN (SELECT id FROM alerts);\
+                     DROP TABLE IF EXISTS {table}_new;\
+                     CREATE TABLE {table}_new ({ddl});\
+                     INSERT INTO {table}_new ({cols}) SELECT {cols} FROM {table};\
+                     DROP TABLE {table};\
+                     ALTER TABLE {table}_new RENAME TO {table};\
+                     {index_sql}"
+                ))?;
+            }
+        }
+
+        // M-INLINE-042: soft re-open for `day_close`.
+        //
+        // `admin_reopen` used to DELETE the row, taking the counted cash and
+        // the variance that justified the re-open with it. It now stamps
+        // `reopened_at`/`reopened_by` instead, and every "is this day closed?"
+        // query skips stamped rows. The two partial unique indexes have to
+        // skip them too, or the re-close collides with the row it supersedes.
+        //
+        // Append-only: two nullable ADD COLUMNs plus an index swap. No table
+        // rebuild, so nothing here can mismatch a column count and brick
+        // `Db::open`.
+        for (col, ddl) in [
+            ("reopened_at", "ALTER TABLE day_close ADD COLUMN reopened_at INTEGER;"),
+            (
+                "reopened_by",
+                "ALTER TABLE day_close ADD COLUMN reopened_by INTEGER REFERENCES users(id) ON DELETE NO ACTION;",
+            ),
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM pragma_table_info('day_close') WHERE name = ?1",
+                    [col],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !exists {
+                conn.execute_batch(ddl)?;
+            }
+        }
+        for (idx, ddl) in [
+            (
+                "day_close_shop_uniq",
+                "CREATE UNIQUE INDEX day_close_shop_uniq ON day_close(day, location_id) \
+                 WHERE user_id IS NULL AND reopened_at IS NULL;",
+            ),
+            (
+                "day_close_user_uniq",
+                "CREATE UNIQUE INDEX day_close_user_uniq ON day_close(day, location_id, user_id) \
+                 WHERE user_id IS NOT NULL AND reopened_at IS NULL;",
+            ),
+        ] {
+            // Missing index (or unreadable DDL) reads as "" — also not
+            // containing `reopened_at`, so the CREATE below installs it.
+            let current: String = conn
+                .query_row(
+                    "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='index' AND name = ?1",
+                    [idx],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            if !current.contains("reopened_at") {
+                conn.execute_batch(&format!("DROP INDEX IF EXISTS {idx}; {ddl}"))?;
+            }
+        }
+
+        // M-INLINE-043: drop the abandoned day-close v2 tables.
+        //
+        // M-INLINE-022 created `cash_movement_categories`, `day_close_v2`,
+        // `day_close_lines` and `day_close_audit` as empty placeholders for a
+        // cutover that never happened: no shipped version ever wrote a row
+        // (`git log --all -S "INSERT INTO day_close_v2"` and its three siblings
+        // are empty, and `schema_final.sql` never created them), and
+        // M-INLINE-042 settled the re-open audit trail on `day_close` itself.
+        // Its CREATE block is gone, so fresh installs never grow them.
+        //
+        // Safe on every existing install: the tables are provably empty, so no
+        // data is lost, and children are dropped before parents so the two FKs
+        // (`day_close_lines`/`day_close_audit` -> `day_close_v2`,
+        // `day_close_lines` -> `cash_movement_categories`) cannot fire.
+        // `IF EXISTS` throughout, so a DB in any partial state — or one that
+        // has already run this — drops what is there and ignores the rest.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS day_close_lines;\
+             DROP TABLE IF EXISTS day_close_audit;\
+             DROP TABLE IF EXISTS day_close_v2;\
+             DROP TABLE IF EXISTS cash_movement_categories;",
+        )?;
+
+        // M-INLINE-044: `stock_balances.qty` must never be driven below zero.
+        //
+        // `stock_movements_ai` is the only production writer of
+        // `stock_balances`, so the invariant belongs in its body rather than in
+        // a `CHECK` on the table. Installing a table constraint means rebuilding
+        // `stock_balances`, and a shop whose old single-bin sale code already
+        // drove a bin negative would fail that rebuild here, inside `Db::open`,
+        // on every launch, forever. Swapping a trigger is pure DDL: it touches
+        // no rows, so it cannot fail on data. A shop carrying historical
+        // negative rows still opens, and those rows are left exactly as they
+        // are — they are evidence of the old bug, not something to clamp away.
+        //
+        // The guard fires only on an outward movement that leaves the bin below
+        // zero, so inward movements are never blocked and the owner can still
+        // receive goods into — and so repair — an already-negative bin.
+        // `RAISE(ABORT)` rolls back the offending statement (the movement row
+        // and the trigger's own upsert) and returns SQLITE_CONSTRAINT, which
+        // propagates out of the enclosing `with_tx` / `with_conn_immediate` and
+        // rolls that transaction back: the write fails, the database does not
+        // drift.
+        //
+        // Unconditional DROP + CREATE — idempotent, and it re-installs the
+        // guard on any DB where an earlier migration recreated the trigger, so
+        // this must stay LAST in the chain. Body kept byte-identical to the two
+        // copies in `schema_final.sql` (E4 and the N12 rebuild).
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS stock_movements_ai; \
+             CREATE TRIGGER stock_movements_ai \
+             AFTER INSERT ON stock_movements \
+             FOR EACH ROW \
+             BEGIN \
+               INSERT INTO stock_balances (item_id, location_id, qty, last_movement_id, updated_at) \
+               VALUES (NEW.item_id, NEW.location_id, NEW.qty, NEW.id, NEW.created_at) \
+               ON CONFLICT(item_id, location_id) DO UPDATE SET \
+                 qty = stock_balances.qty + excluded.qty, \
+                 last_movement_id = excluded.last_movement_id, \
+                 updated_at = excluded.updated_at; \
+               SELECT RAISE(ABORT, 'stock would go negative at this location - recount the item before recording this movement') \
+                WHERE NEW.qty < 0 \
+                  AND (SELECT qty FROM stock_balances \
+                        WHERE item_id = NEW.item_id AND location_id = NEW.location_id) < 0; \
+             END;",
+        )?;
+
         Ok(())
     }
 
@@ -1651,8 +1802,9 @@ impl Db {
     pub fn open_in_memory() -> Result<Self, rusqlite::Error> {
         let conn = Connection::open_in_memory()?;
         let dek = [0x42u8; 32];
-        let key_hex = hex::encode(dek);
-        conn.execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))?;
+        let key_hex = Zeroizing::new(hex::encode(dek));
+        let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", key_hex.as_str()));
+        conn.execute_batch(pragma.as_str())?;
         conn.execute_batch(
             "PRAGMA cipher_compatibility = 4;\
              PRAGMA cipher_page_size = 4096;",
@@ -1692,14 +1844,21 @@ impl Db {
         F: FnOnce(&Connection) -> Result<R, E>,
         E: From<rusqlite::Error>,
     {
-        let conn = self.conn.lock().expect("db lock poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let cid = crate::obs::correlation_id();
         let tables = Self::user_table_count(&conn).unwrap_or(-1);
         log::info!("[DB] BEGIN cid={cid} tables={tables}");
         conn.execute("BEGIN", []).map_err(E::from)?;
         match f(&conn) {
             Ok(val) => {
-                conn.execute("COMMIT", []).map_err(E::from)?;
+                // A failed COMMIT leaves the transaction open on this
+                // process-wide connection — every later BEGIN would then fail
+                // with "cannot start a transaction within a transaction".
+                if let Err(e) = conn.execute("COMMIT", []) {
+                    log::error!("[DB] COMMIT failed cid={cid}: {e}");
+                    let _ = conn.execute("ROLLBACK", []);
+                    return Err(E::from(e));
+                }
                 log::info!("[DB] COMMIT cid={cid} tables={tables}");
                 Ok(val)
             }
@@ -1720,14 +1879,18 @@ impl Db {
         F: FnOnce(&Connection) -> Result<R, E>,
         E: From<rusqlite::Error>,
     {
-        let conn = self.conn.lock().expect("db lock poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let cid = crate::obs::correlation_id();
         let tables = Self::user_table_count(&conn).unwrap_or(-1);
         log::info!("[DB] BEGIN IMMEDIATE cid={cid} tables={tables}");
         conn.execute("BEGIN IMMEDIATE", []).map_err(E::from)?;
         match f(&conn) {
             Ok(val) => {
-                conn.execute("COMMIT", []).map_err(E::from)?;
+                if let Err(e) = conn.execute("COMMIT", []) {
+                    log::error!("[DB] COMMIT (immediate) failed cid={cid}: {e}");
+                    let _ = conn.execute("ROLLBACK", []);
+                    return Err(E::from(e));
+                }
                 log::info!("[DB] COMMIT cid={cid} tables={tables}");
                 Ok(val)
             }
@@ -1748,7 +1911,7 @@ impl Db {
     where
         F: FnOnce(&Connection) -> R,
     {
-        let conn = self.conn.lock().expect("db lock poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&conn)
     }
 
@@ -1760,14 +1923,18 @@ impl Db {
         F: FnOnce(&Connection) -> Result<R, E>,
         E: From<rusqlite::Error>,
     {
-        let conn = self.conn.lock().expect("db lock poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let cid = crate::obs::correlation_id();
         let tables = Self::user_table_count(&conn).unwrap_or(-1);
         log::info!("[DB] BEGIN IMMEDIATE cid={cid} tables={tables}");
         conn.execute("BEGIN IMMEDIATE", [])?;
         match f(&conn) {
             Ok(val) => {
-                conn.execute("COMMIT", [])?;
+                if let Err(e) = conn.execute("COMMIT", []) {
+                    log::error!("[DB] COMMIT (tx) failed cid={cid}: {e}");
+                    let _ = conn.execute("ROLLBACK", []);
+                    return Err(E::from(e));
+                }
                 log::info!("[DB] COMMIT cid={cid} tables={tables}");
                 Ok(val)
             }
@@ -1792,7 +1959,7 @@ impl Db {
     ///
     /// Single quotes in the destination path are escaped.
     pub fn backup_to(&self, dest: &Path) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().expect("db lock poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let escaped = dest.to_string_lossy().replace('\'', "''");
         conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))
     }
