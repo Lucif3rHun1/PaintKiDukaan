@@ -63,6 +63,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
   const [vendorOutstandings, setVendorOutstandings] = useState<Record<number, number>>({});
   const [initialLoading, setInitialLoading] = useState(true);
 
+  const [busy, setBusy] = useState(false);
   const [vendorQuery, setVendorQuery] = useState("");
   const [vendorMenuOpen, setVendorMenuOpen] = useState(false);
   const [showExitModal, setShowExitModal] = useState(false);
@@ -171,12 +172,16 @@ export default function InwardPage({ user: _user, onExit }: Props) {
   }
 
   async function submit(): Promise<PurchaseCreated | null> {
+    // Save is reachable from the button, F9 and Ctrl+S — without this guard a
+    // second press mid-IPC books the whole delivery a second time.
+    if (busy) return null;
     const inwardLines = toInwardLines(lines);
     if (inwardLines.length === 0) {
       toast.warning("Pick at least one item before saving");
       return null;
     }
     const req: NewPurchase = { vendor_id: vendorId, notes: notes || null, lines: inwardLines };
+    setBusy(true);
     try {
       const res = await toast.promise(createInward(req), {
         loading: "Saving inward…",
@@ -205,6 +210,8 @@ export default function InwardPage({ user: _user, onExit }: Props) {
     } catch (e) {
       setStatus(`Error: ${extractError(e)}`);
       return null;
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -254,6 +261,8 @@ export default function InwardPage({ user: _user, onExit }: Props) {
   }
 
   useFormShortcuts({
+    // The entry pad is a native <form onSubmit>; Enter belongs to it, not save.
+    submitOnEnter: false,
     onSubmit: () => void submit(),
     onCancel: () => {
       if (lines.length === 0) return;
@@ -460,7 +469,8 @@ export default function InwardPage({ user: _user, onExit }: Props) {
           size="sm"
           icon={Printer}
           onClick={() => void handleSaveAndBatchPrint()}
-          disabled={lines.length === 0}
+          disabled={lines.length === 0 || busy}
+          loading={busy}
           className="!h-8 !px-3 !text-xs"
           data-testid="inward-save-batch-print"
         >
@@ -471,7 +481,8 @@ export default function InwardPage({ user: _user, onExit }: Props) {
         <Button
           type="button"
           onClick={() => void submit()}
-          disabled={lines.length === 0}
+          disabled={lines.length === 0 || busy}
+          loading={busy}
           shortcut="F9"
           className="!h-8 !px-3 !text-xs"
           data-testid="inward-submit"

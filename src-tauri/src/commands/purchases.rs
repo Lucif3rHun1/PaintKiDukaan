@@ -31,6 +31,7 @@ use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQu
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
+use crate::session::{require_auth, Role};
 
 // -----------------------------------------------------------------------------
 // Public types.
@@ -46,6 +47,23 @@ pub struct Purchase {
     pub user_id: i64,
     pub notes: Option<String>,
     pub items: Vec<PurchaseItem>,
+}
+
+impl Purchase {
+    /// Zero the per-item purchase cost for anyone below owner. This is the same
+    /// `purchase_items.unit_price_paise` column that `cmd_last_cost` gates to
+    /// owner and that `Item::strip_sensitive_for_role` zeroes on every items
+    /// path; without this a cashier recovers the whole cost sheet from history.
+    /// The header `total` is left alone — vendor outstanding already exposes it
+    /// to cashiers by design (`vendor_outstanding`, `cmd_outstanding_report`).
+    fn strip_cost_for_role(&mut self, role: &Role) {
+        if *role == Role::Owner {
+            return;
+        }
+        for item in &mut self.items {
+            item.unit_price_paise = 0;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,6 +135,8 @@ pub enum PurchaseError {
     LocationNotFound(usize, i64),
     #[error("line {0}: qty_per_purchase_unit must be > 0")]
     BadUnitsPerBox(usize),
+    #[error("line {0}: quantity or amount is too large")]
+    LineTooLarge(usize),
     #[error("db error: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("{0}")]
@@ -131,6 +151,26 @@ pub enum PurchaseError {
 /// With the 3-unit system, unit_type is always the base unit, so this is a passthrough.
 pub fn base_qty(line_qty: f64, _unit_type: &str, _units_per_box: f64) -> f64 {
     line_qty
+}
+
+/// Ceilings for one inward line. A finite-but-absurd qty saturates the
+/// `as i64` cast in `purchase_total` (poisoning vendor outstanding) and lands
+/// verbatim in `stock_movements.qty`. The paise ceiling mirrors the ₹1B cap
+/// the frontend money parser already enforces (src/lib/money.ts).
+const MAX_LINE_QTY: f64 = 1_000_000_000.0;
+const MAX_LINE_PAISE: f64 = 100_000_000_000.0;
+
+/// Stock may only be booked into an active location: retired bins are hidden
+/// from every picker, sales never deduct from them, and `adjust_stock` refuses
+/// to touch them — so stock landed in one is stranded.
+fn location_is_active(c: &rusqlite::Connection, id: i64) -> Result<bool, rusqlite::Error> {
+    Ok(c.query_row(
+        "SELECT is_active FROM locations WHERE id = ?1",
+        params![id],
+        |r| r.get::<_, bool>(0),
+    )
+    .optional()?
+    .unwrap_or(false))
 }
 
 /// Compute total paise for a purchase = sum(qty * cost_price) for each line.
@@ -341,11 +381,14 @@ pub fn create_inward(
         return Err(PurchaseError::EmptyLines);
     }
     for (i, l) in req.lines.iter().enumerate() {
-        if l.qty <= 0.0 || l.qty.is_nan() {
+        if l.qty <= 0.0 || !l.qty.is_finite() {
             return Err(PurchaseError::BadQty(i));
         }
         if l.unit_price_paise < 0 {
             return Err(PurchaseError::BadCost(i));
+        }
+        if l.qty > MAX_LINE_QTY || l.qty * l.unit_price_paise as f64 > MAX_LINE_PAISE {
+            return Err(PurchaseError::LineTooLarge(i));
         }
         if l.unit_type != "pcs" && l.unit_type != "mtr" && l.unit_type != "kg" {
             return Err(PurchaseError::BadUnitType(i));
@@ -370,16 +413,7 @@ pub fn create_inward(
             let upb = upb.ok_or(PurchaseError::ItemNotFound(i, l.item_id))?;
             upb_per_line.push(upb);
 
-            let loc_exists: bool = c
-                .query_row(
-                    "SELECT 1 FROM locations WHERE id = ?1",
-                    params![l.location_id],
-                    |_| Ok(true),
-                )
-                .optional()
-                .map_err(PurchaseError::Db)?
-                .unwrap_or(false);
-            if !loc_exists {
+            if !location_is_active(c, l.location_id)? {
                 return Err(PurchaseError::LocationNotFound(i, l.location_id));
             }
         }
@@ -460,15 +494,7 @@ pub fn adjust_stock(
 
     // All reads and writes happen in one transaction to prevent TOCTOU races.
     db.with_conn_immediate(|c| {
-        let loc_active: bool = c
-            .query_row(
-                "SELECT is_active FROM locations WHERE id = ?1",
-                params![req.location_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if !loc_active {
+        if !location_is_active(c, req.location_id)? {
             return Err(PurchaseError::LocationNotFound(0, req.location_id));
         }
         if req.qty < 0.0 {
@@ -568,6 +594,7 @@ impl From<PurchaseError> for AppError {
             PurchaseError::ItemNotFound(i, id) => AppError::NotFound(format!("item {id} on line {}", i + 1)),
             PurchaseError::LocationNotFound(i, id) => AppError::NotFound(format!("location {id} on line {}", i + 1)),
             PurchaseError::BadUnitsPerBox(i) => AppError::Validation(format!("line {}: units per package must be > 0", i + 1)),
+            PurchaseError::LineTooLarge(i) => AppError::Validation(format!("line {}: quantity or amount is too large", i + 1)),
             PurchaseError::Db(err) => AppError::Db(err),
             PurchaseError::Other(err) => AppError::Internal(err.to_string()),
         }
@@ -592,18 +619,22 @@ pub fn cmd_list_purchases(
     to_date: Option<String>,
     limit: Option<i64>,
 ) -> AppResult<Vec<Purchase>> {
-    crate::security::ipc_auth::authorize_err("cmd_list_purchases", state.inner())?;
+    let user = require_auth("cmd_list_purchases", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    Ok(list(
+    let mut rows = list(
         db,
         from_date.as_deref(),
         to_date.as_deref(),
         limit.unwrap_or(100),
-    )?)
+    )?;
+    for p in &mut rows {
+        p.strip_cost_for_role(&user.role);
+    }
+    Ok(rows)
 }
 
 const PURCHASES_SORT_WHITELIST: &[&str] =
@@ -747,13 +778,17 @@ pub fn cmd_purchase_period_summary(
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_get_purchase(state: tauri::State<'_, AppState>, id: i64) -> AppResult<Option<Purchase>> {
-    crate::security::ipc_auth::authorize_err("cmd_get_purchase", state.inner())?;
+    let user = require_auth("cmd_get_purchase", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    Ok(get(db, id)?)
+    let mut purchase = get(db, id)?;
+    if let Some(p) = purchase.as_mut() {
+        p.strip_cost_for_role(&user.role);
+    }
+    Ok(purchase)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -942,6 +977,135 @@ mod tests {
         assert_eq!(moves.len(), 1);
         assert_eq!(moves[0].qty, 3.0);
         assert_eq!(moves[0].r#type, "purchase");
+    }
+
+    /// A non-finite qty must be rejected before it reaches the ledger — every
+    /// sale path guards the same way.
+    #[test]
+    fn create_inward_rejects_non_finite_qty() {
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        for bad in [f64::INFINITY, f64::NAN] {
+            let res = create_inward(
+                &db,
+                1,
+                NewPurchase {
+                    vendor_id: None,
+                    date: None,
+                    notes: None,
+                    lines: vec![InwardLine {
+                        item_id: 1,
+                        qty: bad,
+                        unit_type: "pcs".into(),
+                        unit_price_paise: 100,
+                        location_id: 1,
+                        ..Default::default()
+                    }],
+                },
+            );
+            assert!(matches!(res, Err(PurchaseError::BadQty(0))), "qty {bad} accepted");
+        }
+    }
+
+    /// A finite-but-absurd qty saturates `(qty * price) as i64`, which would
+    /// pin the vendor outstanding at i64::MAX and poison stock_balances.
+    #[test]
+    fn create_inward_rejects_saturating_line() {
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        let res = create_inward(
+            &db,
+            1,
+            NewPurchase {
+                vendor_id: None,
+                date: None,
+                notes: None,
+                lines: vec![InwardLine {
+                    item_id: 1,
+                    qty: 1e308,
+                    unit_type: "pcs".into(),
+                    unit_price_paise: 10_000,
+                    location_id: 1,
+                    ..Default::default()
+                }],
+            },
+        );
+        assert!(matches!(res, Err(PurchaseError::LineTooLarge(0))));
+    }
+
+    /// Stock booked into a retired bin is stranded: no picker shows it and
+    /// `adjust_stock` refuses to touch it. Both writers must agree.
+    #[test]
+    fn create_inward_rejects_inactive_location() {
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+
+        db.with_conn(|c| -> anyhow::Result<()> {
+            c.execute(
+                "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, is_active, created_at, updated_at) VALUES ('Owner','owner',X'00',X'00',6,1,0,0)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO items (sku_code, barcode, name, unit_code, unit_label, units_per_pack, retail_price_paise, cost_paise, is_active, created_at, updated_at)
+                 VALUES ('TEST-001','1234567890','Red Paint 4L','L','Liter',4,25000,18000,1,0,0)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO locations (name, zone, is_default, is_active, created_at, updated_at) VALUES ('Old Godown',NULL,0,0,0,0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let res = create_inward(
+            &db,
+            1,
+            NewPurchase {
+                vendor_id: None,
+                date: None,
+                notes: None,
+                lines: vec![InwardLine {
+                    item_id: 1,
+                    qty: 5.0,
+                    unit_type: "pcs".into(),
+                    unit_price_paise: 18000,
+                    location_id: 1,
+                    ..Default::default()
+                }],
+            },
+        );
+        assert!(matches!(res, Err(PurchaseError::LocationNotFound(0, 1))));
+    }
+
+    /// Per-item purchase cost is owner-only; history must not hand it back.
+    #[test]
+    fn strip_cost_for_role_zeroes_cost_below_owner() {
+        let p = Purchase {
+            id: 1,
+            vendor_id: None,
+            vendor_name: None,
+            date: "2026-06-19".into(),
+            total: 54_000,
+            user_id: 1,
+            notes: None,
+            items: vec![PurchaseItem {
+                item_id: 1,
+                item_name: "Red Paint 4L".into(),
+                qty: 3.0,
+                unit_price_paise: 18_000,
+                location_id: 0,
+            }],
+        };
+
+        let mut owner = p.clone();
+        owner.strip_cost_for_role(&Role::Owner);
+        assert_eq!(owner.items[0].unit_price_paise, 18_000);
+
+        for role in [Role::Cashier, Role::Stocker, Role::Public] {
+            let mut lower = p.clone();
+            lower.strip_cost_for_role(&role);
+            assert_eq!(lower.items[0].unit_price_paise, 0, "{role:?} saw cost");
+            // Header total stays: vendor outstanding already exposes it.
+            assert_eq!(lower.total, 54_000);
+        }
     }
 
     #[test]
