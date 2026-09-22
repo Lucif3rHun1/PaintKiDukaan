@@ -301,12 +301,43 @@ jobs:
           fi
           echo "ok: updater secrets decrypt and pubkey matches."
 
+      # `pnpm tauri` resolves the CLI from node_modules/.bin, and
+      # beforeBuildCommand runs `tsc -b && vite build` — both need this.
+      # bee60f0 dropped it when release.yml was folded into ci.yml.
+      - run: pnpm install --frozen-lockfile
+
       - name: Build Tauri app
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: pnpm tauri build --target ${{ matrix.target }}
+
+      # Both macOS legs bundle as <productName>.app.tar.gz — the bundler leaves
+      # arch and version out of the .app name on purpose. Uploaded as-is they
+      # collide in the release's flat asset namespace, so both darwin entries in
+      # latest.json get the same URL with different signatures and one Mac
+      # architecture is locked out of every future update.
+      - name: Disambiguate macOS updater bundle by target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="target/${{ matrix.target }}/release/bundle/macos"
+          shopt -s nullglob
+          renamed=0
+          for src in "$dir"/*.app.tar.gz; do
+            base="$(basename "$src" .app.tar.gz)"
+            dst="$dir/${base}_${{ matrix.target }}.app.tar.gz"
+            mv "$src" "$dst"
+            mv "$src.sig" "$dst.sig"
+            echo "renamed $(basename "$src") -> $(basename "$dst")"
+            renamed=1
+          done
+          if [ "$renamed" -ne 1 ]; then
+            echo "::error::expected exactly one .app.tar.gz in $dir"
+            exit 1
+          fi
 
       - name: Upload build artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
