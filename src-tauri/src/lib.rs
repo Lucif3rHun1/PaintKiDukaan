@@ -455,6 +455,7 @@ pub fn run() {
             commands::formulas::cmd_create_formula,
             commands::formulas::cmd_update_formula,
             commands::formulas::cmd_deactivate_formula,
+            commands::formulas::cmd_reactivate_formula,
             commands::formulas::cmd_list_formula_sales,
             commands::formulas::cmd_list_formula_sales_paged,
             // Brands (Slice B)

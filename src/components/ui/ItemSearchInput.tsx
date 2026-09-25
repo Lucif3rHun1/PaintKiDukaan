@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -16,6 +16,7 @@ import { listLocations } from "../../domain/locations/api";
 import { useBarcodeScan } from "../../lib/hooks/useBarcodeScan";
 import { Badge, Button, MoneyInput } from "../ui";
 import { cn } from "../ui/cn";
+import { useListboxNav } from "./Combobox";
 import { toTitleCase } from "../../lib/format/titleCase";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { toast } from "../../lib/feedback/toast";
@@ -76,7 +77,6 @@ function isFormula(hit: SearchHit): hit is FormulaSearchHit {
   return "kind" in hit && hit.kind === "formula";
 }
 
-const OPTION_ID_PREFIX = "item-search-option-";
 
 type StockStatus = "in-stock" | "low" | "out";
 
@@ -149,8 +149,6 @@ export function ItemSearchInput({
   const queryClient = useQueryClient();
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchHit[]>([]);
-  const [open, setOpen] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(-1);
   const [scanHint, setScanHint] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [quickName, setQuickName] = useState("");
@@ -161,6 +159,7 @@ export function ItemSearchInput({
   const [locations, setLocations] = useState<Location[]>([]);
   const [saleUnits, setSaleUnits] = useState<SaleUnit[]>([]);
   const [quickSuggestions, setQuickSuggestions] = useState<ItemSearchHit[]>([]);
+  const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const listboxRef = useRef<HTMLDivElement>(null);
   const quickNameRef = useRef<HTMLInputElement>(null);
@@ -169,6 +168,7 @@ export function ItemSearchInput({
 
   useEffect(() => {
     if (!query.trim()) {
+      searchSeqRef.current++; // drop a search still in flight
       setResults([]);
       setSearching(false);
       return;
@@ -337,6 +337,30 @@ export function ItemSearchInput({
     };
   }
 
+  const rowDisabled = (hit: SearchHit): boolean =>
+    !isFormula(hit) && ((!allowOutOfStock && stockStatus(hit) === "out") || !allowRow(hit.id));
+
+  /** Exact barcode/SKU match for scan-and-Enter; prefers the listed row, which carries the full fields. */
+  async function findExact(code: string): Promise<SearchHit | null> {
+    const found = await lookupItem(code);
+    const hit = found ? lookupToHit(found) : null;
+    if (!hit || (scope && !scope.itemsByItemId.has(hit.id))) return null;
+    if (rowDisabled(hit)) setScanHint(`Scanned: ${code} — ${allowRow(hit.id) ? "out of stock" : "fully refunded"}`);
+    return results.find((r) => !isFormula(r) && r.id === hit.id) ?? hit;
+  }
+
+  const options = searching ? [] : results;
+  const nav = useListboxNav<SearchHit>({
+    id: listId,
+    query,
+    options,
+    hasContent: query.trim().length > 0,
+    onPick: handlePick,
+    isDisabled: rowDisabled,
+    resolveExact: findExact,
+  });
+  const { open, setOpen, activeIndex } = nav;
+
   useBarcodeScan({
     enabled: scanEnabled,
     onScan: (barcode) => {
@@ -344,54 +368,18 @@ export function ItemSearchInput({
       if (trimmed.length === 0) return;
       setScanHint(`Scanned: ${trimmed}`);
       setOpen(true);
-      lookupItem(trimmed)
-        .then((found) => {
-          if (found) {
-            const hit = lookupToHit(found);
-            if (hit) {
-              if (!allowOutOfStock && stockStatus(hit) === "out") {
-                setScanHint(`Scanned: ${trimmed} — out of stock`);
-                setQuery(trimmed);
-                inputRef.current?.focus();
-                return;
-              }
-              handlePick(hit);
-              return;
-            }
+      void findExact(trimmed)
+        .catch(() => null)
+        .then((hit) => {
+          if (hit && !rowDisabled(hit)) {
+            handlePick(hit);
+            return;
           }
-          setQuery(trimmed);
-          inputRef.current?.focus();
-        })
-        .catch(() => {
           setQuery(trimmed);
           inputRef.current?.focus();
         });
     },
   });
-
-  // Reset to the first selectable row whenever the result set changes (which
-  // includes every query change, since a new query replaces `results`).
-  useEffect(() => {
-    if (results.length === 0) {
-      setActiveIndex(-1);
-      return;
-    }
-    if (allowOutOfStock) {
-      setActiveIndex(0);
-      return;
-    }
-    const firstInStock = results.findIndex((r) =>
-      isFormula(r) ? true : stockStatus(r) !== "out",
-    );
-    setActiveIndex(firstInStock === -1 ? 0 : firstInStock);
-  }, [results, allowOutOfStock]);
-
-  useEffect(() => {
-    if (activeIndex < 0) return;
-    listboxRef.current
-      ?.querySelector<HTMLElement>(`#${OPTION_ID_PREFIX}${activeIndex}`)
-      ?.scrollIntoView({ block: "nearest" });
-  }, [activeIndex]);
 
   useEffect(() => {
     if (!open) return;
@@ -475,14 +463,10 @@ export function ItemSearchInput({
             data-shortcut="scan"
             type="text"
             role="combobox"
-            aria-expanded={open && query.trim().length > 0}
-            aria-controls="item-search-listbox"
+            aria-expanded={nav.expanded}
+            aria-controls={nav.listboxId}
             aria-autocomplete="list"
-            aria-activedescendant={
-              open && activeIndex >= 0 && results.length > 0
-                ? `${OPTION_ID_PREFIX}${activeIndex}`
-                : undefined
-            }
+            aria-activedescendant={nav.expanded && activeIndex >= 0 ? nav.optionId(activeIndex) : undefined}
             placeholder={acceptFormula ? "Scan barcode or search item / shade ID…" : "Scan barcode or search item…"}
             value={query}
             onChange={(event) => {
@@ -497,34 +481,7 @@ export function ItemSearchInput({
             autoCorrect="off"
             autoCapitalize="none"
             spellCheck={false}
-            onKeyDown={(event) => {
-              if (event.key === "ArrowDown") {
-                if (results.length === 0) return;
-                event.preventDefault();
-                setOpen(true);
-                setActiveIndex((i) => Math.min(i + 1, results.length - 1));
-              } else if (event.key === "ArrowUp") {
-                if (results.length === 0) return;
-                event.preventDefault();
-                setActiveIndex((i) => Math.max(i - 1, 0));
-              } else if (event.key === "Home") {
-                if (results.length === 0) return;
-                event.preventDefault();
-                setActiveIndex(0);
-              } else if (event.key === "End") {
-                if (results.length === 0) return;
-                event.preventDefault();
-                setActiveIndex(results.length - 1);
-              } else if (event.key === "Enter") {
-                const r = activeIndex >= 0 ? results[activeIndex] : undefined;
-                if (!r) return;
-                if (!allowOutOfStock && !isFormula(r) && stockStatus(r) === "out") return;
-                event.preventDefault();
-                handlePick(r);
-              } else if (event.key === "Escape") {
-                setOpen(false);
-              }
-            }}
+            onKeyDown={nav.onKeyDown}
             className="input h-10 w-full pl-9 pr-20"
           />
           <Button
@@ -550,11 +507,11 @@ export function ItemSearchInput({
           <span className="font-mono">{scanHint}</span>
         </div>
       ) : null}
-      {open && query.trim() ? (
+      {nav.expanded ? (
         <div
-          id="item-search-listbox"
+          id={nav.listboxId}
           ref={listboxRef}
-          role={results.length > 0 ? "listbox" : undefined}
+          role={options.length > 0 ? "listbox" : undefined}
           className="surface-overlay absolute z-50 mt-1 max-h-72 w-full overflow-auto rounded-lg border border-border shadow-overlay"
         >
           {searching ? (
@@ -567,7 +524,7 @@ export function ItemSearchInput({
                 return (
                   <button
                     key={`f-${hit.id}`}
-                    id={`${OPTION_ID_PREFIX}${index}`}
+                    id={nav.optionId(index)}
                     type="button"
                     role="option"
                     aria-selected={isActive}
@@ -601,11 +558,11 @@ export function ItemSearchInput({
               const isOut = status === "out";
               const scopeInfo = scope?.kind === "linked_invoices" ? scope.itemsByItemId.get(hit.id) : undefined;
               const fullyRefunded = scopeInfo != null && scopeInfo.refundable <= 0;
-              const isRowDisabled = (!allowOutOfStock && isOut) || fullyRefunded;
+              const isRowDisabled = rowDisabled(hit);
               return (
                 <button
                   key={`i-${hit.id}`}
-                  id={`${OPTION_ID_PREFIX}${index}`}
+                  id={nav.optionId(index)}
                   type="button"
                   role="option"
                   aria-selected={isActive}

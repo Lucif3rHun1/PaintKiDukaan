@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { CartLine, Sale } from "../types";
@@ -62,7 +62,10 @@ async function addItemByKeyboard() {
   const option = await screen.findByRole("option", { name: /apex white/i });
   await waitFor(() => expect(option).toHaveAttribute("aria-selected", "true"));
   press("Enter", scan);
-  expect(screen.getByLabelText(/qty of/i)).toBeInTheDocument();
+  // Enter first asks lookup_item for an exact barcode/SKU match (scan-and-Enter), then takes the highlighted row.
+  expect(await screen.findByLabelText(/qty of/i)).toBeInTheDocument();
+  // The pick lands after that async lookup, outside act: let its effects (the cart's dirty mark) run.
+  await act(() => new Promise((r) => setTimeout(r, 0)));
 }
 
 /** F7 lands on the Cash tender; activating it fills the remainder and focuses its amount. */

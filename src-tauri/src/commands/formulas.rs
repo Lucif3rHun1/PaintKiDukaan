@@ -74,6 +74,8 @@ pub struct FormulaSaleRow {
     pub line_discount: i64,
     pub shade_note: Option<String>,
     pub sold_at: i64,
+    /// The sale_items row: one sale can carry the same shade twice.
+    pub line_id: i64,
 }
 
 // -----------------------------------------------------------------------------
@@ -205,7 +207,7 @@ pub fn list_sales(
     let mut sql = String::from(
         "SELECT s.id, s.no, s.date, s.status, s.customer_id, c.name, \
                 si.qty, si.price, (si.qty * si.price - si.line_discount) AS line_total, \
-                si.line_discount, si.shade_note, s.created_at \
+                si.line_discount, si.shade_note, s.created_at, si.id \
          FROM sale_items si \
          JOIN sales s ON s.id = si.sale_id \
          LEFT JOIN customers c ON c.id = s.customer_id \
@@ -251,6 +253,7 @@ pub fn list_sales(
                 line_discount: r.get(9)?,
                 shade_note: r.get(10)?,
                 sold_at: r.get::<_, i64>(11)?,
+                line_id: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -346,6 +349,22 @@ pub fn deactivate(db: &Db, _user_id: i64, id: i64) -> AppResult<()> {
     })
 }
 
+/// Undo [`deactivate`]: the formula shows in the sales search again.
+pub fn reactivate(db: &Db, id: i64) -> AppResult<()> {
+    db.with_conn_immediate(|c| -> Result<(), AppError> {
+        let changed = c.execute(
+            "UPDATE formulas SET is_active = 1 WHERE id = ?1 AND is_active = 0",
+            params![id],
+        )?;
+        if changed == 0 {
+            return Err(AppError::NotFound(format!(
+                "formula {id} not found or already active"
+            )));
+        }
+        Ok(())
+    })
+}
+
 // -----------------------------------------------------------------------------
 // Tauri command surface.
 // -----------------------------------------------------------------------------
@@ -430,6 +449,17 @@ pub fn cmd_deactivate_formula(state: tauri::State<'_, AppState>, id: i64) -> App
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
     let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
     deactivate(db, user.id, id)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn cmd_reactivate_formula(state: tauri::State<'_, AppState>, id: i64) -> AppResult<()> {
+    ipc_auth::authorize_err("cmd_reactivate_formula", state.inner())?;
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
+    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    reactivate(db, id)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -586,7 +616,7 @@ pub fn cmd_list_formula_sales_paged(
         let base_select =
             "SELECT s.id, s.no, s.date, s.status, s.customer_id, c.name, \
                     si.qty, si.price, (si.qty * si.price - si.line_discount) AS line_total, \
-                    si.line_discount, si.shade_note, s.created_at \
+                    si.line_discount, si.shade_note, s.created_at, si.id \
              FROM sale_items si \
              JOIN sales s ON s.id = si.sale_id \
              LEFT JOIN customers c ON c.id = s.customer_id";
@@ -616,6 +646,7 @@ pub fn cmd_list_formula_sales_paged(
                     line_discount: r.get(9)?,
                     shade_note: r.get(10)?,
                     sold_at: r.get::<_, i64>(11)?,
+                    line_id: r.get(12)?,
                 })
             },
         )?;
@@ -841,6 +872,25 @@ mod tests {
     }
 
     #[test]
+    fn reactivate_restores_an_archived_formula_and_allows_edits() {
+        let db = open_db();
+        seed_user(&db, 1, "Owner");
+        let id = create(&db, 1, new_formula("8827", 100, false)).expect("create");
+        let err = reactivate(&db, id).expect_err("already active");
+        assert!(matches!(err, AppError::NotFound(_)));
+        deactivate(&db, 1, id).expect("deactivate");
+        reactivate(&db, id).expect("reactivate");
+        assert!(get_by_id(&db, id).expect("get").expect("row").is_active);
+        update(
+            &db,
+            1,
+            UpdateFormula { id, name: None, with_base: false, base_item_id: None, retail_price_paise: 150 },
+        )
+        .expect("update after reactivate");
+        assert!(matches!(reactivate(&db, 9999), Err(AppError::NotFound(_))));
+    }
+
+    #[test]
     fn list_filter_active_and_query() {
         let db = open_db();
         seed_user(&db, 1, "Owner");
@@ -1026,6 +1076,35 @@ mod tests {
         );
         // ADR-013 fixes the wire message the command must return.
         assert_eq!(err.to_string(), "formula lines are not returnable");
+    }
+
+    #[test]
+    fn list_sales_keeps_two_lines_of_one_sale_apart() {
+        let db = open_db();
+        seed_user(&db, 1, "Owner");
+        let formula_id = create(&db, 1, new_formula("8827", 250, false)).expect("create");
+        db.with_conn::<_, _, rusqlite::Error>(|c| {
+            let fin: i64 = c.query_row(
+                "INSERT INTO sales (no, customer_id, date, status, subtotal, bill_discount, total, paid_amount, payment_modes_json, user_id) \
+                 VALUES ('INV/2026-06-21/001', NULL, '2026-06-21', 'final', 500, 0, 500, 500, '[]', 1) RETURNING id",
+                [],
+                |r| r.get(0),
+            )?;
+            for order in 0..2 {
+                c.execute(
+                    "INSERT INTO sale_items (sale_id, kind, item_id, formula_id, qty, price, unit_type, line_discount, shade_note, line_order) \
+                     VALUES (?1, 'formula', NULL, ?2, 1, 250, 'pcs', 0, NULL, ?3)",
+                    rusqlite::params![fin, formula_id, order],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed sale");
+
+        let rows = list_sales(&db, formula_id, None, None, None, 100).expect("list sales");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].sale_id, rows[1].sale_id);
+        assert_ne!(rows[0].line_id, rows[1].line_id);
     }
 
     #[test]

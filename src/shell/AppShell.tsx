@@ -81,9 +81,8 @@ function hasPageHeader(route: Route): boolean {
     case "vendors":
     case "sales":
     case "inward":
-      return true;
     case "formulas":
-      return route.view === "list";
+      return true;
     default:
       return false;
   }

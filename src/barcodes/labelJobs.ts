@@ -1,4 +1,4 @@
-// Pure label-batch logic for BulkLabelsPage: turning inputs into batch rows,
+// Pure label-batch logic for BulkLabelsPage: turning inputs into batch groups,
 // checking they fit the physical label, and shaping the batch into the exact
 // TSPL print jobs sent over `ipc.printRaw`.
 //
@@ -9,22 +9,22 @@ import { buildTsplBytes, type calcLabelCapacity } from "../pos/tspl";
 import type { BatchLabel } from "../pos/print";
 import type { TsplConfig } from "../pos/tsplConfig";
 
-export interface GeneratedRow {
-  id: number; // local key for delete
-  label: BatchLabel;
+/** One batch entry: an item's label, a free-text label or a sequence run. Each label prints `copies` times. */
+export interface BatchGroup {
+  id: number; // local key for edit/remove
+  labels: BatchLabel[];
+  copies: number;
   itemId?: number; // undefined for custom (non-item) labels
   itemName: string;
 }
 
 export type LabelCapacity = ReturnType<typeof calcLabelCapacity>;
 
-// ponytail: module-level counter; reset on remount is acceptable for batch UI
-let rowIdSeq = 1;
-export function nextRowId(): number {
-  return rowIdSeq++;
-}
+// ponytail: module-level counter; ids only need to be unique within the batch
+let groupIdSeq = 1;
+const nextGroupId = () => groupIdSeq++;
 
-// ── Building rows ────────────────────────────────────────────────────────────
+// ── Building groups ────────────────────────────────────────────────────────────
 
 /** Split a free-text textarea into the three label lines. Blank lines drop; overflow past line 3 joins. */
 export function splitCustomLines(text: string): {
@@ -50,41 +50,57 @@ interface ItemRowSpec {
   count: number;
 }
 
+const atLeastOne = (n: number) => Math.max(1, Math.floor(n) || 0);
+
 /** `count` copies of one item's label. Count is floored at 1 — a blank count field still adds one. */
-export function buildItemRows(spec: ItemRowSpec): GeneratedRow[] {
-  const n = Math.max(1, Math.floor(spec.count));
-  return Array.from({ length: n }, () => ({
-    id: nextRowId(),
-    label: {
-      barcode: spec.barcode,
-      line1: spec.line1.trim() || undefined,
-      line2: spec.line2.trim() || undefined,
-      sku: spec.sku,
-    },
+export function itemGroup(spec: ItemRowSpec): BatchGroup {
+  return {
+    id: nextGroupId(),
+    labels: [{ barcode: spec.barcode, line1: spec.line1.trim() || undefined, line2: spec.line2.trim() || undefined, sku: spec.sku }],
+    copies: atLeastOne(spec.count),
     itemId: spec.itemId,
     itemName: spec.itemName,
-  }));
+  };
 }
 
-/** `count` copies of one free-text label. Empty text yields no rows. */
-export function buildFreeTextRows(text: string, count: number): GeneratedRow[] {
-  if (!text.trim()) return [];
-  const n = Math.max(1, Math.floor(count));
-  const lines = splitCustomLines(text);
-  return Array.from({ length: n }, () => ({
-    id: nextRowId(),
-    label: { ...lines },
-    itemName: "Custom",
-  }));
+/** `count` copies of one free-text label. Empty text yields nothing. */
+export function freeTextGroup(text: string, count: number): BatchGroup | null {
+  if (!text.trim()) return null;
+  return { id: nextGroupId(), labels: [splitCustomLines(text)], copies: atLeastOne(count), itemName: "Custom" };
 }
 
-/** One row per generated sequence entry. */
-export function buildSequenceRows(texts: string[]): GeneratedRow[] {
-  return texts.map((text) => ({
-    id: nextRowId(),
-    label: { line1: text || undefined },
-    itemName: "Custom",
-  }));
+/** A sequence run: one label per entry. */
+export function sequenceGroup(texts: string[]): BatchGroup {
+  return { id: nextGroupId(), labels: texts.map((t) => ({ line1: t || undefined })), copies: 1, itemName: "Sequence" };
+}
+
+// ── The batch ────────────────────────────────────────────────────────────────
+
+export const plural = (n: number) => (n === 1 ? "" : "s");
+
+export const labelCount = (groups: readonly BatchGroup[]): number =>
+  groups.reduce((n, g) => n + g.labels.length * g.copies, 0);
+
+/** Every label in print order: each group's labels, each repeated `copies` times. */
+export function expandBatch(groups: readonly BatchGroup[]): BatchLabel[] {
+  return groups.flatMap((g) => g.labels.flatMap((l) => Array<BatchLabel>(g.copies).fill(l)));
+}
+
+const sameLabel = (a: BatchLabel, b: BatchLabel) => labelKey(a) === labelKey(b) && a.sku === b.sku;
+
+/** New groups go on top, in order; an item label already queued with the same text gains the copies instead. */
+export function mergeGroups(batch: readonly BatchGroup[], incoming: readonly BatchGroup[]): BatchGroup[] {
+  const next = [...batch];
+  const fresh: BatchGroup[] = [];
+  for (const g of incoming) {
+    const same = (b: BatchGroup) => g.itemId != null && b.itemId === g.itemId && sameLabel(b.labels[0], g.labels[0]);
+    const i = next.findIndex(same);
+    const j = fresh.findIndex(same);
+    if (i >= 0) next[i] = { ...next[i], copies: next[i].copies + g.copies };
+    else if (j >= 0) fresh[j] = { ...fresh[j], copies: fresh[j].copies + g.copies };
+    else fresh.push(g);
+  }
+  return [...fresh, ...next];
 }
 
 // ── Capacity ─────────────────────────────────────────────────────────────────
@@ -178,17 +194,18 @@ export function buildTsplJobs(
 }
 
 /**
- * Collapse a batch to one print-history entry per item, carrying the copy
- * count. Custom (item-less) rows have nothing to attribute a print to and are
- * dropped. The first row's text wins for an item printed with varying lines.
+ * One print-history entry per item, carrying its label count. Custom labels
+ * have nothing to attribute a print to and are dropped. The first group's text
+ * wins for an item queued with varying lines.
  */
-export function groupForRecord(rows: GeneratedRow[]): (GeneratedRow & { qty: number })[] {
-  const grouped = new Map<number, GeneratedRow & { qty: number }>();
-  for (const row of rows) {
-    if (row.itemId == null) continue;
-    const existing = grouped.get(row.itemId);
-    if (existing) existing.qty += 1;
-    else grouped.set(row.itemId, { ...row, qty: 1 });
+export function groupForRecord(groups: readonly BatchGroup[]): { itemId: number; label: BatchLabel; qty: number }[] {
+  const byItem = new Map<number, { itemId: number; label: BatchLabel; qty: number }>();
+  for (const g of groups) {
+    if (g.itemId == null) continue;
+    const qty = g.labels.length * g.copies;
+    const hit = byItem.get(g.itemId);
+    if (hit) hit.qty += qty;
+    else byItem.set(g.itemId, { itemId: g.itemId, label: g.labels[0], qty });
   }
-  return Array.from(grouped.values());
+  return [...byItem.values()];
 }

@@ -1,42 +1,67 @@
 import { create } from "zustand";
-import type { BatchLabel } from "@/pos/print";
-import { getItem, listBrands, previewNextBarcode, updateItem } from "@/domain/items/api";
+import { getItem, listBrands, previewNextBarcode, recordLabelPrint, updateItem } from "@/domain/items/api";
 import { formatItemName } from "@/domain/items/display";
+import type { Brand, Item } from "@/domain/types";
 import { extractError } from "@/lib/extractError";
 import { toast } from "@/lib/feedback/toast";
 import { setHash } from "@/lib/navigate";
 import { routes } from "@/lib/routes";
 import { getSetting, loadString } from "@/lib/settings";
+import { itemGroup, labelCount, mergeGroups, plural, type BatchGroup } from "./labelJobs";
 
-export type SeedRow = {
-  id: number;
-  label: BatchLabel;
-  itemId?: number;
-  itemName: string;
-};
+export type HistoryRow = Parameters<typeof recordLabelPrint>[0];
 
-type LabelBatchSeed = {
-  rows: SeedRow[];
-  source: string | null;
-  setSeed: (rows: SeedRow[], source: string) => void;
-  consume: () => SeedRow[];
+type LabelBatch = {
+  groups: BatchGroup[];
+  /** Where seeded labels came from (inward bills, items), oldest first. */
+  sources: string[];
+  /** The batch as it stands has reached a printer. Any edit clears it. */
+  printed: boolean;
+  /** History rows whose write failed; Retry save sends exactly these. */
+  unsaved: HistoryRow[];
+  add: (groups: readonly BatchGroup[], source?: string) => void;
+  setCopies: (id: number, copies: number) => void;
+  remove: (id: number) => void;
   clear: () => void;
+  markPrinted: () => void;
+  setUnsaved: (rows: HistoryRow[]) => void;
 };
 
-// Cross-page handoff: seedLabels (or ItemForm / ItemList) writes a pre-built
-// label batch here, then navigates to #/barcodes. BulkLabelsPage consumes
-// the seed on mount and clears it.
-export const useLabelBatchSeed = create<LabelBatchSeed>((set, get) => ({
-  rows: [],
-  source: null,
-  setSeed: (rows, source) => set({ rows, source }),
-  consume: () => {
-    const { rows } = get();
-    set({ rows: [], source: null });
-    return rows;
-  },
-  clear: () => set({ rows: [], source: null }),
+// The label batch lives here, not in the page, so it survives leaving
+// #/barcodes and so seedLabels (inward, items) can add to it from anywhere.
+export const useLabelBatch = create<LabelBatch>((set) => ({
+  groups: [],
+  sources: [],
+  printed: false,
+  unsaved: [],
+  // Adding to a printed batch starts a new one, so the printed labels can't go out twice.
+  add: (incoming, source) =>
+    set((s) => {
+      const groups = s.printed ? [] : s.groups;
+      const sources = s.printed ? [] : s.sources;
+      return {
+        groups: mergeGroups(groups, incoming),
+        sources: source && !sources.includes(source) ? [...sources, source] : sources,
+        printed: false,
+      };
+    }),
+  setCopies: (id, copies) =>
+    set((s) => ({ groups: s.groups.map((g) => (g.id === id ? { ...g, copies } : g)), printed: false })),
+  remove: (id) => set((s) => ({ groups: s.groups.filter((g) => g.id !== id), printed: false })),
+  clear: () => set({ groups: [], sources: [], printed: false }),
+  markPrinted: () => set({ printed: true }),
+  setUnsaved: (unsaved) => set({ unsaved }),
 }));
+
+/** An item's label text: its own label lines, else the shop name and the brand-prefixed item name. */
+export function defaultLabelLines(
+  item: Pick<Item, "name" | "brand_id" | "label_line1" | "label_line2">,
+  shopName: string,
+  brands: Brand[],
+): { line1: string; line2: string } {
+  return { line1: item.label_line1 || shopName, line2: item.label_line2 || formatItemName(item, brands) };
+}
+
 /** Queue one label per whole base unit of each line (at least one) and open the
  *  labels page. An item without a barcode gets one generated; an item that can't
  *  be loaded or given a barcode is skipped and named in the toast. A reprint
@@ -47,10 +72,9 @@ export async function seedLabels(
 ): Promise<void> {
   const startHash = window.location.hash;
   try {
-    // A stocker can't read settings yet (B26, S17): print without the shop name, as the labels page does.
     const [shopName, brands] = await Promise.all([loadString(getSetting, "shop_name").catch(() => ""), listBrands()]);
     const skipped: string[] = [];
-    const loadLabel = async (id: number): Promise<BatchLabel | null> => {
+    const loadItem = async (id: number): Promise<(Item & { barcode: string; displayName: string }) | null> => {
       let name = `Item #${id}`;
       try {
         const item = await getItem(id);
@@ -61,13 +85,7 @@ export async function seedLabels(
           barcode = await previewNextBarcode(item.brand_id ?? null, item.name);
           await updateItem(id, { barcode });
         }
-        // The item's own label lines win; the shop name and item name fill in.
-        return {
-          barcode,
-          line1: item.label_line1 || shopName || undefined,
-          line2: item.label_line2 || name,
-          sku: item.sku_code ?? undefined,
-        };
+        return { ...item, barcode, displayName: name };
       } catch (e) {
         console.warn(`[seedLabels] skipped ${name}:`, e);
         skipped.push(name);
@@ -75,30 +93,33 @@ export async function seedLabels(
       }
     };
 
-    const labels = new Map<number, BatchLabel | null>();
-    const rows: SeedRow[] = [];
+    const items = new Map<number, Awaited<ReturnType<typeof loadItem>>>();
+    const groups: BatchGroup[] = [];
     for (const line of lines) {
-      if (!labels.has(line.item_id)) labels.set(line.item_id, await loadLabel(line.item_id));
-      const label = labels.get(line.item_id);
-      if (!label) continue;
-      const printed = "line1" in line ? { line1: line.line1 ?? undefined, line2: line.line2 ?? undefined } : {};
-      for (let i = 0; i < Math.max(1, Math.floor(line.qty)); i++) {
-        rows.push({ id: rows.length + 1, label: { ...label, ...printed }, itemId: line.item_id, itemName: label.line2 ?? "" });
-      }
+      if (!items.has(line.item_id)) items.set(line.item_id, await loadItem(line.item_id));
+      const item = items.get(line.item_id);
+      if (!item) continue;
+      const text = "line1" in line
+        ? { line1: line.line1 ?? "", line2: line.line2 ?? "" }
+        : defaultLabelLines(item, shopName, brands);
+      groups.push(itemGroup({
+        itemId: item.id, itemName: item.displayName, barcode: item.barcode, sku: item.sku_code, count: line.qty, ...text,
+      }));
     }
 
     // The user moved on while barcodes were made: don't pull them to the labels page.
     if (window.location.hash !== startHash) return;
     const note = skipped.length > 0
-      ? ` · ${skipped.length} item${skipped.length === 1 ? "" : "s"} skipped: ${skipped.join(", ")}`
+      ? ` · ${skipped.length} item${plural(skipped.length)} skipped: ${skipped.join(", ")}`
       : "";
-    if (rows.length === 0) {
+    const count = labelCount(groups);
+    if (count === 0) {
       toast.warning(`No labels to print${note}`);
       return;
     }
-    useLabelBatchSeed.getState().setSeed(rows, source);
+    useLabelBatch.getState().add(groups, source);
     setHash(routes.labels);
-    const message = `${rows.length} label${rows.length === 1 ? "" : "s"} queued${note}`;
+    const message = `${count} label${plural(count)} queued${note}`;
     if (note) toast.warning(message);
     else toast.success(message);
   } catch (e) {

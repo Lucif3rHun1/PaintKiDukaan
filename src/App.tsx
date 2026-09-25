@@ -55,6 +55,9 @@ const FormulasPage = lazy(() =>
 const FormulaDetailsPage = lazy(() =>
   import("./domain/formulas/FormulaDetailsPage").then((m) => ({ default: m.FormulaDetailsPage })),
 );
+const FormulaFormPage = lazy(() =>
+  import("./domain/formulas/FormulaForm").then((m) => ({ default: m.FormulaFormPage })),
+);
 const BulkLabelsPage = lazy(() =>
   import("./barcodes/BulkLabelsPage").then((m) => ({ default: m.BulkLabelsPage })),
 );
@@ -625,32 +628,29 @@ export default function App() {
           </Suspense>
         </ErrorBoundary>
       )}
-      {route.tab === "formulas" && route.view === "list" ? (
-        <div className="space-y-3">
-          <PageHeader title="Shade formulas" description="Find and maintain repeatable paint mixing formulas." accent="slate" />
-          <ErrorBoundary context="Formulas">
-            <Suspense fallback={<RouteFallback />}>
-              <FormulasPage role={role} />
-            </Suspense>
-          </ErrorBoundary>
-        </div>
-      ) : null}
-      {route.tab === "formulas" && route.view === "detail" ? (
-        <ErrorBoundary context="Formula details">
+      {route.tab === "formulas" && (
+        <ErrorBoundary context="Formulas">
           <Suspense fallback={<RouteFallback />}>
-            <FormulaDetailsPage id={route.id} role={role} onBack={() => setHash(routes.formulas)} />
+            <div className="flex h-full flex-col">
+              {route.view === "detail" ? (
+                <FormulaDetailsPage key={route.id} id={route.id} role={role} />
+              ) : route.view === "new" ? (
+                <FormulaFormPage role={role} />
+              ) : (
+                <FormulasPage role={role} />
+              )}
+            </div>
           </Suspense>
         </ErrorBoundary>
-      ) : null}
+      )}
       {route.tab === "barcodes" && (
-        <div className="space-y-3">
-          <PageHeader title="Barcode labels" description="Prepare and print product labels for supported printers." accent="slate" />
-          <ErrorBoundary context="Barcode Labels">
-            <Suspense fallback={<RouteFallback />}>
+        <ErrorBoundary context="Barcode Labels">
+          <Suspense fallback={<RouteFallback />}>
+            <div className="flex h-full flex-col">
               <BulkLabelsPage />
-            </Suspense>
-          </ErrorBoundary>
-        </div>
+            </div>
+          </Suspense>
+        </ErrorBoundary>
       )}
       {route.tab === "vendors" && (
         <RoleGuard minRole="cashier">

@@ -672,7 +672,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     // Settings (read)
     CommandAcl {
         name: "get_setting",
-        min_role: Role::Cashier,
+        min_role: Role::Stocker,
     },
     CommandAcl {
         name: "list_devices",
@@ -804,15 +804,19 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_create_formula",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_update_formula",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_deactivate_formula",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "cmd_reactivate_formula",
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_list_formula_sales",
@@ -1023,8 +1027,8 @@ mod tests {
     fn acl_covers_all_commands() {
         assert_eq!(
             COMMAND_ACL.len(),
-            197,
-            "ACL has {} entries, expected 197",
+            198,
+            "ACL has {} entries, expected 198",
             COMMAND_ACL.len()
         );
     }
@@ -1119,6 +1123,16 @@ mod tests {
                 authorize(name, &state).is_ok(),
                 "cashier should access '{name}'"
             );
+        }
+    }
+
+    #[test]
+    fn only_the_owner_edits_formulas() {
+        let cashier = make_state(Some("cashier"));
+        let owner = make_state(Some("owner"));
+        for name in ["cmd_create_formula", "cmd_update_formula", "cmd_deactivate_formula", "cmd_reactivate_formula"] {
+            assert!(authorize(name, &cashier).is_err(), "cashier must not run '{name}'");
+            assert!(authorize(name, &owner).is_ok(), "owner should run '{name}'");
         }
     }
 

@@ -54,6 +54,16 @@ export function invalidateVendorViews(qc: QueryClient): Promise<unknown> {
   ]);
 }
 
+/** The formulas list, its counts and formula pages. Call after a formula is
+ *  created, edited, archived or restored. */
+export function invalidateFormulaViews(qc: QueryClient): Promise<unknown> {
+  return Promise.all([
+    invalidateList(qc, "cmd_list_formulas_paged"),
+    invalidateListMetrics(qc, "cmd_formula_metrics"),
+    qc.invalidateQueries({ queryKey: ["formula"] }),
+  ]);
+}
+
 /** The alert bell and the dashboard alert list. */
 export function invalidateAlerts(qc: QueryClient): Promise<void> {
   return qc.invalidateQueries({ queryKey: ALERTS_QUERY_KEY });

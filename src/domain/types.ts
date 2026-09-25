@@ -441,7 +441,7 @@ export interface Formula {
   created_at: number;
   created_by_user_id: number | null;
   sales_count: number;
-  last_sold_at: string | null;
+  last_sold_at: number | null;
 }
 
 /**
@@ -489,19 +489,23 @@ export interface UpdateFormula {
   with_base?: boolean;
   base_item_id?: number | null;
   retail_price_paise?: number;
-  is_active?: boolean;
 }
 
 export interface FormulaSaleRow {
   sale_id: number;
   sale_no: string;
   sale_kind: "quotation" | "final" | "fbill";
-  date: string;
+  sale_date: string;
   customer_id: number | null;
   customer_name: string | null;
   price: number;
   qty: number;
   line_total: number;
+  line_discount: number;
+  shade_note: string | null;
+  sold_at: number;
+  /** The sale line; one sale can carry the same shade twice. */
+  line_id: number;
 }
 
 export interface FormulaSearchHit {

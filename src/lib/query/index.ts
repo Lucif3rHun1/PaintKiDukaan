@@ -6,6 +6,7 @@ export {
   invalidateAlerts,
   invalidateCustomerViews,
   invalidateDashboard,
+  invalidateFormulaViews,
   invalidateList,
   invalidateListMetrics,
   invalidateSaleDetails,

@@ -1,24 +1,32 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
-import { Alert, Button, Card, Field, MoneyInput } from "../../components/ui";
+import { Alert, Button, Card, Field, MoneyInput, PageHeader } from "../../components/ui";
+import { useDirtyForm } from "../../pos/hooks";
+import { withLastQuery } from "../../lib/hooks/useHashQuery";
+import { setHash } from "../../lib/navigate";
+import { invalidateFormulaViews } from "../../lib/query";
+import { routes } from "../../lib/routes";
+import type { Role } from "../../lib/security/state";
 import { toast } from "../../lib/feedback/toast";
-import { useFormShortcuts } from "../../lib/shortcuts/useFormShortcuts";
+import { useShortcut } from "../../lib/shortcuts";
 import { extractError } from "../../lib/extractError";
 import { ItemSearchInput } from "@/components/ui/ItemSearchInput";
+import { formatHitName } from "../items/display";
 import { createFormula, updateFormula } from "./api";
 import type { Formula, NewFormula, UpdateFormula } from "./api";
-import type { ItemSearchHit } from "../../pos/types";
-
-type Mode = "create" | "edit";
 
 interface Props {
-  mode: Mode;
+  /** Absent = create a new formula. */
   initial?: Formula;
   onSaved: (f: Formula) => void;
   onCancel: () => void;
 }
 
-export function FormulaForm({ mode, initial, onSaved, onCancel }: Props) {
+/** One card, no header of its own: #/formulas/new gives it a PageHeader, the edit dialog its title. */
+export function FormulaForm({ initial, onSaved, onCancel }: Props) {
+  const idRef = useRef<HTMLInputElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
   const [idCode, setIdCode] = useState(initial?.id_code ?? "");
   const [name, setName] = useState(initial?.name ?? "");
   const [withBase, setWithBase] = useState(initial?.with_base ?? false);
@@ -29,36 +37,23 @@ export function FormulaForm({ mode, initial, onSaved, onCancel }: Props) {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    if (mode === "edit" && initial) {
-      setIdCode(initial.id_code);
-      setName(initial.name ?? "");
-      setWithBase(initial.with_base);
-      setBaseItemId(initial.base_item_id ?? null);
-      setBaseItemName(initial.base_item_name ?? "");
-      setPrice(initial.retail_price_paise);
-      setError(null);
-      setFieldErrors({});
-    }
-  }, [mode, initial]);
-
   function validate(): boolean {
     const e: Record<string, string> = {};
-    if (mode === "create" && !idCode.trim()) e.id_code = "Required";
+    if (!initial && !idCode.trim()) e.id_code = "Required";
     if (withBase && !baseItemId) e.base_item_id = "Pick a base item";
     if (price < 0) e.retail_price_paise = "Cannot be negative";
     setFieldErrors(e);
     return Object.keys(e).length === 0;
   }
 
-  async function submit(e?: React.FormEvent) {
-    e?.preventDefault();
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
     if (busy) return;
     setError(null);
     if (!validate()) return;
     setBusy(true);
     try {
-      if (mode === "create") {
+      if (!initial) {
         const payload: NewFormula = {
           id_code: idCode.trim(),
           name: name.trim() || null,
@@ -72,7 +67,7 @@ export function FormulaForm({ mode, initial, onSaved, onCancel }: Props) {
           error: (err) => extractError(err),
         });
         onSaved(saved);
-      } else if (initial) {
+      } else {
         const patch: UpdateFormula = {
           name: name.trim() || null,
           with_base: withBase,
@@ -88,43 +83,34 @@ export function FormulaForm({ mode, initial, onSaved, onCancel }: Props) {
       }
     } catch (err) {
       setError(extractError(err));
+      idRef.current?.focus();
     } finally {
       setBusy(false);
     }
   }
 
-  useFormShortcuts({
-    onSubmit: () => void submit(),
-    onCancel,
-    submitOnEnter: false,
-  });
+  // Global + in inputs, like PaymentForm: the edit form lives in a dialog, where page-scope keys are off.
+  // Esc is the PageHeader's back on #/formulas/new and the dialog's close in edit.
+  useShortcut({ key: "F9", scope: "global", allowInInputs: true, description: "Save formula", onMatch: () => formRef.current?.requestSubmit() });
 
   return (
-    <form onSubmit={(e) => void submit(e)} className="mx-auto w-full max-w-2xl space-y-6">
-      <header className="flex items-center justify-between border-b border-border pb-4">
-        <h2 className="text-lg font-semibold text-foreground">
-          {mode === "create" ? "New formula" : `Edit ${initial?.id_code ?? ""}`}
-        </h2>
-      </header>
-
+    <form ref={formRef} onSubmit={(e) => void submit(e)} className="w-full max-w-[40rem] space-y-4">
       <Card as="section" depth="flat" className="space-y-3 p-4">
-        <h3 className="text-base font-semibold text-foreground">
-          Identity
-        </h3>
-        <div className="space-y-3">
+        <div className="grid gap-3 sm:grid-cols-[10rem_1fr]">
           <Field label="Shade ID" required error={fieldErrors.id_code}>
             <input
+              ref={idRef}
               autoFocus
               value={idCode}
               onChange={(e) => setIdCode(e.target.value)}
-              readOnly={mode === "edit"}
+              readOnly={!!initial}
               placeholder="e.g. 8827"
               autoComplete="off"
               autoCorrect="off"
               autoCapitalize="none"
               spellCheck={false}
               className="input font-mono"
-              aria-readonly={mode === "edit"}
+              aria-readonly={!!initial}
             />
           </Field>
           <Field label="Name" hint="Optional — shown after the shade ID">
@@ -140,12 +126,6 @@ export function FormulaForm({ mode, initial, onSaved, onCancel }: Props) {
             />
           </Field>
         </div>
-      </Card>
-
-      <Card as="section" depth="flat" className="space-y-3 p-4">
-        <h3 className="text-base font-semibold text-foreground">
-          Mix
-        </h3>
         <label className="flex items-center gap-2 text-sm">
           <input
             type="checkbox"
@@ -157,10 +137,6 @@ export function FormulaForm({ mode, initial, onSaved, onCancel }: Props) {
                 setBaseItemName("");
               }
             }}
-            autoComplete="off"
-            autoCorrect="off"
-            autoCapitalize="none"
-            spellCheck={false}
             className="h-4 w-4"
           />
           Mixed on a base (white / neutral / deep)
@@ -184,10 +160,11 @@ export function FormulaForm({ mode, initial, onSaved, onCancel }: Props) {
                 onPick={(hit) => {
                   if ("sku_code" in hit) {
                     setBaseItemId(hit.id);
-                    setBaseItemName(hit.name);
+                    setBaseItemName(formatHitName(hit));
                   }
                 }}
-                onCreateItem={undefined}
+                acceptFormula={false}
+                allowOutOfStock
                 display={{ showBrand: true, showStock: false }}
               />
             )}
@@ -196,31 +173,15 @@ export function FormulaForm({ mode, initial, onSaved, onCancel }: Props) {
             ) : null}
           </div>
         ) : null}
-        <Field
-          label="Retail price (₹)"
-          required
-          error={fieldErrors.retail_price_paise}
-        >
-          <MoneyInput
-            value={price}
-            min={0}
-            onChange={setPrice}
-            required
-          />
+        <Field label="Retail price (₹)" required error={fieldErrors.retail_price_paise}>
+          <MoneyInput value={price} min={0} onChange={setPrice} required />
         </Field>
       </Card>
 
-      {error ? (
-        <Alert variant="destructive">{error}</Alert>
-      ) : null}
+      {error ? <Alert variant="destructive">{error}</Alert> : null}
 
-      <div className="flex justify-end gap-2 border-t border-border pt-6">
-        <Button
-          type="button"
-          variant="secondary"
-          onClick={onCancel}
-          disabled={busy}
-        >
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="secondary" onClick={onCancel} disabled={busy} shortcut="Esc">
           Cancel
         </Button>
         <Button type="submit" loading={busy} disabled={busy} shortcut="F9">
@@ -228,5 +189,33 @@ export function FormulaForm({ mode, initial, onSaved, onCancel }: Props) {
         </Button>
       </div>
     </form>
+  );
+}
+
+/** #/formulas/new. Formulas are owner-only in the UI; anyone else lands on the list. */
+export function FormulaFormPage({ role }: { role: Role }) {
+  const qc = useQueryClient();
+  const { markDirty, resetDirty } = useDirtyForm();
+  const back = { label: "Formulas", href: withLastQuery(routes.formulas) };
+
+  useEffect(() => {
+    if (role !== "owner") window.location.replace(back.href);
+  }, [role, back.href]);
+  if (role !== "owner") return null;
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto">
+      <PageHeader back={back} title="New formula" />
+      <div onChange={markDirty}>
+        <FormulaForm
+          onCancel={() => setHash(back.href)}
+          onSaved={(saved) => {
+            resetDirty();
+            void invalidateFormulaViews(qc);
+            setHash(routes.formula(saved.id));
+          }}
+        />
+      </div>
+    </div>
   );
 }

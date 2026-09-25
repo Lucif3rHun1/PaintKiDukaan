@@ -91,7 +91,6 @@ export function SaleDialogs({
       >
         {open === "formula" ? (
           <FormulaForm
-            mode="create"
             onSaved={(f: Formula) => {
               onClose();
               toast.success(`Formula "${f.id_code}" created`);

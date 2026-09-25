@@ -18,7 +18,7 @@ export type Route =
   | { tab: "customers"; view: "detail"; id: number }
   | { tab: "vendors"; view: "list" }
   | { tab: "vendors"; view: "detail"; id: number }
-  | { tab: "formulas"; view: "list" }
+  | { tab: "formulas"; view: "list" | "new" }
   | { tab: "formulas"; view: "detail"; id: number }
   | { tab: "sales-report"; section: ReportSection }
   | { tab: "not-found" };
@@ -57,6 +57,7 @@ const ROUTES: ReadonlyArray<readonly [RegExp, (m: RegExpMatchArray) => Route]> =
   [/^vendors$/, () => ({ tab: "vendors", view: "list" })],
   [/^vendors\/(\d+)$/, (m) => ({ tab: "vendors", view: "detail", id: Number(m[1]) })],
   [/^formulas$/, () => ({ tab: "formulas", view: "list" })],
+  [/^formulas\/new$/, () => ({ tab: "formulas", view: "new" })],
   [/^formulas\/(\d+)$/, (m) => ({ tab: "formulas", view: "detail", id: Number(m[1]) })],
   [/^reports(?:\/(sales|inventory|customers))?$/, (m) => ({ tab: "sales-report", section: (m[1] ?? "sales") as ReportSection })],
   // Settings owns its sub-paths (category/item) and redirects unknown ones itself.

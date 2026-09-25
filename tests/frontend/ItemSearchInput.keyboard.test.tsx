@@ -18,7 +18,7 @@ vi.mock("../../src/lib/hooks/useBarcodeScan", () => ({
   useBarcodeScan: () => ({ scanHint: null }),
 }));
 
-import { listItems } from "../../src/domain/items/api";
+import { listItems, lookupItem } from "../../src/domain/items/api";
 
 const mockedListItems = vi.mocked(listItems);
 
@@ -102,5 +102,33 @@ describe("ItemSearchInput keyboard navigation", () => {
 
     await user.keyboard("{Home}{Enter}");
     expect(onPick.mock.calls[0][0]).toMatchObject({ id: 1 });
+  });
+
+  it("scan-and-Enter picks the exact barcode match at once, even before the search returns", async () => {
+    const user = userEvent.setup();
+    const onPick = vi.fn();
+    mockedListItems.mockReturnValue(new Promise(() => {}));
+    vi.mocked(lookupItem).mockResolvedValueOnce({ scope: "cashier", id: 7, sku_code: "SKU7", name: "Scanned Paint", retail_price_paise: 900, unit: "L", sell_unit: "L", in_stock: 4 } as never);
+
+    render(<ItemSearchInput onPick={onPick} />, { wrapper: wrapper() });
+    await user.type(screen.getByPlaceholderText(/search/i), "8901234{Enter}");
+
+    await waitFor(() => expect(onPick).toHaveBeenCalledTimes(1));
+    expect(lookupItem).toHaveBeenCalledWith("8901234");
+    expect(onPick.mock.calls[0][0]).toMatchObject({ id: 7, name: "Scanned Paint" });
+  });
+
+  it("a row the user arrowed to wins over an exact code match", async () => {
+    const user = userEvent.setup();
+    const onPick = vi.fn();
+
+    render(<ItemSearchInput onPick={onPick} />, { wrapper: wrapper() });
+    await user.type(screen.getByPlaceholderText(/search/i), "Paint");
+    await waitFor(() => expect(screen.getByText("Paint Two")).toBeInTheDocument());
+    vi.mocked(lookupItem).mockClear();
+    await user.keyboard("{ArrowDown}{Enter}");
+
+    expect(lookupItem).not.toHaveBeenCalled();
+    expect(onPick.mock.calls[0][0]).toMatchObject({ id: 2 });
   });
 });

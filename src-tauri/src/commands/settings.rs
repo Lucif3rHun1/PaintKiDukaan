@@ -12,6 +12,7 @@ use tauri::State;
 use crate::commands::auth::AppState;
 use crate::db::Db;
 use crate::security::ipc_auth;
+use crate::security::roles::Role;
 
 static DEVICES: OnceLock<RwLock<Vec<Device>>> = OnceLock::new();
 
@@ -109,9 +110,17 @@ pub struct Device {
     pub is_active: bool,
 }
 
+/// The stocker prints labels, so it may read the shop name and the saved label layouts; every other key needs cashier.
+fn setting_readable(role: Role, key: &str) -> bool {
+    role >= Role::Cashier || key == "shop_name" || key.starts_with("label.")
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn get_setting(state: State<'_, AppState>, key: String) -> Result<String, String> {
-    ipc_auth::authorize_err("get_setting", state.inner())?;
+    let user = crate::session::require_auth("get_setting", state.inner()).map_err(|e| e.to_string())?;
+    if !setting_readable(user.role, &key) {
+        return Err(format!("setting '{key}' denied: insufficient role"));
+    }
     let settings = state.settings.lock().map_err(|e| e.to_string())?;
     match settings.get(&key) {
         Some(v) => serde_json::to_string(v).map_err(|e| e.to_string()),
@@ -320,6 +329,18 @@ fn now_unix_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stocker_reads_only_the_label_defaults() {
+        for key in ["shop_name", "label.tspl_config", "label.print_config_items"] {
+            assert!(setting_readable(Role::Stocker, key));
+        }
+        assert!(!setting_readable(Role::Stocker, "receipt_template"));
+        assert!(!setting_readable(Role::Stocker, "gstin"));
+        assert!(!setting_readable(Role::Stocker, "security.pin_policy"));
+        assert!(setting_readable(Role::Cashier, "gstin"));
+        assert!(setting_readable(Role::Owner, "gstin"));
+    }
 
     #[test]
     fn device_id_is_random_and_formatted() {

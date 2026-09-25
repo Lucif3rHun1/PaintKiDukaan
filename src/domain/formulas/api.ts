@@ -34,3 +34,7 @@ export async function listFormulaMetrics(): Promise<FormulaMetrics> {
 export async function listFormulaSalesPaged(query: ListQuery): Promise<ListPage<FormulaSaleRow>> {
   return invoke<ListPage<FormulaSaleRow>>("cmd_list_formula_sales_paged", { query });
 }
+
+export async function reactivateFormula(id: number): Promise<void> {
+  return invoke<void>("cmd_reactivate_formula", { id });
+}

@@ -1,38 +1,39 @@
 /**
- * BulkLabelsPage — bulk barcode label generation.
+ * BulkLabelsPage — bulk barcode label generation (#/barcodes).
  *
- * Workflow:
- *   1. Pick an item (barcode auto-fills from item.barcode, locked per master plan §7).
- *   2. Tweak the label count + 2 text lines.
- *   3. Choose printer type + label size.
- *   4. Preview the live label on the right.
- *   5. "Add to list" pushes N copies onto the batch.
- *   6. Bottom actions: Download PDF / Print (TSPL raw, PDF fallback).
- *
- * Bulk list is component-state (not persisted to DB) — re-decision v1.
+ * Compose on the left (an item's label or custom text), review the batch on the
+ * right, then Print (TSPL raw, PDF fallback) or Download PDF from the header.
  *
  * This file is layout and wiring. The logic lives beside it:
- *   - `labelJobs.ts`     pure row building, capacity, TSPL job shaping
+ *   - `labelJobs.ts`      pure batch groups, capacity, TSPL job shaping
+ *   - `seed.ts`           the batch store (survives navigation) and seeding from other pages
  *   - `usePrintConfig.ts` printer/size/layout state + per-tab persistence
- *   - `useLabelBatch.ts`  the queue, printing, and the print-history ledger
+ *   - `usePrintBatch.ts`  printing and the print-history ledger
  */
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Printer } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { Download, Printer, RotateCcw, X } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
-import { getSetting, listBrands, listItems } from "../domain/items/api";
-import type { LabelPrintRecord } from "../domain/types";
+import { listBrands } from "../domain/items/api";
+import type { Item, LabelPrintRecord } from "../domain/types";
 import { BarcodeThumb } from "../components/ui/BarcodeThumb";
 import { formatItemName } from "../domain/items/display";
 import { Select } from "../components/ui/Select";
 import { LOCKED_FORMAT, THERMAL_SIZES, type BatchLabel, type ThermalSize } from "../pos/print";
 import { TsplLabelPreview } from "../pos/TsplLabelPreview";
-import { Alert, Badge, Button, Card, Skeleton } from "../components/ui";
+import { Alert, Badge, Button, Card, Field, LoadError, PageHeader, Skeleton, TabsLegacy, recordLinkClass } from "../components/ui";
 import { useShortcut } from "../lib/shortcuts";
 import { useFocusShortcut } from "../lib/shortcuts/useFocusShortcut";
-import { extractError } from "../lib/extractError";
+import { formatDateTime } from "../lib/date";
+import { routes } from "../lib/routes";
+import { toast } from "../lib/feedback/toast";
+import { getSetting, loadString } from "../lib/settings";
+import { INLINE_ERROR_META } from "../lib/query";
 import { generateSimpleSequence, type SequenceType } from "./sequence";
-import { chunkStrips, splitCustomLines, textOverflows } from "./labelJobs";
-import { ItemPicker } from "./ItemPicker";
+import {
+  chunkStrips, expandBatch, freeTextGroup, groupForRecord, itemGroup, labelCount, plural, sequenceGroup, splitCustomLines,
+  textOverflows, type BatchGroup,
+} from "./labelJobs";
+import { ITEM_PICKER_ID, ItemPicker } from "./ItemPicker";
 import { LabelConfigurator } from "./LabelConfigurator";
 import {
   MAX_LABELS_PER_ROW,
@@ -41,17 +42,16 @@ import {
   type ComposeTab,
   type PrinterType,
 } from "./usePrintConfig";
-import { useLabelBatch } from "./useLabelBatch";
-
-const INPUT_CLASS =
-  "w-full rounded-md border border-border bg-background px-2.5 py-2 text-sm text-foreground outline-none focus:border-primary focus:ring-2 focus:ring-primary/20";
+import { defaultLabelLines, seedLabels, useLabelBatch } from "./seed";
+import { usePrintBatch } from "./usePrintBatch";
 
 export function BulkLabelsPage() {
   const [activeTab, setActiveTab] = useState<ComposeTab>("items");
 
   const config = usePrintConfig(activeTab);
   const { rollW, rollH, cols, tsplConfig, labelCapacity } = config;
-  const batchState = useLabelBatch({
+  const { groups, sources, printed, unsaved, add, setCopies, remove, clear } = useLabelBatch();
+  const printing = usePrintBatch({
     printer: config.printer,
     sizeChoice: config.sizeChoice,
     labelsPerRow: config.labelsPerRow,
@@ -59,15 +59,17 @@ export function BulkLabelsPage() {
     tsplConfig,
     defaultPrinterName: config.defaultPrinterName,
   });
-  const { batch, actionMsg, setActionMsg, busy } = batchState;
+  const { busy, history } = printing;
+  const total = labelCount(groups);
+  const labels = useMemo(() => expandBatch(groups), [groups]);
 
   // ── Item compose state ─────────────────────────────────────────────────────
-  const [selectedItemId, setSelectedItemId] = useState<number | "">("");
+  const [selectedItem, setSelectedItem] = useState<Item | null>(null);
   const [count, setCount] = useState<number>(1);
   const [line1, setLine1] = useState("");
   const [line2, setLine2] = useState("");
   const [skuOverride, setSkuOverride] = useState("");
-  const shopNameRef = useRef(""); // ponytail: ref avoids re-triggering auto-fill on async load
+  const copiesRef = useRef<HTMLInputElement>(null);
 
   // ── Custom compose state ───────────────────────────────────────────────────
   const [customMode, setCustomMode] = useState<"freetext" | "sequence">("freetext");
@@ -79,73 +81,47 @@ export function BulkLabelsPage() {
   const [seqStart, setSeqStart] = useState(1);
   const [seqCount, setSeqCount] = useState(10);
 
-  // Items refetch on every mount + window focus so the picker always reflects
-  // the latest items.barcode values (e.g. after editing from ItemList).
-  const itemsQuery = useQuery({
-    queryKey: ["bulk-labels-items"],
-    queryFn: () => listItems({ limit: 500 }),
-    staleTime: 0,
-    refetchOnWindowFocus: true,
-  });
-  const items = useMemo(() => itemsQuery.data ?? [], [itemsQuery.data]);
-
   const brandsQuery = useQuery({
     queryKey: ["bulk-labels-brands"],
     queryFn: () => listBrands(),
     staleTime: 60_000,
   });
   const brands = useMemo(() => brandsQuery.data ?? [], [brandsQuery.data]);
-  const brandMap = useMemo(() => new Map(brands.map((b) => [b.id, b.name])), [brands]);
+  // The shop name fills line 1 of items without their own label line.
+  const shopNameQuery = useQuery({
+    queryKey: ["setting", "shop_name"],
+    queryFn: () => loadString(getSetting, "shop_name"),
+    staleTime: 60_000,
+    meta: INLINE_ERROR_META,
+  });
+  const shopName = shopNameQuery.data ?? "";
 
-  const selectedItem = useMemo(
-    () => items.find((i) => i.id === selectedItemId) ?? null,
-    [items, selectedItemId],
-  );
+  const queuedCounts = useMemo(() => new Map(groupForRecord(groups).map((g) => [g.itemId, g.qty])), [groups]);
 
-  const queuedCounts = useMemo(() => {
-    const m = new Map<number, number>();
-    for (const r of batch) if (r.itemId != null) m.set(r.itemId, (m.get(r.itemId) ?? 0) + 1);
-    return m;
-  }, [batch]);
-
-  // Shop name + the saved label template supply the default text lines.
-  useEffect(() => {
-    let cancelled = false;
-    getSetting("shop_name")
-      .then((v) => { if (!cancelled) shopNameRef.current = v || ""; })
-      .catch(() => {});
-    getSetting("receipt_template").then((raw) => {
-      if (cancelled || !raw) return;
-      try {
-        const tpl = JSON.parse(raw);
-        if (tpl.label_line1) setLine1(tpl.label_line1);
-        if (tpl.label_line2) setLine2(tpl.label_line2);
-      } catch { /* ignore corrupt JSON */ }
-    }).catch((err: unknown) => console.error("Failed to read label template:", err));
-    return () => { cancelled = true; };
-  }, []);
-
-  // Picking an item refills the text lines from it; clearing blanks them.
-  useEffect(() => {
-    if (!selectedItem) {
-      setLine1("");
-      setLine2("");
-      setSkuOverride("");
-      return;
-    }
-    const rawLine1 = shopNameRef.current || selectedItem.label_line1 || "";
-    setLine1(rawLine1.replace(/^"|"$/g, ""));
-    setLine2(formatItemName(selectedItem, brands));
-    setSkuOverride(selectedItem.sku_code);
-  }, [selectedItem, brands]);
+  /** Committing an item fills its label text once; later edits to the lines stick. */
+  function commitItem(item: Item) {
+    const text = defaultLabelLines(item, shopName, brands);
+    setSelectedItem(item);
+    setLine1(text.line1);
+    setLine2(text.line2);
+    setSkuOverride(item.sku_code);
+    copiesRef.current?.focus();
+    copiesRef.current?.select();
+  }
 
   // ── Add actions ────────────────────────────────────────────────────────────
+  function queue(group: BatchGroup) {
+    add([group]);
+    const n = labelCount([group]);
+    toast.success(`Added ${n} label${plural(n)} to the batch.`);
+  }
+
   function addToList() {
     if (!selectedItem?.barcode) {
-      setActionMsg("Pick an item with a barcode first.");
+      toast.warning("Pick an item with a barcode first.");
       return;
     }
-    batchState.addItemLabels({
+    queue(itemGroup({
       itemId: selectedItem.id,
       itemName: formatItemName(selectedItem, brands),
       barcode: selectedItem.barcode,
@@ -153,7 +129,7 @@ export function BulkLabelsPage() {
       line1,
       line2,
       count,
-    });
+    }));
   }
 
   const sequenceTexts = (n: number) =>
@@ -163,7 +139,7 @@ export function BulkLabelsPage() {
     const texts = sequenceTexts(Math.max(1, Math.floor(seqCount)));
     // Auto-fit to the longest entry so multi-digit numbers don't clip.
     config.autoFit(texts.reduce((a, b) => (b.length > a.length ? b : a), ""), "fill");
-    batchState.addSequenceLabels(texts);
+    queue(sequenceGroup(texts));
   }
 
   function autoFitCurrent() {
@@ -178,11 +154,15 @@ export function BulkLabelsPage() {
   }
 
   // ── Shortcuts ──────────────────────────────────────────────────────────────
-  useFocusShortcut({ key: "F2", selector: '[data-shortcut="item-picker"]', description: "Focus item picker" });
-  useShortcut({ key: "F5", scope: "page", description: "Refresh history", onMatch: () => { void batchState.loadHistory(); } });
+  useFocusShortcut({ key: "F2", selector: `#${ITEM_PICKER_ID}`, description: "Focus item picker" });
+  useShortcut({ key: "F5", scope: "page", description: "Refresh history", onMatch: () => { void history.refetch(); } });
   useShortcut({
-    key: "F6", scope: "page", description: "Add to batch",
-    onMatch: () => { if (selectedItem?.barcode) addToList(); },
+    key: "F6", scope: "page", allowInInputs: true, description: "Add to batch",
+    onMatch: () => { if (activeTab === "items" && selectedItem?.barcode) addToList(); },
+  });
+  useShortcut({
+    key: "F9", scope: "page", allowInInputs: true, description: "Print labels",
+    onMatch: () => { void printing.handlePrint(); },
   });
 
   function loadRecordConfig(record: LabelPrintRecord) {
@@ -192,7 +172,6 @@ export function BulkLabelsPage() {
       ...(record.labelsPerRow != null ? { labelsPerRow: record.labelsPerRow } : {}),
       ...(record.tsplConfig ? { tsplConfig: safeParse(record.tsplConfig) } : {}),
     });
-    setActionMsg(`Loaded config from "${record.itemName}" print — review and Print when ready.`);
   }
 
   // ── Preview ────────────────────────────────────────────────────────────────
@@ -203,89 +182,137 @@ export function BulkLabelsPage() {
   const previewLabel: BatchLabel | null =
     activeTab === "items"
       ? (selectedItem?.barcode
-          ? { barcode: selectedItem.barcode, line1: line1.trim() || undefined, line2: line2.trim() || undefined }
+          ? {
+              barcode: selectedItem.barcode,
+              line1: line1.trim() || undefined,
+              line2: line2.trim() || undefined,
+              sku: skuOverride.trim() || selectedItem.sku_code,
+            }
           : null)
       : customPreview;
 
   const customOverflows = textOverflows(customText, labelCapacity);
-  const itemError = itemsQuery.error ? extractError(itemsQuery.error) : null;
+  const sizeLabel = (p: string | number) =>
+    config.printer === "thermal" && THERMAL_SIZES[p as ThermalSize]
+      ? THERMAL_SIZES[p as ThermalSize].label
+      : `${p}${config.printer === "laser-a4" ? " per sheet" : " mm"}`;
 
   return (
-    <div className="grid gap-4 lg:grid-cols-12">
-      {/* LEFT: compose — 5 cols */}
-      <Card as="section" depth="flat" className="space-y-3 bg-card p-4 lg:col-span-5">
-        <header className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-foreground">Compose label</h3>
-          <Badge variant="muted" className="font-mono text-xs">{LOCKED_FORMAT}</Badge>
-        </header>
-
-        <TabStrip
-          options={[["items", "Items"], ["custom", "Custom"]]}
-          value={activeTab}
-          onChange={setActiveTab}
-        />
-
-        {activeTab === "items" && (
+    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto">
+      <PageHeader
+        title="Barcode labels"
+        titleAddon={<Badge variant="muted" size="sm" className="font-mono">{LOCKED_FORMAT}</Badge>}
+        description="Prepare and print product labels for supported printers."
+        actions={
           <>
-            <ItemPicker
-              items={items}
-              brands={brands}
-              brandMap={brandMap}
-              selectedItem={selectedItem}
-              onSelect={setSelectedItemId}
-              queuedCounts={queuedCounts}
-              loading={itemsQuery.isLoading}
-              error={itemError}
-            />
-
-            <div className="grid grid-cols-2 gap-3">
-              <Labelled text="Count">
-                <input type="number" min={1} max={500} value={count || ""}
-                  onChange={(e) => setCount(e.target.value === "" ? 0 : Number(e.target.value))}
-                  className={INPUT_CLASS} />
-              </Labelled>
-              <Labelled text="Barcode">
-                <input type="text" value={selectedItem?.barcode ?? ""} readOnly placeholder="(auto from item)"
-                  className="w-full cursor-not-allowed rounded-md border border-border bg-muted px-2.5 py-2 font-mono text-sm text-muted-foreground" />
-              </Labelled>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <Labelled text="Line 1">
-                <input type="text" value={line1} onChange={(e) => setLine1(e.target.value)}
-                  placeholder="Item name" className={INPUT_CLASS} />
-              </Labelled>
-              <Labelled text="Line 2">
-                <input type="text" value={line2} onChange={(e) => setLine2(e.target.value)}
-                  placeholder="SKU / size" className={INPUT_CLASS} />
-              </Labelled>
-            </div>
-
-            <Labelled text="SKU">
-              <input type="text" value={skuOverride} onChange={(e) => setSkuOverride(e.target.value)}
-                placeholder={selectedItem?.sku_code ?? "SKU code"} className={INPUT_CLASS} />
-            </Labelled>
+            <Button type="button" size="sm" variant="outline" icon={Download}
+              onClick={() => void printing.handleDownload()} disabled={total === 0 || busy}>
+              Download PDF
+            </Button>
+            <Button type="button" size="sm" icon={Printer} shortcut="F9" loading={busy}
+              onClick={() => void printing.handlePrint()} disabled={total === 0 || busy}>
+              {printed ? "Reprint" : "Print"} {total} label{plural(total)}
+            </Button>
           </>
-        )}
+        }
+      />
 
-        {activeTab === "custom" && (
-          <>
-            <TabStrip
-              options={[["freetext", "Free Text"], ["sequence", "Sequence"]]}
-              value={customMode}
-              onChange={setCustomMode}
-            />
+      {printing.printError && (
+        <Alert variant="destructive" role="alert">
+          <div className="flex items-center justify-between gap-3">
+            <span>{printing.printError}</span>
+            <Button type="button" size="icon-xs" variant="ghost" icon={X} aria-label="Dismiss" onClick={printing.clearPrintError} />
+          </div>
+        </Alert>
+      )}
+      {unsaved.length > 0 && (
+        <Alert variant="warning" role="status">
+          <div className="flex items-center justify-between gap-3">
+            <span>Printed, but history not saved.</span>
+            <Button type="button" size="xs" variant="outline" onClick={() => void printing.retrySave()} disabled={busy}>
+              Retry save
+            </Button>
+          </div>
+        </Alert>
+      )}
 
-            {customMode === "freetext" && (
-              <div className="space-y-3">
-                <Labelled text="Text">
-                  <textarea
-                    value={customText}
-                    onChange={(e) => setCustomText(e.target.value)}
-                    placeholder="Type label text here... (each line becomes a label line)"
-                    rows={4}
-                    className={`${INPUT_CLASS} resize-none`}
-                  />
+      <div className="grid gap-4 lg:grid-cols-12">
+        {/* LEFT: compose — 5 cols */}
+        <Card as="section" depth="flat" className="space-y-3 bg-card p-4 lg:col-span-5">
+          <h3 className="text-sm font-semibold text-foreground">Compose label</h3>
+
+          <TabsLegacy
+            ariaLabel="Label kind"
+            items={[{ id: "items", label: "Items" }, { id: "custom", label: "Custom" }]}
+            value={activeTab}
+            onChange={setActiveTab}
+          />
+
+          {activeTab === "items" && (
+            <>
+              {shopNameQuery.error && (
+                <LoadError compact error={shopNameQuery.error} onRetry={() => void shopNameQuery.refetch()}
+                  title="Shop name unavailable: line 1 is blank for items without their own label line" />
+              )}
+              <div className="space-y-1.5">
+                <span className="text-xs font-medium text-muted-foreground">Item</span>
+                <ItemPicker brands={brands} onCommit={commitItem} queuedCounts={queuedCounts} />
+                {selectedItem && (
+                  <p className="text-xs text-muted-foreground">Selected: {formatItemName(selectedItem, brands)}</p>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Copies">
+                  <input ref={copiesRef} type="number" min={1} max={500} value={count || ""}
+                    onChange={(e) => setCount(e.target.value === "" ? 0 : Number(e.target.value))}
+                    onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addToList(); } }}
+                    className="input w-full" />
+                </Field>
+                <Field label="Barcode">
+                  <input type="text" value={selectedItem?.barcode ?? ""} readOnly placeholder="(auto from item)"
+                    className="input w-full cursor-not-allowed bg-muted font-mono text-muted-foreground" />
+                </Field>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Line 1">
+                  <input type="text" value={line1} onChange={(e) => setLine1(e.target.value)}
+                    placeholder="Shop name" className="input w-full" />
+                </Field>
+                <Field label="Line 2">
+                  <input type="text" value={line2} onChange={(e) => setLine2(e.target.value)}
+                    placeholder="Item name" className="input w-full" />
+                </Field>
+              </div>
+
+              <Field label="SKU">
+                <input type="text" value={skuOverride} onChange={(e) => setSkuOverride(e.target.value)}
+                  placeholder={selectedItem?.sku_code ?? "SKU code"} className="input w-full" />
+              </Field>
+            </>
+          )}
+
+          {activeTab === "custom" && (
+            <>
+              <TabsLegacy
+                ariaLabel="Custom label mode"
+                items={[{ id: "freetext", label: "Free text" }, { id: "sequence", label: "Sequence" }]}
+                value={customMode}
+                onChange={setCustomMode}
+              />
+
+              {customMode === "freetext" && (
+                <div className="space-y-3">
+                  <Field label="Text">
+                    <textarea
+                      value={customText}
+                      onChange={(e) => setCustomText(e.target.value)}
+                      placeholder="Type label text here... (each line becomes a label line)"
+                      rows={4}
+                      className="input w-full resize-none"
+                    />
+                  </Field>
                   <p className="text-xs text-muted-foreground">
                     Capacity: {labelCapacity.maxCharsPerLine} chars/line, {labelCapacity.maxLines} lines max at font {tsplConfig.font}
                   </p>
@@ -294,295 +321,284 @@ export function BulkLabelsPage() {
                       Text exceeds label capacity ({labelCapacity.maxCharsPerLine} chars/line, {labelCapacity.maxLines} lines max)
                     </p>
                   )}
-                </Labelled>
-                <Labelled text="Count">
-                  <input type="number" min={1} max={500} value={customCount || ""}
-                    onChange={(e) => setCustomCount(e.target.value === "" ? 0 : Number(e.target.value))}
-                    className={INPUT_CLASS} />
-                </Labelled>
-              </div>
-            )}
-
-            {customMode === "sequence" && (
-              <div className="space-y-3">
-                <Labelled text="Sequence type">
-                  <Select value={seqType} onChange={(e) => setSeqType(e.target.value as SequenceType)} size="md"
-                    options={[
-                      { value: "numeric", label: "Numbers (1, 2, 3...)" },
-                      { value: "lowercase", label: "Lowercase (a, b, c...)" },
-                      { value: "uppercase", label: "Uppercase (A, B, C...)" },
-                    ]} />
-                </Labelled>
-                <div className="grid grid-cols-2 gap-3">
-                  <Labelled text="Prefix">
-                    <input type="text" value={seqPrefix} onChange={(e) => setSeqPrefix(e.target.value)}
-                      placeholder="e.g. SKU-" className={INPUT_CLASS} />
-                  </Labelled>
-                  <Labelled text="Suffix">
-                    <input type="text" value={seqSuffix} onChange={(e) => setSeqSuffix(e.target.value)}
-                      placeholder="e.g. -A" className={INPUT_CLASS} />
-                  </Labelled>
+                  <Field label="Count">
+                    <input type="number" min={1} max={500} value={customCount || ""}
+                      onChange={(e) => setCustomCount(e.target.value === "" ? 0 : Number(e.target.value))}
+                      className="input w-full" />
+                  </Field>
                 </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <Labelled text="Start">
-                    <input type="number" min={1} value={seqStart}
-                      onChange={(e) => setSeqStart(Number(e.target.value) || 1)} className={INPUT_CLASS} />
-                  </Labelled>
-                  <Labelled text="Count">
-                    <input type="number" min={1} max={500} value={seqCount || ""}
-                      onChange={(e) => setSeqCount(e.target.value === "" ? 0 : Number(e.target.value))}
-                      className={INPUT_CLASS} />
-                  </Labelled>
-                </div>
-              </div>
-            )}
-          </>
-        )}
+              )}
 
-        {/* Printer settings */}
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-          <Labelled text="Printer">
-            <Select
-              value={config.printer}
-              onChange={(e) => config.setPrinter(e.target.value as PrinterType)}
-              options={[
-                { value: "thermal", label: "Thermal" },
-                { value: "laser-a4", label: "Laser (A4 sheet)" },
-              ]}
-              size="md"
-            />
-          </Labelled>
-          <Labelled text={config.printer === "thermal" ? "Label size" : "Labels per A4"}>
-            <Select
-              value={config.sizeChoice}
-              onChange={(e) => config.setSizeChoice(e.target.value)}
-              options={PRINTER_PRESETS[config.printer].map((p) => ({
-                value: String(p),
-                label:
-                  config.printer === "thermal" && THERMAL_SIZES[p as ThermalSize]
-                    ? THERMAL_SIZES[p as ThermalSize].label
-                    : `${p}${config.printer === "laser-a4" ? " per sheet" : " mm"}`,
-              }))}
-              size="md"
-            />
-          </Labelled>
-          {config.printer === "thermal" && (
-            <Labelled text="Labels per row">
-              <div className="flex gap-1" role="radiogroup" aria-label="Labels per row">
-                {Array.from({ length: MAX_LABELS_PER_ROW }, (_, i) => i + 1).map((n) => (
-                  <Button key={n} type="button" size="sm"
-                    variant={config.labelsPerRow === n ? "default" : "outline"}
-                    aria-pressed={config.labelsPerRow === n}
-                    onClick={() => config.setLabelsPerRow(n)}>
-                    {n}
-                  </Button>
-                ))}
-              </div>
-            </Labelled>
+              {customMode === "sequence" && (
+                <div className="space-y-3">
+                  <Field label="Sequence type">
+                    <Select value={seqType} onChange={(e) => setSeqType(e.target.value as SequenceType)} size="md"
+                      options={[
+                        { value: "numeric", label: "Numbers (1, 2, 3...)" },
+                        { value: "lowercase", label: "Lowercase (a, b, c...)" },
+                        { value: "uppercase", label: "Uppercase (A, B, C...)" },
+                      ]} />
+                  </Field>
+                  <div className="grid grid-cols-2 gap-3">
+                    <Field label="Prefix">
+                      <input type="text" value={seqPrefix} onChange={(e) => setSeqPrefix(e.target.value)}
+                        placeholder="e.g. SKU-" className="input w-full" />
+                    </Field>
+                    <Field label="Suffix">
+                      <input type="text" value={seqSuffix} onChange={(e) => setSeqSuffix(e.target.value)}
+                        placeholder="e.g. -A" className="input w-full" />
+                    </Field>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <Field label="Start">
+                      <input type="number" min={1} value={seqStart}
+                        onChange={(e) => setSeqStart(Number(e.target.value) || 1)} className="input w-full" />
+                    </Field>
+                    <Field label="Count">
+                      <input type="number" min={1} max={500} value={seqCount || ""}
+                        onChange={(e) => setSeqCount(e.target.value === "" ? 0 : Number(e.target.value))}
+                        className="input w-full" />
+                    </Field>
+                  </div>
+                </div>
+              )}
+            </>
           )}
-        </div>
 
-        <LabelConfigurator
-          config={tsplConfig}
-          onChange={config.setTsplConfig}
-          onReset={config.resetTspl}
-          onAutoFit={autoFitCurrent}
-          rollWidthMm={rollW}
-          heightMm={rollH}
-          cols={cols}
-          previewLabel={previewLabel}
-          emptyHint={activeTab === "items" ? "Pick an item to preview" : "Enter text to preview"}
-        />
-
-        {/* Add to batch */}
-        {activeTab === "items" && (
-          <Button type="button" variant="default" onClick={addToList}
-            disabled={!selectedItem?.barcode} shortcut="F6" className="w-full">
-            + Add {Math.max(1, count)} label{count === 1 ? "" : "s"} to batch
-          </Button>
-        )}
-        {activeTab === "custom" && customMode === "freetext" && (
-          <Button type="button" variant="default"
-            onClick={() => batchState.addFreeTextLabels(customText, customCount)}
-            disabled={!customText.trim() || customOverflows} className="w-full">
-            + Add {Math.max(1, customCount)} custom label{customCount === 1 ? "" : "s"} to batch
-          </Button>
-        )}
-        {activeTab === "custom" && customMode === "sequence" && (
-          <Button type="button" variant="default" onClick={addCustomSequence}
-            disabled={seqCount < 1} className="w-full">
-            + Add {Math.max(1, seqCount)} sequence label{seqCount === 1 ? "" : "s"} to batch
-          </Button>
-        )}
-
-        {batchState.hasPrintedBatch && batch.length > 0 && (
-          <Button type="button" variant="destructive" onClick={batchState.clearBatch} className="w-full">
-            Clear all ({batch.length})
-          </Button>
-        )}
-
-        {actionMsg && <Alert>{actionMsg}</Alert>}
-      </Card>
-
-      {/* RIGHT: batch + actions + preview + history — 7 cols */}
-      <section className="space-y-4 lg:col-span-7">
-        <Card depth="flat" className="space-y-3 bg-card p-4">
-          <div className="mb-2 flex items-center justify-between">
-            <div>
-              <h3 className="text-sm font-semibold text-foreground">
-                Batch <span className="text-muted-foreground">({batch.length})</span>
-              </h3>
-              {batchState.seedSource && (
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  Seeded from {batchState.seedSource}. Review, then Print.
-                </p>
+          {/* Printer and layout: one summary line, open to change. */}
+          <details className="rounded-md border border-border">
+            <summary className="cursor-pointer px-3 py-2 text-sm text-foreground">
+              {config.printer === "thermal" ? "Thermal" : "Laser (A4 sheet)"} · {sizeLabel(config.sizeChoice)}
+              {config.printer === "thermal" && ` · ${config.labelsPerRow} per row`}
+              <span className="text-muted-foreground"> · {config.defaultPrinterName ?? "no default label printer"}</span>
+            </summary>
+            <div className="grid grid-cols-2 gap-3 border-t border-border p-3 sm:grid-cols-3">
+              <Field label="Printer">
+                <Select
+                  value={config.printer}
+                  onChange={(e) => config.setPrinter(e.target.value as PrinterType)}
+                  options={[
+                    { value: "thermal", label: "Thermal" },
+                    { value: "laser-a4", label: "Laser (A4 sheet)" },
+                  ]}
+                  size="md"
+                />
+              </Field>
+              <Field label={config.printer === "thermal" ? "Label size" : "Labels per A4"}>
+                <Select
+                  value={config.sizeChoice}
+                  onChange={(e) => config.setSizeChoice(e.target.value)}
+                  options={PRINTER_PRESETS[config.printer].map((p) => ({ value: String(p), label: sizeLabel(p) }))}
+                  size="md"
+                />
+              </Field>
+              {config.printer === "thermal" && (
+                <div className="space-y-1.5">
+                  <span className="text-xs font-medium text-muted-foreground">Labels per row</span>
+                  <div className="flex gap-1" role="radiogroup" aria-label="Labels per row">
+                    {Array.from({ length: MAX_LABELS_PER_ROW }, (_, i) => i + 1).map((n) => (
+                      <Button key={n} type="button" size="sm"
+                        variant={config.labelsPerRow === n ? "default" : "outline"}
+                        aria-pressed={config.labelsPerRow === n}
+                        onClick={() => config.setLabelsPerRow(n)}>
+                        {n}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
-            {batch.length > 0 && (
-              <Button type="button" size="sm" variant="secondary" onClick={batchState.clearBatch}>
-                Clear all
-              </Button>
-            )}
-          </div>
+          </details>
 
-          <div className="max-h-[320px] overflow-y-auto rounded-md border border-border bg-background">
-            {batch.length === 0 ? (
-              <p className="p-4 text-center text-xs text-muted-foreground">
-                No labels yet — add from the left.
-              </p>
-            ) : (
-              <table className="w-full text-left text-xs">
-                <thead className="sticky top-0 border-b border-border bg-background text-muted-foreground">
-                  <tr>
-                    <th className="px-2.5 py-1.5 font-medium">Barcode</th>
-                    <th className="font-medium">Item</th>
-                    <th className="text-right font-medium">Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {batch.map((row) => (
-                    <tr key={row.id} className="border-b border-border hover:bg-muted/50">
-                      <td className="px-2.5 py-1.5">
-                        {row.label.barcode ? (
-                          <>
-                            <BarcodeThumb value={row.label.barcode} containerWidth={80} containerHeight={28} />
-                            <div className="mt-0.5 font-mono text-xs text-muted-foreground">
-                              {row.label.barcode}
-                            </div>
-                          </>
-                        ) : (
-                          <div className="font-mono text-xs text-muted-foreground">
-                            {[row.label.line1, row.label.line2, row.label.line3].filter(Boolean).join(" · ") || "(empty)"}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-1.5 text-foreground">{row.itemName}</td>
-                      <td className="py-1.5 text-right">
-                        <Button type="button" size="sm" variant="destructive"
-                          onClick={() => batchState.removeRow(row.id)}>
-                          Remove
-                        </Button>
-                      </td>
+          <LabelConfigurator
+            config={tsplConfig}
+            onChange={config.setTsplConfig}
+            onReset={config.resetTspl}
+            onAutoFit={autoFitCurrent}
+            rollWidthMm={rollW}
+            heightMm={rollH}
+            cols={cols}
+            previewLabel={previewLabel}
+            emptyHint={activeTab === "items" ? "Pick an item to preview" : "Enter text to preview"}
+          />
+
+          {/* Add to batch */}
+          {activeTab === "items" && (
+            <Button type="button" variant="default" onClick={addToList}
+              disabled={!selectedItem?.barcode} shortcut="F6" className="w-full">
+              + Add {Math.max(1, count)} label{plural(Math.max(1, count))} to batch
+            </Button>
+          )}
+          {activeTab === "custom" && customMode === "freetext" && (
+            <Button type="button" variant="default"
+              onClick={() => { const g = freeTextGroup(customText, customCount); if (g) queue(g); }}
+              disabled={!customText.trim() || customOverflows} className="w-full">
+              + Add {Math.max(1, customCount)} custom label{plural(Math.max(1, customCount))} to batch
+            </Button>
+          )}
+          {activeTab === "custom" && customMode === "sequence" && (
+            <Button type="button" variant="default" onClick={addCustomSequence}
+              disabled={seqCount < 1} className="w-full">
+              + Add {Math.max(1, seqCount)} sequence label{plural(Math.max(1, seqCount))} to batch
+            </Button>
+          )}
+        </Card>
+
+        {/* RIGHT: batch + preview + history — 7 cols */}
+        <section className="space-y-4 lg:col-span-7">
+          <Card depth="flat" className="space-y-3 bg-card p-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">
+                  Batch{" "}
+                  <span className="font-normal text-muted-foreground">
+                    — {groups.length} item{plural(groups.length)} · {total} label{plural(total)}
+                    {sources.length > 0 && ` · from ${sources.join(", ")}`}
+                  </span>
+                </h3>
+              </div>
+              {groups.length > 0 && (
+                <Button type="button" size="sm" variant="secondary" onClick={clear}>
+                  Clear all
+                </Button>
+              )}
+            </div>
+
+            <div className="max-h-[320px] overflow-y-auto rounded-md border border-border bg-background">
+              {groups.length === 0 ? (
+                <p className="p-4 text-center text-xs text-muted-foreground">
+                  Add labels from the left or from an inward bill
+                </p>
+              ) : (
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 border-b border-border bg-background text-muted-foreground">
+                    <tr>
+                      <th className="px-2.5 py-1.5 font-medium">Label</th>
+                      <th className="font-medium">Item</th>
+                      <th className="w-24 font-medium">Copies</th>
+                      <th className="font-medium">Line 1 / 2</th>
+                      <th className="w-10"><span className="sr-only">Remove</span></th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
+                  </thead>
+                  <tbody>
+                    {groups.map((g) => (
+                      <tr key={g.id} className="border-b border-border hover:bg-muted/50">
+                        <td className="px-2.5 py-1.5">
+                          {g.labels[0].barcode ? (
+                            <>
+                              <BarcodeThumb value={g.labels[0].barcode} containerWidth={80} containerHeight={28} />
+                              <div className="mt-0.5 font-mono text-xs text-muted-foreground">{g.labels[0].barcode}</div>
+                            </>
+                          ) : (
+                            <div className="font-mono text-xs text-muted-foreground">{groupText(g)}</div>
+                          )}
+                        </td>
+                        <td className="py-1.5 text-foreground">
+                          {g.itemId != null ? (
+                            <a href={routes.item(g.itemId)} className={recordLinkClass}>{g.itemName}</a>
+                          ) : g.itemName}
+                        </td>
+                        <td className="py-1.5">
+                          <input type="number" min={1} max={500} value={g.copies} aria-label={`Copies of ${g.itemName}`}
+                            onChange={(e) => { const n = Math.floor(Number(e.target.value)); if (n >= 1) setCopies(g.id, n); }}
+                            className="input h-8 w-20" />
+                        </td>
+                        <td className="py-1.5 text-muted-foreground">
+                          {g.itemId != null ? [g.labels[0].line1, g.labels[0].line2].filter(Boolean).join(" / ") || "—" : "—"}
+                        </td>
+                        <td className="py-1.5 pr-1.5 text-right">
+                          <Button type="button" size="icon-xs" variant="ghost" icon={X}
+                            aria-label={`Remove ${g.itemName}`} onClick={() => remove(g.id)} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </Card>
 
-          <div className="mt-2.5 grid grid-cols-2 gap-2">
-            <Button type="button" variant="secondary" onClick={() => void batchState.handleDownload()}
-              disabled={batch.length === 0 || busy}>
-              Download PDF
-            </Button>
-            <Button type="button" variant="default" onClick={() => void batchState.handlePrint()}
-              disabled={batch.length === 0 || busy}>
-              {batchState.hasPrintedBatch ? "Reprint" : config.defaultPrinterName ? "Print" : "Print / Download PDF"}
-            </Button>
-          </div>
-        </Card>
+          <BatchPreview labels={labels} rollWidthMm={rollW} heightMm={rollH} cols={cols} config={tsplConfig} />
 
-        <BatchPreview
-          labels={batch.map((r) => r.label)}
-          rollWidthMm={rollW}
-          heightMm={rollH}
-          cols={cols}
-          config={tsplConfig}
-        />
-
-        <Card depth="flat" className="space-y-3 bg-card p-4">
-          <div className="mb-2 flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-foreground">Recent prints</h3>
-            <Button type="button" size="sm" variant="secondary" onClick={() => void batchState.loadHistory()}
-              disabled={batchState.historyLoading || busy} shortcut="F5" className="h-7 text-xs">
-              Refresh
-            </Button>
-          </div>
-          <div className="max-h-[320px] overflow-y-auto rounded-md border border-border bg-background">
-            {batchState.historyLoading ? (
-              <div role="status" aria-live="polite" aria-label="Loading print history" className="space-y-2 p-3">
-                <Skeleton className="h-6 w-full" />
-                <Skeleton className="h-6 w-11/12" />
-                <Skeleton className="h-6 w-10/12" />
-              </div>
-            ) : batchState.history.length === 0 ? (
-              <p className="p-4 text-center text-xs text-muted-foreground">No print history yet.</p>
+          <Card depth="flat" className="space-y-3 bg-card p-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-foreground">Recent prints</h3>
+              <Button type="button" size="sm" variant="secondary" onClick={() => void history.refetch()}
+                disabled={history.isFetching} shortcut="F5">
+                Refresh
+              </Button>
+            </div>
+            {history.error ? (
+              <LoadError error={history.error} title="Couldn't load print history" onRetry={() => void history.refetch()} />
             ) : (
-              <div className="divide-y divide-border">
-                {batchState.history.map((row) => (
-                  <div key={row.id} className="flex items-center justify-between gap-3 px-3 py-2 hover:bg-muted/50">
-                    <div className="min-w-0">
-                      <p className="truncate text-xs font-medium text-foreground">{row.itemName}</p>
-                      <p className="font-mono text-xs text-muted-foreground">
-                        {row.barcode} · qty {row.qty}{row.printer ? ` · ${row.printer}` : ""}{row.labelSize ? ` · ${row.labelSize}` : ""}
-                      </p>
-                      {(row.line1 || row.line2) && (
-                        <p className="max-w-[240px] truncate font-mono text-xs text-muted-foreground">
-                          {[row.line1, row.line2].filter(Boolean).join(" · ")}
-                        </p>
-                      )}
-                    </div>
-                    <Button type="button" size="sm" variant="secondary" icon={Printer}
-                      onClick={() => loadRecordConfig(row)} disabled={busy}>
-                      Load config
-                    </Button>
+              <div className="max-h-[320px] overflow-y-auto rounded-md border border-border bg-background">
+                {history.isLoading ? (
+                  <div role="status" aria-live="polite" aria-label="Loading print history" className="space-y-2 p-3">
+                    <Skeleton className="h-6 w-full" />
+                    <Skeleton className="h-6 w-11/12" />
+                    <Skeleton className="h-6 w-10/12" />
                   </div>
-                ))}
+                ) : !history.data?.length ? (
+                  <p className="p-4 text-center text-xs text-muted-foreground">No print history yet.</p>
+                ) : (
+                  <div className="divide-y divide-border">
+                    {history.data.map((row) => (
+                      <div key={row.id} className="flex items-center justify-between gap-3 px-3 py-2 hover:bg-muted/50">
+                        <div className="min-w-0">
+                          <a href={routes.item(row.itemId)} className={`${recordLinkClass} truncate text-xs font-medium`}>
+                            {row.itemName}
+                          </a>
+                          <p className="text-xs text-muted-foreground">
+                            {formatDateTime(row.createdAt)}{row.userName ? ` · ${row.userName}` : ""}
+                          </p>
+                          <p className="font-mono text-xs text-muted-foreground">
+                            {row.barcode} · qty {row.qty}{row.printer ? ` · ${row.printer}` : ""}{row.labelSize ? ` · ${row.labelSize}` : ""}
+                          </p>
+                          {(row.line1 || row.line2) && (
+                            <p className="max-w-[240px] truncate font-mono text-xs text-muted-foreground">
+                              {[row.line1, row.line2].filter(Boolean).join(" · ")}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 gap-1.5">
+                          <Button type="button" size="sm" variant="secondary" icon={Printer} disabled={busy}
+                            onClick={() => {
+                              loadRecordConfig(row);
+                              toast.info(`Loaded config from "${row.itemName}" print — review and Print when ready.`);
+                            }}>
+                            Load config
+                          </Button>
+                          <Button type="button" size="sm" variant="outline" icon={RotateCcw} disabled={busy}
+                            onClick={() => {
+                              loadRecordConfig(row);
+                              void seedLabels(
+                                [{ item_id: row.itemId, qty: row.qty, line1: row.line1, line2: row.line2 }],
+                                `reprint of ${row.itemName}`,
+                              );
+                            }}>
+                            Reprint
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
-          </div>
-        </Card>
-      </section>
+          </Card>
+        </section>
+      </div>
     </div>
   );
 }
 
 // ── Local layout helpers ─────────────────────────────────────────────────────
 
-function Labelled({ text, children }: { text: string; children: React.ReactNode }) {
-  return (
-    <div className="space-y-1.5">
-      <label className="text-xs font-medium text-muted-foreground">{text}</label>
-      {children}
-    </div>
-  );
-}
-
-function TabStrip<T extends string>({
-  options, value, onChange,
-}: { options: [T, string][]; value: T; onChange: (v: T) => void }) {
-  return (
-    <div className="flex gap-1 rounded-md border border-border bg-surface-sunken p-0.5">
-      {options.map(([key, label]) => (
-        <Button key={key} type="button" size="sm"
-          variant={value === key ? "default" : "ghost"}
-          onClick={() => onChange(key)}
-          className="flex-1 transition-[color,background-color,border-color,box-shadow] duration-fast">
-          {label}
-        </Button>
-      ))}
-    </div>
-  );
+/** A custom group's text: its one label, or a sequence run's first and last. */
+function groupText(g: BatchGroup): string {
+  const text = (l: BatchLabel) => [l.line1, l.line2, l.line3].filter(Boolean).join(" · ");
+  if (g.labels.length === 1) return text(g.labels[0]) || "(empty)";
+  return `${text(g.labels[0])} … ${text(g.labels[g.labels.length - 1])} (${g.labels.length})`;
 }
 
 /** The whole batch as it will come off the roll, capped at a readable number of strips. */
@@ -636,7 +652,7 @@ function BatchPreview({
           ))}
           {hiddenCount > 0 && (
             <p className="py-1 text-center text-xs text-muted-foreground">
-              +{hiddenCount} more label{hiddenCount === 1 ? "" : "s"} not shown
+              +{hiddenCount} more label{plural(hiddenCount)} not shown
             </p>
           )}
         </div>

@@ -2,23 +2,26 @@
 // on a label, and the exact shape of the TSPL jobs handed to the printer.
 import { describe, it, expect } from "vitest";
 import {
-  buildFreeTextRows,
-  buildItemRows,
-  buildSequenceRows,
   buildTsplJobs,
   chunkStrips,
+  expandBatch,
   fitArea,
+  freeTextGroup,
   groupForRecord,
+  itemGroup,
+  labelCount,
+  mergeGroups,
   runLengthEncode,
+  sequenceGroup,
   splitCustomLines,
   textOverflows,
-  type GeneratedRow,
+  type BatchGroup,
 } from "../../src/barcodes/labelJobs";
 import { calcLabelCapacity } from "../../src/pos/tspl";
 import { DEFAULT_TSPL_CONFIG } from "../../src/pos/tsplConfig";
 import type { BatchLabel } from "../../src/pos/print";
 
-const itemSpec = (over: Partial<Parameters<typeof buildItemRows>[0]> = {}) => ({
+const itemSpec = (over: Partial<Parameters<typeof itemGroup>[0]> = {}) => ({
   itemId: 1,
   itemName: "Asian Emulsion 1L",
   barcode: "8901234567890",
@@ -29,30 +32,59 @@ const itemSpec = (over: Partial<Parameters<typeof buildItemRows>[0]> = {}) => ({
   ...over,
 });
 
-describe("buildItemRows", () => {
-  it("emits one row per copy, each with its own id", () => {
-    const rows = buildItemRows(itemSpec({ count: 3 }));
-    expect(rows).toHaveLength(3);
-    expect(new Set(rows.map((r) => r.id)).size).toBe(3);
-    expect(rows.every((r) => r.itemId === 1)).toBe(true);
+describe("itemGroup", () => {
+  it("is one label printed count times", () => {
+    const g = itemGroup(itemSpec({ count: 3 }));
+    expect(g.labels).toHaveLength(1);
+    expect(g.copies).toBe(3);
+    expect(g.itemId).toBe(1);
+    expect(itemGroup(itemSpec()).id).not.toBe(g.id);
   });
 
   it("trims the text lines and drops blank ones", () => {
-    const [row] = buildItemRows(itemSpec({ line1: "  Shop  ", line2: "   " }));
-    expect(row.label.line1).toBe("Shop");
-    expect(row.label.line2).toBeUndefined();
+    const g = itemGroup(itemSpec({ line1: "  Shop  ", line2: "   " }));
+    expect(g.labels[0].line1).toBe("Shop");
+    expect(g.labels[0].line2).toBeUndefined();
   });
 
   it("floors a zero or fractional count at one label", () => {
-    expect(buildItemRows(itemSpec({ count: 0 }))).toHaveLength(1);
-    expect(buildItemRows(itemSpec({ count: -5 }))).toHaveLength(1);
-    expect(buildItemRows(itemSpec({ count: 2.9 }))).toHaveLength(2);
+    expect(itemGroup(itemSpec({ count: 0 })).copies).toBe(1);
+    expect(itemGroup(itemSpec({ count: -5 })).copies).toBe(1);
+    expect(itemGroup(itemSpec({ count: 2.9 })).copies).toBe(2);
   });
 
   it("carries the barcode and sku through untouched", () => {
-    const [row] = buildItemRows(itemSpec());
-    expect(row.label.barcode).toBe("8901234567890");
-    expect(row.label.sku).toBe("SKU1");
+    const g = itemGroup(itemSpec());
+    expect(g.labels[0].barcode).toBe("8901234567890");
+    expect(g.labels[0].sku).toBe("SKU1");
+  });
+});
+
+describe("the batch", () => {
+  it("expands each group's labels by its copies, in order", () => {
+    const batch = [itemGroup(itemSpec({ count: 2 })), sequenceGroup(["A-1", "A-2"])];
+    expect(labelCount(batch)).toBe(4);
+    expect(expandBatch(batch).map((l) => l.barcode ?? l.line1)).toEqual(["8901234567890", "8901234567890", "A-1", "A-2"]);
+  });
+
+  it("adds copies to an item label already queued, and puts new groups on top", () => {
+    const first = itemGroup(itemSpec({ count: 2 }));
+    const custom = freeTextGroup("Hello", 1)!;
+    const merged = mergeGroups(
+      [first],
+      [itemGroup(itemSpec({ count: 3 })), custom, itemGroup(itemSpec({ itemId: 2, count: 1 })), itemGroup(itemSpec({ itemId: 2, count: 4 }))],
+    );
+    expect(merged.map((g) => [g.itemId, g.copies])).toEqual([[undefined, 1], [2, 5], [1, 5]]);
+    expect(merged[2].id).toBe(first.id);
+  });
+
+  it("keeps a differently worded label of the same item separate", () => {
+    const merged = mergeGroups([itemGroup(itemSpec())], [itemGroup(itemSpec({ line2: "Other" }))]);
+    expect(merged).toHaveLength(2);
+  });
+
+  it("never merges custom labels", () => {
+    expect(mergeGroups([freeTextGroup("x", 1)!], [freeTextGroup("x", 1)!])).toHaveLength(2);
   });
 });
 
@@ -74,31 +106,26 @@ describe("splitCustomLines", () => {
   });
 });
 
-describe("buildFreeTextRows", () => {
+describe("freeTextGroup", () => {
   it("queues nothing for blank text", () => {
-    expect(buildFreeTextRows("   \n  ", 5)).toEqual([]);
+    expect(freeTextGroup("   \n  ", 5)).toBeNull();
   });
 
-  it("repeats the same three lines across every copy", () => {
-    const rows = buildFreeTextRows("One\nTwo", 4);
-    expect(rows).toHaveLength(4);
-    expect(rows.every((r) => r.label.line1 === "One" && r.label.line2 === "Two")).toBe(true);
-    expect(rows.every((r) => r.itemName === "Custom")).toBe(true);
-  });
-
-  it("gives custom rows no itemId, so they never reach print history", () => {
-    expect(buildFreeTextRows("x", 1)[0].itemId).toBeUndefined();
+  it("is one label with the text lines, printed count times, with no item", () => {
+    const g = freeTextGroup("One\nTwo", 4)!;
+    expect(g.labels).toEqual([{ line1: "One", line2: "Two", line3: undefined }]);
+    expect(g.copies).toBe(4);
+    expect(g.itemId).toBeUndefined();
   });
 });
 
-describe("buildSequenceRows", () => {
-  it("makes one row per entry with the text on line 1", () => {
-    const rows = buildSequenceRows(["A-1", "A-2"]);
-    expect(rows.map((r) => r.label.line1)).toEqual(["A-1", "A-2"]);
+describe("sequenceGroup", () => {
+  it("makes one label per entry with the text on line 1", () => {
+    expect(sequenceGroup(["A-1", "A-2"]).labels.map((l) => l.line1)).toEqual(["A-1", "A-2"]);
   });
 
   it("leaves line1 undefined for an empty entry rather than printing a blank string", () => {
-    expect(buildSequenceRows([""])[0].label.line1).toBeUndefined();
+    expect(sequenceGroup([""]).labels[0].line1).toBeUndefined();
   });
 });
 
@@ -238,39 +265,23 @@ describe("buildTsplJobs", () => {
 });
 
 describe("groupForRecord", () => {
-  const row = (over: Partial<GeneratedRow>): GeneratedRow => ({
+  const group = (over: Partial<BatchGroup>): BatchGroup => ({
     id: Math.random(),
-    label: { barcode: "B1", line1: "L1", line2: "L2" },
+    labels: [{ barcode: "B1", line1: "L1", line2: "L2" }],
+    copies: 1,
     itemId: 1,
     itemName: "Item",
     ...over,
   });
 
-  it("collapses copies of one item into a single entry carrying the count", () => {
-    const grouped = groupForRecord([row({ itemId: 7 }), row({ itemId: 7 }), row({ itemId: 7 })]);
-    expect(grouped).toHaveLength(1);
-    expect(grouped[0].qty).toBe(3);
-    expect(grouped[0].itemId).toBe(7);
-  });
-
-  it("keeps separate items separate", () => {
-    const grouped = groupForRecord([row({ itemId: 1 }), row({ itemId: 2 }), row({ itemId: 1 })]);
-    expect(grouped.map((g) => [g.itemId, g.qty])).toEqual([[1, 2], [2, 1]]);
+  it("gives one entry per item carrying its label count", () => {
+    const grouped = groupForRecord([group({ itemId: 7, copies: 3 }), group({ itemId: 2 }), group({ itemId: 7, copies: 2 })]);
+    expect(grouped.map((g) => [g.itemId, g.qty])).toEqual([[7, 5], [2, 1]]);
+    expect(grouped[0].label).toMatchObject({ barcode: "B1", line1: "L1" });
   });
 
   it("drops custom labels — a print with no item has nothing to record against", () => {
-    const grouped = groupForRecord([row({ itemId: undefined }), row({ itemId: 3 })]);
-    expect(grouped).toHaveLength(1);
-    expect(grouped[0].itemId).toBe(3);
-  });
-
-  it("returns nothing when the batch is entirely custom labels", () => {
-    expect(groupForRecord([row({ itemId: undefined })])).toEqual([]);
-  });
-
-  it("does not mutate the rows it was given", () => {
-    const rows = [row({ itemId: 4 }), row({ itemId: 4 })];
-    groupForRecord(rows);
-    expect(rows.every((r) => !("qty" in r))).toBe(true);
+    expect(groupForRecord([group({ itemId: undefined }), group({ itemId: 3 })]).map((g) => g.itemId)).toEqual([3]);
+    expect(groupForRecord([group({ itemId: undefined })])).toEqual([]);
   });
 });
