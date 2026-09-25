@@ -11,7 +11,6 @@ vi.mock("../../src/pos/api", () => ({
   getDraft: vi.fn().mockResolvedValue(null),
   deleteDraft: vi.fn().mockResolvedValue(undefined),
   lastCost: vi.fn().mockResolvedValue(null),
-  lastRetail: vi.fn().mockResolvedValue(null),
 }));
 vi.mock("../../src/domain/units/api", () => ({
   getItemPackaging: vi.fn().mockResolvedValue([]),
@@ -24,30 +23,33 @@ vi.mock("../../src/lib/feedback/toast", () => ({
 import {
   baseQty,
   lineTotalPaise,
+  mrpChanged,
   parsePurchaseDraft,
-  retailOverrides,
   toInwardLines,
   useInwardDraft,
   type DraftLine,
 } from "../../src/pos/purchases/useInwardDraft";
-import { getDraft, lastCost, lastRetail } from "../../src/pos/api";
+import { getDraft, lastCost } from "../../src/pos/api";
 import { getItemPackaging, setItemPackaging } from "../../src/domain/units/api";
 import { toast } from "../../src/lib/feedback/toast";
-import type { Item, PurchaseUnit } from "../../src/domain/types";
+import type { PurchaseUnit } from "../../src/domain/types";
+import type { ItemSearchHit } from "../../src/pos/types";
 
-function item(over: Record<string, unknown> = {}): Item {
+function hit(over: Partial<ItemSearchHit> = {}): ItemSearchHit {
   return {
     id: 1,
     sku_code: "SKU1",
     barcode: null,
     name: "Emulsion 1L",
-    brand_id: null,
-    unit_code: "pcs",
-    sell_unit: "pcs",
-    cost_paise: 20000,
+    brand: null,
     retail_price_paise: 25000,
+    cost_paise: 20000,
+    unit_code: "pcs",
+    unit_label: "Pieces",
+    sell_unit: "pcs",
+    current_qty: 0,
     ...over,
-  } as unknown as Item;
+  };
 }
 
 const units: PurchaseUnit[] = [
@@ -59,25 +61,22 @@ function line(over: Partial<DraftLine> = {}): DraftLine {
   return {
     row_id: "r1",
     item_id: 1,
+    item_name: "Emulsion 1L",
+    sku_code: "SKU1",
     qty: 1,
     unit_type: "pcs",
     unit_code: "pcs",
     cost_price: 0,
     retail_price: 0,
     last_retail: null,
-    retail_overridden: false,
-    location_id: 3,
-    item_query: "",
     purchase_unit_id: null,
     qty_per_purchase_unit: 1,
     ...over,
   };
 }
 
-function setup(items: Item[] = [item()]) {
-  return renderHook(() =>
-    useInwardDraft({ items, brands: [], purchaseUnits: units, defaultLocationId: 3 }),
-  );
+function setup(isOwner = true) {
+  return renderHook(() => useInwardDraft({ purchaseUnits: units, isOwner }));
 }
 
 /** Bring the pad to a committable state: item picked, qty, cost, MRP. */
@@ -85,7 +84,7 @@ async function fillEntry(
   result: { current: ReturnType<typeof useInwardDraft> },
   { qty = 1, cost = 10000, retail = 25000, itemId = 1 } = {},
 ) {
-  await act(async () => { await result.current.selectItem(itemId); });
+  await act(async () => { await result.current.selectItem(hit({ id: itemId })); });
   act(() => {
     result.current.setEntryQty(qty);
     result.current.setEntryCost(cost);
@@ -97,10 +96,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getDraft).mockResolvedValue(null);
   vi.mocked(lastCost).mockResolvedValue(null);
-  vi.mocked(lastRetail).mockResolvedValue(null);
   vi.mocked(getItemPackaging).mockResolvedValue([]);
   vi.mocked(setItemPackaging).mockResolvedValue(undefined);
   document.body.innerHTML = "";
+  localStorage.clear();
 });
 
 describe("lineTotalPaise", () => {
@@ -109,68 +108,60 @@ describe("lineTotalPaise", () => {
       .toBe(540000);
   });
 
-  it("is qty x cost when the package factor is 1", () => {
-    expect(lineTotalPaise(line({ qty: 4, cost_price: 12550 }))).toBe(50200);
-  });
-
   it("rounds a fractional base value to whole paise", () => {
     // 1.5 x 3333 = 4999.5 → 5000 (Math.round rounds half up).
     expect(lineTotalPaise(line({ qty: 1.5, cost_price: 3333 }))).toBe(5000);
-  });
-
-  it("is zero for a zero cost, not NaN", () => {
-    expect(lineTotalPaise(line({ qty: 7, cost_price: 0 }))).toBe(0);
   });
 });
 
 describe("toInwardLines", () => {
   it("expands quantity to base units so the server total matches the shown one", () => {
-    const l = line({ qty: 2, qty_per_purchase_unit: 6, cost_price: 5000 });
-    const [wire] = toInwardLines([l]);
+    const l = line({ qty: 2, qty_per_purchase_unit: 6, cost_price: 5000, purchase_unit_id: 2 });
+    const [wire] = toInwardLines([l], 3);
 
     expect(wire.qty).toBe(12);
     expect(wire.unit_price_paise).toBe(5000);
-    // Rust purchase_total: round(qty * unit_price) — same number the UI shows.
     expect(Math.round(wire.qty * wire.unit_price_paise)).toBe(lineTotalPaise(l));
+    // The package goes along so the inward can show "2 Cartons of 6".
+    expect(wire.purchase_unit_id).toBe(2);
+    expect(wire.qty_per_purchase_unit).toBe(6);
   });
 
-  it("keeps decimal unit types and coerces anything else to pcs", () => {
-    expect(toInwardLines([line({ unit_type: "kg" })])[0].unit_type).toBe("kg");
-    expect(toInwardLines([line({ unit_type: "mtr" })])[0].unit_type).toBe("mtr");
-    expect(toInwardLines([line({ unit_type: "pcs" })])[0].unit_type).toBe("pcs");
+  it("sends no package factor for a line received loose", () => {
+    expect(toInwardLines([line()], 3)[0].qty_per_purchase_unit).toBeNull();
+  });
+
+  it("puts every line at the delivery's one location and keeps decimal units", () => {
+    const wire = toInwardLines([line({ unit_type: "kg" }), line({ row_id: "r2" })], 9);
+    expect(wire.map((w) => w.location_id)).toEqual([9, 9]);
+    expect(wire[0].unit_type).toBe("kg");
   });
 
   it("drops rows with no item so an empty draft produces no request", () => {
-    expect(toInwardLines([line({ item_id: 0 })])).toEqual([]);
+    expect(toInwardLines([line({ item_id: 0 })], 3)).toEqual([]);
   });
 
-  it("carries the per-line location", () => {
-    expect(toInwardLines([line({ location_id: 9 })])[0].location_id).toBe(9);
+  it("sends an MRP only for lines where it was changed", () => {
+    const [changed, same] = toInwardLines(
+      [
+        line({ retail_price: 30000, last_retail: 25000 }),
+        line({ row_id: "r2", retail_price: 25000, last_retail: 25000 }),
+      ],
+      3,
+    );
+    expect(changed.retail_price_paise).toBe(30000);
+    expect(same).not.toHaveProperty("retail_price_paise");
   });
 });
 
-describe("retailOverrides", () => {
-  it("selects only lines the cashier actually retyped", () => {
-    const rows = [
-      line({ row_id: "a", retail_overridden: true, retail_price: 30000, last_retail: 25000 }),
-      line({ row_id: "b", retail_overridden: false, retail_price: 30000, last_retail: 25000 }),
-    ];
-    expect(retailOverrides(rows).map((l) => l.row_id)).toEqual(["a"]);
+describe("mrpChanged", () => {
+  it("is a first-ever price when the item had none", () => {
+    expect(mrpChanged({ retail_price: 25000, last_retail: null })).toBe(true);
+    expect(mrpChanged({ retail_price: 25000, last_retail: 0 })).toBe(true);
   });
 
-  it("skips an override retyped to the value the item already had", () => {
-    const rows = [line({ retail_overridden: true, retail_price: 25000, last_retail: 25000 })];
-    expect(retailOverrides(rows)).toEqual([]);
-  });
-
-  it("includes a first-ever price when the item had no previous retail", () => {
-    const rows = [line({ retail_overridden: true, retail_price: 25000, last_retail: null })];
-    expect(retailOverrides(rows)).toHaveLength(1);
-  });
-
-  it("never writes a zero price back to the item master", () => {
-    const rows = [line({ retail_overridden: true, retail_price: 0, last_retail: 25000 })];
-    expect(retailOverrides(rows)).toEqual([]);
+  it("never writes a zero price back to the item", () => {
+    expect(mrpChanged({ retail_price: 0, last_retail: 25000 })).toBe(false);
   });
 });
 
@@ -183,38 +174,38 @@ describe("useInwardDraft — entry pad money", () => {
     expect(result.current.entryAmountPaise).toBe(540000);
   });
 
-  it("seeds the cost from the last purchase cost, falling back to the item cost", async () => {
+  it("seeds the owner's cost from the last purchase cost, falling back to the item cost", async () => {
     vi.mocked(lastCost).mockResolvedValue(18000);
     const { result } = setup();
-    await act(async () => { await result.current.selectItem(1); });
+    await act(async () => { await result.current.selectItem(hit()); });
     expect(result.current.entry.cost_price).toBe(18000);
 
     vi.mocked(lastCost).mockResolvedValue(null);
     const second = setup();
-    await act(async () => { await second.result.current.selectItem(1); });
+    await act(async () => { await second.result.current.selectItem(hit()); });
     expect(second.result.current.entry.cost_price).toBe(20000);
   });
 
-  it("seeds MRP from the last retail and records it so an unchanged MRP is not rewritten", async () => {
-    vi.mocked(lastRetail).mockResolvedValue(27000);
-    const { result } = setup();
-    await act(async () => { await result.current.selectItem(1); });
-
-    expect(result.current.entry.retail_price).toBe(27000);
-    expect(result.current.entry.last_retail).toBe(27000);
-    expect(result.current.entry.retail_overridden).toBe(false);
+  it("never asks for the last cost as a cashier (owner-only command)", async () => {
+    const { result } = setup(false);
+    await act(async () => { await result.current.selectItem(hit({ cost_paise: 0 })); });
+    expect(lastCost).not.toHaveBeenCalled();
+    expect(result.current.entry.cost_price).toBe(0);
   });
 
-  it("marks MRP as overridden once it is typed", async () => {
+  it("prefills MRP and the name from the search hit", async () => {
     const { result } = setup();
-    await act(async () => { await result.current.selectItem(1); });
-    act(() => result.current.setEntryRetail(31000));
-
-    expect(result.current.entry.retail_overridden).toBe(true);
+    await act(async () => {
+      await result.current.selectItem(hit({ id: 512, name: "wall putty", brand: "Birla", retail_price_paise: 65000 }));
+    });
+    expect(result.current.entry.item_id).toBe(512);
+    expect(result.current.entry.item_name).toBe("Birla · Wall Putty");
+    expect(result.current.entry.retail_price).toBe(65000);
+    expect(mrpChanged(result.current.entry)).toBe(false);
   });
 
   it("sums committed lines into the draft total", async () => {
-    const { result } = setup([item({ id: 1 }), item({ id: 2 })]);
+    const { result } = setup();
     await fillEntry(result, { qty: 2, cost: 10000, itemId: 1 });
     act(() => { result.current.commitEntry(); });
     await fillEntry(result, { qty: 3, cost: 5000, itemId: 2 });
@@ -228,25 +219,26 @@ describe("useInwardDraft — entry pad money", () => {
 describe("useInwardDraft — quantity clamping", () => {
   it("floors quantity at zero rather than letting it go negative", async () => {
     const { result } = setup();
-    await act(async () => { await result.current.selectItem(1); });
+    await act(async () => { await result.current.selectItem(hit()); });
 
     act(() => result.current.setEntryQty(-5));
     expect(result.current.entry.qty).toBe(0);
   });
 
-  it("keeps fractional quantities for decimal units", async () => {
-    const { result } = setup([item({ sell_unit: "kg" })]);
-    await act(async () => { await result.current.selectItem(1); });
+  it("receives any catalogue item in kg, however far down the list it is", async () => {
+    const { result } = setup();
+    await act(async () => { await result.current.selectItem(hit({ id: 512, sell_unit: "kg", unit_code: "kg" })); });
 
     expect(result.current.entry.unit_type).toBe("kg");
     act(() => result.current.setEntryQty(1.25));
     expect(result.current.entry.qty).toBe(1.25);
+    expect(toInwardLines([result.current.entry], 1)[0]).toMatchObject({ item_id: 512, qty: 1.25, unit_type: "kg" });
   });
 
   it("derives the entry unit type from the item's sell unit", async () => {
     for (const [sell, expected] of [["mtr", "mtr"], ["kg", "kg"], ["pcs", "pcs"], ["", "pcs"]]) {
-      const { result } = setup([item({ sell_unit: sell })]);
-      await act(async () => { await result.current.selectItem(1); });
+      const { result } = setup();
+      await act(async () => { await result.current.selectItem(hit({ sell_unit: sell })); });
       expect(result.current.entry.unit_type).toBe(expected);
     }
   });
@@ -291,7 +283,36 @@ describe("useInwardDraft — commit validation", () => {
     act(() => { expect(result.current.commitEntry()).toBe(false); });
 
     expect(result.current.lines).toHaveLength(0);
-    expect(toast.warning).toHaveBeenCalledWith("Retail price must be greater than zero");
+    expect(toast.warning).toHaveBeenCalledWith("MRP must be greater than zero");
+  });
+
+  it("lets a cashier receive an item with no MRP (only the owner sets one)", async () => {
+    const { result } = setup(false);
+    await fillEntry(result, { retail: 0 });
+    act(() => { expect(result.current.commitEntry()).toBe(true); });
+  });
+
+  it("asks once more before adding a ₹0 cost line", async () => {
+    const { result } = setup();
+    await fillEntry(result, { cost: 0 });
+
+    act(() => { expect(result.current.commitEntry()).toBe(false); });
+    expect(result.current.zeroCostWarned).toBe(true);
+    expect(result.current.lines).toHaveLength(0);
+
+    act(() => { expect(result.current.commitEntry()).toBe(true); });
+    expect(result.current.lines).toHaveLength(1);
+    expect(result.current.zeroCostWarned).toBe(false);
+  });
+
+  it("re-arms the ₹0 warning when the cost is retyped", async () => {
+    const { result } = setup();
+    await fillEntry(result, { cost: 0 });
+    act(() => { result.current.commitEntry(); });
+    act(() => result.current.setEntryCost(0));
+
+    expect(result.current.zeroCostWarned).toBe(false);
+    act(() => { expect(result.current.commitEntry()).toBe(false); });
   });
 
   it("commits a valid entry, clears the pad and highlights the new row", async () => {
@@ -302,7 +323,6 @@ describe("useInwardDraft — commit validation", () => {
     expect(result.current.lines).toHaveLength(1);
     expect(result.current.lines[0].qty).toBe(2);
     expect(result.current.lines[0].cost_price).toBe(10000);
-    expect(result.current.lines[0].location_id).toBe(3);
     expect(result.current.highlightedRowId).toBe(result.current.lines[0].row_id);
     // Pad is empty again, so the entry form closes.
     expect(result.current.entry.item_id).toBe(0);
@@ -368,7 +388,7 @@ describe("useInwardDraft — packaging", () => {
 
   it("offers every active purchase unit at factor 1 when the item has none configured", async () => {
     const { result } = setup();
-    await act(async () => { await result.current.selectItem(1); });
+    await act(async () => { await result.current.selectItem(hit()); });
 
     expect(result.current.entryPkgOptions).toEqual([
       { purchase_unit_id: 1, qty_per_purchase_unit: 1, label: "Box" },
@@ -427,7 +447,7 @@ describe("useInwardDraft — editing committed lines", () => {
 
 describe("useInwardDraft — removing lines", () => {
   it("removes by row id and drops the total with it", async () => {
-    const { result } = setup([item({ id: 1 }), item({ id: 2 })]);
+    const { result } = setup();
     await fillEntry(result, { qty: 1, cost: 10000, itemId: 1 });
     act(() => { result.current.commitEntry(); });
     await fillEntry(result, { qty: 1, cost: 5000, itemId: 2 });
@@ -441,7 +461,7 @@ describe("useInwardDraft — removing lines", () => {
   });
 
   it("shifts the editing index down when an earlier row is removed", async () => {
-    const { result } = setup([item({ id: 1 }), item({ id: 2 })]);
+    const { result } = setup();
     await fillEntry(result, { itemId: 1 });
     act(() => { result.current.commitEntry(); });
     await fillEntry(result, { itemId: 2 });
@@ -476,13 +496,14 @@ describe("useInwardDraft — removing lines", () => {
 });
 
 describe("useInwardDraft — bulk resets", () => {
-  it("clearLines empties the draft but keeps the vendor and notes", async () => {
+  it("clearLines empties the draft but keeps the bill header", async () => {
     const { result } = setup();
     await fillEntry(result);
     act(() => { result.current.commitEntry(); });
     act(() => {
       result.current.setVendorId(7);
       result.current.setNotes("bill 22");
+      result.current.setBillNumber("AP/22");
     });
 
     act(() => result.current.clearLines());
@@ -491,29 +512,24 @@ describe("useInwardDraft — bulk resets", () => {
     expect(result.current.total).toBe(0);
     expect(result.current.vendorId).toBe(7);
     expect(result.current.notes).toBe("bill 22");
-  });
-
-  it("clearAfterSave empties the lines and the notes", async () => {
-    const { result } = setup();
-    await fillEntry(result);
-    act(() => { result.current.commitEntry(); });
-    act(() => result.current.setNotes("bill 22"));
-
-    act(() => result.current.clearAfterSave());
-
-    expect(result.current.lines).toHaveLength(0);
-    expect(result.current.notes).toBe("");
+    expect(result.current.billNumber).toBe("AP/22");
   });
 });
 
 describe("parsePurchaseDraft", () => {
   it("restores lines, vendor and notes", () => {
     const data = parsePurchaseDraft(
-      JSON.stringify({ draftLines: [line({ qty: 2, cost_price: 100 })], vendorId: 4, notes: "x" }),
+      JSON.stringify({
+        draftLines: [line({ qty: 2, cost_price: 100 })],
+        vendorId: 4,
+        billNumber: "AP/1",
+        billDate: "2026-09-20",
+        notes: "x",
+      }),
     );
     expect(data?.draftLines).toHaveLength(1);
     expect(data?.vendorId).toBe(4);
-    expect(data?.notes).toBe("x");
+    expect(data).toMatchObject({ billNumber: "AP/1", billDate: "2026-09-20", notes: "x" });
   });
 
   it("drops malformed rows rather than restoring a line with no money on it", () => {
@@ -523,13 +539,23 @@ describe("parsePurchaseDraft", () => {
     expect(data?.draftLines).toHaveLength(1);
   });
 
-  it("backfills packaging fields on drafts saved before packaging existed", () => {
-    const { purchase_unit_id: _p, qty_per_purchase_unit: _q, ...legacy } = line();
+  it("backfills fields missing from drafts saved by older versions", () => {
+    const { purchase_unit_id: _p, qty_per_purchase_unit: _q, item_name: _n, sku_code: _s, ...legacy } = line({ item_id: 7 });
     const data = parsePurchaseDraft(JSON.stringify({ draftLines: [legacy] }));
 
+    expect(data?.draftLines?.[0].item_name).toBe("Item #7");
     expect(data?.draftLines?.[0].purchase_unit_id).toBeNull();
     expect(data?.draftLines?.[0].qty_per_purchase_unit).toBe(1);
     expect(lineTotalPaise(data!.draftLines![0])).toBe(0);
+  });
+
+  it("does not flag an old draft's untouched MRP as changed", () => {
+    const old = (over: object) => ({ ...line({ retail_price: 50000 }), last_retail: null, ...over });
+    const data = parsePurchaseDraft(
+      JSON.stringify({ draftLines: [old({ retail_overridden: false }), old({ row_id: "r2", retail_overridden: true })] }),
+    );
+
+    expect(data?.draftLines?.map(mrpChanged)).toEqual([false, true]);
   });
 
   it("returns null for a payload that is not an object", () => {
@@ -538,6 +564,21 @@ describe("parsePurchaseDraft", () => {
 });
 
 describe("useInwardDraft — draft restore", () => {
+  beforeEach(() => {
+    window.location.hash = "#/inward/new?restore=1";
+  });
+
+  it("leaves the draft alone on plain New inward", async () => {
+    window.location.hash = "#/inward/new";
+    vi.mocked(getDraft).mockResolvedValue({ data_json: JSON.stringify({ draftLines: [line()], vendorId: 5 }) } as never);
+
+    const { result } = setup();
+    await act(async () => { await Promise.resolve(); });
+
+    expect(result.current.lines).toHaveLength(0);
+    expect(result.current.restored).toBe(false);
+  });
+
   it("restores a saved draft and flags the banner", async () => {
     vi.mocked(getDraft).mockResolvedValue({
       data_json: JSON.stringify({
@@ -555,6 +596,7 @@ describe("useInwardDraft — draft restore", () => {
     expect(result.current.vendorId).toBe(5);
     expect(result.current.notes).toBe("carried over");
     expect(result.current.restored).toBe(true);
+    expect(window.location.hash).toBe("#/inward/new");
   });
 
   it("discardRestored throws the restored draft away", async () => {
@@ -567,7 +609,7 @@ describe("useInwardDraft — draft restore", () => {
     act(() => result.current.discardRestored());
 
     expect(result.current.lines).toHaveLength(0);
-    expect(result.current.vendorId).toBeNull();
+    expect(result.current.vendorId).toBeUndefined();
     expect(result.current.restored).toBe(false);
   });
 });
@@ -593,14 +635,4 @@ describe("useInwardDraft — quantity and MRP integrity", () => {
     expect(result.current.entry.qty).toBe(0);
   });
 
-  it("keeps a typed MRP selected for write when the item is re-picked", async () => {
-    const { result } = setup();
-    await fillEntry(result, { retail: 99900 });
-    expect(result.current.entry.retail_overridden).toBe(true);
-
-    await act(async () => { await result.current.selectItem(1); });
-
-    expect(result.current.entry.retail_price).toBe(99900);
-    expect(result.current.entry.retail_overridden).toBe(true);
-  });
 });

@@ -1393,6 +1393,23 @@ impl Db {
              DROP TABLE IF EXISTS cash_movement_categories;",
         )?;
 
+        // M-INLINE-045: an inward line remembers the package it was received
+        // in (e.g. 2 Cartons of 12), so the detail page can show it. Nullable:
+        // older lines and lines received loose have none.
+        for (col, ty) in [
+            ("purchase_unit_id", "INTEGER REFERENCES purchase_units(id)"),
+            ("qty_per_purchase_unit", "REAL"),
+        ] {
+            let has: bool = conn.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('purchase_items') WHERE name = ?1",
+                [col],
+                |r| r.get(0),
+            )?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE purchase_items ADD COLUMN {col} {ty};"))?;
+            }
+        }
+
         // M-INLINE-044: `stock_balances.qty` must never be driven below zero.
         //
         // `stock_movements_ai` is the only production writer of

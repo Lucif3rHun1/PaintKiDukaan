@@ -32,7 +32,7 @@ function purchase(over: Partial<Purchase> = {}): Purchase {
     notes: null,
     line_count: 1,
     items: [
-      { item_id: 1, item_name: "Red Paint 4L", brand_id: 5, sku_code: "RED-1", unit: "pcs", qty: 3, unit_price_paise: 18000, line_total_paise: 54000 },
+      { item_id: 1, item_name: "Red Paint 4L", brand_id: 5, sku_code: "RED-1", unit: "pcs", qty: 3, unit_price_paise: 18000, line_total_paise: 54000, purchase_unit_label: null, qty_per_purchase_unit: null },
     ],
     ...over,
   };
@@ -89,6 +89,17 @@ describe("InwardDetailPage", () => {
     expect(screen.queryByText("Cost/u")).toBeNull();
     expect(screen.queryByText("Amount")).toBeNull();
     expect(within(row).queryByText("₹0.00")).toBeNull();
+  });
+
+  it("shows the package the line was received in", async () => {
+    api.getPurchase.mockResolvedValue(
+      purchase({ items: [{ ...purchase().items[0], unit: "kg", qty: 50, purchase_unit_label: "Bag", qty_per_purchase_unit: 25 }] }),
+    );
+    renderPage("owner");
+
+    const row = (await screen.findByRole("link", { name: "Red Paint 4L" })).closest("tr") as HTMLElement;
+    expect(within(row).getByText("50 kg")).toBeTruthy();
+    expect(within(row).getByText("Bag · 2 × 25")).toBeTruthy();
   });
 
   it("says a missing inward doesn't exist", async () => {

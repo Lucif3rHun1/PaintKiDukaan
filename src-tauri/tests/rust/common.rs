@@ -226,6 +226,8 @@ fn seed_initial_stock(db: &Db) {
         vendor_id: None,
         date: Some(TEST_DAY.into()),
         notes: Some("opening stock".into()),
+        bill_number: None,
+        allow_duplicate_bill: false,
         lines: vec![InwardLine {
             item_id,
             qty,

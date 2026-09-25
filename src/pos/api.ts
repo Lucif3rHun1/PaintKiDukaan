@@ -3,7 +3,7 @@
 // UI can still be exercised during development.
 
 import { tauriInvoke } from "../lib/security/tauri";
-import type { Draft, ImportResult, ListQuery, ListPage, SaleReturn } from "../domain/types";
+import type { Draft, ListQuery, ListPage, SaleReturn } from "../domain/types";
 import type {
   BackupGate,
   CashSalesSummary,
@@ -52,19 +52,9 @@ export const listSalePayments = (saleId: number): Promise<SalePayment[]> =>
   isTauri() ? tauriInvoke<SalePayment[]>("cmd_list_sale_payments", { sale_id: saleId }) : Promise.resolve([]);
 // ----- Inward / purchases -----
 export const createInward = (req: NewPurchase): Promise<PurchaseCreated> =>
-  isTauri() ? tauriInvoke<PurchaseCreated>("cmd_create_inward", { req }) : Promise.resolve({ id: 0 });
+  isTauri() ? tauriInvoke<PurchaseCreated>("cmd_create_inward", { req }) : Promise.resolve({ id: 0, purchase_number: "" });
 export const lastCost = (itemId: number): Promise<number | null> =>
   isTauri() ? tauriInvoke<number | null>("cmd_last_cost", { item_id: itemId }) : Promise.resolve(null);
-export const lastRetail = (itemId: number): Promise<number | null> =>
-  isTauri() ? tauriInvoke<number | null>("cmd_last_retail", { item_id: itemId }) : Promise.resolve(null);
-export const importInwardCsv = (csvText: string): Promise<ImportResult> =>
-  isTauri()
-    ? tauriInvoke<ImportResult>("cmd_import_inward_csv", { csv_text: csvText })
-    : Promise.resolve({ total_rows: 0, created: 0, skipped: 0, errors: [] });
-export const listPurchases = (fromDate?: string, toDate?: string, limit = 100): Promise<Purchase[]> =>
-  isTauri()
-    ? tauriInvoke<Purchase[]>("cmd_list_purchases", { from_date: fromDate, to_date: toDate, limit })
-    : Promise.resolve([]);
 export const getPurchase = (id: number): Promise<Purchase | null> =>
   isTauri() ? tauriInvoke<Purchase | null>("cmd_get_purchase", { id }) : Promise.resolve(null);
 export const saveDraft = (formType: string, dataJson: string): Promise<Draft> =>

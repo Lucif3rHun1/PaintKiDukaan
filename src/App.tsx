@@ -539,10 +539,7 @@ export default function App() {
             <ErrorBoundary context="Inward — new">
               <Suspense fallback={<RouteFallback />}>
                 <div>
-                  <InwardPage
-                    user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
-                    onExit={() => setHash(routes.inward)}
-                  />
+                  <InwardPage />
                 </div>
               </Suspense>
             </ErrorBoundary>

@@ -1,47 +1,51 @@
-// The inward (stock receiving) state machine: entry pad, committed lines,
-// packaging, totals, autosave and draft restore. Extracted from InwardPage so
-// the money and quantity math is testable without mounting the page.
+// The inward (stock receiving) state machine: bill header, entry pad,
+// committed lines, packaging, totals, autosave and draft restore. Kept out of
+// InwardPage so the money and quantity math is testable without the page.
 //
 // Money is integer paise. The authority is Rust `purchase_total` in
 // `src-tauri/src/commands/purchases.rs` — `sum(round(qty * unit_price))` over
 // lines whose qty is already expanded to base units. `lineTotalPaise` below is
 // that same expression for one line, and `toInwardLines` is what expands it.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAutosave, useDirtyForm } from "../hooks";
 import { isDecimalUnit } from "../sales/useSaleDraft";
-import { lastCost, lastRetail } from "../api";
+import { lastCost, saveDraft } from "../api";
 import { getItemPackaging, setItemPackaging } from "../../domain/units/api";
+import { formatHitName } from "../../domain/items/display";
+import { todayLocalYyyymmdd } from "../../lib/date";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
-import { formatItemName } from "../../domain/items/display";
 import { getPref } from "../../lib/storage";
-import type { InwardLine } from "../types";
-import type {
-  Brand,
-  Item,
-  ItemPurchasePackaging,
-  PurchaseUnit,
-} from "../../domain/types";
+import type { InwardLine, ItemSearchHit } from "../types";
+import type { ItemPurchasePackaging, PurchaseUnit } from "../../domain/types";
+
+const DRAFT_KEY = "purchase";
 
 export interface DraftLine {
   row_id: string;
   item_id: number;
+  /** "Brand · Name", captured from the search hit. */
+  item_name: string;
+  sku_code: string;
   qty: number;
   unit_type: "pcs" | "mtr" | "kg";
   unit_code: string;
   cost_price: number;
   retail_price: number;
+  /** The item's MRP when picked; a different `retail_price` is written back. */
   last_retail: number | null;
-  retail_overridden: boolean;
-  location_id: number;
-  item_query: string;
   purchase_unit_id: number | null;
   qty_per_purchase_unit: number;
 }
 
+/** `undefined`: not picked yet. `null`: "No vendor" (opening stock, cash buy). */
+type InwardVendor = number | null | undefined;
+
 export interface PurchaseDraftData {
   readonly draftLines?: DraftLine[];
   readonly vendorId?: number | null;
+  readonly billNumber?: string;
+  readonly billDate?: string;
   readonly notes?: string;
 }
 
@@ -58,30 +62,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function isDraftLine(value: unknown): value is DraftLine {
   if (!isRecord(value)) return false;
   const ut = value.unit_type;
-  const validUnitType = ut === "pcs" || ut === "mtr" || ut === "kg";
   return (
     typeof value.row_id === "string" &&
     typeof value.item_id === "number" &&
     typeof value.qty === "number" &&
-    validUnitType &&
+    (ut === "pcs" || ut === "mtr" || ut === "kg") &&
     typeof value.unit_code === "string" &&
     typeof value.cost_price === "number" &&
     typeof value.retail_price === "number" &&
-    (typeof value.last_retail === "number" || value.last_retail === null) &&
-    typeof value.retail_overridden === "boolean" &&
-    typeof value.location_id === "number" &&
-    typeof value.item_query === "string"
+    (typeof value.last_retail === "number" || value.last_retail === null)
   );
 }
 
-/** Fill packaging fields missing from drafts saved before packaging existed. */
-function migrateDraftLine(line: DraftLine): DraftLine {
+/** Fill fields missing from drafts saved by older versions of this page. */
+function migrateDraftLine(line: DraftLine & { retail_overridden?: boolean }): DraftLine {
   return {
     ...line,
+    item_name: line.item_name ?? `Item #${line.item_id}`,
+    sku_code: line.sku_code ?? "",
     purchase_unit_id: line.purchase_unit_id ?? null,
     qty_per_purchase_unit: line.qty_per_purchase_unit ?? 1,
+    // Older drafts kept `last_retail` null and flagged an MRP edit instead;
+    // an unflagged line still has the item's MRP, so it must not write it back.
+    last_retail: line.retail_overridden === false ? line.retail_price : line.last_retail,
   };
 }
+
+const optionalString = (v: unknown) => (typeof v === "string" ? v : undefined);
 
 export function parsePurchaseDraft(dataJson: string): PurchaseDraftData | null {
   const parsed: unknown = JSON.parse(dataJson);
@@ -94,7 +101,9 @@ export function parsePurchaseDraft(dataJson: string): PurchaseDraftData | null {
       typeof parsed.vendorId === "number" || parsed.vendorId === null
         ? parsed.vendorId
         : undefined,
-    notes: typeof parsed.notes === "string" ? parsed.notes : undefined,
+    billNumber: optionalString(parsed.billNumber),
+    billDate: optionalString(parsed.billDate),
+    notes: optionalString(parsed.notes),
   };
 }
 
@@ -102,19 +111,18 @@ export function newRowId(): string {
   return `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function emptyEntry(locationId: number): DraftLine {
+export function emptyEntry(): DraftLine {
   return {
     row_id: newRowId(),
     item_id: 0,
+    item_name: "",
+    sku_code: "",
     qty: 1,
     unit_type: "pcs",
     unit_code: "",
     cost_price: 0,
     retail_price: 0,
     last_retail: null,
-    retail_overridden: false,
-    location_id: locationId,
-    item_query: "",
     purchase_unit_id: null,
     qty_per_purchase_unit: 1,
   };
@@ -130,62 +138,48 @@ export function lineTotalPaise(l: Pick<DraftLine, "qty" | "qty_per_purchase_unit
   return Math.round(baseQty(l) * l.cost_price);
 }
 
-/** The wire payload for `create_inward`: quantities expanded to base units. */
-export function toInwardLines(lines: readonly DraftLine[]): InwardLine[] {
+/** The MRP was changed on this line, so saving writes it to the item. */
+export function mrpChanged(l: Pick<DraftLine, "retail_price" | "last_retail">): boolean {
+  return l.retail_price > 0 && l.retail_price !== l.last_retail;
+}
+
+/** The wire payload for `create_inward`: quantities expanded to base units,
+ *  every line at the one location the delivery was received at. */
+export function toInwardLines(lines: readonly DraftLine[], locationId: number): InwardLine[] {
   return lines
     .filter((l) => l.item_id > 0)
     .map((l) => ({
       item_id: l.item_id,
       qty: baseQty(l),
-      unit_type: l.unit_type === "mtr" || l.unit_type === "kg" ? l.unit_type : "pcs",
+      unit_type: l.unit_type,
       unit_price_paise: l.cost_price,
-      location_id: l.location_id,
+      location_id: locationId,
+      purchase_unit_id: l.purchase_unit_id,
+      qty_per_purchase_unit: l.purchase_unit_id ? l.qty_per_purchase_unit : null,
+      ...(mrpChanged(l) ? { retail_price_paise: l.retail_price } : {}),
     }));
 }
 
-/**
- * Lines whose MRP the cashier typed over and which therefore have to be
- * written back to the item master. An untouched line, or one retyped to the
- * value it already had, is not an override.
- */
-export function retailOverrides(lines: readonly DraftLine[]): DraftLine[] {
-  return lines.filter(
-    (l) =>
-      l.item_id > 0 &&
-      l.retail_overridden &&
-      l.retail_price > 0 &&
-      (l.last_retail == null || l.retail_price !== l.last_retail),
-  );
-}
-
 interface UseInwardDraftOptions {
-  /** Catalogue rows already loaded by the page — used for cost/unit defaults. */
-  items: Item[];
-  /** Only needed to name an item in the packaging-save failure toast. */
-  brands: Brand[];
-  purchaseUnits: PurchaseUnit[];
-  defaultLocationId: number;
+  purchaseUnits: readonly PurchaseUnit[];
+  /** Owner: prefill the last purchase cost and allow MRP changes. */
+  isOwner: boolean;
 }
 
-export function useInwardDraft({
-  items,
-  brands,
-  purchaseUnits,
-  defaultLocationId,
-}: UseInwardDraftOptions) {
+export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions) {
   const [lines, setLines] = useState<DraftLine[]>([]);
-  const [entry, setEntry] = useState<DraftLine>(() => emptyEntry(0));
+  const [entry, setEntry] = useState<DraftLine>(emptyEntry);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [highlightedRowId, setHighlightedRowId] = useState<string | null>(null);
-  const [vendorId, setVendorId] = useState<number | null>(() => getPref<number | null>("inward:lastVendor", null));
+  const [zeroCostWarned, setZeroCostWarned] = useState(false);
+  const [vendorId, setVendorId] = useState<InwardVendor>(
+    () => getPref<number | null>("inward:lastVendor", null) ?? undefined,
+  );
+  const [billNumber, setBillNumber] = useState("");
+  const [billDate, setBillDate] = useState(todayLocalYyyymmdd);
   const [notes, setNotes] = useState("");
   const [restored, setRestored] = useState(false);
   const [itemPackagingMap, setItemPackagingMap] = useState<Map<number, ItemPurchasePackaging[]>>(new Map());
-
-  // Locations load after mount; adopt the default while the pad is still empty.
-  useEffect(() => {
-    setEntry((e) => (e.item_id === 0 ? emptyEntry(defaultLocationId) : e));
-  }, [defaultLocationId]);
 
   useEffect(() => {
     if (!highlightedRowId) return;
@@ -194,34 +188,45 @@ export function useInwardDraft({
   }, [highlightedRowId]);
 
   // ---- Autosave ----
-  const draftData = useMemo(
-    () => ({ draftLines: lines, vendorId, notes }),
-    [lines, vendorId, notes],
+  const draftData = useMemo<PurchaseDraftData>(
+    () => ({ draftLines: lines, vendorId, billNumber, billDate, notes }),
+    [lines, vendorId, billNumber, billDate, notes],
   );
 
   const { isDirty, markDirty, resetDirty } = useDirtyForm();
   const { draft: savedDraft, loading: draftLoading, status: draftStatus, resetDraft } =
-    useAutosave("purchase", draftData);
+    useAutosave(DRAFT_KEY, draftData);
 
-  // Dirty on any field, lines OR notes.
   useEffect(() => {
     if (draftLoading) return;
-    if (draftData.draftLines.length > 0 || notes.trim() !== "") markDirty();
-  }, [draftData, draftLoading, notes, markDirty]);
+    if (lines.length > 0 || notes.trim() !== "" || billNumber.trim() !== "") markDirty();
+  }, [lines, notes, billNumber, draftLoading, markDirty]);
 
+  // Only the list's "Draft · Open" (`#/inward/new?restore=1`) brings the draft
+  // back, once; New inward starts empty. The query is dropped so a reload or
+  // the post-save check in InwardPage sees plain `#/inward/new`.
+  const [restoreRequested] = useState(() => window.location.hash.includes("restore=1"));
   useEffect(() => {
-    if (!savedDraft || draftLoading || lines.length > 0) return;
+    window.history.replaceState(null, "", window.location.pathname + window.location.hash.split("?")[0]);
+  }, []);
+  const restoreChecked = useRef(false);
+  useEffect(() => {
+    if (draftLoading || restoreChecked.current) return;
+    restoreChecked.current = true;
+    if (!restoreRequested || !savedDraft || lines.length > 0) return;
     try {
       const data = parsePurchaseDraft(savedDraft.data_json);
       if (!data) { void resetDraft(); return; }
       if (data.draftLines) setLines(data.draftLines);
       if (data.vendorId !== undefined) setVendorId(data.vendorId);
+      if (data.billNumber !== undefined) setBillNumber(data.billNumber);
+      if (data.billDate) setBillDate(data.billDate);
       if (data.notes !== undefined) setNotes(data.notes);
       setRestored(true);
     } catch {
       void resetDraft();
     }
-  }, [savedDraft, draftLoading]);
+  }, [savedDraft, draftLoading, restoreRequested]);
 
   useEffect(() => {
     window.dispatchEvent(new CustomEvent("paintkiduakan:page-badge", {
@@ -233,6 +238,12 @@ export function useInwardDraft({
       }));
     };
   }, [draftStatus, savedDraft]);
+
+  /** Save the draft right now (leaving the page), not on the autosave timer. */
+  const saveDraftNow = useCallback(
+    () => saveDraft(DRAFT_KEY, JSON.stringify(draftData)).then(() => undefined),
+    [draftData],
+  );
 
   // ---- Totals ----
   const total = useMemo(() => lines.reduce((s, l) => s + lineTotalPaise(l), 0), [lines]);
@@ -269,25 +280,31 @@ export function useInwardDraft({
     [purchaseUnits],
   );
 
+  /** Load the picked search hit into the pad. Everything the pad needs is on
+   *  the hit, so any item in the catalogue can be received, not just a page. */
   const selectItem = useCallback(
-    async (itemId: number) => {
-      if (itemId <= 0) return;
-      const item = items.find((i) => i.id === itemId);
-      const rawSell = item?.sell_unit;
-      const sellUnit: "pcs" | "mtr" | "kg" =
-        rawSell === "mtr" ? "mtr" : rawSell === "kg" ? "kg" : "pcs";
+    async (hit: ItemSearchHit) => {
+      const itemId = hit.id;
+      const unitType: DraftLine["unit_type"] =
+        hit.sell_unit === "mtr" || hit.sell_unit === "kg" ? hit.sell_unit : "pcs";
+      setZeroCostWarned(false);
       setEntry((e) => ({
         ...e,
         item_id: itemId,
-        unit_code: item?.unit_code ?? "",
-        unit_type: sellUnit,
+        item_name: formatHitName(hit),
+        sku_code: hit.sku_code,
+        unit_code: hit.unit_code,
+        unit_type: unitType,
+        qty: isDecimalUnit(unitType) ? e.qty : Math.max(1, Math.round(e.qty)),
+        cost_price: hit.cost_paise,
+        retail_price: hit.retail_price_paise,
+        last_retail: hit.retail_price_paise,
         purchase_unit_id: null,
         qty_per_purchase_unit: 1,
       }));
-      if (!item) return;
-      const [lastCostPaise, lastRetailPaise, packaging] = await Promise.all([
-        lastCost(itemId).catch(() => null),
-        lastRetail(itemId).catch(() => null),
+      const [lastCostPaise, packaging] = await Promise.all([
+        // Owner-only command; a cashier types the cost.
+        isOwner ? lastCost(itemId).catch(() => null) : null,
         getItemPackaging(itemId).catch(() => [] as ItemPurchasePackaging[]),
       ]);
       setItemPackagingMap((prev) => new Map(prev).set(itemId, packaging));
@@ -296,30 +313,19 @@ export function useInwardDraft({
         e.item_id === itemId
           ? {
               ...e,
-              cost_price: lastCostPaise != null ? lastCostPaise : item.cost_paise,
-              retail_price:
-                e.retail_overridden && e.retail_price > 0
-                  ? e.retail_price
-                  : lastRetailPaise != null
-                    ? lastRetailPaise
-                    : item.retail_price_paise,
-              last_retail: lastRetailPaise,
-              // Keep the flag whenever the typed price is kept above. Resetting
-              // it unconditionally still showed the new MRP but dropped it from
-              // retailOverrides, so it was never written to the item master.
-              retail_overridden: e.retail_overridden && e.retail_price > 0,
+              // Don't overwrite a cost typed while this was loading.
+              cost_price: lastCostPaise != null && e.cost_price === hit.cost_paise ? lastCostPaise : e.cost_price,
               purchase_unit_id: defaultPkg?.purchase_unit_id ?? null,
               qty_per_purchase_unit: defaultPkg?.qty_per_purchase_unit ?? 1,
             }
           : e,
       );
     },
-    [items],
+    [isOwner],
   );
 
   // Local-only. The chosen packaging is persisted in `commitEntry`, so arrowing
-  // through the <Select> no longer writes server state (and fires a toast) on
-  // every keystroke.
+  // through the <Select> doesn't write server state on every keystroke.
   const setEntryPackaging = useCallback(
     (purchaseUnitId: number) => {
       const option = entryPkgOptions.find((o) => o.purchase_unit_id === purchaseUnitId);
@@ -335,10 +341,8 @@ export function useInwardDraft({
   const setEntryQty = useCallback((raw: number) => {
     setEntry((p) => ({
       ...p,
-      // Whole units cannot be received fractionally -- 2.5 pcs is not a thing,
-      // and nothing downstream rejects it (Rust only guards qty <= 0). Unlike
-      // the sales cart this floors at 0, not 1, so clearing the field while
-      // typing still works.
+      // 2.5 pcs is not a thing; kg and mtr take decimals. Floors at 0, not 1,
+      // so clearing the field while typing still works.
       qty: isDecimalUnit(p.unit_type) ? Math.max(0, raw) : Math.max(0, Math.round(raw)),
     }));
   }, []);
@@ -348,31 +352,27 @@ export function useInwardDraft({
   }, []);
 
   const setEntryCost = useCallback((costPaise: number) => {
+    setZeroCostWarned(false);
     setEntry((p) => ({ ...p, cost_price: costPaise }));
   }, []);
 
   const setEntryRetail = useCallback((retailPaise: number) => {
-    setEntry((p) => ({ ...p, retail_price: retailPaise, retail_overridden: true }));
+    setEntry((p) => ({ ...p, retail_price: retailPaise }));
   }, []);
 
-  const persistEntryPackaging = useCallback(
-    (entryToSave: DraftLine) => {
-      const itemId = entryToSave.item_id;
-      const pkgId = entryToSave.purchase_unit_id;
-      if (itemId <= 0 || !pkgId) return;
-      const foundItem = items.find((i) => i.id === itemId);
-      const itemNameVal = foundItem ? formatItemName(foundItem, brands) : "item";
-      void setItemPackaging(itemId, pkgId, entryToSave.qty_per_purchase_unit)
-        .then(() => getItemPackaging(itemId))
-        .then((pkgs) => setItemPackagingMap((prev) => new Map(prev).set(itemId, pkgs)))
-        .catch((e: unknown) => {
-          toast.error(`Failed to save packaging for ${itemNameVal}: ${extractError(e)}`);
-        });
-    },
-    [items, brands],
-  );
+  const persistEntryPackaging = useCallback((entryToSave: DraftLine) => {
+    const { item_id: itemId, purchase_unit_id: pkgId, item_name: name } = entryToSave;
+    if (itemId <= 0 || !pkgId) return;
+    void setItemPackaging(itemId, pkgId, entryToSave.qty_per_purchase_unit)
+      .then(() => getItemPackaging(itemId))
+      .then((pkgs) => setItemPackagingMap((prev) => new Map(prev).set(itemId, pkgs)))
+      .catch((e: unknown) => {
+        toast.error(`Failed to save packaging for ${name}: ${extractError(e)}`);
+      });
+  }, []);
 
-  /** Push the entry pad into the line list (or update the line being edited). */
+  /** Push the entry pad into the line list (or update the line being edited).
+   *  A ₹0 cost needs a second Enter: it books stock at no cost. */
   const commitEntry = useCallback((): boolean => {
     if (entry.item_id === 0) {
       toast.warning("Pick an item first");
@@ -382,36 +382,39 @@ export function useInwardDraft({
       toast.warning("Quantity must be positive");
       return false;
     }
-    if (entry.retail_price <= 0) {
-      toast.warning("Retail price must be greater than zero");
+    // Only the owner can set an MRP, so only the owner can be made to.
+    if (isOwner && entry.retail_price <= 0) {
+      toast.warning("MRP must be greater than zero");
       return false;
     }
+    if (entry.cost_price === 0 && !zeroCostWarned) {
+      setZeroCostWarned(true);
+      return false;
+    }
+    setZeroCostWarned(false);
     if (editingIndex != null) {
-      setLines((p) => {
-        const next = [...p];
-        next[editingIndex] = { ...entry, item_query: "" };
-        return next;
-      });
+      setLines((p) => p.map((l, i) => (i === editingIndex ? entry : l)));
       setEditingIndex(null);
     } else {
       const rowId = newRowId();
-      setLines((p) => [...p, { ...entry, row_id: rowId, item_query: "" }]);
+      setLines((p) => [...p, { ...entry, row_id: rowId }]);
       setHighlightedRowId(rowId);
     }
     persistEntryPackaging(entry);
-    setEntry(emptyEntry(defaultLocationId));
+    setEntry(emptyEntry());
     // Back to the scanner so the next line needs no mouse and no F2.
     document.querySelector<HTMLInputElement>('[data-shortcut="scan"]')?.focus();
     return true;
-  }, [entry, editingIndex, defaultLocationId, persistEntryPackaging]);
+  }, [entry, editingIndex, zeroCostWarned, isOwner, persistEntryPackaging]);
 
   const startEdit = useCallback(
     (index: number) => {
       const line = lines[index];
       if (!line) return;
       setEditingIndex(index);
-      setEntry({ ...line, item_query: "" });
-      if (line.item_id > 0 && !itemPackagingMap.has(line.item_id)) {
+      setZeroCostWarned(false);
+      setEntry(line);
+      if (!itemPackagingMap.has(line.item_id)) {
         void getItemPackaging(line.item_id)
           .then((pkgs) => setItemPackagingMap((prev) => new Map(prev).set(line.item_id, pkgs)))
           .catch(() => { /* packaging fetch failed; non-critical */ });
@@ -420,10 +423,12 @@ export function useInwardDraft({
     [lines, itemPackagingMap],
   );
 
+  /** Esc in the pad: drop the pad (and any edit), never the lines. */
   const cancelEdit = useCallback(() => {
     setEditingIndex(null);
-    setEntry(emptyEntry(defaultLocationId));
-  }, [defaultLocationId]);
+    setZeroCostWarned(false);
+    setEntry(emptyEntry());
+  }, []);
 
   const removeLine = useCallback((rowId: string) => {
     const idx = lines.findIndex((x) => x.row_id === rowId);
@@ -436,48 +441,40 @@ export function useInwardDraft({
     });
   }, [lines]);
 
-  /** Esc: drop every accumulated line and the entry pad, keep vendor + notes. */
+  /** "Clear all…": drop every line and the pad, keep the bill header. */
   const clearLines = useCallback(() => {
     setLines([]);
-    setEditingIndex(null);
-    setEntry(emptyEntry(defaultLocationId));
-    void resetDraft();
-  }, [defaultLocationId, resetDraft]);
-
-  /** Post-save: the inward is on the server, so the draft is spent. */
-  const clearAfterSave = useCallback(() => {
-    setLines([]);
-    setNotes("");
+    cancelEdit();
     void resetDraft();
     resetDirty();
-  }, [resetDraft, resetDirty]);
+  }, [cancelEdit, resetDraft, resetDirty]);
 
   /** "Start fresh" on the restored-draft banner. */
   const discardRestored = useCallback(() => {
     setLines([]);
-    setVendorId(null);
+    setVendorId(undefined);
+    setBillNumber("");
+    setBillDate(todayLocalYyyymmdd());
     setNotes("");
     void resetDraft();
     setRestored(false);
   }, [resetDraft]);
 
   return {
-    // state
-    lines, entry, editingIndex, highlightedRowId,
+    // header
     vendorId, setVendorId,
+    billNumber, setBillNumber,
+    billDate, setBillDate,
     notes, setNotes,
-    // money
+    // lines
+    lines, entry, editingIndex, highlightedRowId, zeroCostWarned,
     total, entryAmountPaise,
-    // packaging
     entryPkgOptions, pkgLabelForLine, setEntryPackaging,
-    // entry pad
     selectItem, setEntryQty, setEntryQtyPerPkg, setEntryCost, setEntryRetail,
-    commitEntry, startEdit, cancelEdit, removeLine,
-    // bulk
-    clearLines, clearAfterSave,
+    commitEntry, startEdit, cancelEdit, removeLine, clearLines,
     // draft / dirty
     restored, discardRestored,
-    savedDraft, draftStatus, resetDraft,
+    resetDraft, saveDraftNow,
     isDirty, resetDirty,
   };
 }

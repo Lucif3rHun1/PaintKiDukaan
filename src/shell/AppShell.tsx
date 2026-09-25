@@ -10,7 +10,8 @@ import { DraftBadge } from "../components/ui/DraftBadge";
 import { KbdHint } from "../components/ui/KbdHint";
 import { useMediaQuery } from "../lib/hooks/useMediaQuery";
 import { ShortcutOverlay, type ShortcutGroup } from "../components/ui/ShortcutOverlay";
-import { usePageBadge } from "../pos/hooks";
+import type { SaveStatus } from "../pos/hooks/useAutosave";
+import type { Draft } from "../domain/types";
 import { popModalScope, pushModalScope, useShortcut } from "../lib/shortcuts";
 import { toTitleCase } from "../lib/format/titleCase";
 import { INLINE_ERROR_META } from "../lib/query/meta";
@@ -105,12 +106,11 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
   const collapsed = !wide;
   const [showShortcuts, setShowShortcuts] = useState(false);
 
-  const contextPageBadge = usePageBadge();
-  const [pageBadge, setPageBadge] = useState(contextPageBadge);
+  const [pageBadge, setPageBadge] = useState<{ status: SaveStatus; draft: Draft | null }>({ status: "idle", draft: null });
 
   useEffect(() => {
     const onPageBadge = (event: Event) => {
-      const detail = (event as CustomEvent<typeof contextPageBadge>).detail;
+      const detail = (event as CustomEvent<typeof pageBadge>).detail;
       if (detail) setPageBadge(detail);
     };
     window.addEventListener("paintkiduakan:page-badge", onPageBadge);

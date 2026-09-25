@@ -150,7 +150,17 @@ function InwardDetail({
                       </a>
                       <div className="font-mono text-xs text-muted-foreground">{line.sku_code}</div>
                     </td>
-                    <td className="py-2 text-right tabular-nums">{formatQty(line.qty, line.unit)}</td>
+                    <td className="py-2 text-right tabular-nums">
+                      {formatQty(line.qty, line.unit)}
+                      {line.purchase_unit_label ? (
+                        <span className="block text-xs text-muted-foreground">
+                          {line.purchase_unit_label}
+                          {line.qty_per_purchase_unit && line.qty_per_purchase_unit !== 1
+                            ? ` · ${+(line.qty / line.qty_per_purchase_unit).toFixed(3)} × ${line.qty_per_purchase_unit}`
+                            : ""}
+                        </span>
+                      ) : null}
+                    </td>
                     {isOwner ? (
                       <>
                         <td className="py-2 text-right">

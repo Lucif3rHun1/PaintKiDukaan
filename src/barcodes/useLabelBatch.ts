@@ -84,7 +84,7 @@ export function useLabelBatch(settings: BatchPrintSettings) {
     setActionMsg("Batch cleared.");
   }, []);
 
-  // ── Cross-page seed (InwardPage hands over a pre-built batch) ──────────────
+  // ── Cross-page seed (seedLabels hands over a pre-built batch) ───────────────
   useEffect(() => {
     const seed = useLabelBatchSeed.getState();
     if (seed.rows.length === 0) return;

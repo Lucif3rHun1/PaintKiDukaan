@@ -22,6 +22,8 @@ fn create_inward_with_vendor_inserts_purchase_lines_and_stock_movements() {
             vendor_id: Some(VENDOR_ID),
             date: Some(TEST_DAY.into()),
             notes: Some("test inward".into()),
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![
                 InwardLine {
                     item_id: ITEM_RED_ID,
@@ -78,6 +80,8 @@ fn create_inward_with_null_vendor_succeeds_for_opening_stock() {
             vendor_id: None, // opening stock / no traceable vendor
             date: Some(TEST_DAY.into()),
             notes: Some("opening stock".into()),
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![InwardLine {
                 item_id: ITEM_RED_ID,
                 qty: 3.0,
@@ -108,6 +112,8 @@ fn create_inward_atomic_rolls_back_on_unknown_item() {
             vendor_id: Some(VENDOR_ID),
             date: Some(TEST_DAY.into()),
             notes: None,
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![InwardLine {
                 item_id: 9_999_999, // does not exist
                 qty: 1.0,
@@ -143,6 +149,8 @@ fn create_inward_rejects_empty_lines() {
             vendor_id: None,
             date: None,
             notes: None,
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![],
         },
     );
@@ -159,6 +167,8 @@ fn create_inward_rejects_zero_qty() {
             vendor_id: None,
             date: None,
             notes: None,
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![InwardLine {
                 item_id: ITEM_RED_ID,
                 qty: 0.0,
@@ -182,6 +192,8 @@ fn create_inward_rejects_negative_qty() {
             vendor_id: None,
             date: None,
             notes: None,
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![InwardLine {
                 item_id: ITEM_RED_ID,
                 qty: -1.0,
@@ -205,6 +217,8 @@ fn create_inward_rejects_unknown_unit_type() {
             vendor_id: None,
             date: None,
             notes: None,
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![InwardLine {
                 item_id: ITEM_RED_ID,
                 qty: 1.0,
@@ -228,6 +242,8 @@ fn create_inward_rejects_negative_unit_price() {
             vendor_id: None,
             date: None,
             notes: None,
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![InwardLine {
                 item_id: ITEM_RED_ID,
                 qty: 1.0,
@@ -251,6 +267,8 @@ fn create_inward_rejects_unknown_location() {
             vendor_id: None,
             date: None,
             notes: None,
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![InwardLine {
                 item_id: ITEM_RED_ID,
                 qty: 1.0,
@@ -277,6 +295,8 @@ fn record_vendor_payment_reduces_outstanding_in_paise() {
             vendor_id: Some(VENDOR_ID),
             date: Some(TEST_DAY.into()),
             notes: Some("invoice PINV-1".into()),
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![InwardLine {
                 item_id: ITEM_RED_ID,
                 qty: 20.0,
@@ -368,6 +388,8 @@ fn last_cost_for_item_returns_most_recent_inward_unit_price() {
             vendor_id: Some(VENDOR_ID),
             date: Some("2026-05-01".into()),
             notes: Some("first".into()),
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![InwardLine {
                 item_id: ITEM_RED_ID,
                 qty: 1.0,
@@ -386,6 +408,8 @@ fn last_cost_for_item_returns_most_recent_inward_unit_price() {
             vendor_id: Some(VENDOR_ID),
             date: Some("2026-06-01".into()),
             notes: Some("second".into()),
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![InwardLine {
                 item_id: ITEM_RED_ID,
                 qty: 1.0,

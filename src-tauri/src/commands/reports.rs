@@ -1771,6 +1771,8 @@ mod tests {
                 vendor_id: Some(1),
                 date: Some("2026-06-18".into()),
                 notes: None,
+                bill_number: None,
+                allow_duplicate_bill: false,
                 lines: vec![crate::commands::purchases::InwardLine {
                     item_id: 1,
                     qty: 2.0,

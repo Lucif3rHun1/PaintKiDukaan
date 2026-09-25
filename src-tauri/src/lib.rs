@@ -527,8 +527,6 @@ pub fn run() {
             // Purchases (Slice C)
             commands::purchases::cmd_create_inward,
             commands::purchases::cmd_last_cost,
-            commands::purchases::cmd_last_retail,
-            commands::purchases::cmd_list_purchases,
             commands::purchases::cmd_list_purchases_paged,
             commands::purchases::cmd_purchase_period_summary,
             commands::purchases::cmd_get_purchase,

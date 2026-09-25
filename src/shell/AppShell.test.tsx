@@ -7,7 +7,6 @@ vi.mock("@tanstack/react-query", () => ({
   useQuery: () => ({ data: null }),
 }));
 vi.mock("../lib/hooks/useMediaQuery", () => ({ useMediaQuery: () => true }));
-vi.mock("../pos/hooks", () => ({ usePageBadge: () => ({ draft: false }) }));
 vi.mock("../lib/shortcuts", () => ({ useShortcut: () => undefined, pushModalScope: vi.fn(), popModalScope: vi.fn() }));
 vi.mock("../lib/shortcuts/useGlobalShortcuts", () => ({ useGlobalShortcuts: () => undefined }));
 vi.mock("./components/AlertBell", () => ({ AlertBell: () => null }));

@@ -119,8 +119,6 @@ export const ACL = {
   "cmd_list_sale_payments": "cashier" as Role,
   "cmd_create_inward": "cashier" as Role,
   "cmd_last_cost": "owner" as Role,
-  "cmd_last_retail": "cashier" as Role,
-  "cmd_list_purchases": "cashier" as Role,
   "cmd_list_purchases_paged": "cashier" as Role,
   "cmd_purchase_period_summary": "cashier" as Role,
   "cmd_get_purchase": "cashier" as Role,

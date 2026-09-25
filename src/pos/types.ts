@@ -131,17 +131,23 @@ export interface InwardLine {
   location_id: number;
   purchase_unit_id?: number | null;
   qty_per_purchase_unit?: number | null;
+  /** New MRP for the item, written with the inward. Owner only; omit when unchanged. */
+  retail_price_paise?: number | null;
 }
 
 export interface NewPurchase {
   vendor_id: number | null;
   date?: string | null;
   notes?: string | null;
+  bill_number?: string | null;
+  /** Save even though this vendor's bill number is already on another inward. */
+  allow_duplicate_bill?: boolean;
   lines: InwardLine[];
 }
 
 export interface PurchaseCreated {
   id: number;
+  purchase_number: string;
 }
 
 export interface PurchaseItem {
@@ -153,6 +159,8 @@ export interface PurchaseItem {
   qty: number;             // base units
   unit_price_paise: number; // 0 below owner
   line_total_paise: number; // 0 below owner
+  purchase_unit_label: string | null;   // package it came in, e.g. "Box"; null when loose
+  qty_per_purchase_unit: number | null; // base units per package
 }
 
 export interface Purchase {

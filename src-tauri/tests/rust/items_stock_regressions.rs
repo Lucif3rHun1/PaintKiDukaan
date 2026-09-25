@@ -138,6 +138,8 @@ fn stock_in(db: &Db, item_id: i64, location_id: i64, qty: f64) {
             vendor_id: None,
             date: Some(TEST_DAY.into()),
             notes: Some("bin seed".into()),
+            bill_number: None,
+            allow_duplicate_bill: false,
             lines: vec![InwardLine {
                 item_id,
                 qty,

@@ -117,8 +117,6 @@ pub const CHECK_ACL: &[(&str, &str)] = &[
     ("cmd_list_sale_payments", "cashier"),
     ("cmd_create_inward", "cashier"),
     ("cmd_last_cost", "owner"),
-    ("cmd_last_retail", "cashier"),
-    ("cmd_list_purchases", "cashier"),
     ("cmd_list_purchases_paged", "cashier"),
     ("cmd_purchase_period_summary", "cashier"),
     ("cmd_get_purchase", "cashier"),

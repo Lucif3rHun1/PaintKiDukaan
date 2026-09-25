@@ -31,7 +31,7 @@ use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQu
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
-use crate::session::{require_auth, Role};
+use crate::session::{require_auth, require_role, Role};
 
 // -----------------------------------------------------------------------------
 // Public types.
@@ -85,6 +85,10 @@ pub struct PurchaseItem {
     pub qty: f64,
     pub unit_price_paise: i64,
     pub line_total_paise: i64,
+    /// The package it was received in ("Box") and base units per package;
+    /// NULL for lines received loose or saved before packages were kept.
+    pub purchase_unit_label: Option<String>,
+    pub qty_per_purchase_unit: Option<f64>,
 }
 
 const PURCHASE_SELECT: &str =
@@ -148,6 +152,10 @@ pub struct InwardLine {
     pub purchase_unit_id: Option<i64>,
     #[serde(default)]
     pub qty_per_purchase_unit: Option<f64>,
+    /// The item's new MRP, written to `items.retail_price_paise` with the
+    /// inward. Omitted when the MRP is unchanged. Owner only, like `update_item`.
+    #[serde(default)]
+    pub retail_price_paise: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -155,12 +163,19 @@ pub struct NewPurchase {
     pub vendor_id: Option<i64>,
     pub date: Option<String>, // ISO YYYY-MM-DD; default today
     pub notes: Option<String>,
+    /// The vendor's own invoice number.
+    #[serde(default)]
+    pub bill_number: Option<String>,
+    /// Save even though this vendor's bill number is already on another inward.
+    #[serde(default)]
+    pub allow_duplicate_bill: bool,
     pub lines: Vec<InwardLine>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PurchaseCreated {
     pub id: i64,
+    pub purchase_number: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,6 +214,10 @@ pub enum PurchaseError {
     BadUnitsPerBox(usize),
     #[error("line {0}: quantity or amount is too large")]
     LineTooLarge(usize),
+    #[error("line {0}: MRP must be > 0")]
+    BadRetail(usize),
+    #[error("bill {bill_number} from this vendor is already on {purchase_number}")]
+    DuplicateBill { purchase_id: i64, purchase_number: String, bill_number: String },
     #[error("db error: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("{0}")]
@@ -266,34 +285,6 @@ pub fn last_cost_for_item(db: &Db, item_id: i64) -> Result<Option<i64>, Purchase
     })
 }
 
-/// Recent inwards, newest first, without their lines. Date filters are
-/// inclusive and use the same bill-or-entry date as the paged list.
-pub fn list(
-    db: &Db,
-    from_date: Option<&str>,
-    to_date: Option<&str>,
-    limit: i64,
-) -> Result<Vec<Purchase>, PurchaseError> {
-    db.with_conn(|c| -> Result<Vec<Purchase>, PurchaseError> {
-        let limit = limit.clamp(1, 500);
-        let mut wheres = vec!["1=1".to_string()];
-        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        push_date_filters(from_date, to_date, &mut wheres, &mut args);
-        let sql = format!(
-            "{PURCHASE_SELECT} WHERE {} ORDER BY COALESCE(p.bill_date, p.created_at) DESC, p.id DESC LIMIT ?",
-            wheres.join(" AND ")
-        );
-        args.push(Box::new(limit));
-        let arg_refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
-
-        let mut stmt = c.prepare(&sql)?;
-        let purchases = stmt
-            .query_map(arg_refs.as_slice(), row_to_purchase)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(purchases)
-    })
-}
-
 pub fn get(db: &Db, id: i64) -> Result<Option<Purchase>, PurchaseError> {
     db.with_conn(|c| -> Result<Option<Purchase>, PurchaseError> {
         let purchase = c
@@ -349,10 +340,11 @@ fn load_items(
 ) -> Result<Vec<PurchaseItem>, rusqlite::Error> {
     let mut stmt = c.prepare(
         "SELECT pi.item_id, i.name, i.brand_id, i.sku_code, COALESCE(su.code, 'pcs'), pi.qty,
-                pi.unit_price_paise, pi.line_total_paise
+                pi.unit_price_paise, pi.line_total_paise, pu.label, pi.qty_per_purchase_unit
          FROM purchase_items pi
          JOIN items i ON i.id = pi.item_id
          LEFT JOIN sale_units su ON su.id = pi.sale_unit_id
+         LEFT JOIN purchase_units pu ON pu.id = pi.purchase_unit_id
          WHERE pi.purchase_id = ?1 ORDER BY pi.id",
     )?;
     let rows = stmt.query_map(params![purchase_id], |r| {
@@ -365,6 +357,8 @@ fn load_items(
             qty: r.get(5)?,
             unit_price_paise: r.get(6)?,
             line_total_paise: r.get(7)?,
+            purchase_unit_label: r.get(8)?,
+            qty_per_purchase_unit: r.get(9)?,
         })
     })?;
     let mut out = Vec::new();
@@ -399,7 +393,19 @@ pub fn create_inward(
         if l.unit_type != "pcs" && l.unit_type != "mtr" && l.unit_type != "kg" {
             return Err(PurchaseError::BadUnitType(i));
         }
+        if l.qty_per_purchase_unit.is_some_and(|q| q <= 0.0 || !q.is_finite()) {
+            return Err(PurchaseError::BadUnitsPerBox(i));
+        }
+        if l.retail_price_paise.is_some_and(|mrp| mrp <= 0) {
+            return Err(PurchaseError::BadRetail(i));
+        }
     }
+    let bill_number = req
+        .bill_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_owned);
     let date_str = req.date.unwrap_or_else(today);
     let bill_date = date_to_ms(&date_str);
     let vendor_id = req.vendor_id;
@@ -423,6 +429,19 @@ pub fn create_inward(
                 return Err(PurchaseError::LocationNotFound(i, l.location_id));
             }
         }
+        if let (Some(vid), Some(bill), false) = (vendor_id, bill_number.as_deref(), req.allow_duplicate_bill) {
+            let dup: Option<(i64, String)> = c
+                .query_row(
+                    "SELECT id, purchase_number FROM purchases
+                     WHERE vendor_id = ?1 AND lower(bill_number) = lower(?2) ORDER BY id LIMIT 1",
+                    params![vid, bill],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((purchase_id, purchase_number)) = dup {
+                return Err(PurchaseError::DuplicateBill { purchase_id, purchase_number, bill_number: bill.to_owned() });
+            }
+        }
         let total = purchase_total(&req.lines, &upb_per_line);
         // ponytail: atomic counter via daily_counters with empty date = global (non-daily) sequence
         let next_id: i64 = c.query_row(
@@ -436,9 +455,9 @@ pub fn create_inward(
         )?;
         let purchase_number = format!("PINV-{next_id:04}");
         let pid: i64 = c.query_row(
-            "INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, notes, bill_date, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id",
-            params![purchase_number, vendor_id, location_id, total, user_id, req.notes, bill_date, now_ms(), now_ms()],
+            "INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, notes, bill_number, bill_date, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
+            params![purchase_number, vendor_id, location_id, total, user_id, req.notes, bill_number, bill_date, now_ms(), now_ms()],
             |r| r.get(0),
         )?;
         for (i, l) in req.lines.iter().enumerate() {
@@ -446,10 +465,16 @@ pub fn create_inward(
             let base = base_qty(l.qty, &l.unit_type, upb);
             let line_total = (base * l.unit_price_paise as f64).round() as i64;
             c.execute(
-                "INSERT INTO purchase_items (purchase_id, item_id, qty, sale_unit_id, unit_price_paise, line_discount_paise, line_total_paise, created_at)
-                 VALUES (?1, ?2, ?3, COALESCE((SELECT sell_unit_id FROM items WHERE id = ?2), (SELECT id FROM sale_units WHERE code = 'pcs')), ?4, 0, ?5, ?6)",
-                params![pid, l.item_id, base, l.unit_price_paise, line_total, now_ms()],
+                "INSERT INTO purchase_items (purchase_id, item_id, qty, sale_unit_id, unit_price_paise, line_discount_paise, line_total_paise, created_at, purchase_unit_id, qty_per_purchase_unit)
+                 VALUES (?1, ?2, ?3, COALESCE((SELECT sell_unit_id FROM items WHERE id = ?2), (SELECT id FROM sale_units WHERE code = 'pcs')), ?4, 0, ?5, ?6, ?7, ?8)",
+                params![pid, l.item_id, base, l.unit_price_paise, line_total, now_ms(), l.purchase_unit_id, l.qty_per_purchase_unit],
             )?;
+            if let Some(mrp) = l.retail_price_paise {
+                c.execute(
+                    "UPDATE items SET retail_price_paise = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![mrp, now_ms(), l.item_id],
+                )?;
+            }
             insert_stock_movement(
                 c,
                 l.item_id,
@@ -462,9 +487,7 @@ pub fn create_inward(
                 user_id,
             )?;
         }
-        Ok(PurchaseCreated {
-            id: pid,
-        })
+        Ok(PurchaseCreated { id: pid, purchase_number })
     })?;
     Ok(created)
 }
@@ -573,17 +596,16 @@ pub fn cmd_create_inward(
     state: tauri::State<'_, AppState>,
     req: NewPurchase,
 ) -> AppResult<PurchaseCreated> {
-    crate::security::ipc_auth::authorize_err("cmd_create_inward", state.inner())?;
+    let user = require_auth("cmd_create_inward", state.inner())?;
+    // Only the owner changes an MRP, the same rule as `update_item`.
+    if req.lines.iter().any(|l| l.retail_price_paise.is_some()) {
+        require_role(&user, &[Role::Owner])?;
+    }
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let session = state
-        .session
-        .lock()
-        .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
-    let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
     create_inward(db, user.id, req).map_err(|e| {
         log::error!("cmd_create_inward failed: {e}");
         AppError::from(e)
@@ -601,6 +623,11 @@ impl From<PurchaseError> for AppError {
             PurchaseError::LocationNotFound(i, id) => AppError::NotFound(format!("location {id} on line {}", i + 1)),
             PurchaseError::BadUnitsPerBox(i) => AppError::Validation(format!("line {}: units per package must be > 0", i + 1)),
             PurchaseError::LineTooLarge(i) => AppError::Validation(format!("line {}: quantity or amount is too large", i + 1)),
+            PurchaseError::BadRetail(i) => AppError::Validation(format!("line {}: MRP must be > 0", i + 1)),
+            PurchaseError::DuplicateBill { purchase_id, purchase_number, bill_number } => AppError::ConflictWith {
+                message: format!("Bill {bill_number} from this vendor is already on {purchase_number}"),
+                existing_id: purchase_id,
+            },
             PurchaseError::Db(err) => AppError::Db(err),
             PurchaseError::Other(err) => AppError::Internal(err.to_string()),
         }
@@ -616,31 +643,6 @@ pub fn cmd_last_cost(state: tauri::State<'_, AppState>, item_id: i64) -> AppResu
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     Ok(last_cost_for_item(db, item_id)?)
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn cmd_list_purchases(
-    state: tauri::State<'_, AppState>,
-    from_date: Option<String>,
-    to_date: Option<String>,
-    limit: Option<i64>,
-) -> AppResult<Vec<Purchase>> {
-    let user = require_auth("cmd_list_purchases", state.inner())?;
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let mut rows = list(
-        db,
-        from_date.as_deref(),
-        to_date.as_deref(),
-        limit.unwrap_or(100),
-    )?;
-    for p in &mut rows {
-        p.strip_cost_for_role(&user.role);
-    }
-    Ok(rows)
 }
 
 const PURCHASES_SORT_WHITELIST: &[&str] =
@@ -874,6 +876,8 @@ mod tests {
                 date: None,
                 notes: None,
                 
+                bill_number: None,
+                allow_duplicate_bill: false,
                 lines: vec![],
             },
         );
@@ -892,6 +896,8 @@ mod tests {
                 date: None,
                 notes: None,
                 
+                bill_number: None,
+                allow_duplicate_bill: false,
                 lines: vec![InwardLine {
                     item_id: 1,
                     qty: 0.0,
@@ -940,6 +946,8 @@ mod tests {
                 vendor_id: Some(1),
                 date: Some("2026-06-19".into()),
                 notes: Some("opening stock".into()),
+                bill_number: None,
+                allow_duplicate_bill: false,
                 lines: vec![InwardLine {
                     item_id: 1,
                     qty: 3.0,
@@ -978,6 +986,8 @@ mod tests {
                     vendor_id: None,
                     date: None,
                     notes: None,
+                    bill_number: None,
+                    allow_duplicate_bill: false,
                     lines: vec![InwardLine {
                         item_id: 1,
                         qty: bad,
@@ -1004,6 +1014,8 @@ mod tests {
                 vendor_id: None,
                 date: None,
                 notes: None,
+                bill_number: None,
+                allow_duplicate_bill: false,
                 lines: vec![InwardLine {
                     item_id: 1,
                     qty: 1e308,
@@ -1048,6 +1060,8 @@ mod tests {
                 vendor_id: None,
                 date: None,
                 notes: None,
+                bill_number: None,
+                allow_duplicate_bill: false,
                 lines: vec![InwardLine {
                     item_id: 1,
                     qty: 5.0,
@@ -1086,6 +1100,8 @@ mod tests {
                 qty: 3.0,
                 unit_price_paise: 18_000,
                 line_total_paise: 54_000,
+                purchase_unit_label: None,
+                qty_per_purchase_unit: None,
             }],
         };
 
@@ -1136,6 +1152,8 @@ mod tests {
                 vendor_id: Some(1),
                 date: Some("2026-06-19".into()),
                 notes: None,
+                bill_number: None,
+                allow_duplicate_bill: false,
                 lines: vec![line(1, 3.0, 18_000), line(2, 2.0, 6_000)],
             },
         )
@@ -1147,6 +1165,8 @@ mod tests {
                 vendor_id: None,
                 date: None,
                 notes: Some("opening stock".into()),
+                bill_number: None,
+                allow_duplicate_bill: false,
                 lines: vec![line(1, 1.0, 18_000)],
             },
         )
@@ -1189,10 +1209,72 @@ mod tests {
         let o = get(&db, opening.id).unwrap().unwrap();
         assert_eq!((o.created_by_name, o.date.as_str()), (None, "2026-06-20"));
 
-        // The recent list uses the same bill-or-entry date and carries no lines.
-        let recent = list(&db, Some("2026-06-19"), Some("2026-06-19"), 10).unwrap();
-        assert_eq!(recent.iter().map(|p| p.id).collect::<Vec<_>>(), vec![billed.id]);
-        assert!(recent[0].items.is_empty());
+    }
+
+    #[test]
+    fn create_inward_records_bill_package_and_mrp_and_flags_a_repeat_bill() {
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        let pu: i64 = db
+            .with_conn(|c| -> anyhow::Result<i64> {
+                c.execute_batch(
+                    "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, is_active, created_at, updated_at) VALUES ('Owner','owner',X'00',X'00',6,1,0,0);
+                     INSERT INTO items (sku_code, name, unit_code, unit_label, units_per_pack, retail_price_paise, cost_paise, is_active, created_at, updated_at)
+                       VALUES ('PUTTY-1','Wall Putty','kg','Kilogram',1,5000,0,1,0,0);
+                     INSERT INTO locations (name, zone, is_default, is_active, created_at, updated_at) VALUES ('Main',NULL,1,1,0,0);
+                     INSERT INTO vendors (name, opening_balance_paise, is_active, created_at, updated_at) VALUES ('Vendor',0,1,0,0);",
+                )?;
+                Ok(c.query_row("SELECT id FROM purchase_units ORDER BY id LIMIT 1", [], |r| r.get(0))?)
+            })
+            .unwrap();
+        let req = |bill: &str, allow: bool| NewPurchase {
+            vendor_id: Some(1),
+            date: Some("2026-06-19".into()),
+            notes: None,
+            bill_number: Some(bill.into()),
+            allow_duplicate_bill: allow,
+            lines: vec![InwardLine {
+                item_id: 1,
+                qty: 50.0,
+                unit_type: "kg".into(),
+                unit_price_paise: 3000,
+                location_id: 1,
+                purchase_unit_id: Some(pu),
+                qty_per_purchase_unit: Some(25.0),
+                retail_price_paise: Some(6500),
+            }],
+        };
+
+        let first = create_inward(&db, 1, req(" AP/2231 ", false)).unwrap();
+        assert!(first.purchase_number.starts_with("PINV-"));
+        let (bill, pkg, per, mrp): (Option<String>, Option<i64>, Option<f64>, i64) = db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT p.bill_number, pi.purchase_unit_id, pi.qty_per_purchase_unit, i.retail_price_paise
+                     FROM purchases p JOIN purchase_items pi ON pi.purchase_id = p.id JOIN items i ON i.id = pi.item_id
+                     WHERE p.id = ?1",
+                    params![first.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!((bill.as_deref(), pkg, per, mrp), (Some("AP/2231"), Some(pu), Some(25.0), 6500));
+        let line = &get(&db, first.id).unwrap().unwrap().items[0];
+        assert!(line.purchase_unit_label.is_some());
+        assert_eq!(line.qty_per_purchase_unit, Some(25.0));
+
+        // Same vendor bill again: refused with the earlier inward, nothing booked.
+        match create_inward(&db, 1, req("ap/2231", false)) {
+            Err(PurchaseError::DuplicateBill { purchase_id, .. }) => assert_eq!(purchase_id, first.id),
+            other => panic!("expected DuplicateBill, got {other:?}"),
+        }
+        assert_eq!(get(&db, first.id).unwrap().unwrap().line_count, 1);
+        let again = create_inward(&db, 1, req("AP/2231", true)).unwrap();
+        assert_ne!(again.id, first.id);
+
+        // A non-positive MRP is refused rather than written to the item.
+        let mut bad = req("AP/9", false);
+        bad.lines[0].retail_price_paise = Some(0);
+        assert!(matches!(create_inward(&db, 1, bad), Err(PurchaseError::BadRetail(0))));
     }
 
     #[test]
@@ -1235,6 +1317,8 @@ mod tests {
                 date: Some("2026-06-19".into()),
                 notes: Some("opening stock".into()),
                 
+                bill_number: None,
+                allow_duplicate_bill: false,
                 lines: vec![InwardLine {
                     item_id: 1,
                     qty: 5.0,
@@ -1254,12 +1338,6 @@ mod tests {
         assert_eq!(p.vendor_name, None);
         assert_eq!(p.total, 5 * 18000);
     }
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn cmd_last_retail(state: tauri::State<'_, AppState>, _item_id: i64) -> AppResult<Option<i64>> {
-    ipc_auth::authorize_err("cmd_last_retail", state.inner())?;
-    Ok(None)
 }
 
 #[tauri::command(rename_all = "snake_case")]

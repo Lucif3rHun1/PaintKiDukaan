@@ -23,11 +23,13 @@ export function useInwardDialogs() {
 interface Props {
   open: InwardDialog | null;
   onClose: () => void;
+  /** Prefills the new vendor's name. */
+  vendorName: string;
   onVendorCreated: (v: Vendor) => void;
   onItemCreated: (i: Item) => void;
 }
 
-export function InwardDialogs({ open, onClose, onVendorCreated, onItemCreated }: Props) {
+export function InwardDialogs({ open, onClose, vendorName, onVendorCreated, onItemCreated }: Props) {
   return (
     <>
       <InlineDialog
@@ -37,14 +39,18 @@ export function InwardDialogs({ open, onClose, onVendorCreated, onItemCreated }:
         description="Add a supplier without leaving the inward flow."
         size="md"
       >
-        <VendorForm
-          mode="create"
-          onSaved={(v: Vendor) => {
-            onClose();
-            onVendorCreated(v);
-          }}
-          onCancel={onClose}
-        />
+        {/* Mounted only while open, so each opening starts from the typed name. */}
+        {open === "vendor" ? (
+          <VendorForm
+            mode="create"
+            defaultName={vendorName}
+            onSaved={(v: Vendor) => {
+              onClose();
+              onVendorCreated(v);
+            }}
+            onCancel={onClose}
+          />
+        ) : null}
       </InlineDialog>
 
       <InlineDialog

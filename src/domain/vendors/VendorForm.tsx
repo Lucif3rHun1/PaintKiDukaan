@@ -14,12 +14,14 @@ type Mode = "create" | "edit";
 interface Props {
   mode: Mode;
   initial?: Vendor;
+  /** Create mode: the name typed where the vendor was searched for. */
+  defaultName?: string;
   onSaved: (v: Vendor) => void;
   onCancel: () => void;
 }
 
-export function VendorForm({ mode, initial, onSaved, onCancel }: Props) {
-  const [name, setName] = useState(initial?.name ?? "");
+export function VendorForm({ mode, initial, defaultName, onSaved, onCancel }: Props) {
+  const [name, setName] = useState(initial?.name ?? defaultName ?? "");
   const [phone, setPhone] = useState(initial?.phone ?? "");
   const [openingBalance, setOpeningBalance] = useState(
     initial?.opening_balance != null ? String(initial.opening_balance / 100) : "0",

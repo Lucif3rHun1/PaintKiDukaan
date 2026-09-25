@@ -1,784 +1,662 @@
-// Inward (purchase) page — single-column layout with sticky toolbar.
-// Entry pad at top (search → packaging → qty → cost → amount → retail → Enter)
-// pushes a read-only line into the draft. Save finalizes all accumulated lines.
-//
-// The receiving state machine lives in `useInwardDraft`; the create-on-the-fly
-// dialogs live in `InwardDialogs`. This file is layout + save/print wiring.
-
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, PackagePlus, Printer, Truck, X } from "lucide-react";
-import { invalidateList, invalidateListMetrics, invalidateStockViews, invalidateVendorViews } from "@/lib/query/invalidateList";
-import { Alert, Badge, EmptyState, Select, Skeleton } from "../../components/ui";
-
-import { Button, Money, MoneyInput, PageHeader } from "../../components/ui";
-import { UnsavedChangesModal } from "../../components/ui/UnsavedChangesModal";
-import { toast } from "../../lib/feedback/toast";
-import { extractError } from "../../lib/extractError";
-import { useShortcut } from "../../lib/shortcuts";
-import { useFormShortcuts } from "../../lib/shortcuts/useFormShortcuts";
-import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
-import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
-import { listBrands, listItems, updateItem } from "../../domain/items/api";
-import type { Brand } from "../../domain/types";
-import { formatItemName } from "../../domain/items/display";
+// New inward (template C): bill strip, scan row, entry pad, lines and a sticky
+// save footer. The receiving state lives in `useInwardDraft`; the
+// create-on-the-fly vendor and item dialogs live in `InwardDialogs`.
+import { useEffect, useMemo, useState } from "react";
+import { flushSync } from "react-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { PackagePlus, Printer, Save } from "lucide-react";
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  cn,
+  Combobox,
+  DatePicker,
+  EmptyState,
+  Field,
+  KbdHint,
+  MoneyInput,
+  MoneyStatic,
+  PageHeader,
+  Select,
+  UnsavedChangesModal,
+} from "../../components/ui";
+import { ItemSearchInput, itemToSearchHit } from "@/components/ui/ItemSearchInput";
+import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { seedLabels } from "../../barcodes/seed";
 import { listLocations } from "../../domain/locations/api";
-import { listVendors } from "../../domain/vendors/api";
-import { outstandingReport } from "../api";
-import type { FormulaSearchHit, Item, Location, Vendor, PurchaseUnit } from "../../domain/types";
-import { createInward, deleteDraft, listPurchases } from "../api";
 import { listPurchaseUnits } from "../../domain/units/api";
-import { PageBadgeCtx } from "../hooks";
+import { listVendors } from "../../domain/vendors/api";
+import type { Vendor } from "../../domain/types";
+import { createInward, outstandingReport } from "../api";
+import { isDecimalUnit } from "../sales/useSaleDraft";
+import { extractError } from "../../lib/extractError";
+import { toast } from "../../lib/feedback/toast";
+import { formatQty } from "../../lib/format/qty";
+import { withLastQuery } from "../../lib/hooks/useHashQuery";
 import { formatRupeesFromPaise } from "../../lib/money";
-import { formatDateForDisplay } from "../../lib/date";
-import { ItemSearchInput } from "@/components/ui/ItemSearchInput";
-import type { ItemSearchHit, NewPurchase, Purchase, PurchaseCreated } from "../types";
 import { setHash } from "../../lib/navigate";
+import { INLINE_ERROR_META } from "../../lib/query";
+import {
+  invalidateList,
+  invalidateListMetrics,
+  invalidateStockViews,
+  invalidateVendorViews,
+} from "../../lib/query/invalidateList";
+import { routes } from "../../lib/routes";
+import { useSecurity } from "../../lib/security/state";
+import { isModalOpen, useShortcut } from "../../lib/shortcuts";
+import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { getPref, setPref } from "../../lib/storage";
-import { Skeleton as BoneSkeleton } from "boneyard-js/react";
+import { isAppError } from "../../lib/types";
 import { InwardDialogs, useInwardDialogs } from "./InwardDialogs";
-import { baseQty, lineTotalPaise, retailOverrides, toInwardLines, useInwardDraft } from "./useInwardDraft";
+import { baseQty, lineTotalPaise, mrpChanged, toInwardLines, useInwardDraft } from "./useInwardDraft";
 
-interface Props {
-  user: { id: number; name: string; role: "owner" | "cashier" | "stocker" };
-  onExit?: () => void;
+type VendorOption = { kind: "none" } | { kind: "vendor"; vendor: Vendor } | { kind: "add" };
+
+const NO_UNITS: never[] = [];
+const SCAN = '[data-shortcut="scan"]';
+
+function focusFirst(selector: string): boolean {
+  const el = document.querySelector<HTMLElement>(selector);
+  el?.focus();
+  return el != null;
 }
 
-export default function InwardPage({ user: _user, onExit }: Props) {
+export default function InwardPage() {
   const queryClient = useQueryClient();
-  const [recent, setRecent] = useState<Purchase[]>([]);
-  const [recentError, setRecentError] = useState<string | null>(null);
-  const [reloadKey, setReloadKey] = useState(0);
-  const [status, setStatus] = useState<string | null>(null);
+  const isOwner = useSecurity((s) => s.session.user?.role === "owner");
+  const vendorsQ = useQuery({ queryKey: ["vendors"], queryFn: () => listVendors(), meta: INLINE_ERROR_META });
+  const locationsQ = useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false), meta: INLINE_ERROR_META });
+  const unitsQ = useQuery({ queryKey: ["purchase-units"], queryFn: () => listPurchaseUnits(false), meta: INLINE_ERROR_META });
+  // Same key as the vendor list's payables, so an inward refreshes both.
+  const duesQ = useQuery({
+    queryKey: ["list-metrics", "vendor_outstanding_report"],
+    queryFn: outstandingReport,
+    meta: INLINE_ERROR_META,
+  });
 
-  const [items, setItems] = useState<Item[]>([]);
-  const [brands, setBrands] = useState<Brand[]>([]);
-  const [vendors, setVendors] = useState<Vendor[]>([]);
-  const [locations, setLocations] = useState<Location[]>([]);
-  const [defaultLocationId, setDefaultLocationId] = useState<number>(0);
-  const [purchaseUnits, setPurchaseUnits] = useState<PurchaseUnit[]>([]);
-  const [vendorOutstandings, setVendorOutstandings] = useState<Record<number, number>>({});
-  const [initialLoading, setInitialLoading] = useState(true);
-
-  const [busy, setBusy] = useState(false);
-  const [vendorQuery, setVendorQuery] = useState("");
-  const [vendorMenuOpen, setVendorMenuOpen] = useState(false);
-  const [showExitModal, setShowExitModal] = useState(false);
-
+  const draft = useInwardDraft({ purchaseUnits: unitsQ.data ?? NO_UNITS, isOwner });
+  const { entry, lines } = draft;
+  const editing = draft.editingIndex != null;
   const dialogs = useInwardDialogs();
-  const draft = useInwardDraft({ items, brands, purchaseUnits, defaultLocationId });
-  const {
-    lines, entry, editingIndex, highlightedRowId,
-    vendorId, setVendorId,
-    notes, setNotes,
-    total, entryAmountPaise,
-    entryPkgOptions, pkgLabelForLine, setEntryPackaging,
-    selectItem, setEntryQty, setEntryQtyPerPkg, setEntryCost, setEntryRetail,
-    commitEntry, startEdit, cancelEdit, removeLine,
-    savedDraft, draftStatus, isDirty, resetDirty,
-  } = draft;
 
-  useEffect(() => {
-    if (!status) return;
-    const timer = setTimeout(() => setStatus(null), 4000);
-    return () => clearTimeout(timer);
-  }, [status]);
+  const [vendorQuery, setVendorQuery] = useState("");
+  const [locationId, setLocationId] = useState(() => getPref<number | null>("inward:lastLocation", null));
+  const [busy, setBusy] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [duplicate, setDuplicate] = useState<{ message: string; print: boolean } | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [showExitModal, setShowExitModal] = useState(false);
+  const [lineFocus, setLineFocus] = useState(0);
 
-  useEffect(() => {
-    setRecentError(null);
-    Promise.allSettled([
-      listPurchases().then((d) => setRecent(d ?? [])),
-      listItems({ limit: 200 }).then((rows) => setItems(rows)),
-      listVendors().then((d) => setVendors(d ?? [])),
-      listLocations(false).then((locs) => {
-        setLocations(locs);
-        const savedLoc = getPref<number>("inward:lastLocation", 0);
-        const loc = savedLoc > 0 && locs.some((l) => l.id === savedLoc)
-          ? savedLoc
-          : locs[0]?.id ?? 0;
-        setDefaultLocationId(loc);
-      }),
-      listPurchaseUnits(false).then((pus) => setPurchaseUnits(pus)),
-      listBrands().then((d) => setBrands(d ?? [])),
-    ]).then(([purchases, itemsResult, vendorsResult, locationsResult, purchaseUnitsResult]) => {
-      setInitialLoading(false);
-      if (purchases.status === "rejected") {
-        console.error("[InwardPage] failed to load recent purchases", purchases.reason);
-        const msg = extractError(purchases.reason);
-        setRecentError(msg);
-        toast.error(`Failed to load recent inwards: ${msg}`);
-      }
-      if (itemsResult.status === "rejected") {
-        console.error("[InwardPage] failed to load items", itemsResult.reason);
-        setItems([]);
-        toast.error(`Failed to load items: ${extractError(itemsResult.reason)}`);
-      }
-      if (vendorsResult.status === "rejected") {
-        console.error("[InwardPage] failed to load vendors", vendorsResult.reason);
-        setVendors([]);
-        toast.error(`Failed to load vendors: ${extractError(vendorsResult.reason)}`);
-      }
-      if (locationsResult.status === "rejected") {
-        console.error("[InwardPage] failed to load locations", locationsResult.reason);
-        setLocations([]);
-        toast.error(`Failed to load locations: ${extractError(locationsResult.reason)}`);
-      }
-      if (purchaseUnitsResult.status === "rejected") {
-        console.error("[InwardPage] failed to load purchase units", purchaseUnitsResult.reason);
-        toast.error(`Failed to load purchase units: ${extractError(purchaseUnitsResult.reason)}`);
-      }
-    });
-  }, [reloadKey]);
-
-  useEffect(() => {
-    if (vendors.length === 0) return;
-    outstandingReport()
-      .then((report) => {
-        const map: Record<number, number> = {};
-        for (const v of report.vendors) map[v.vendor_id] = v.outstanding;
-        setVendorOutstandings(map);
-      })
-      .catch((e: unknown) => {
-        console.error("[InwardPage] failed to load outstanding report", e);
-        setVendorOutstandings({});
-      });
-  }, [vendors]);
-
-  const filteredVendors = useMemo(() => {
+  const vendors = vendorsQ.data ?? [];
+  const vendor = typeof draft.vendorId === "number" ? vendors.find((v) => v.id === draft.vendorId) : undefined;
+  const vendorPicked = draft.vendorId === null || vendor != null;
+  const dues = useMemo(
+    () => new Map((duesQ.data?.vendors ?? []).map((v) => [v.vendor_id, v.outstanding])),
+    [duesQ.data],
+  );
+  // Like CustomerPicker: nothing is pickable while vendors load, and "No vendor"
+  // heads the empty list only, so typing a name and pressing Enter picks the match.
+  const vendorOptions = useMemo<VendorOption[]>(() => {
+    if (vendorsQ.isPending) return [];
     const q = vendorQuery.trim().toLowerCase();
-    if (!q) return vendors;
-    return vendors.filter((v) =>
-      `${v.name} ${v.phone ?? ""} ${v.contact_person ?? ""}`.toLowerCase().includes(q),
-    );
-  }, [vendors, vendorQuery]);
+    const matches = (vendorsQ.data ?? [])
+      .filter((v) => !q || [v.name, v.phone, v.contact_person].some((f) => f?.toLowerCase().includes(q)))
+      .slice(0, 8);
+    return [
+      ...(q ? [] : [{ kind: "none" } as const]),
+      ...matches.map((v) => ({ kind: "vendor" as const, vendor: v })),
+      { kind: "add" },
+    ];
+  }, [vendorsQ.isPending, vendorsQ.data, vendorQuery]);
 
-  const handleInwardItemPick = useCallback((hit: ItemSearchHit | FormulaSearchHit) => {
-    if ("kind" in hit && hit.kind === "formula") return;
-    void selectItem(hit.id);
-  }, [selectItem]);
+  const locations = locationsQ.data ?? [];
+  const location = locations.find((l) => l.id === locationId) ?? locations[0];
 
-  function itemName(id: number): string {
-    const item = items.find((i) => i.id === id);
-    if (!item) return id > 0 ? `#${id}` : "—";
-    return item.sku_code ? `${formatItemName(item, brands)} · ${item.sku_code}` : formatItemName(item, brands);
+  const failedLoads = [
+    { q: vendorsQ, what: "vendors" },
+    { q: locationsQ, what: "locations" },
+    { q: unitsQ, what: "packages" },
+  ].filter((f) => f.q.isError);
+
+  const blockReason =
+    lines.length === 0 ? "Add at least one item"
+    : entry.item_id > 0 ? "Add or cancel the line in the pad"
+    : !vendorPicked ? "Pick a vendor, or No vendor"
+    : !location ? "Pick a location"
+    : null;
+
+  const exitHref = withLastQuery(routes.inward);
+  const leave = () => setHash(exitHref);
+  function requestExit() {
+    if (draft.isDirty) setShowExitModal(true);
+    else leave();
   }
 
-  function itemSellUnit(id: number): string {
-    const item = items.find((i) => i.id === id);
-    return item?.sell_unit || "pcs";
-  }
+  // The scanner is live on arrival; nothing waits on the loads above.
+  useEffect(() => {
+    focusFirst(SCAN);
+  }, []);
 
-  async function submit(): Promise<PurchaseCreated | null> {
-    // Save is reachable from the button, F9 and Ctrl+S — without this guard a
-    // second press mid-IPC books the whole delivery a second time.
-    if (busy) return null;
-    const inwardLines = toInwardLines(lines);
-    if (inwardLines.length === 0) {
-      toast.warning("Pick at least one item before saving");
-      return null;
+  function focusVendor() {
+    if (!focusFirst("#inward-vendor")) focusFirst("#inward-vendor-clear");
+  }
+  useShortcut({ key: "F2", allowInInputs: true, description: "Scan or search item", onMatch: () => focusFirst(SCAN) });
+  useShortcut({ key: "F3", allowInInputs: true, description: "Vendor", onMatch: focusVendor });
+  useShortcut({ key: "k", ctrl: true, allowInInputs: true, description: "Vendor", onMatch: focusVendor });
+  useShortcut({ key: "F9", allowInInputs: true, description: "Save inward", onMatch: () => void submit(false) });
+  useGlobalShortcuts({ onSave: () => { if (!isModalOpen()) void submit(false); } });
+
+  function pickVendor(option: VendorOption) {
+    if (option.kind === "add") {
+      dialogs.setOpen("vendor");
+      return;
     }
-    const req: NewPurchase = { vendor_id: vendorId, notes: notes || null, lines: inwardLines };
+    draft.setVendorId(option.kind === "none" ? null : option.vendor.id);
+    setVendorQuery("");
+    focusFirst("#inward-bill-no");
+  }
+
+  function clearVendor() {
+    flushSync(() => draft.setVendorId(undefined));
+    focusFirst("#inward-vendor");
+  }
+
+  async function submit(print: boolean, allowDuplicate = false) {
+    if (busy || blockReason || !location) return;
     setBusy(true);
+    setSaveError(null);
     try {
-      const res = await toast.promise(createInward(req), {
-        loading: "Saving inward…",
-        success: (r) => `Inward #${r.id} saved`,
-        error: (e) => extractError(e),
+      const res = await createInward({
+        vendor_id: draft.vendorId ?? null,
+        date: draft.billDate,
+        bill_number: draft.billNumber.trim() || null,
+        notes: draft.notes.trim() || null,
+        allow_duplicate_bill: allowDuplicate,
+        lines: toInwardLines(lines, location.id),
       });
-      const results = await Promise.allSettled(
-        retailOverrides(lines).map((l) =>
-          updateItem(l.item_id, { retail_price_paise: l.retail_price }),
-        ),
-      );
-      const failures = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
-      if (failures.length > 0) {
-        const msgs = failures.map((r) => extractError(r.reason)).join("; ");
-        toast.error(`Failed to update retail price for ${failures.length} item(s): ${msgs}`);
-      }
-      setStatus(`Inward #${res.id} saved`);
-      setPref("inward:lastVendor", vendorId);
-      setPref("inward:lastLocation", defaultLocationId);
-      draft.clearAfterSave();
-      setRecent(await listPurchases());
+      setPref("inward:lastVendor", draft.vendorId ?? null);
+      setPref("inward:lastLocation", location.id);
+      draft.resetDirty();
+      void draft.resetDraft();
       void invalidateList(queryClient, "cmd_list_purchases_paged");
       void invalidateListMetrics(queryClient, "cmd_purchase_period_summary");
       void invalidateStockViews(queryClient);
       void invalidateVendorViews(queryClient);
-      setHash('#/inward');
-      return res;
+      const href = routes.inwardEntry(res.id);
+      toast.success({ message: `Inward ${res.purchase_number} saved`, href });
+      if (print) {
+        await seedLabels(lines.map((l) => ({ item_id: l.item_id, qty: baseQty(l) })), `Inward ${res.purchase_number}`);
+      }
+      // Labels open #/barcodes; otherwise (or if nothing could be labelled) the new inward.
+      if (window.location.hash === routes.newInward) setHash(href);
     } catch (e) {
-      setStatus(`Error: ${extractError(e)}`);
-      return null;
+      if (isAppError(e) && e.existing_id != null) setDuplicate({ message: extractError(e), print });
+      else setSaveError(extractError(e));
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleSaveAndBatchPrint() {
-    const filled = lines.filter((l) => l.item_id > 0);
-    if (filled.length === 0) {
-      toast.warning("Pick at least one item before saving");
-      return;
-    }
-    const res = await submit();
-    if (!res) return;
-    await seedLabels(filled.map((l) => ({ item_id: l.item_id, qty: baseQty(l) })), `Inward #${res.id}`);
+  function onPadKeyDown(e: React.KeyboardEvent) {
+    if (e.key !== "Escape") return;
+    // Esc in the pad drops the pad only; it must not reach the page's Esc = back.
+    e.preventDefault();
+    e.stopPropagation();
+    draft.cancelEdit();
+    focusFirst(SCAN);
   }
 
-  useFormShortcuts({
-    // The entry pad is a native <form onSubmit>; Enter belongs to it, not save.
-    submitOnEnter: false,
-    onSubmit: () => void submit(),
-    onCancel: () => {
-      if (lines.length === 0) return;
-      draft.clearLines();
-      setStatus("Draft cleared");
-    },
-  });
-
-  useShortcut({
-    key: "k",
-    ctrl: true,
-    meta: true,
-    scope: "page",
-    description: "Add vendor",
-    onMatch: () => dialogs.setOpen("vendor"),
-  });
-
-  useFocusShortcut({
-    key: "F2",
-    selector: "[data-shortcut='scan']",
-    description: "Focus entry pad item search",
-  });
-
-  useGlobalShortcuts({ onSave: () => void submit() });
-
-  function handleExit() {
-    if (!onExit) return;
-    if (isDirty) {
-      setShowExitModal(true);
-    } else {
-      onExit();
-    }
+  /** Lines table keys (roving tabindex): ↑/↓ move, Enter loads the row into
+   *  the pad, Delete removes it. */
+  function onLineKeyDown(e: React.KeyboardEvent<HTMLTableRowElement>, idx: number) {
+    if (e.target !== e.currentTarget) return; // the row's own Remove button
+    const focusRow = (i: number) => document.querySelectorAll<HTMLElement>('[data-testid="inward-line"]')[i]?.focus();
+    if (e.key === "ArrowDown") focusRow(idx + 1);
+    else if (e.key === "ArrowUp") focusRow(idx - 1);
+    else if (e.key === "Enter") {
+      flushSync(() => draft.startEdit(idx));
+      focusFirst("#inward-qty");
+    } else if (e.key === "Delete") {
+      flushSync(() => draft.removeLine(lines[idx].row_id));
+      if (idx < lines.length - 1) focusRow(idx);
+      else if (idx > 0) focusRow(idx - 1);
+      else focusFirst(SCAN);
+    } else return;
+    e.preventDefault();
   }
 
-  function handleSaveDraftAndExit() {
-    resetDirty();
-    setShowExitModal(false);
-    onExit?.();
-  }
-
-  function handleDiscardAndExit() {
-    resetDirty();
-    setShowExitModal(false);
-    void deleteDraft("purchase");
-    onExit?.();
-  }
+  const unit = entry.unit_type;
+  const n = lines.length;
 
   return (
-  <BoneSkeleton name="inward-form" loading={false} select="viewport">
-    <PageBadgeCtx.Provider value={{ status: draftStatus, draft: savedDraft }}>
-    <div className="space-y-4">
-      <PageHeader
-        title="New Inward"
-        description="Receive incoming stock, update costs, and prepare barcode labels from one draft."
-        accent="green"
-        actions={
-          onExit ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            icon={ArrowLeft}
-            onClick={handleExit}
-            className="!h-8 !px-2 !text-xs"
-          >
-            Back to inward
-          </Button>
-          ) : null
-        }
-      />
+    <div>
+      <PageHeader back={{ label: "Inward", href: exitHref, onBack: requestExit }} title="New inward" accent="green" />
 
-      {draft.restored && (
-        <Alert variant="info" className="mb-4">
-          <span>Draft restored from your previous session.</span>
-          <button
-            onClick={draft.discardRestored}
-            className="ml-2 text-sm underline hover:no-underline"
-          >
-            Start fresh
-          </button>
-        </Alert>
-      )}
-
-      <div className="sticky top-0 z-10 flex flex-wrap items-center gap-3 rounded-lg border border-border surface-translucent px-4 py-2.5">
-
-        {/* Vendor typeahead — search + add combined into one input */}
-        <div className="relative min-w-[200px] flex-1 sm:flex-none sm:w-64">
-          <Truck className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-          <input
-            type="text"
-            value={vendorId != null ? vendors.find((v) => v.id === vendorId)?.name ?? vendorQuery : vendorQuery}
-            onFocus={() => setVendorMenuOpen(true)}
-            onBlur={() => setTimeout(() => setVendorMenuOpen(false), 150)}
-            onChange={(e) => {
-              setVendorQuery(e.target.value);
-              setVendorId(null);
-              setVendorMenuOpen(true);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && vendorId == null && vendorQuery.trim().length > 0) {
-                e.preventDefault();
-                e.stopPropagation();
-                const exact = vendors.find(
-                  (v) => v.name.toLowerCase() === vendorQuery.trim().toLowerCase(),
-                );
-                if (exact) {
-                  setVendorId(exact.id);
-                  setVendorQuery("");
-                  setVendorMenuOpen(false);
-                } else {
-                  dialogs.setOpen("vendor");
-                  setVendorMenuOpen(false);
-                }
-              }
-            }}
-            placeholder={vendorId != null ? "" : "Search or add vendor…"}
-            className="input h-8 w-full pl-7 pr-7 text-xs"
-            aria-label="Vendor"
-            data-testid="vendor-input"
-          />
-          {vendorId != null ? (
-            <button
-              type="button"
-              onClick={() => {
-                setVendorId(null);
-                setVendorQuery("");
-              }}
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-              aria-label="Clear vendor"
-            >
-              <X className="h-3 w-3" />
+      <div className="space-y-4 p-4">
+        {failedLoads.length > 0 ? (
+          <Alert variant="warning">
+            Couldn't load {failedLoads.map((f) => f.what).join(", ")}.{" "}
+            <button type="button" className="underline" onClick={() => failedLoads.forEach((f) => void f.q.refetch())}>
+              Retry
             </button>
-          ) : (
-            <svg
-              className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground"
-              viewBox="0 0 20 20"
-              fill="currentColor"
-              aria-hidden="true"
-            >
-              <path d="M5.5 7.5l4.5 5 4.5-5z" />
-            </svg>
-          )}
-          {vendorMenuOpen && filteredVendors.length > 0 ? (
-            <div className="absolute left-0 right-0 top-full z-20 mt-1 max-h-60 overflow-y-auto rounded-md border border-border bg-card shadow-overlay">
-              {filteredVendors.slice(0, 8).map((v) => {
-                const outstanding = vendorOutstandings[v.id] ?? 0;
-                const parts = [v.name];
-                if (v.contact_person) parts.push(v.contact_person);
-                if (v.phone) parts.push(v.phone);
-                if (outstanding > 0) parts.push(`${formatRupeesFromPaise(outstanding)} due`);
-                return (
-                  <button
-                    key={v.id}
-                    type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      setVendorId(v.id);
-                      setVendorQuery("");
-                      setVendorMenuOpen(false);
-                    }}
-                    className="flex w-full items-center justify-between gap-2 border-b border-border/50 px-3 py-1.5 text-left text-xs outline-none transition-colors hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  >
-                    <span className="text-foreground">{parts.join(" · ")}</span>
-                  </button>
-                );
-              })}
+          </Alert>
+        ) : null}
+
+        {draft.restored ? (
+          <Alert variant="info">
+            Draft restored from your previous session.{" "}
+            <button type="button" className="underline" onClick={draft.discardRestored}>
+              Start fresh
+            </button>
+          </Alert>
+        ) : null}
+
+        <Card as="section" depth="flat" aria-label="Bill" className="grid gap-3 p-4 md:grid-cols-2 xl:grid-cols-[minmax(16rem,2fr)_repeat(3,minmax(9rem,1fr))_minmax(10rem,1.5fr)]">
+          <div>
+            <div className="mb-1 flex items-center gap-2 text-sm font-medium text-foreground">
+              Vendor<span aria-hidden="true" className="text-destructive">*</span>
+              <KbdHint keys="F3" />
             </div>
-          ) : null}
-        </div>
-
-        <div className="h-5 w-px bg-border" />
-
-        {/* Notes */}
-        <input
-          type="text"
-          value={notes}
-          onChange={(e) => setNotes(e.target.value)}
-          placeholder="Notes / batch…"
-          className="input h-8 w-36 flex-1 px-2 text-xs sm:w-48"
-        />
-
-        {/* Total */}
-        <span className="text-sm font-semibold text-foreground" data-testid="inward-total">
-          <Money paise={total} />
-        </span>
-
-        {/* New item — global, beside Save */}
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          icon={PackagePlus}
-          onClick={() => dialogs.setOpen("item")}
-          className="!h-8 !px-3 !text-xs"
-          data-testid="inward-new-item"
-        >
-          New item
-        </Button>
-
-        {/* Save & batch print */}
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          icon={Printer}
-          onClick={() => void handleSaveAndBatchPrint()}
-          disabled={lines.length === 0 || busy}
-          loading={busy}
-          className="!h-8 !px-3 !text-xs"
-          data-testid="inward-save-batch-print"
-        >
-          Save &amp; batch print
-        </Button>
-
-        {/* Save */}
-        <Button
-          type="button"
-          onClick={() => void submit()}
-          disabled={lines.length === 0 || busy}
-          loading={busy}
-          shortcut="F9"
-          className="!h-8 !px-3 !text-xs"
-          data-testid="inward-submit"
-        >
-          Save
-        </Button>
-      </div>
-
-      {status && (
-        <p className="rounded-md bg-primary/10 px-3 py-1.5 text-xs text-primary">{status}</p>
-      )}
-
-      {/* ── Entry pad + accumulated lines ───────────────────── */}
-      <section className="rounded-lg border border-border bg-card">
-        <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
-          <h2 className="text-lg font-semibold text-foreground">
-            Items{" "}
-            {lines.length > 0 && (
-              <span className="text-muted-foreground">
-                · {lines.length} line{lines.length !== 1 ? "s" : ""}
-              </span>
-            )}
-          </h2>
-          <span className="hidden text-xs text-muted-foreground sm:inline">
-            Tab through fields · {editingIndex != null ? "Enter to update" : "Enter to add"}
-          </span>
-        </div>
-        {!initialLoading && (
-          <div className="border-b border-border px-4 py-2">
-            <ItemSearchInput
-              onPick={handleInwardItemPick}
-              allowOutOfStock
-              display={{ priceField: "cost", showBrand: true }}
-              onCreateItem={() => dialogs.setOpen("item")}
-              acceptFormula={false}
-              scanEnabled={!dialogs.anyOpen}
-            />
-          </div>
-        )}
-
-        {/* ── Entry form card (when item selected) ── */}
-        {entry.item_id > 0 && (
-          <form
-            className="border-b border-primary/20 bg-primary/5 px-4 py-3"
-            data-testid="inward-entry"
-            onSubmit={(event) => {
-              event.preventDefault();
-              commitEntry();
-            }}
-          >
-            <div className="mb-3 flex items-center justify-between">
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <p className="truncate text-sm font-semibold text-foreground">{itemName(entry.item_id)}</p>
-                {editingIndex != null && <Badge variant="info">Editing</Badge>}
-                <Badge variant="muted">{itemSellUnit(entry.item_id)}</Badge>
-              </div>
-              {editingIndex != null && (
+            {vendorPicked ? (
+              <div className="flex h-10 items-center gap-2 rounded-md border border-border px-3 text-sm">
+                <span className="min-w-0 truncate">
+                  {vendor ? (
+                    <>
+                      <span className="font-medium text-foreground">{vendor.name}</span>
+                      <VendorDetail vendor={vendor} due={dues.get(vendor.id)} />
+                    </>
+                  ) : (
+                    <span className="text-muted-foreground">No vendor</span>
+                  )}
+                </span>
                 <button
+                  id="inward-vendor-clear"
                   type="button"
-                  onClick={cancelEdit}
-                  className="text-xs text-muted-foreground underline hover:text-foreground"
+                  aria-label="Clear vendor"
+                  className="ml-auto text-muted-foreground hover:text-foreground"
+                  onClick={clearVendor}
                 >
-                  Cancel edit
+                  ×
                 </button>
-              )}
+              </div>
+            ) : (
+              <Combobox
+                id="inward-vendor"
+                label="Vendor"
+                placeholder="Search vendor by name or phone"
+                query={vendorQuery}
+                onQueryChange={setVendorQuery}
+                options={vendorOptions}
+                optionKey={(o) => (o.kind === "vendor" ? o.vendor.id : o.kind)}
+                renderOption={(o) =>
+                  o.kind === "none" ? (
+                    <span className="text-muted-foreground">No vendor</span>
+                  ) : o.kind === "add" ? (
+                    <span className="font-medium text-primary">
+                      + Add vendor{vendorQuery.trim() ? ` "${vendorQuery.trim()}"` : ""}
+                    </span>
+                  ) : (
+                    <>
+                      <span className="font-medium text-foreground">{o.vendor.name}</span>
+                      <VendorDetail vendor={o.vendor} due={dues.get(o.vendor.id)} />
+                    </>
+                  )
+                }
+                onPick={pickVendor}
+                status={
+                  vendorsQ.isPending ? (
+                    <p className="border-t border-border px-3 py-2 text-sm text-muted-foreground">Loading vendors…</p>
+                  ) : null
+                }
+              />
+            )}
+          </div>
+          <Field label="Vendor bill no" htmlFor="inward-bill-no">
+            <input
+              id="inward-bill-no"
+              className="input h-10 w-full px-3"
+              value={draft.billNumber}
+              onChange={(e) => draft.setBillNumber(e.target.value)}
+              autoComplete="off"
+            />
+          </Field>
+          <Field label="Bill date">
+            <DatePicker value={draft.billDate} onChange={draft.setBillDate} />
+          </Field>
+          <Field label="Location" htmlFor="inward-location">
+            <Select
+              id="inward-location"
+              value={location ? String(location.id) : ""}
+              onChange={(e) => setLocationId(Number(e.target.value))}
+              options={locations.map((l) => ({ value: String(l.id), label: l.name }))}
+              placeholder={locationsQ.isPending ? "Loading…" : "No locations"}
+              disabled={locations.length === 0}
+            />
+          </Field>
+          <Field label="Notes" htmlFor="inward-notes">
+            <input
+              id="inward-notes"
+              className="input h-10 w-full px-3"
+              value={draft.notes}
+              onChange={(e) => draft.setNotes(e.target.value)}
+              placeholder="Notes / batch…"
+            />
+          </Field>
+        </Card>
+
+        <Card as="section" depth="flat" className="space-y-3 p-4">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-foreground">
+              Items · {n} line{n === 1 ? "" : "s"}
+            </h2>
+            <KbdHint keys="F2" />
+            <span className="ml-auto text-xs text-muted-foreground">
+              Tab through fields · Enter to {editing ? "update" : "add"}
+            </span>
+          </div>
+          <div className="flex gap-2">
+            <div className="min-w-0 flex-1">
+              <ItemSearchInput
+                onPick={(hit) => {
+                  if (!("kind" in hit)) void draft.selectItem(hit);
+                }}
+                allowOutOfStock
+                acceptFormula={false}
+                // A cashier's cost is ₹0 on every hit; MRP is what they can read.
+                display={{ priceField: isOwner ? "cost" : "retail", showBrand: true }}
+                onCreateItem={() => dialogs.setOpen("item")}
+                scanEnabled={!dialogs.anyOpen}
+              />
             </div>
+            <Button variant="secondary" icon={PackagePlus} data-testid="inward-new-item" onClick={() => dialogs.setOpen("item")}>
+              New item
+            </Button>
+          </div>
 
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">Package</label>
-                <Select
-                  value={String(entry.purchase_unit_id ?? "")}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    if (v > 0) setEntryPackaging(v);
-                  }}
-                  size="sm"
-                  disabled={entryPkgOptions.length === 0}
-                  options={entryPkgOptions.map((o) => ({ value: String(o.purchase_unit_id), label: o.label }))}
-                  className="!h-9"
-                />
+          {entry.item_id > 0 ? (
+            <form
+              data-testid="inward-entry"
+              onSubmit={(e) => {
+                e.preventDefault();
+                draft.commitEntry();
+              }}
+              onKeyDown={onPadKeyDown}
+              className="space-y-3 rounded-lg border border-border bg-muted/30 p-3"
+            >
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="font-medium text-foreground">{entry.item_name}</span>
+                {entry.sku_code ? <span className="text-muted-foreground">· {entry.sku_code}</span> : null}
+                <Badge variant="muted">{unit}</Badge>
+                {editing ? <Badge variant="info">Editing</Badge> : null}
+                <button type="button" className="ml-auto text-xs underline" onClick={draft.cancelEdit}>
+                  {editing ? "Cancel edit" : "Cancel"}
+                </button>
               </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">Quantity</label>
-                <input
-                  autoFocus
-                  type="number"
-                  min={0}
-                  step={entry.unit_type === "pcs" ? 1 : 0.001}
-                  value={entry.qty}
-                  onChange={(e) => setEntryQty(Number(e.target.value))}
-                  className="h-9 w-full rounded border border-border bg-card px-2 text-right text-sm tabular-nums outline-none transition-colors duration-fast focus:border-primary focus:ring-2 focus:ring-primary/20 motion-reduce:transition-none"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">Qty/pkg</label>
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={entry.qty_per_purchase_unit}
-                  onChange={(e) => setEntryQtyPerPkg(Number(e.target.value))}
-                  className="h-9 w-full rounded border border-border bg-card px-2 text-right text-sm tabular-nums outline-none transition-colors duration-fast focus:border-primary focus:ring-2 focus:ring-primary/20 motion-reduce:transition-none"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">Cost/unit (₹)</label>
-                <MoneyInput
-                  value={entry.cost_price}
-                  onChange={setEntryCost}
-                  className="[&_input]:h-9"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">Total</label>
-                <div className="surface-raised flex h-9 items-center justify-end rounded-md border border-primary/20 px-2 text-base font-semibold tabular-nums" aria-live="polite">
-                  <Money paise={entryAmountPaise} className="text-primary" />
+              <div className="grid items-start gap-3 sm:grid-cols-4 lg:grid-cols-[repeat(6,minmax(0,1fr))_auto]">
+                <Field label="Package" htmlFor="inward-pkg">
+                  <Select
+                    id="inward-pkg"
+                    size="sm"
+                    value={String(entry.purchase_unit_id ?? "")}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (v > 0) draft.setEntryPackaging(v);
+                    }}
+                    options={draft.entryPkgOptions.map((o) => ({ value: String(o.purchase_unit_id), label: o.label }))}
+                    placeholder={unit}
+                    disabled={draft.entryPkgOptions.length === 0}
+                  />
+                </Field>
+                <Field label="Quantity" htmlFor="inward-qty">
+                  <input
+                    id="inward-qty"
+                    type="number"
+                    autoFocus
+                    min={0}
+                    step={isDecimalUnit(unit) ? 0.001 : 1}
+                    inputMode={isDecimalUnit(unit) ? "decimal" : "numeric"}
+                    className="input h-9 w-full px-3"
+                    value={entry.qty}
+                    onChange={(e) => draft.setEntryQty(Number(e.target.value))}
+                  />
+                </Field>
+                <Field
+                  label="Per package"
+                  htmlFor="inward-per-pkg"
+                  hint={`= ${formatQty(baseQty(entry), unit)}`}
+                >
+                  <input
+                    id="inward-per-pkg"
+                    type="number"
+                    min={1}
+                    step={isDecimalUnit(unit) ? 0.001 : 1}
+                    className="input h-9 w-full px-3"
+                    value={entry.qty_per_purchase_unit}
+                    onChange={(e) => draft.setEntryQtyPerPkg(Number(e.target.value))}
+                  />
+                </Field>
+                <Field label={`Cost / ${unit}`}>
+                  <MoneyInput value={entry.cost_price} onChange={draft.setEntryCost} />
+                </Field>
+                <Field label={`MRP / ${unit}`} hint={isOwner ? undefined : "Only the owner can change MRP"}>
+                  <MoneyInput
+                    value={entry.retail_price}
+                    onChange={draft.setEntryRetail}
+                    required={isOwner}
+                    disabled={!isOwner}
+                  />
+                </Field>
+                <div>
+                  <span className="mb-1 block text-sm font-medium text-foreground">Line total</span>
+                  <MoneyStatic paise={draft.entryAmountPaise} className="block py-1.5 font-semibold" aria-live="polite" />
                 </div>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">MRP/unit (₹)</label>
-                <MoneyInput
-                  value={entry.retail_price}
-                  onChange={setEntryRetail}
-                  required
-                  className="[&_input]:h-9 [&_input]:border-success/40 [&_input]:bg-success/5"
-                />
-              </div>
-            </div>
-
-            <div className="mt-3">
-              <Button
-                size="sm"
-                type="submit"
-                icon={PackagePlus}
-                shortcut="Enter"
-                className="h-10 w-full"
-              >
-                {editingIndex != null ? "Update inward line" : "Add to inward"}
-              </Button>
-            </div>
-          </form>
-        )}
-
-        {/* ── Committed lines table ── */}
-        {lines.length > 0 && (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="text-left text-xs uppercase text-muted-foreground">
-                <tr className="border-b border-border">
-                  <th className="px-4 py-2 font-medium">Item</th>
-                  <th className="px-3 py-2 font-medium">Package</th>
-                  <th className="px-3 py-2 text-right font-medium">Qty</th>
-                  <th className="px-3 py-2 text-right font-medium">Cost/Unit</th>
-                  <th className="px-3 py-2 text-right font-medium">Amount</th>
-                  <th className="px-3 py-2 text-right font-medium">MRP</th>
-                  <th className="px-3 py-2 w-10"></th>
-                </tr>
-              </thead>
-              <tbody>
-                {initialLoading ? (
-                  <tr>
-                    <td colSpan={7} className="px-4 py-4">
-                      <div role="status" aria-live="polite" className="space-y-2">
-                        <Skeleton className="h-9 w-full" />
-                        <Skeleton className="h-9 w-11/12" />
-                      </div>
-                    </td>
-                  </tr>
-                ) : (
-                  lines.map((l, idx) => (
-                    <tr
-                      key={l.row_id}
-                      onClick={() => startEdit(idx)}
-                      className={`group cursor-pointer border-b border-border align-top transition-colors duration-slow hover:bg-muted/60 motion-reduce:transition-none ${
-                        highlightedRowId === l.row_id ? "bg-success/10" : ""
-                      }`}
-                      data-testid="inward-line"
-                      title="Click to edit"
-                    >
-                      <td className="px-4 py-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-sm font-medium text-foreground">{itemName(l.item_id)}</p>
-                          {highlightedRowId === l.row_id && <Badge variant="success">Added</Badge>}
-                          <span className="ml-auto hidden text-xs text-muted-foreground opacity-0 transition-opacity duration-fast group-hover:opacity-100 motion-reduce:transition-none lg:inline">
-                            Click to edit
-                          </span>
-                        </div>
-                      </td>
-                      <td className="px-3 py-2">
-                        <span className="inline-block rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
-                          {pkgLabelForLine(l)}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2 text-right text-sm tabular-nums text-foreground">
-                        <div>{baseQty(l)}</div>
-                        {l.qty_per_purchase_unit !== 1 ? (
-                          <div className="text-xs text-muted-foreground">{l.qty} × {l.qty_per_purchase_unit}</div>
-                        ) : null}
-                      </td>
-                      <td className="px-3 py-2 text-right text-sm tabular-nums text-foreground">
-                        <Money paise={l.cost_price} />
-                      </td>
-                      <td className="px-3 py-2 text-right text-sm tabular-nums font-medium text-foreground">
-                        <Money paise={lineTotalPaise(l)} />
-                      </td>
-                      <td className="px-3 py-2 text-right text-sm tabular-nums text-foreground">
-                        <Money paise={l.retail_price} />
-                      </td>
-                      <td className="px-3 py-2 text-center">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          type="button"
-                          onClick={(e) => { e.stopPropagation(); removeLine(l.row_id); }}
-                          aria-label={`Remove ${itemName(l.item_id)}`}
-                          className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                        >
-                          ×
-                        </Button>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        {!initialLoading && lines.length === 0 && entry.item_id <= 0 && (
-          <div className="px-4 py-6">
-            <EmptyState
-              icon={PackagePlus}
-              title="No items yet"
-              description="Search or scan an item above to start adding inward stock."
-            />
-          </div>
-        )}
-      </section>
-
-      {/* ── Recent inwards ──────────────────────────────────── */}
-      {recentError ? (
-        <section className="rounded-lg border border-border bg-card">
-          <div className="border-b border-border px-4 py-2.5">
-            <h2 className="text-lg font-semibold text-foreground">Recent inwards</h2>
-          </div>
-          <div className="px-4 py-6">
-            <EmptyState
-              icon={Truck}
-              title="Couldn't load recent inwards"
-              description={recentError}
-              primary={
-                <Button type="button" onClick={() => setReloadKey((k) => k + 1)}>
-                  Retry
+                <Button type="submit" size="sm" icon={PackagePlus} shortcut="Enter" className="justify-self-start sm:mt-6">
+                  {editing ? "Update line" : "Add to inward"}
                 </Button>
-              }
-            />
-          </div>
-        </section>
-      ) : recent.length > 0 ? (
-        <section className="rounded-lg border border-border bg-card">
-          <div className="border-b border-border px-4 py-2.5">
-          <h2 className="text-lg font-semibold text-foreground">Recent inwards</h2>
-          </div>
-          <div className="overflow-x-auto">
+              </div>
+              {draft.zeroCostWarned ? (
+                <p role="alert" className="text-sm text-warning">
+                  Cost is ₹0 — press Enter again to add
+                </p>
+              ) : null}
+            </form>
+          ) : null}
+
+          {n === 0 ? (
+            <EmptyState icon={PackagePlus} title="No items yet — scan or search an item" />
+          ) : (
             <table className="w-full text-sm">
-              <thead className="text-left text-xs uppercase text-muted-foreground">
-                <tr className="border-b border-border">
-                  <th className="px-4 py-2 font-medium">#</th>
-                  <th className="px-3 py-2 font-medium">Date</th>
-                  <th className="px-3 py-2 font-medium">Vendor</th>
-                  <th className="px-3 py-2 text-right font-medium">Lines</th>
-                  <th className="px-3 py-2 text-right font-medium">Total</th>
+              <thead className="text-left text-xs text-muted-foreground">
+                <tr>
+                  <th className="py-2 font-medium">Item</th>
+                  <th className="py-2 font-medium">Package</th>
+                  <th className="py-2 text-right font-medium">Qty</th>
+                  <th className="py-2 text-right font-medium">Cost / unit</th>
+                  <th className="py-2 text-right font-medium">Amount</th>
+                  <th className="py-2 text-right font-medium">MRP</th>
+                  <th className="py-2" aria-label="Remove" />
                 </tr>
               </thead>
               <tbody>
-                {recent.map((p) => (
+                {lines.map((l, idx) => (
                   <tr
-                    key={p.id}
-                    className="border-b border-border transition-colors hover:bg-muted/60"
+                    key={l.row_id}
+                    data-testid="inward-line"
+                    tabIndex={idx === Math.min(lineFocus, n - 1) ? 0 : -1}
+                    onFocus={() => setLineFocus(idx)}
+                    onKeyDown={(e) => onLineKeyDown(e, idx)}
+                    onClick={() => draft.startEdit(idx)}
+                    title="Click or Enter to edit, Delete to remove"
+                    className={cn(
+                      "cursor-pointer border-t border-border hover:bg-muted/50",
+                      draft.highlightedRowId === l.row_id && "bg-success/10",
+                      draft.editingIndex === idx && "bg-muted",
+                    )}
                   >
-                    <td className="px-4 py-1.5 text-foreground tabular-nums">{p.id}</td>
-                    <td className="px-3 py-1.5 text-muted-foreground">
-                      {formatDateForDisplay(p.date)}
+                    <td className="py-2">
+                      <span className="font-medium text-foreground">{l.item_name}</span>
+                      {l.sku_code ? <span className="text-muted-foreground"> · {l.sku_code}</span> : null}
+                      {draft.highlightedRowId === l.row_id ? <Badge variant="success" className="ml-2">Added</Badge> : null}
+                      {mrpChanged(l) ? <Badge variant="warning" className="ml-2">MRP updated</Badge> : null}
                     </td>
-                    <td className="px-3 py-1.5 text-foreground">
-                      {p.vendor_name ?? <span className="text-muted-foreground">—</span>}
+                    <td className="py-2">
+                      <Badge variant="muted">{draft.pkgLabelForLine(l)}</Badge>
                     </td>
-                    <td className="px-3 py-1.5 text-right text-muted-foreground tabular-nums">
-                      {p.line_count}
+                    <td className="py-2 text-right tabular-nums">
+                      {formatQty(baseQty(l), l.unit_type)}
+                      {l.qty_per_purchase_unit !== 1 ? (
+                        <span className="block text-xs text-muted-foreground">
+                          {l.qty} × {l.qty_per_purchase_unit}
+                        </span>
+                      ) : null}
                     </td>
-                    <td className="px-3 py-1.5 text-right text-foreground">
-                      <Money paise={p.total} />
+                    <td className="py-2 text-right"><MoneyStatic paise={l.cost_price} /></td>
+                    <td className="py-2 text-right"><MoneyStatic paise={lineTotalPaise(l)} /></td>
+                    <td className="py-2 text-right"><MoneyStatic paise={l.retail_price} /></td>
+                    <td className="py-2 text-right">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        aria-label={`Remove ${l.item_name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          draft.removeLine(l.row_id);
+                        }}
+                      >
+                        ×
+                      </Button>
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
-          </div>
-        </section>
-      ) : null}
+          )}
+        </Card>
+      </div>
+
+      <div className="surface-translucent sticky bottom-0 z-10 space-y-2 border-t border-border px-4 py-3">
+        {saveError ? (
+          <Alert variant="destructive" title="Inward not saved" onDismiss={() => setSaveError(null)}>
+            {saveError}
+          </Alert>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+          <span className="text-muted-foreground">
+            {n} line{n === 1 ? "" : "s"}
+          </span>
+          <span className="flex items-center gap-1.5" data-testid="inward-total">
+            <span className="text-muted-foreground">Total</span>
+            <MoneyStatic paise={draft.total} className="font-semibold" />
+          </span>
+          {n > 0 ? (
+            <Button variant="ghost" size="sm" onClick={() => setConfirmClear(true)}>
+              Clear all…
+            </Button>
+          ) : null}
+          <span className="ml-auto flex flex-wrap items-center gap-3">
+            {blockReason ? <span className="text-xs text-muted-foreground">{blockReason}</span> : null}
+            <Button
+              variant="secondary"
+              size="lg"
+              icon={Printer}
+              data-testid="inward-save-batch-print"
+              disabled={blockReason !== null || busy}
+              onClick={() => void submit(true)}
+            >
+              Save &amp; print labels
+            </Button>
+            <Button
+              size="lg"
+              icon={Save}
+              shortcut="F9"
+              data-testid="inward-submit"
+              loading={busy}
+              disabled={blockReason !== null || busy}
+              onClick={() => void submit(false)}
+            >
+              Save
+            </Button>
+          </span>
+        </div>
+      </div>
 
       <InwardDialogs
         open={dialogs.open}
         onClose={() => dialogs.setOpen(null)}
+        vendorName={vendorQuery.trim()}
         onVendorCreated={(v) => {
-          setVendors((prev) => [...prev, v].sort((a, b) => a.name.localeCompare(b.name)));
-          setVendorId(v.id);
+          queryClient.setQueryData<Vendor[]>(["vendors"], (old) => [...(old ?? []), v]);
+          draft.setVendorId(v.id);
           setVendorQuery("");
         }}
-        onItemCreated={(it) => {
-          setItems((prev) => [...prev, it].sort((a, b) => a.name.localeCompare(b.name)));
-          void selectItem(it.id);
+        onItemCreated={(it) => void draft.selectItem(itemToSearchHit(it))}
+      />
+
+      <ConfirmDialog
+        open={confirmClear}
+        title="Clear all lines?"
+        body={`Removes all ${n} line${n === 1 ? "" : "s"} and the saved draft. The vendor and bill details stay.`}
+        confirmLabel="Clear all"
+        destructive
+        onConfirm={() => {
+          setConfirmClear(false);
+          draft.clearLines();
+          setSaveError(null);
+          focusFirst(SCAN);
         }}
+        onCancel={() => setConfirmClear(false)}
+      />
+
+      <ConfirmDialog
+        open={duplicate != null}
+        title="Bill already entered"
+        body={duplicate ? `${duplicate.message}. Save this inward anyway?` : undefined}
+        confirmLabel="Save anyway"
+        onConfirm={() => {
+          const print = duplicate?.print ?? false;
+          setDuplicate(null);
+          void submit(print, true);
+        }}
+        onCancel={() => setDuplicate(null)}
       />
 
       <UnsavedChangesModal
         open={showExitModal}
-        onSaveDraft={handleSaveDraftAndExit}
-        onDiscard={handleDiscardAndExit}
+        onSaveDraft={() => {
+          setShowExitModal(false);
+          // Leave only once the draft is stored; a failed save keeps the lines here.
+          void draft.saveDraftNow().then(
+            () => {
+              draft.resetDirty();
+              leave();
+            },
+            (e: unknown) => toast.error(extractError(e)),
+          );
+        }}
+        onDiscard={() => {
+          draft.resetDirty();
+          setShowExitModal(false);
+          void draft.resetDraft();
+          leave();
+        }}
         onCancel={() => setShowExitModal(false)}
       />
-
     </div>
-    </PageBadgeCtx.Provider>
-  </BoneSkeleton>
+  );
+}
+
+/** " · contact · phone · ₹due" after a vendor's name; the due is left out when
+ *  it is zero or couldn't be loaded. */
+function VendorDetail({ vendor, due }: { vendor: Vendor; due: number | undefined }) {
+  const parts = [vendor.contact_person, vendor.phone].filter(Boolean);
+  return (
+    <span className="text-muted-foreground">
+      {parts.map((p) => ` · ${p}`).join("")}
+      {due != null && due > 0 ? ` · ${formatRupeesFromPaise(due)} due` : ""}
+    </span>
   );
 }
