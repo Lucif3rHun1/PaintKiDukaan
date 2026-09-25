@@ -1,22 +1,27 @@
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Download, FilePenLine, Pencil, Printer, RotateCcw, Share2 } from "lucide-react";
+import { Banknote, Download, FilePenLine, Pencil, Printer, RotateCcw, Share2 } from "lucide-react";
 import {
   ActionMenu,
   Badge,
   Button,
   Card,
   EmptyState,
+  InlineDialog,
   LoadError,
   Money,
   PageHeader,
   Skeleton,
 } from "../../components/ui";
-import { getSale, listReturnsPaged } from "../api";
+import { getSale, listReturnsPaged, listSalePayments } from "../api";
 import { safeDownloadSalePdfById, safePrintSaleById, safeShareSalePdfById } from "./printOrDownload";
 import { ConvertQuotationDialog, ConvertToFbillDialog } from "./ConvertDialogs";
 import { KIND_LABEL, saleStatus } from "./saleStatus";
 import { CustomerChip } from "../../domain/customers/CustomerChip";
+import { PaymentForm } from "../../domain/customers/PaymentForm";
+import { paymentModeLabel } from "./SplitPayment";
+import { formatRupeesFromPaise } from "../../lib/money";
+import { toTitleCase } from "../../lib/format/titleCase";
 import { computeLineValue } from "@/lib/cartMath";
 import { formatDateTime, formatDateTimeFull } from "../../lib/date";
 import { INLINE_ERROR_META } from "../../lib/query";
@@ -78,10 +83,17 @@ function SaleDetail({
   refreshError: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
-  const [dialog, setDialog] = useState<"quotation" | "fbill" | null>(null);
+  const [dialog, setDialog] = useState<"quotation" | "fbill" | "payment" | null>(null);
   const isBill = sale.status === "final";
   const isQuotation = sale.status === "quotation";
   const status = saleStatus(sale);
+  const due = sale.total - sale.effective_paid;
+  // Walk-in bills are paid in full at the counter, so only a customer's bill can be owed.
+  const customerId = isBill && due > 0 ? sale.customer_id : null;
+  const recordPayment = () => {
+    if (customerId !== null) setDialog("payment");
+  };
+  useShortcut({ key: "F7", scope: "page", description: "Record payment", onMatch: recordPayment });
 
   const run = (action: (saleId: number) => Promise<void>) => {
     if (busy) return;
@@ -124,6 +136,12 @@ function SaleDetail({
     primary = (
       <Button type="button" size="sm" icon={Pencil} onClick={() => setHash(routes.editSale(sale.id))}>
         Edit
+      </Button>
+    );
+  } else if (customerId !== null) {
+    primary = (
+      <Button type="button" size="sm" icon={Banknote} shortcut="F7" onClick={recordPayment}>
+        Record payment
       </Button>
     );
   }
@@ -249,6 +267,7 @@ function SaleDetail({
           </Card>
 
           {isBill ? <ReturnsSection saleId={sale.id} /> : null}
+          {isBill && sale.customer_id !== null ? <PaymentsSection sale={sale} /> : null}
         </div>
 
         <div className="space-y-4">
@@ -269,7 +288,7 @@ function SaleDetail({
             </div>
             {isQuotation ? null : (
               <>
-                <TotalRow label="Paid" paise={sale.paid_amount} />
+                <TotalRow label="Paid at counter" paise={sale.paid_amount} />
                 {sale.payment_modes.length > 0 ? (
                   <p className="text-right text-xs text-muted-foreground">
                     {sale.payment_modes.map((m, i) => (
@@ -280,9 +299,12 @@ function SaleDetail({
                     ))}
                   </p>
                 ) : null}
+                {sale.effective_paid > sale.paid_amount ? (
+                  <TotalRow label="Later payments" paise={sale.effective_paid - sale.paid_amount} />
+                ) : null}
                 <div className="flex items-center justify-between gap-3 font-medium">
                   <span className="text-foreground">Balance due</span>
-                  <Money paise={sale.total - sale.paid_amount} balance="receivable" />
+                  <Money paise={due} balance="receivable" />
                 </div>
               </>
             )}
@@ -315,6 +337,23 @@ function SaleDetail({
         }}
       />
       <ConvertToFbillDialog sale={dialog === "fbill" ? sale : null} onClose={() => setDialog(null)} />
+      <InlineDialog
+        open={dialog === "payment"}
+        onClose={() => setDialog(null)}
+        title={`Record payment · ${sale.no}`}
+        description={`${toTitleCase(sale.customer_name ?? "")} · bill total ${formatRupeesFromPaise(sale.total)} · paid ${formatRupeesFromPaise(sale.effective_paid)} · due ${formatRupeesFromPaise(due)}`}
+        size="md"
+      >
+        {dialog === "payment" && customerId !== null ? (
+          <PaymentForm
+            customer={{ id: customerId, name: sale.customer_name ?? "" }}
+            saleId={sale.id}
+            defaultAmount={due}
+            onSaved={() => setDialog(null)}
+            onCancel={() => setDialog(null)}
+          />
+        ) : null}
+      </InlineDialog>
     </div>
   );
 }
@@ -325,6 +364,55 @@ function TotalRow({ label, paise }: { label: string; paise: number }) {
       <span className="text-muted-foreground">{label}</span>
       <Money paise={paise} className="text-foreground" />
     </div>
+  );
+}
+
+/** Khata payments against this bill, then what the customer's account credit
+ *  settled (oldest bills first), so a bill marked Paid shows why. */
+function PaymentsSection({ sale }: { sale: Sale }) {
+  // Under the sale key, so a payment (invalidateCustomerViews) refreshes it.
+  const payments = useQuery({
+    queryKey: ["sale", sale.id, "payments"],
+    queryFn: () => listSalePayments(sale.id),
+    meta: INLINE_ERROR_META,
+  });
+  const retry = () => void payments.refetch();
+  const linked = payments.data?.reduce((sum, p) => sum + p.amount_paise, 0) ?? 0;
+  const fromAccount = sale.effective_paid - sale.paid_amount - linked;
+
+  return (
+    <Card as="section" depth="flat" className="space-y-2 p-4">
+      <h2 className="text-sm font-semibold text-foreground">Later payments</h2>
+      {payments.isPending ? (
+        <Skeleton className="h-5 w-full" />
+      ) : payments.data === undefined ? (
+        <LoadError compact error={payments.error} title="Payments unavailable" onRetry={retry} />
+      ) : payments.data.length === 0 && fromAccount <= 0 ? (
+        <p className="text-sm text-muted-foreground">No payments after billing</p>
+      ) : (
+        <ul className="divide-y divide-border text-sm">
+          {payments.data.map((p) => (
+            <li key={p.id} className="flex items-center gap-3 py-2">
+              <span className="text-muted-foreground">
+                {[formatDateTime(p.created_at), paymentModeLabel(p.mode), p.reference, p.created_by_name && `by ${p.created_by_name}`]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </span>
+              <Money paise={p.amount_paise} className="ml-auto text-foreground" />
+            </li>
+          ))}
+          {fromAccount > 0 ? (
+            <li className="flex items-center gap-3 py-2">
+              <span className="text-muted-foreground">Paid from account</span>
+              <Money paise={fromAccount} className="ml-auto text-foreground" />
+            </li>
+          ) : null}
+        </ul>
+      )}
+      {payments.isError && payments.data ? (
+        <LoadError compact error={payments.error} title="Couldn't refresh" onRetry={retry} />
+      ) : null}
+    </Card>
   );
 }
 

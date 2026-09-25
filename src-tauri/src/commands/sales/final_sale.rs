@@ -140,10 +140,7 @@ pub fn get(db: &Db, id: i64) -> anyhow::Result<Option<Sale>> {
     db.with_conn(|c| {
         let sale = c
             .query_row(
-                "SELECT id,no,customer_id,date,status,subtotal,bill_discount,
-                        total,paid_amount,payment_modes_json,validity_days,
-                        converted_from_id,user_id,created_at
-                 FROM sales WHERE id = ?1",
+                &format!("{} WHERE s.id = ?1", sale_header_select()),
                 params![id],
                 row_to_sale_header,
             )
@@ -153,11 +150,6 @@ pub fn get(db: &Db, id: i64) -> anyhow::Result<Option<Sale>> {
             None => return Ok(None),
         };
         let items = load_items(c, sale.id)?;
-        let customer_name = if let Some(cid) = sale.customer_id {
-            customers::get_by_id(c, cid)?.map(|c| c.name)
-        } else {
-            None
-        };
         // Conversion links both ways, plus who rang it up (cashiers can't call list_users).
         let (converted_from_no, converted_to_id, converted_to_no, created_by_name) = c.query_row(
             "SELECT (SELECT no FROM sales WHERE id = s.converted_from_id), t.id, t.no,
@@ -169,7 +161,6 @@ pub fn get(db: &Db, id: i64) -> anyhow::Result<Option<Sale>> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         Ok(Some(Sale {
-            customer_name,
             items,
             converted_from_no,
             converted_to_id,
@@ -186,10 +177,7 @@ pub fn get_by_no(db: &Db, no: &str) -> anyhow::Result<Option<Sale>> {
     db.with_conn(|c| {
         let sale = c
             .query_row(
-                "SELECT id,no,customer_id,date,status,subtotal,bill_discount,
-                        total,paid_amount,payment_modes_json,validity_days,
-                        converted_from_id,user_id,created_at
-                 FROM sales WHERE no = ?1",
+                &format!("{} WHERE s.no = ?1", sale_header_select()),
                 params![no],
                 row_to_sale_header,
             )
@@ -199,13 +187,7 @@ pub fn get_by_no(db: &Db, no: &str) -> anyhow::Result<Option<Sale>> {
             None => return Ok(None),
         };
         let items = load_items(c, sale.id)?;
-        let customer_name = if let Some(cid) = sale.customer_id {
-            customers::get_by_id(c, cid)?.map(|c| c.name)
-        } else {
-            None
-        };
         Ok(Some(Sale {
-            customer_name,
             items,
             ..sale
         }))
@@ -220,13 +202,7 @@ pub fn list(
     limit: i64,
 ) -> anyhow::Result<Vec<Sale>> {
     db.with_conn(|c| {
-        let mut sql = String::from(
-            "SELECT s.id,s.no,s.customer_id,s.date,s.status,s.subtotal,s.bill_discount,
-                    s.total,s.paid_amount,s.payment_modes_json,s.validity_days,
-                    s.converted_from_id,s.user_id,s.created_at,
-                    COALESCE(c.name, '')
-             FROM sales s LEFT JOIN customers c ON c.id = s.customer_id",
-        );
+        let mut sql = sale_header_select();
         let mut bound: Vec<rusqlite::types::Value> = Vec::new();
         let mut conds: Vec<String> = Vec::new();
         if let Some(s) = status {
@@ -254,7 +230,7 @@ pub fn list(
         bound.push(limit.into());
         sql.push_str(&format!("{}", bound.len()));
         let mut stmt = c.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(&bound), row_to_sale_header_with_name)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(&bound), row_to_sale_header)?;
         let mut out = Vec::new();
         for r in rows {
             let mut s = r?;

@@ -23,18 +23,18 @@ export interface SaleStatus {
  *  - final + 0 < paid < total  → "Partial"      (warning)
  *  - final + paid === 0       → "Due"          (danger)
  */
-export function saleStatus(s: Pick<Sale, "status" | "total" | "paid_amount">): SaleStatus {
+export function saleStatus(s: Pick<Sale, "status" | "total" | "effective_paid">): SaleStatus {
   if (s.status === "quotation") {
     return { text: "Quotation", variant: "info" };
   }
   if (s.status === "fbill") {
     return { text: "FBill", variant: "info" };
   }
-  const balance = s.total - s.paid_amount;
+  const balance = s.total - s.effective_paid;
   if (balance <= 0) {
     return { text: "Paid", variant: "success" };
   }
-  if (s.paid_amount > 0) {
+  if (s.effective_paid > 0) {
     return { text: "Partial", variant: "warning" };
   }
   return { text: "Due", variant: "danger" };

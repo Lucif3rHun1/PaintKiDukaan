@@ -808,6 +808,36 @@ pub(crate) const OUTSTANDING_SQL: &str = "(c.opening_balance_paise \
     + COALESCE((SELECT SUM(s.total - s.paid_amount) FROM sales s WHERE s.customer_id = c.id AND s.status = 'final'), 0) \
     - COALESCE((SELECT SUM(p.amount_paise) FROM customer_payments p WHERE p.customer_id = c.id), 0))";
 
+/// `WITH bill_paid(sale_id, paid)`: what each final bill counts as paid. That is
+/// its counter payment and the khata payments against it, plus, on a customer's
+/// bill, its share of the customer's credit (on-account payments, return credits).
+/// Credit settles the opening balance first, then the oldest bills, so a bill's
+/// balance is what is left of `OUTSTANDING_SQL` after every newer bill takes its
+/// own due: Σ bill balances + unpaid opening = outstanding. Capped at the bill's
+/// total: what a bill's own payments exceed it by (a return credited after it was
+/// paid, a payment above its due) is account credit, already settling older bills.
+/// Join it as `LEFT JOIN bill_paid bp ON bp.sale_id = s.id`; quotations and FBills
+/// aren't in it.
+// ponytail: recomputes every bill on each read (~0.1s at 40k bills); scope it to
+// one customer, or index final sales on (customer_id, date, id), if that shows.
+pub(crate) fn bill_paid_cte() -> String {
+    format!(
+        "WITH bill_own AS (
+             SELECT s.id, s.customer_id, s.date, s.total,
+                    s.paid_amount + COALESCE((SELECT SUM(p.amount_paise) FROM customer_payments p WHERE p.sale_id = s.id), 0) AS own_paid
+             FROM sales s WHERE s.status = 'final'),
+         customer_due AS MATERIALIZED (SELECT c.id, {OUTSTANDING_SQL} AS outstanding FROM customers c),
+         bill_paid AS (
+             SELECT b.id AS sale_id,
+                    MIN(b.total, b.own_paid + CASE WHEN b.customer_id IS NULL THEN 0 ELSE MAX(0,
+                        MAX(0, b.total - b.own_paid)
+                        - MAX(0, d.outstanding - COALESCE(SUM(MAX(0, b.total - b.own_paid)) OVER newer_first, 0))) END) AS paid
+             FROM bill_own b LEFT JOIN customer_due d ON d.id = b.customer_id
+             WINDOW newer_first AS (PARTITION BY b.customer_id ORDER BY b.date DESC, b.id DESC
+                                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)) "
+    )
+}
+
 #[derive(Debug, Serialize)]
 pub struct CustomerListRow {
     #[serde(flatten)]

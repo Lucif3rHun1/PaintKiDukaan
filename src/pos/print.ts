@@ -280,9 +280,9 @@ export function buildReceiptPdf(spec: ReceiptSpec): jsPDF {
   doc.setFontSize(10);
   doc.setTextColor(...DARK);
   doc.text("Received Amount", labelX, y);
-  doc.text(paiseToPdfRupees(spec.sale.paid_amount), valueX, y, { align: "right" });
+  doc.text(paiseToPdfRupees(spec.sale.effective_paid), valueX, y, { align: "right" });
   y += 5;
-  const balance = spec.sale.total - spec.sale.paid_amount;
+  const balance = spec.sale.total - spec.sale.effective_paid;
   doc.text(balance > 0 ? "Due Amount" : "Balance", labelX, y);
   doc.text(paiseToPdfRupees(Math.abs(balance)), valueX, y, { align: "right" });
   y += 7;

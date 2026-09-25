@@ -50,7 +50,7 @@ pub(crate) fn list_sales_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage
         }
         // Money still owed on a bill; FBills and quotations are outside the ledger.
         if query.filters.get("unpaid").and_then(|v| v.as_bool()) == Some(true) {
-            wheres.push("s.status = 'final' AND s.total > s.paid_amount".to_string());
+            wheres.push("s.status = 'final' AND s.total > bp.paid".to_string());
         }
         if let Some(cid) = query.filters.get("customer_id").and_then(|v| v.as_i64()) {
             wheres.push("s.customer_id = ?".to_string());
@@ -76,6 +76,7 @@ pub(crate) fn list_sales_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage
 
         let sort_col = match sort_field.as_str() {
             "customer_name" => "COALESCE(c.name, '')".to_string(),
+            "paid_amount" => "effective_paid".to_string(),
             other => format!("s.{}", other),
         };
         let where_refs: Vec<&str> = wheres.iter().map(|s| s.as_str()).collect();
@@ -83,24 +84,17 @@ pub(crate) fn list_sales_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage
         params.push(Box::new(limit));
         params.push(Box::new(offset));
 
-        let base_select =
-            "SELECT s.id, s.no, s.customer_id, s.date, s.status, s.subtotal, s.bill_discount, \
-                    s.total, s.paid_amount, s.payment_modes_json, s.validity_days, \
-                    s.converted_from_id, s.user_id, s.created_at, \
-                    COALESCE(c.name, '') \
-             FROM sales s \
-             LEFT JOIN customers c ON c.id = s.customer_id";
-        let count_select =
-            "SELECT COUNT(*) FROM sales s LEFT JOIN customers c ON c.id = s.customer_id";
+        let base_select = sale_header_select();
+        let count_select = select_sales("COUNT(*)");
 
         let (rows, total) = paged_query(
             c,
-            base_select,
-            count_select,
+            &base_select,
+            &count_select,
             &where_refs,
             &order_by,
             &params,
-            row_to_sale_header_with_name,
+            row_to_sale_header,
         )?;
 
         Ok(ListPage {
@@ -250,6 +244,15 @@ pub fn cmd_sales_period_summary(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    sales_period_summary(db, from_date, to_date, status)
+}
+
+pub(crate) fn sales_period_summary(
+    db: &Db,
+    from_date: Option<String>,
+    to_date: Option<String>,
+    status: Option<String>,
+) -> AppResult<SalesPeriodSummary> {
     let status_filter = status.as_deref().unwrap_or("final");
     db.with_raw(|c| {
         let mut wheres: Vec<String> = vec!["status = ?".to_string()];
@@ -268,11 +271,11 @@ pub fn cmd_sales_period_summary(
             }
         }
         let where_suffix = format!(" WHERE {}", wheres.join(" AND "));
-        let sql = format!(
-            "SELECT COUNT(*), COALESCE(SUM(total), 0), CAST(COALESCE(AVG(total), 0) AS INTEGER), \
-                    COALESCE(SUM(paid_amount), 0) FROM sales{}",
-            where_suffix
-        );
+        // Paid is each bill's effective paid, so collected + credit match the list's columns.
+        let sql = select_sales(
+            "COUNT(*), COALESCE(SUM(s.total), 0), CAST(COALESCE(AVG(s.total), 0) AS INTEGER), \
+             COALESCE(SUM(COALESCE(bp.paid, s.paid_amount)), 0)",
+        ) + &where_suffix;
         let arg_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
         let (count, total, avg, paid): (i64, i64, i64, i64) =
             c.query_row(&sql, arg_refs.as_slice(), |r| {
@@ -351,13 +354,15 @@ pub struct SalePayment {
     pub reference: Option<String>,
     pub note: Option<String>,
     pub created_at: i64,
+    pub created_by_name: Option<String>,
 }
 
 pub(crate) fn list_sale_payments(db: &Db, sale_id: i64) -> AppResult<Vec<SalePayment>> {
     db.with_raw(|c| {
         let mut stmt = c.prepare(
-            "SELECT id, mode, amount_paise, reference, note, created_at
-             FROM customer_payments WHERE sale_id = ?1 ORDER BY created_at, id",
+            "SELECT p.id, p.mode, p.amount_paise, p.reference, p.note, p.created_at, u.name
+             FROM customer_payments p LEFT JOIN users u ON u.id = p.created_by
+             WHERE p.sale_id = ?1 ORDER BY p.created_at, p.id",
         )?;
         let rows = stmt.query_map([sale_id], |r| {
             Ok(SalePayment {
@@ -367,6 +372,7 @@ pub(crate) fn list_sale_payments(db: &Db, sale_id: i64) -> AppResult<Vec<SalePay
                 reference: r.get(3)?,
                 note: r.get(4)?,
                 created_at: r.get(5)?,
+                created_by_name: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -447,6 +453,62 @@ mod tests {
     }
 
     #[test]
+    fn account_credit_settles_the_opening_balance_then_the_oldest_bills() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 0, 0);
+                 INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('Sharma Hardware', '9876500001', 1000, 0, 0);
+                 INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('Rakesh Painter', '9123400002', 1000, 0, 0);
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount, date) VALUES
+                   ('INV-A', 1, 'final', 1, 2000, 2000, 500, '2026-01-01'),
+                   ('INV-B', 1, 'final', 1, 3000, 3000, 0, '2026-02-01'),
+                   ('INV-C', 1, 'final', 1, 800, 500, 800, '2026-02-15'), -- paid 800, then 300 returned to the account
+                   ('INV-D', 1, 'final', 1, 1500, 1500, 0, '2026-03-01'),
+                   ('QTN-1', 1, 'quotation', 1, 900, 900, 0, '2026-03-02'),
+                   ('INV-W', NULL, 'final', 1, 700, 700, 700, '2025-12-01'),
+                   ('INV-R', 2, 'final', 1, 500, 500, 0, '2026-01-10');
+                 INSERT INTO customer_payments (customer_id, sale_id, mode, amount_paise, created_at) VALUES
+                   (1, 2, 'upi', 1000, 0), (1, NULL, 'cash', 2500, 0), (2, NULL, 'cash', 400, 0);",
+            )
+            .unwrap();
+        });
+        let page = list_sales_paged(&db, &ListQuery::default()).unwrap();
+        let sale = |no: &str| page.rows.iter().find(|s| s.no == no).unwrap();
+        let balance = |no: &str| sale(no).total - sale(no).effective_paid;
+
+        // Sharma's credit of 2800 (2500 on account + 300 returned) clears the opening
+        // 1000, then INV-A's 1500, then 300 of INV-B on top of its own 1000 payment.
+        // INV-C counts as paid in full, not 800: its extra 300 is that credit.
+        let paid = ["INV-A", "INV-B", "INV-C", "INV-D", "QTN-1", "INV-W", "INV-R"].map(|no| sale(no).effective_paid);
+        assert_eq!(paid, [2000, 1300, 500, 0, 0, 700, 0]);
+
+        // Σ bill balances + unpaid opening = the customer's outstanding.
+        let outstanding = |id: i64| -> i64 {
+            db.with_raw(|c| {
+                c.query_row(&format!("SELECT {} FROM customers c WHERE c.id = ?1", crate::commands::customers::OUTSTANDING_SQL), [id], |r| r.get(0))
+                    .unwrap()
+            })
+        };
+        let sharma = ["INV-A", "INV-B", "INV-C", "INV-D"].map(balance).iter().sum::<i64>();
+        assert_eq!(outstanding(1), sharma);
+        // Rakesh's 400 only reaches his 1000 opening, so 600 of it stays unpaid.
+        assert_eq!(outstanding(2), 600 + balance("INV-R"));
+
+        assert_eq!(crate::commands::sales::get(&db, 2).unwrap().unwrap().effective_paid, 1300);
+        let mut query = ListQuery::default();
+        query.filters.insert("unpaid".into(), serde_json::Value::Bool(true));
+        let unpaid = list_sales_paged(&db, &query).unwrap();
+        assert_eq!((nos(&unpaid), unpaid.total), (vec!["INV-B", "INV-D", "INV-R"], 3));
+
+        // Sorting by paid and the period summary use the same effective paid.
+        let by_paid = ListQuery { sort_field: Some("paid_amount".into()), sort_dir: Some("desc".into()), ..Default::default() };
+        assert_eq!(list_sales_paged(&db, &by_paid).unwrap().rows[0].no, "INV-A");
+        let summary = sales_period_summary(&db, None, None, None).unwrap();
+        assert_eq!((summary.count, summary.paid_paise), (6, 2000 + 1300 + 500 + 700));
+    }
+
+    #[test]
     fn returns_filter_by_sale_id() {
         let db = seeded();
         db.with_raw(|c| {
@@ -476,12 +538,13 @@ mod tests {
             )
             .unwrap();
         });
-        let got: Vec<(String, i64)> = list_sale_payments(&db, 1)
+        let got: Vec<(String, i64, Option<String>)> = list_sale_payments(&db, 1)
             .unwrap()
             .into_iter()
-            .map(|p| (p.mode, p.amount_paise))
+            .map(|p| (p.mode, p.amount_paise, p.created_by_name))
             .collect();
-        assert_eq!(got, vec![("upi".to_string(), 300), ("cash".to_string(), 200)]);
+        let by = Some("O".to_string());
+        assert_eq!(got, vec![("upi".to_string(), 300, by.clone()), ("cash".to_string(), 200, by)]);
         assert!(list_sale_payments(&db, 3).unwrap().is_empty());
     }
 }

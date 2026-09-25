@@ -102,6 +102,17 @@ export interface CartLine {
   shade_note?: string | null;
 }
 
+/** A khata payment recorded against one bill (cmd_list_sale_payments). */
+export interface SalePayment {
+  id: number;
+  mode: string;
+  amount_paise: number;
+  reference: string | null;
+  note: string | null;
+  created_at: number;
+  created_by_name: string | null;
+}
+
 export interface NewSale {
   customer_id: number | null;
   kind: "quotation" | "final" | "fbill";

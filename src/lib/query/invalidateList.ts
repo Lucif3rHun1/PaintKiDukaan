@@ -23,9 +23,12 @@ export function invalidateSaleDetails(qc: QueryClient): Promise<void> {
 }
 
 /** Everything that shows a customer's balance: detail and ledger pages, the
- *  list and its totals. Call after a payment or an edit to a customer. */
+ *  list and its totals, and bills' paid status (account credit settles the
+ *  oldest bills). Call after a payment or an edit to a customer. */
 export function invalidateCustomerViews(qc: QueryClient): Promise<unknown> {
   return Promise.all([
+    invalidateSaleDetails(qc),
+    invalidateList(qc, "cmd_list_sales_paged"),
     qc.invalidateQueries({ queryKey: ["customer"] }),
     qc.invalidateQueries({ queryKey: ["customer-outstanding"] }),
     qc.invalidateQueries({ queryKey: ["customer-ledger"] }),

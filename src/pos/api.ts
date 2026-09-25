@@ -27,6 +27,7 @@ import type {
   PurchaseCreated,
   PurchaseSummary,
   Sale,
+  SalePayment,
   SalesBreakdown,
   StockGroupRow,
   StockHealthSummary,
@@ -47,6 +48,8 @@ export const convertToFbill = (sourceId: number): Promise<number> =>
   isTauri() ? tauriInvoke<number>("cmd_convert_to_fbill", { source_id: sourceId }) : Promise.resolve(0);
 export const getSale = (id: number): Promise<Sale | null> =>
   isTauri() ? tauriInvoke<Sale | null>("cmd_get_sale", { id }) : Promise.resolve(null);
+export const listSalePayments = (saleId: number): Promise<SalePayment[]> =>
+  isTauri() ? tauriInvoke<SalePayment[]>("cmd_list_sale_payments", { sale_id: saleId }) : Promise.resolve([]);
 export const listSales = (fromDate?: string, toDate?: string, limit = 100): Promise<Sale[]> =>
   isTauri()
     ? tauriInvoke<Sale[]>("cmd_list_sales", { from_date: fromDate, to_date: toDate, limit })

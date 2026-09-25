@@ -22,7 +22,11 @@ pub struct Sale {
     pub subtotal: i64,
     pub bill_discount: i64,
     pub total: i64,
+    /// Taken at the counter.
     pub paid_amount: i64,
+    /// Counter + khata payments against the bill + its share of account credit
+    /// (`customers::bill_paid_cte`); `paid_amount` for quotations and FBills.
+    pub effective_paid: i64,
     pub payment_modes: Vec<PaymentSplit>,
     pub validity_days: Option<i64>,
     pub converted_from_id: Option<i64>,
@@ -314,36 +318,29 @@ pub(crate) fn load_items(c: &rusqlite::Connection, sale_id: i64) -> anyhow::Resu
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-pub(crate) fn row_to_sale_header(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sale> {
-    let modes_json: String = r.get(9)?;
-    let modes: Vec<PaymentSplit> = serde_json::from_str(&modes_json).unwrap_or_default();
-    Ok(Sale {
-        id: r.get(0)?,
-        no: r.get(1)?,
-        customer_id: r.get(2)?,
-        customer_name: None,
-        date: r.get(3)?,
-        status: r.get(4)?,
-        subtotal: r.get(5)?,
-        bill_discount: r.get(6)?,
-        total: r.get(7)?,
-        paid_amount: r.get(8)?,
-        payment_modes: modes,
-        validity_days: r.get(10)?,
-        converted_from_id: r.get(11)?,
-        user_id: r.get(12)?,
-        created_at: r.get::<_, i64>(13)?,
-        items: Vec::new(),
-        converted_from_no: None,
-        converted_to_id: None,
-        converted_to_no: None,
-        created_by_name: None,
-    })
+/// `SELECT {cols}` over sales `s` with its customer `c` and its `bill_paid` row
+/// `bp` joined; append a WHERE.
+pub(crate) fn select_sales(cols: &str) -> String {
+    format!(
+        "{}SELECT {cols} FROM sales s \
+         LEFT JOIN customers c ON c.id = s.customer_id \
+         LEFT JOIN bill_paid bp ON bp.sale_id = s.id",
+        customers::bill_paid_cte()
+    )
 }
 
-/// Like `row_to_sale_header` but reads customer_name from column 14
-/// (LEFT JOIN customers). Avoids N+1 per-row customer lookups.
-pub(crate) fn row_to_sale_header_with_name(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sale> {
+/// Sale header query, in the column order `row_to_sale_header` reads; append a
+/// WHERE. Includes the customer name and the bill's `effective_paid`.
+pub(crate) fn sale_header_select() -> String {
+    select_sales(
+        "s.id, s.no, s.customer_id, s.date, s.status, s.subtotal, s.bill_discount, \
+         s.total, s.paid_amount, s.payment_modes_json, s.validity_days, \
+         s.converted_from_id, s.user_id, s.created_at, \
+         COALESCE(c.name, ''), COALESCE(bp.paid, s.paid_amount) AS effective_paid",
+    )
+}
+
+pub(crate) fn row_to_sale_header(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sale> {
     let modes_json: String = r.get(9)?;
     let modes: Vec<PaymentSplit> = serde_json::from_str(&modes_json).unwrap_or_default();
     let cname: String = r.get(14)?;
@@ -358,6 +355,7 @@ pub(crate) fn row_to_sale_header_with_name(r: &rusqlite::Row<'_>) -> rusqlite::R
         bill_discount: r.get(6)?,
         total: r.get(7)?,
         paid_amount: r.get(8)?,
+        effective_paid: r.get(15)?,
         payment_modes: modes,
         validity_days: r.get(10)?,
         converted_from_id: r.get(11)?,

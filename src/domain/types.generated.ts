@@ -13,6 +13,9 @@ export type Sale = {
   id: number; no: string; customer_id: number | null; customer_name: string | null;
   date: string; status: string; subtotal: number; bill_discount: number;
   total: number; paid_amount: number; payment_modes: PaymentSplit[];
+  // paid_amount is the counter payment; effective_paid adds khata payments against
+  // the bill and its share of account credit (customers::bill_paid_cte).
+  effective_paid: number;
   validity_days: number | null; converted_from_id: number | null;
   user_id: number; created_at: number; items: SaleItem[];
   // Detail only (get_sale); null in lists.

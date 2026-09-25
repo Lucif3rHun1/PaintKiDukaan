@@ -58,7 +58,10 @@ export function PaymentForm({ customer, saleId, defaultAmount = 0, onSaved, onCa
       if (due > 0) setAmount(due);
     },
   });
-  useGlobalShortcuts({ onSave: () => formRef.current?.requestSubmit() });
+  const save = () => formRef.current?.requestSubmit();
+  useGlobalShortcuts({ onSave: save });
+  // Global like Alt+F: the form lives in a dialog, where page-scope keys are off.
+  useShortcut({ key: "F9", scope: "global", allowInInputs: true, description: "Save payment", onMatch: save });
 
   async function submit(e: React.SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -96,7 +99,7 @@ export function PaymentForm({ customer, saleId, defaultAmount = 0, onSaved, onCa
   return (
     <form ref={formRef} onSubmit={submit} className="grid gap-4">
       <div className="flex items-end justify-between border-b border-border pb-3">
-        <p className="text-sm text-muted-foreground">Balance due now</p>
+        <p className="text-sm text-muted-foreground">{saleId ? "Outstanding (all bills)" : "Balance due now"}</p>
         <div aria-live="polite" className="text-xl font-semibold">
           {balance.isPending ? (
             <Skeleton className="h-7 w-28" />
@@ -153,13 +156,16 @@ export function PaymentForm({ customer, saleId, defaultAmount = 0, onSaved, onCa
         />
       </Field>
 
+      {balance.data && amount > due ? (
+        <Alert variant="warning">More than the customer's outstanding. The extra stays on the account as credit.</Alert>
+      ) : null}
       {error ? <Alert variant="destructive">{error}</Alert> : null}
 
       <div className="flex justify-end gap-2 border-t border-border pt-4">
         <Button type="button" variant="secondary" onClick={onCancel} disabled={busy}>
           Cancel
         </Button>
-        <Button type="submit" loading={busy} disabled={busy} shortcut="Ctrl+S">
+        <Button type="submit" loading={busy} disabled={busy} shortcut="F9">
           Record payment
         </Button>
       </div>

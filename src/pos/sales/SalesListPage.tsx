@@ -167,7 +167,7 @@ export function SalesListPage({ onCreate }: Props) {
         header: "Paid",
         width: "7rem",
         align: "right",
-        cell: (s) => <Money paise={s.paid_amount} />,
+        cell: (s) => <Money paise={s.effective_paid} />,
       },
       {
         id: "balance",
@@ -175,7 +175,7 @@ export function SalesListPage({ onCreate }: Props) {
         width: "7rem",
         align: "right",
         // Only a bill is owed; FBills and quotations render "—".
-        cell: (s) => <Money paise={s.status === "final" ? s.total - s.paid_amount : 0} balance="receivable" />,
+        cell: (s) => <Money paise={s.status === "final" ? s.total - s.effective_paid : 0} balance="receivable" />,
       },
       {
         id: "status",

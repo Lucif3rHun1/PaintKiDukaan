@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { invalidateList, invalidateSaleDetails } from "../../lib/query";
@@ -10,9 +10,15 @@ const api = vi.hoisted(() => ({
   listReturnsPaged: vi.fn(),
   convertQuotation: vi.fn(),
   convertToFbill: vi.fn(),
+  listSalePayments: vi.fn(),
+}));
+const customerApi = vi.hoisted(() => ({
+  customerOutstanding: vi.fn(),
+  recordCustomerPayment: vi.fn(),
 }));
 
 vi.mock("../api", () => api);
+vi.mock("../../domain/customers/api", () => customerApi);
 
 import { SaleDetailPage } from "./SaleDetailPage";
 
@@ -28,6 +34,7 @@ function sale(over: Partial<Sale> = {}): Sale {
     bill_discount: 0,
     total: 50000,
     paid_amount: 0,
+    effective_paid: 0,
     payment_modes: [],
     validity_days: 15,
     converted_from_id: null,
@@ -54,6 +61,7 @@ describe("SaleDetailPage", () => {
     vi.clearAllMocks();
     window.location.hash = "#/sales/7";
     api.listReturnsPaged.mockResolvedValue({ rows: [], total: 0 });
+    api.listSalePayments.mockResolvedValue([]);
   });
 
   it("says a missing bill doesn't exist, without offering Retry", async () => {
@@ -74,7 +82,7 @@ describe("SaleDetailPage", () => {
   });
 
   it("keeps a loaded bill and its returns on screen when a refresh fails", async () => {
-    const bill = sale({ no: "INV-0007", status: "final", paid_amount: 50000 });
+    const bill = sale({ no: "INV-0007", status: "final", paid_amount: 50000, effective_paid: 50000 });
     api.getSale.mockResolvedValueOnce(bill).mockRejectedValueOnce(new Error("database is locked"));
     api.listReturnsPaged
       .mockResolvedValueOnce({
@@ -128,7 +136,7 @@ describe("SaleDetailPage", () => {
   });
 
   it("lists this bill's returns, each linking to the return", async () => {
-    api.getSale.mockResolvedValue(sale({ no: "INV-0007", status: "final", paid_amount: 50000 }));
+    api.getSale.mockResolvedValue(sale({ no: "INV-0007", status: "final", paid_amount: 50000, effective_paid: 50000 }));
     api.listReturnsPaged.mockResolvedValue({
       rows: [{ id: 3, no: "RET-0003", sale_id: 7, date: "2026-09-25", reason: null, refund_total: 30000, payment_modes: [], lines: [], created_at: 0, created_by: 1 }],
       total: 1,
@@ -137,5 +145,42 @@ describe("SaleDetailPage", () => {
     const link = await screen.findByRole("link", { name: /RET-0003/ });
     expect(link.getAttribute("href")).toBe("#/sales/return/3");
     expect(api.listReturnsPaged).toHaveBeenCalledWith(expect.objectContaining({ filters: { sale_id: 7 } }));
+  });
+
+  it("shows what later payments and account credit settled, and F7 records a payment against the bill (F9 saves)", async () => {
+    // 100 at the counter + a 50 UPI payment + 100 of account credit = 250 of 500 paid.
+    const bill = sale({
+      no: "INV-0007",
+      status: "final",
+      customer_id: 3,
+      customer_name: "sharma hardware",
+      paid_amount: 10000,
+      effective_paid: 25000,
+    });
+    api.getSale.mockResolvedValueOnce(bill).mockResolvedValue({ ...bill, effective_paid: 50000 });
+    api.listSalePayments.mockResolvedValue([
+      { id: 1, mode: "upi", amount_paise: 5000, reference: "UTR9", note: null, created_at: new Date(2026, 8, 25, 10, 5).getTime(), created_by_name: "Owner" },
+    ]);
+    customerApi.customerOutstanding.mockResolvedValue({ outstanding: 40000 });
+    customerApi.recordCustomerPayment.mockResolvedValue({ outstanding: 15000 });
+    renderPage();
+
+    expect(await screen.findByText("Paid from account")).toBeTruthy();
+    expect(screen.getByText(/UPI · UTR9 · by Owner/)).toBeTruthy();
+    expect(screen.getByText("Partial")).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "F7" });
+    const dialog = await screen.findByRole("dialog", { name: "Record payment · INV-0007" });
+    expect(dialog.textContent).toContain("Sharma Hardware · bill total");
+    expect(dialog.textContent).toContain("Outstanding (all bills)");
+    fireEvent.keyDown(window, { key: "F9" });
+
+    await waitFor(() =>
+      expect(customerApi.recordCustomerPayment).toHaveBeenCalledWith(
+        expect.objectContaining({ customer_id: 3, sale_id: 7, amount: 25000 }),
+      ),
+    );
+    expect(await screen.findByText("Paid")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Record payment/ })).toBeNull();
   });
 });
