@@ -543,8 +543,8 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Cashier,
     },
     CommandAcl {
-        name: "cmd_movements_for_item",
-        min_role: Role::Cashier,
+        name: "cmd_item_ledger_paged",
+        min_role: Role::Stocker,
     },
     CommandAcl {
         name: "cmd_adjust_stock",
@@ -638,7 +638,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_stock_health_summary",
-        min_role: Role::Cashier,
+        min_role: Role::Stocker,
     },
     CommandAcl {
         name: "cmd_list_sales_report_subgroups_paged",

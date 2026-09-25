@@ -3,7 +3,9 @@
 export type ReportSection = "sales" | "inventory" | "customers";
 
 export type Route =
-  | { tab: "dashboard" | "items" | "barcodes" | "day-close" | "settings" | "health" | "logs" }
+  | { tab: "dashboard" | "barcodes" | "day-close" | "settings" | "health" | "logs" }
+  | { tab: "items"; view: "list" | "new" }
+  | { tab: "items"; view: "detail" | "edit"; id: number }
   | { tab: "sales"; view: "list" | "new" | "return-list" | "return-new" }
   | { tab: "sales"; view: "detail" | "edit" | "return-detail"; id: number }
   | { tab: "inward"; view: "list" | "new" }
@@ -42,6 +44,10 @@ const ROUTES: ReadonlyArray<readonly [RegExp, (m: RegExpMatchArray) => Route]> =
   [/^inward$/, () => ({ tab: "inward", view: "list" })],
   [/^inward\/new$/, () => ({ tab: "inward", view: "new" })],
   [/^inward\/(\d+)$/, (m) => ({ tab: "inward", view: "detail", id: Number(m[1]) })],
+  [/^items$/, () => ({ tab: "items", view: "list" })],
+  [/^items\/new$/, () => ({ tab: "items", view: "new" })],
+  [/^items\/(\d+)$/, (m) => ({ tab: "items", view: "detail", id: Number(m[1]) })],
+  [/^items\/(\d+)\/edit$/, (m) => ({ tab: "items", view: "edit", id: Number(m[1]) })],
   [/^customers$/, () => ({ tab: "customers", view: "list" })],
   [/^customers\/(\d+)$/, (m) => ({ tab: "customers", view: "detail", id: Number(m[1]) })],
   [/^vendors$/, () => ({ tab: "vendors", view: "list" })],
@@ -51,7 +57,7 @@ const ROUTES: ReadonlyArray<readonly [RegExp, (m: RegExpMatchArray) => Route]> =
   [/^reports(?:\/(sales|inventory|customers))?$/, (m) => ({ tab: "sales-report", section: (m[1] ?? "sales") as ReportSection })],
   // Settings owns its sub-paths (category/item) and redirects unknown ones itself.
   [/^settings(?:\/.*)?$/, () => ({ tab: "settings" })],
-  [/^(items|barcodes|day-close|health|logs)$/, (m) => ({ tab: m[1] as "items" })],
+  [/^(barcodes|day-close|health|logs)$/, (m) => ({ tab: m[1] as "barcodes" })],
 ];
 
 export function parseHash(rawHash: string): Route {

@@ -57,6 +57,8 @@ pub struct SaleReturn {
 #[derive(Debug, Clone, Serialize)]
 pub struct SaleReturnLine {
     pub sale_item_id: i64,
+    /// None for formula/custom lines, which have no catalogue item.
+    pub item_id: Option<i64>,
     pub item_name: String,
     pub qty: f64,
     pub unit_type: String,
@@ -642,7 +644,7 @@ pub(crate) fn load_payment_modes(c: &rusqlite::Connection, returns: &mut [SaleRe
 fn load_lines(c: &rusqlite::Connection, ret: &mut SaleReturn) -> AppResult<()> {
     let mut stmt = c.prepare(
         "SELECT sil.sale_item_id, COALESCE(b.name || ' · ' || COALESCE(i.name, ''), COALESCE(i.name, '')),
-                sil.qty, COALESCE(si.unit_type, 'pcs'), sil.refund_paise, sil.shade_note
+                sil.qty, COALESCE(si.unit_type, 'pcs'), sil.refund_paise, sil.shade_note, si.item_id
          FROM sale_return_lines sil
          LEFT JOIN sale_items si ON si.id = sil.sale_item_id
          LEFT JOIN items i ON i.id = si.item_id
@@ -659,6 +661,7 @@ fn load_lines(c: &rusqlite::Connection, ret: &mut SaleReturn) -> AppResult<()> {
                 unit_type: r.get(3)?,
                 refund_paise: r.get(4)?,
                 shade_note: r.get(5)?,
+                item_id: r.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

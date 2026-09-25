@@ -43,6 +43,12 @@ export function requestGracefulQuit(requestConfirmation: () => void): void {
 const ItemList = lazy(() =>
   import("./domain/items/ItemList").then((m) => ({ default: m.ItemList })),
 );
+const ItemDetailPage = lazy(() =>
+  import("./domain/items/ItemDetailPage").then((m) => ({ default: m.ItemDetailPage })),
+);
+const ItemFormPage = lazy(() =>
+  import("./domain/items/ItemForm").then((m) => ({ default: m.ItemFormPage })),
+);
 const FormulasPage = lazy(() =>
   import("./domain/formulas/FormulasPage").then((m) => ({ default: m.FormulasPage })),
 );
@@ -580,14 +586,21 @@ export default function App() {
         </RoleGuard>
       )}
       {route.tab === "items" && (
-        <div className="flex h-full flex-col gap-3">
-          <PageHeader title="Items" description="Manage products, stock levels, pricing, and locations." accent="slate" />
-          <ErrorBoundary context="Items">
-            <Suspense fallback={<RouteFallback />}>
-              <ItemList role={role} />
-            </Suspense>
-          </ErrorBoundary>
-        </div>
+        <ErrorBoundary context="Items">
+          <Suspense fallback={<RouteFallback />}>
+            <div className="flex h-full flex-col">
+              {route.view === "detail" ? (
+                <ItemDetailPage key={route.id} id={route.id} role={role} />
+              ) : route.view === "edit" ? (
+                <ItemFormPage key={route.id} id={route.id} role={role} />
+              ) : route.view === "new" ? (
+                <ItemFormPage role={role} />
+              ) : (
+                <ItemList role={role} />
+              )}
+            </div>
+          </Suspense>
+        </ErrorBoundary>
       )}
       {route.tab === "formulas" && route.view === "list" ? (
         <div className="space-y-3">

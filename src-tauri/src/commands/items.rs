@@ -4,7 +4,7 @@
 //! returns different fields depending on the caller role. This is enforced
 //! server-side so a malicious frontend cannot see cost_paise as a cashier.
 
-use crate::commands::_util::case_fold_lower;
+use crate::commands::_util::{case_fold_lower, nullable};
 use crate::commands::auth::AppState;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
 use crate::error::{AppError, AppResult};
@@ -137,12 +137,15 @@ pub struct NewItem {
 }
 
 
+/// Only the fields being changed. On the `Option<Option<_>>` fields `null`
+/// clears the value and a missing key keeps it.
 #[derive(Debug, Deserialize)]
 pub struct ItemUpdate {
     pub name: Option<String>,
     pub brand: Option<String>,
     pub brand_id: Option<i64>,
-    pub category: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub category: Option<Option<String>>,
     pub unit: Option<String>,
     pub unit_code: Option<String>,
     pub unit_label: Option<String>,
@@ -151,12 +154,17 @@ pub struct ItemUpdate {
     pub sell_unit_id: Option<i64>,
     pub retail_price_paise: Option<i64>,
     pub cost_paise: Option<i64>,
-    pub promo_price_paise: Option<i64>,
-    pub label_line1: Option<String>,
-    pub label_line2: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub promo_price_paise: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub label_line1: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub label_line2: Option<Option<String>>,
     pub primary_location_id: Option<i64>,
-    pub sub_location_id: Option<i64>,
-    pub position: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub sub_location_id: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub position: Option<Option<String>>,
     pub min_stock: Option<f64>,
     pub barcode_format: Option<String>,
     pub barcode: Option<String>,
@@ -620,8 +628,8 @@ pub fn cmd_list_items_paged(
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let sort_field = sanitize_sort(query.sort_field.as_deref(), ITEMS_SORT_WHITELIST, "name");
-    // Non-owners cannot sort by sensitive fields (C1 leak)
-    let sort_field = if user.role != Role::Owner && (sort_field == "cost_paise" || sort_field == "current_qty") {
+    // Non-owners cannot sort by cost (C1 leak).
+    let sort_field = if user.role != Role::Owner && sort_field == "cost_paise" {
         "name".to_string()
     } else {
         sort_field
@@ -640,11 +648,6 @@ pub fn cmd_list_items_paged(
         let archived_only = query
             .filters
             .get("archived_only")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let low_stock_only = query
-            .filters
-            .get("low_stock_only")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
@@ -670,12 +673,14 @@ pub fn cmd_list_items_paged(
             wheres.push("i.category = ?".to_string());
             params.push(Box::new(category.to_string()));
         }
-        if low_stock_only {
-            wheres.push(
-                "i.id IN (SELECT item_id FROM stock_balances GROUP BY item_id \
-                 HAVING SUM(qty) <= (SELECT min_stock FROM items i2 WHERE i2.id = item_id))"
-                    .to_string(),
-            );
+        // Same buckets as `reports::stock_health_summary`; an item with no
+        // stock_balances rows has 0 on hand.
+        const QTY: &str = "COALESCE((SELECT SUM(qty) FROM stock_balances WHERE item_id = i.id), 0)";
+        match query.filters.get("stock_state").and_then(|v| v.as_str()) {
+            Some("low") => wheres.push(crate::commands::reports::stock_low_sql(QTY, "i.min_stock")),
+            Some("out") => wheres.push(format!("{QTY} = 0")),
+            Some("negative") => wheres.push(format!("{QTY} < 0")),
+            _ => {}
         }
 
         let where_refs: Vec<&str> = wheres.iter().map(|s| s.as_str()).collect();
@@ -733,7 +738,7 @@ pub fn cmd_list_items_paged(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn get_item(state: State<'_, AppState>, id: i64) -> AppResult<Item> {
+pub fn get_item(state: State<'_, AppState>, id: i64) -> AppResult<Option<Item>> {
     let guard = state
         .db
         .lock()
@@ -745,13 +750,11 @@ pub fn get_item(state: State<'_, AppState>, id: i64) -> AppResult<Item> {
             "SELECT i.id, i.sku_code, i.barcode, i.name, COALESCE(b.name, i.brand) AS brand, i.category, i.unit_code, i.unit_label, i.unit, i.units_per_pack, i.sell_unit, i.sell_unit_id, i.retail_price_paise, i.cost_paise, i.promo_price_paise, i.label_line1, i.label_line2, i.primary_location_id, i.sub_location_id, i.position, i.min_stock, i.barcode_format, i.is_active, i.created_at, i.updated_at, COALESCE(sb.qty, 0) AS current_qty, i.brand_id FROM items i LEFT JOIN brands b ON b.id = i.brand_id LEFT JOIN (SELECT item_id, SUM(qty) AS qty FROM stock_balances GROUP BY item_id) sb ON sb.item_id = i.id WHERE i.id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], row_to_item)?;
-        let mut item = match rows.next() {
-            Some(Ok(i)) => i,
-            Some(Err(e)) => return Err(e.into()),
-            None => return Err(AppError::NotFound(format!("item {id}"))),
+        let Some(mut item) = rows.next().transpose()? else {
+            return Ok(None);
         };
         item.strip_sensitive_for_role(&user.role);
-        Ok(item)
+        Ok(Some(item))
     })
 }
 

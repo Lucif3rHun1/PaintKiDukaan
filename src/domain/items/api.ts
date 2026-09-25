@@ -3,6 +3,7 @@
  * `lookup_item` returns a role-aware projection (owner/cashier/stocker).
  */
 import { invoke } from "../../lib/ipc";
+import { INLINE_ERROR_META } from "../../lib/query/meta";
 import type {
   Brand,
   ImportResult,
@@ -48,8 +49,53 @@ export async function listItems(filter: ItemFilter = {}): Promise<Item[]> {
   return invoke<Item[]>("list_items", { filter });
 }
 
-export async function getItem(id: number): Promise<Item> {
-  return invoke<Item>("get_item", { id });
+export async function getItem(id: number): Promise<Item | null> {
+  return invoke<Item | null>("get_item", { id });
+}
+
+export interface ItemLedgerRow {
+  id: number;
+  created_at: number;
+  location_id: number;
+  location_name: string | null;
+  kind: string;                 // sale | purchase | return | adjustment | …
+  qty: number;                  // signed: + in, − out
+  ref_kind: string | null;
+  ref_id: number | null;
+  ref_no: string | null;
+  party_name: string | null;    // null for a stocker
+  note: string | null;
+  user_name: string | null;
+  balance_after: number;        // on hand in the filtered scope after this row
+}
+
+interface LocationQty {
+  location_id: number;
+  location_name: string;
+  qty: number;
+}
+
+interface ItemLedgerPage {
+  rows: ItemLedgerRow[];
+  total: number;
+  balances: LocationQty[];      // every location, whatever the filter
+}
+
+export const ITEM_LEDGER_PAGE = 50;
+
+/** Newest first; `page` is 0-based. The detail page and the adjust dialog share this cache entry. */
+export function itemLedgerQuery(itemId: number, locationId: number | null, page = 0) {
+  return {
+    queryKey: ["item-ledger", itemId, locationId, page],
+    queryFn: () =>
+      invoke<ItemLedgerPage>("cmd_item_ledger_paged", {
+        item_id: itemId,
+        location_id: locationId,
+        limit: ITEM_LEDGER_PAGE,
+        offset: page * ITEM_LEDGER_PAGE,
+      }),
+    meta: INLINE_ERROR_META,
+  };
 }
 
 export async function lookupItem(code: string): Promise<ItemLookup | null> {

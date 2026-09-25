@@ -530,7 +530,7 @@ pub fn run() {
             commands::purchases::cmd_list_purchases_paged,
             commands::purchases::cmd_purchase_period_summary,
             commands::purchases::cmd_get_purchase,
-            commands::purchases::cmd_movements_for_item,
+            commands::item_ledger::cmd_item_ledger_paged,
             commands::purchases::cmd_adjust_stock,
             // Day Close (Slice C)
             commands::day_close::cmd_cash_sales_for,

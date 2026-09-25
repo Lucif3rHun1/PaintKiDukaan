@@ -514,7 +514,7 @@ fn get_item_owner_returns_full_item_with_cost() {
     let app = app_with_role("owner");
     let created = items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000))
         .unwrap();
-    let res = items::get_item(app.state::<AppState>(), created.id).unwrap();
+    let res = items::get_item(app.state::<AppState>(), created.id).unwrap().unwrap();
     assert_eq!(res.cost_paise, 5_000, "owner must see cost");
     assert_eq!(res.retail_price_paise, 10_000);
     assert_eq!(res.name, "Test Brush");
@@ -527,7 +527,7 @@ fn get_item_cashier_has_cost_zeroed() {
     let created = items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000))
         .unwrap();
     reauth(&app, "cashier");
-    let res = items::get_item(app.state::<AppState>(), created.id).unwrap();
+    let res = items::get_item(app.state::<AppState>(), created.id).unwrap().unwrap();
     assert_eq!(res.cost_paise, 0, "cashier must not see cost");
     assert_eq!(
         res.retail_price_paise, 10_000,
@@ -541,19 +541,19 @@ fn get_item_stocker_has_cost_zeroed() {
     let created = items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000))
         .unwrap();
     reauth(&app, "stocker");
-    let res = items::get_item(app.state::<AppState>(), created.id).unwrap();
+    let res = items::get_item(app.state::<AppState>(), created.id).unwrap().unwrap();
     assert_eq!(res.cost_paise, 0, "stocker must not see cost");
     assert_eq!(res.retail_price_paise, 10_000);
 }
 
 #[test]
-fn get_item_unknown_id_returns_not_found_for_all_roles() {
+fn get_item_unknown_id_returns_none_for_all_roles() {
     for role in ["owner", "cashier", "stocker"] {
         let app = app_with_role(role);
         let res = items::get_item(app.state::<AppState>(), 9_999_999);
         assert!(
-            matches!(res, Err(AppError::NotFound(_))),
-            "{role} must see NotFound for missing id, got: {res:?}"
+            matches!(res, Ok(None)),
+            "{role} must see None for missing id, got: {res:?}"
         );
     }
 }
@@ -1091,3 +1091,58 @@ fn to_title_case_normalizes_unit_casing() {
     assert_eq!(items::to_title_case("sqft tile"), "Sqft Tile");
 }
 
+
+#[test]
+fn list_paged_stock_state_filters_low_out_negative() {
+    let app = app_with_role("owner");
+    let mk = |barcode: &str, min: f64| {
+        let mut n = sample_new_item(0, 0);
+        n.barcode = Some(barcode.into());
+        n.min_stock = Some(min);
+        items::create_item(app.state::<AppState>(), n).unwrap().id
+    };
+    let (low, out, neg) = (mk("8900000201", 5.0), mk("8900000202", 5.0), mk("8900000203", 0.0));
+    app.state::<AppState>().db.lock().unwrap().as_ref().unwrap().with_raw(|c| {
+        for (id, qty) in [(low, 2.0), (neg, -1.0)] {
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, updated_at) VALUES (?1, ?2, ?3, 0)",
+                rusqlite::params![id, LOCATION_ID, qty],
+            )
+            .unwrap();
+        }
+    });
+    // A stocker may filter and sort by stock (B9); cost stays owner-only.
+    reauth(&app, "stocker");
+    let ids = |state: &str| {
+        let mut q = blank_list_query();
+        q.filters.insert("stock_state".into(), serde_json::Value::from(state));
+        q.sort_field = Some("current_qty".into());
+        let res = items::cmd_list_items_paged(app.state::<AppState>(), q).unwrap();
+        res.rows.iter().map(|r| r.id).collect::<Vec<_>>()
+    };
+    assert_eq!(ids("low"), vec![low]);
+    assert_eq!(ids("negative"), vec![neg]);
+    let outs = ids("out");
+    assert!(outs.contains(&out) && !outs.contains(&low) && !outs.contains(&neg));
+}
+
+#[test]
+fn update_null_clears_and_absent_keeps() {
+    let p: ItemUpdate = serde_json::from_str(r#"{"promo_price_paise":null,"position":null}"#).unwrap();
+    assert_eq!((p.promo_price_paise, p.position, p.category), (Some(None), Some(None), None));
+    let p: ItemUpdate = serde_json::from_str(r#"{"label_line1":"Asian"}"#).unwrap();
+    assert_eq!(p.label_line1, Some(Some("Asian".into())));
+
+    let app = app_with_role("owner");
+    let mut n = sample_new_item(0, 10_000);
+    n.promo_price_paise = Some(9_000);
+    n.position = Some("A1".into());
+    let created = items::create_item(app.state::<AppState>(), n).unwrap();
+    let cleared = items::update_item(
+        app.state::<AppState>(),
+        created.id,
+        serde_json::from_str(r#"{"promo_price_paise":null,"position":null}"#).unwrap(),
+    )
+    .unwrap();
+    assert_eq!((cleared.promo_price_paise, cleared.position), (None, None));
+}

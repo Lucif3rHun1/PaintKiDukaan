@@ -66,7 +66,7 @@ fn list_paged_low_stock_compares_each_item_to_its_own_min_stock() {
         offset: None,
     };
     q.filters
-        .insert("low_stock_only".into(), serde_json::Value::Bool(true));
+        .insert("stock_state".into(), serde_json::Value::String("low".into()));
 
     let res = items::cmd_list_items_paged(app.state::<AppState>(), q).unwrap();
     let ids: Vec<i64> = res.rows.iter().map(|r| r.id).collect();

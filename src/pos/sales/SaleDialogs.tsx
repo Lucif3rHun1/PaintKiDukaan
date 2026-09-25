@@ -72,7 +72,6 @@ export function SaleDialogs({
       >
         {open === "item" ? (
           <ItemForm
-            mode="create"
             onSaved={(item: Item) => {
               onClose();
               toast.success(`Item "${item.name}" created and added to the bill`);

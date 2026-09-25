@@ -46,7 +46,8 @@ export interface LedgerTableProps {
 
 type Row = LedgerEntry & { total?: boolean };
 
-const linkClass =
+/** A record reference link inside a ledger row. */
+export const recordLinkClass =
   "rounded font-mono tabular-nums text-foreground underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring whitespace-nowrap";
 
 /** Opening b/f, the period's records with a running balance, then Closing. No
@@ -75,7 +76,7 @@ export function LedgerTable({ ledger, loading, error, onRetry, debitLabel, credi
         width: "7.5rem",
         cell: (r) =>
           r.href ? (
-            <a href={r.href} onClick={(e) => e.stopPropagation()} className={linkClass}>
+            <a href={r.href} onClick={(e) => e.stopPropagation()} className={recordLinkClass}>
               {r.ref}
             </a>
           ) : (

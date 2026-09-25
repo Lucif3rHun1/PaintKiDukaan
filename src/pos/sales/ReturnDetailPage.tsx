@@ -130,7 +130,13 @@ function ReturnDetail({
                   <tr key={`${line.sale_item_id}-${idx}`} className="border-b border-border align-middle">
                     <td className="py-2 text-center text-xs text-muted-foreground tabular-nums">{idx + 1}</td>
                     <td className="py-2">
-                      <div className="font-medium text-foreground">{line.item_name}</div>
+                      {line.item_id !== null ? (
+                        <a href={routes.item(line.item_id)} className="font-medium text-foreground underline-offset-2 hover:underline">
+                          {line.item_name}
+                        </a>
+                      ) : (
+                        <div className="font-medium text-foreground">{line.item_name}</div>
+                      )}
                       {line.shade_note ? (
                         <div className="text-xs text-muted-foreground">shade {line.shade_note}</div>
                       ) : null}

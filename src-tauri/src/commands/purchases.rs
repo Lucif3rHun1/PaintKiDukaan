@@ -177,20 +177,6 @@ pub struct PurchaseCreated {
     pub purchase_number: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct StockMovement {
-    pub id: i64,
-    pub item_id: i64,
-    pub location_id: i64,
-    pub qty: f64,
-    pub r#type: String, // "inward" | "sale" | "adjust" | "transfer"
-    pub ref_type: Option<String>,
-    pub ref_id: Option<i64>,
-    pub reason: Option<String>,
-    pub user_id: i64,
-    pub created_at: i64,
-}
-
 // -----------------------------------------------------------------------------
 // Errors.
 // -----------------------------------------------------------------------------
@@ -219,6 +205,8 @@ pub enum PurchaseError {
     DuplicateBill { purchase_id: i64, purchase_number: String, bill_number: String },
     #[error("bill date cannot be in the future")]
     FutureBillDate,
+    #[error("only {current} in stock at this location")]
+    NegativeStock { current: f64 },
     #[error("db error: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("{0}")]
@@ -294,44 +282,6 @@ pub fn get(db: &Db, id: i64) -> Result<Option<Purchase>, PurchaseError> {
         let Some(mut p) = purchase else { return Ok(None) };
         p.items = load_items(c, p.id)?;
         Ok(Some(p))
-    })
-}
-
-/// Stock movements audit (used by the per-item Movements tab in Items
-/// detail). Slices A owns the table; we just expose the read.
-pub fn movements_for_item(
-    db: &Db,
-    item_id: i64,
-    limit: i64,
-) -> Result<Vec<StockMovement>, PurchaseError> {
-    db.with_conn(|c| -> Result<Vec<StockMovement>, PurchaseError> {
-        let limit = limit.clamp(1, 1000);
-            let mut stmt = c.prepare(
-                "SELECT sm.id, sm.item_id, sm.location_id, sm.qty, k.code, sm.ref_kind, sm.ref_id, sm.note, sm.created_at, sm.created_by
-                 FROM stock_movements sm
-                 JOIN stock_movement_kinds k ON k.id = sm.kind_id
-                 WHERE sm.item_id = ?1
-                 ORDER BY sm.id DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![item_id, limit], |r| {
-                Ok(StockMovement {
-                    id: r.get(0)?,
-                    item_id: r.get(1)?,
-                    location_id: r.get(2)?,
-                    qty: r.get(3)?,
-                    r#type: r.get(4)?,
-                    ref_type: r.get(5)?,
-                    ref_id: r.get(6)?,
-                    reason: r.get(7)?,
-                    user_id: r.get(9)?,
-                    created_at: r.get::<_, i64>(8)?,
-                })
-            })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
     })
 }
 
@@ -538,12 +488,7 @@ pub fn adjust_stock(
                 |r| r.get(0),
             )?;
             if current + req.qty < 0.0 {
-                return Err(PurchaseError::Other(anyhow::anyhow!(
-                    "stock would go negative at location {} (current: {}, reduce: {})",
-                    req.location_id,
-                    current,
-                    req.qty.abs()
-                )));
+                return Err(PurchaseError::NegativeStock { current });
             }
         }
         insert_stock_movement(
@@ -634,6 +579,7 @@ impl From<PurchaseError> for AppError {
                 existing_id: purchase_id,
             },
             PurchaseError::FutureBillDate => AppError::Validation("bill date cannot be in the future".into()),
+            e @ PurchaseError::NegativeStock { .. } => AppError::Validation(e.to_string()),
             PurchaseError::Db(err) => AppError::Db(err),
             PurchaseError::Other(err) => AppError::Internal(err.to_string()),
         }
@@ -783,21 +729,6 @@ pub fn cmd_get_purchase(state: tauri::State<'_, AppState>, id: i64) -> AppResult
         p.strip_cost_for_role(&user.role);
     }
     Ok(purchase)
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn cmd_movements_for_item(
-    state: tauri::State<'_, AppState>,
-    item_id: i64,
-    limit: Option<i64>,
-) -> AppResult<Vec<StockMovement>> {
-    crate::security::ipc_auth::authorize_err("cmd_movements_for_item", state.inner())?;
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    Ok(movements_for_item(db, item_id, limit.unwrap_or(200))?)
 }
 
 // -----------------------------------------------------------------------------
@@ -992,10 +923,10 @@ mod tests {
         assert_eq!(p.items[0].qty, 3.0);
 
         // Stock movement: +3 base units.
-        let moves = movements_for_item(&db, 1, 10).expect("moves");
+        let moves = crate::commands::item_ledger::item_ledger(&db, 1, None, true, 10, 0).expect("moves").rows;
         assert_eq!(moves.len(), 1);
         assert_eq!(moves[0].qty, 3.0);
-        assert_eq!(moves[0].r#type, "purchase");
+        assert_eq!(moves[0].kind, "purchase");
     }
 
     /// A non-finite qty must be rejected before it reaches the ledger — every

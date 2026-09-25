@@ -60,4 +60,12 @@ describe("seedLabels", () => {
     expect(window.location.hash).toBe("#/inward/9");
     expect(toast.warning).toHaveBeenCalledWith("No labels to print · 1 item skipped: Item #7");
   });
+
+  it("reprints with the stored lines, a null line printing blank", async () => {
+    items.getItem.mockResolvedValue(item(1, "red paint", "111"));
+
+    await seedLabels([{ item_id: 1, qty: 1, line1: null, line2: "Old Name" }], "Reprint");
+
+    expect(useLabelBatchSeed.getState().rows[0].label).toMatchObject({ line1: undefined, line2: "Old Name", barcode: "111" });
+  });
 });

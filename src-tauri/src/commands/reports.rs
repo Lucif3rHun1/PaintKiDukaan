@@ -5,14 +5,12 @@
 //! - Stock: by location, low-stock threshold, brand/category group totals.
 //! - Outstanding: customers with outstanding > 0 (no aging buckets in M1),
 //!   and a vendor outstanding total.
-//! - Movements audit: per-item stock_movements history (already exposed by
-//!   purchases.rs; we re-export the type here for the frontend).
+//! - Per-item stock movements live in `item_ledger.rs`.
 
 use rusqlite::params;
 use serde::Serialize;
 
 use crate::commands::auth::AppState;
-use crate::commands::purchases::StockMovement;
 use crate::commands::sales::date_to_ms;
 use crate::db::list::{sanitize_dir, sanitize_sort, ListPage, ListQuery};
 use crate::db::Db;
@@ -323,21 +321,6 @@ pub fn outstanding_report(db: &Db) -> Result<OutstandingReport, ReportsError> {
             vendors,
             vendor_total: ven_total,
         })
-    })
-}
-
-// -----------------------------------------------------------------------------
-// Movements audit (re-export from purchases.rs for the frontend).
-// -----------------------------------------------------------------------------
-
-pub fn movements_for_item(
-    db: &Db,
-    item_id: i64,
-    limit: i64,
-) -> Result<Vec<StockMovement>, ReportsError> {
-    crate::commands::purchases::movements_for_item(db, item_id, limit).map_err(|e| match e {
-        crate::commands::purchases::PurchaseError::Db(r) => ReportsError::Db(r),
-        other => ReportsError::Other(anyhow::anyhow!(other.to_string())),
     })
 }
 
@@ -863,13 +846,20 @@ pub struct StockHealthSummary {
     pub retail_value_paise: i64,
 }
 
+/// The "low stock" bucket over a quantity and a min-stock SQL expression;
+/// shared with the items list's `stock_state=low` filter so the counts match.
+pub fn stock_low_sql(qty: &str, min: &str) -> String {
+    format!("({qty} > 0 AND {min} > 0 AND {qty} <= {min})")
+}
+
 pub fn stock_health_summary(db: &Db) -> Result<StockHealthSummary, ReportsError> {
+    let low = stock_low_sql("total_qty", "min_stock");
     db.with_conn(|c| -> Result<StockHealthSummary, ReportsError> {
         let row = c.query_row(
-            "SELECT
+            &format!("SELECT
                 COUNT(*) AS total_active_items,
-                COALESCE(SUM(CASE WHEN total_qty > 0 AND (min_stock = 0 OR total_qty > min_stock) THEN 1 ELSE 0 END), 0) AS healthy_count,
-                COALESCE(SUM(CASE WHEN total_qty > 0 AND min_stock > 0 AND total_qty <= min_stock THEN 1 ELSE 0 END), 0) AS low_count,
+                COALESCE(SUM(CASE WHEN total_qty > 0 AND NOT {low} THEN 1 ELSE 0 END), 0) AS healthy_count,
+                COALESCE(SUM(CASE WHEN {low} THEN 1 ELSE 0 END), 0) AS low_count,
                 COALESCE(SUM(CASE WHEN total_qty = 0 THEN 1 ELSE 0 END), 0) AS zero_count,
                 COALESCE(SUM(CASE WHEN total_qty < 0 THEN 1 ELSE 0 END), 0) AS negative_count,
                 CAST(COALESCE(SUM(CASE WHEN total_qty > 0 THEN total_qty * retail_price_paise ELSE 0 END), 0) AS INTEGER) AS retail_value_paise
@@ -880,7 +870,7 @@ pub fn stock_health_summary(db: &Db) -> Result<StockHealthSummary, ReportsError>
                 LEFT JOIN stock_balances sb ON sb.item_id = i.id
                 WHERE i.is_active = 1
                 GROUP BY i.id
-             )",
+             )"),
             [],
             |r| {
                 Ok(StockHealthSummary {

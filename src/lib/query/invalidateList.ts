@@ -67,5 +67,7 @@ export function invalidateStockViews(qc: QueryClient): Promise<unknown> {
     invalidateList(qc, "cmd_list_items_paged"),
     invalidateListMetrics(qc, "stock_health_summary"),
     invalidateDashboard(qc),
+    qc.invalidateQueries({ queryKey: ["item"] }),
+    qc.invalidateQueries({ queryKey: ["item-ledger"] }),
   ]);
 }

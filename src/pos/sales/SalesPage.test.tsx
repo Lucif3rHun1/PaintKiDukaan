@@ -110,7 +110,7 @@ describe("SalesPage", () => {
     renderPage();
 
     await addItemByKeyboard();
-    expect(screen.getByText("Low · 3")).toBeInTheDocument();
+    expect(screen.getByText("Low 3")).toBeInTheDocument();
 
     press("F3");
     const picker = await screen.findByRole("combobox", { name: "Search customer" });

@@ -29,7 +29,7 @@ function ret(over: Partial<SaleReturn> = {}): SaleReturn {
       { mode: "balance", amount: 4000 },
     ],
     lines: [
-      { sale_item_id: 11, item_name: "Asian · Tractor Emulsion", qty: 2.5, unit_type: "kg", refund_paise: 4000, shade_note: "Ivory" },
+      { sale_item_id: 11, item_id: 42, item_name: "Asian · Tractor Emulsion", qty: 2.5, unit_type: "kg", refund_paise: 4000, shade_note: "Ivory" },
     ],
     created_at: new Date(2026, 8, 24, 18, 31).getTime(),
     created_by: 1,
@@ -72,6 +72,7 @@ describe("ReturnDetailPage", () => {
 
     expect(screen.getByRole("link", { name: "INV-0007" }).getAttribute("href")).toBe("#/sales/7");
     expect(screen.getByRole("link", { name: "Sharma Hardware" }).getAttribute("href")).toBe("#/customers/5");
+    expect(screen.getByRole("link", { name: "Asian · Tractor Emulsion" }).getAttribute("href")).toBe("#/items/42");
     expect(screen.getByText("Dues")).toBeTruthy();
     expect(screen.getByText(/by Ramesh · Reason: wrong shade/)).toBeTruthy();
   });

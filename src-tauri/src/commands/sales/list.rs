@@ -545,7 +545,8 @@ mod tests {
             (ret.sale_no.as_str(), ret.sale_date.as_str(), ret.customer_name.as_deref(), ret.created_by_name.as_deref()),
             ("INV-1", "2026-09-20", Some("Sharma Hardware"), Some("O"))
         );
-        assert_eq!((ret.lines[0].unit_type.as_str(), ret.lines[0].qty, ret.lines[0].refund_paise), ("kg", 2.5, 40));
+        let l = &ret.lines[0];
+        assert_eq!((l.unit_type.as_str(), l.qty, l.refund_paise, l.item_id), ("kg", 2.5, 40, None));
         assert_eq!(ret.payment_modes[0].amount, 100);
         assert!(crate::commands::sales::get_return(&db, 9).unwrap().is_none());
     }

@@ -60,7 +60,6 @@ export function InwardDialogs({ open, onClose, vendorName, onVendorCreated, onIt
         size="lg"
       >
         <ItemForm
-          mode="create"
           onSaved={(it: Item) => {
             onClose();
             onItemCreated(it);

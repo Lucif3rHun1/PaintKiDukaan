@@ -8,6 +8,7 @@
 
 
 use crate::common::*;
+use paintkiduakan_lib::commands::item_ledger;
 use paintkiduakan_lib::commands::purchases::{self, create_inward, InwardLine, NewPurchase, PurchaseError};
 
 // ---- cmd_create_inward (happy) -------------------------------------------
@@ -61,10 +62,10 @@ fn create_inward_with_vendor_inserts_purchase_lines_and_stock_movements() {
     // one `purchase` movement per line. (No sale movements yet on this
     // inventory because seed_initial_stock uses an opening-stock inward
     // whose movement kind is also `purchase` — see below.)
-    let moves = purchases::movements_for_item(&fx.db, ITEM_RED_ID, 50).expect("moves");
+    let moves = item_ledger::item_ledger(&fx.db, ITEM_RED_ID, None, true, 50, 0).expect("moves").rows;
     let purchase_moves: i64 = moves
         .iter()
-        .filter(|m| m.r#type == "purchase")
+        .filter(|m| m.kind == "purchase")
         .map(|m| m.qty as i64)
         .sum();
     assert_eq!(purchase_moves, 110, "expected 100 seed + 10 new for Red");

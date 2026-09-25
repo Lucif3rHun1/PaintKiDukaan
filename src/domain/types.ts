@@ -120,7 +120,7 @@ export interface LabelPrintRecord {
   format: string;
   line1: string | null;
   line2: string | null;
-  createdAt: string;
+  createdAt: number;
   userName: string | null;
   tsplConfig: string | null;
   printer: string | null;
@@ -421,6 +421,7 @@ export interface SaleReturn {
 
 export interface SaleReturnLine {
   sale_item_id: number;
+  item_id: number | null;       // null for formula/custom lines
   item_name: string;
   qty: number;
   unit_type: string;

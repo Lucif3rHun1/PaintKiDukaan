@@ -21,6 +21,8 @@ export const routes = {
   vendor: (id: number) => `#/vendors/${id}`,
   items: "#/items",
   item: (id: number) => `#/items/${id}`,
+  newItem: "#/items/new",
+  editItem: (id: number) => `#/items/${id}/edit`,
   formulas: "#/formulas",
   labels: "#/barcodes",
   reports: (section: ReportSection) => `#/reports/${section}`,

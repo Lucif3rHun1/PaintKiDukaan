@@ -179,19 +179,6 @@ export interface Purchase {
   items: PurchaseItem[];   // only getPurchase fills it; lists carry line_count
 }
 
-export interface StockMovement {
-  id: number;
-  item_id: number;
-  location_id: number;
-  qty: number;             // INTEGER base units; sale negative, inward positive
-  type: "inward" | "sale" | "adjust" | "transfer";
-  ref_type: string | null;
-  ref_id: number | null;
-  reason: string | null;
-  user_id: number;
-  created_at: number;
-}
-
 // ---- Day close (preview/totals live in generated module) ----
 
 export interface CashSalesSummary {

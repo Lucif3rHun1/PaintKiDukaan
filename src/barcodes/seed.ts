@@ -39,23 +39,35 @@ export const useLabelBatchSeed = create<LabelBatchSeed>((set, get) => ({
 }));
 /** Queue one label per whole base unit of each line (at least one) and open the
  *  labels page. An item without a barcode gets one generated; an item that can't
- *  be loaded or given a barcode is skipped and named in the toast. */
-export async function seedLabels(lines: readonly { item_id: number; qty: number }[], source: string): Promise<void> {
+ *  be loaded or given a barcode is skipped and named in the toast. A reprint
+ *  passes the lines it printed with (null prints that line blank). */
+export async function seedLabels(
+  lines: readonly { item_id: number; qty: number; line1?: string | null; line2?: string | null }[],
+  source: string,
+): Promise<void> {
   const startHash = window.location.hash;
   try {
-    const [shopName, brands] = await Promise.all([loadString(getSetting, "shop_name"), listBrands()]);
+    // A stocker can't read settings yet (B26, S17): print without the shop name, as the labels page does.
+    const [shopName, brands] = await Promise.all([loadString(getSetting, "shop_name").catch(() => ""), listBrands()]);
     const skipped: string[] = [];
     const loadLabel = async (id: number): Promise<BatchLabel | null> => {
       let name = `Item #${id}`;
       try {
         const item = await getItem(id);
+        if (!item) throw new Error("item not found");
         name = formatItemName(item, brands);
         let barcode = item.barcode;
         if (!barcode) {
           barcode = await previewNextBarcode(item.brand_id ?? null, item.name);
           await updateItem(id, { barcode });
         }
-        return { barcode, line1: shopName || undefined, line2: name, sku: item.sku_code ?? undefined };
+        // The item's own label lines win; the shop name and item name fill in.
+        return {
+          barcode,
+          line1: item.label_line1 || shopName || undefined,
+          line2: item.label_line2 || name,
+          sku: item.sku_code ?? undefined,
+        };
       } catch (e) {
         console.warn(`[seedLabels] skipped ${name}:`, e);
         skipped.push(name);
@@ -69,8 +81,9 @@ export async function seedLabels(lines: readonly { item_id: number; qty: number 
       if (!labels.has(line.item_id)) labels.set(line.item_id, await loadLabel(line.item_id));
       const label = labels.get(line.item_id);
       if (!label) continue;
+      const printed = "line1" in line ? { line1: line.line1 ?? undefined, line2: line.line2 ?? undefined } : {};
       for (let i = 0; i < Math.max(1, Math.floor(line.qty)); i++) {
-        rows.push({ id: rows.length + 1, label: { ...label }, itemId: line.item_id, itemName: label.line2 ?? "" });
+        rows.push({ id: rows.length + 1, label: { ...label, ...printed }, itemId: line.item_id, itemName: label.line2 ?? "" });
       }
     }
 

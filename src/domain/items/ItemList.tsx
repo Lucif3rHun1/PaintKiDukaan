@@ -1,207 +1,252 @@
-/**
- * ItemList — inventory CRUD + stock movement surface.
- *
- * Wires Add/Edit/Archive/Print-label + nav to Inward/Outward.
- * Dark zinc theme consistent with the rest of the app shell.
- * Keyboard (page scope, gated by mode === "list" + role):
- *   F2 — focus search
- *   F5 — refresh list
- *   F6 — new item (canEdit only)
- *   Esc — clear search
- * While ItemForm is mounted (mode !== "list"), its own form shortcuts take over.
- *
- * Renders via <DataList> server source (cmd_list_items_paged).
- */
-import { useCallback, useEffect, useMemo, useState } from "react";
-import {
-  Archive,
-  ArrowDownToLine,
-  ArrowUpFromLine,
-  Barcode,
-  Edit3,
-  FileUp,
-  IndianRupee,
-  PackagePlus,
-  Printer,
-  TriangleAlert,
-  TrendingDown,
-  Sparkles,
-} from "lucide-react";
+// Items list — template A: header with count, one stock summary line, then the
+// table with search and filters kept in the hash query. A row opens the item's
+// page; creating and editing happen on their own routes.
+
+import { useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Archive, ArrowDownToLine, Eye, FileUp, Package, Pencil, Plus, Printer, Scale, Sparkles } from "lucide-react";
 
 import {
   ActionMenu,
-  Alert,
   Badge,
   Button,
   DataList,
   DownloadMenu,
   EmptyState,
-  InlineDialog,
-  MetricCard,
   Money,
+  PageHeader,
   Select,
+  StockStatusBadge,
+  SummaryLine,
+  type ColumnDef,
 } from "../../components/ui";
-import type { ColumnDef } from "../../components/ui";
-import { formatRupeesFromPaise } from "../../lib/money";
-import { toast } from "../../lib/feedback/toast";
-import { invalidateList, invalidateStockViews } from "../../lib/query";
-import { adjustStock, getSetting, listBrands, listItemsPaged, listStockHealthSummary, normalizeItemNames, updateItem } from "./api";
-import { formatItemName } from "./display";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Brand, Item, SubLocation } from "../types";
-import { ItemForm } from "./ItemForm";
-import { CsvImportDialog } from "./CsvImportDialog";
-import { printLabel } from "../../pos/print";
-import { listLocations, listSubLocations } from "../locations/api";
-import type { Location } from "../types";
-import { useLabelBatchSeed, type SeedRow } from "../../barcodes/seed";
-import { extractError } from "../../lib/extractError";
 import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
-import { useShortcut } from "../../lib/shortcuts";
+import { toast } from "../../lib/feedback/toast";
+import { extractError } from "../../lib/extractError";
+import { INLINE_ERROR_META, invalidateStockViews, useServerListQuery } from "../../lib/query";
+import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
+import { routes } from "../../lib/routes";
+import { useShortcut } from "../../lib/shortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
-import { createInward } from "../../pos/api";
-import type { NewPurchase } from "../../pos/types";
-import { canDo } from "../../lib/security/acl";
-import { Skeleton } from "boneyard-js/react";
+import type { Role } from "../../lib/security/state";
+import { seedLabels } from "../../barcodes/seed";
+import { listLocations, listSubLocations } from "../locations/api";
+import { listCategories } from "../categories/api";
+import type { Item } from "../types";
+import { listBrands, listItemsPaged, listStockHealthSummary, normalizeItemNames, updateItem } from "./api";
+import { formatItemName } from "./display";
+import { CsvImportDialog } from "./CsvImportDialog";
+import { StockAdjustDialog } from "./StockAdjustDialog";
+import { ArchiveItemDialog } from "./ArchiveItemDialog";
 
 interface Props {
-  role: "owner" | "cashier" | "stocker";
+  role: Role;
 }
 
-type Mode = "list" | "create" | "edit" | "view";
-type ItemSortField = "name" | "sku" | "stock" | "retail";
-type SortDirection = "asc" | "desc";
+const PAGE_SIZE = 100;
 
-const ITEM_PAGE_SIZE = 100;
+const STOCK_STATES: [string, string][] = [["", "All"], ["low", "Low"], ["out", "Out"], ["negative", "Negative"]];
 
 export function ItemList({ role }: Props) {
+  const isOwner = role === "owner";
+  const canEdit = role !== "cashier";
   const queryClient = useQueryClient();
-  const [locations, setLocations] = useState<Location[]>([]);
-  const [subLocations, setSubLocations] = useState<SubLocation[]>([]);
-  const [brands, setBrands] = useState<Brand[]>([]);
-  const [lowStockOnly, setLowStockOnly] = useState(false);
-  const [activeFilter, setActiveFilter] = useState<"active" | "archived" | "all">("active");
-  const [sortField, setSortField] = useState<ItemSortField>("name");
-  const [sortDirection, setSortDirection] = useState<SortDirection>("asc");
-  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
-
-  const [mode, setMode] = useState<Mode>("list");
-  const [editing, setEditing] = useState<Item | null>(null);
+  const [query, setQuery] = useHashQuery({ q: "", brand: "", category: "", stock: "", status: "" });
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [confirm, setConfirm] = useState<"bulk" | "normalise" | null>(null);
+  const [archiveItem, setArchiveItem] = useState<Item | null>(null);
+  const [adjustItem, setAdjustItem] = useState<Item | null>(null);
   const [importOpen, setImportOpen] = useState(false);
-  const [stockAdjustItem, setStockAdjustItem] = useState<Item | null>(null);
-  const [stockAdjustQty, setStockAdjustQty] = useState("");
-  const [stockAdjustDir, setStockAdjustDir] = useState<"add" | "reduce">("add");
-  const [adjustBusy, setAdjustBusy] = useState(false);
-  const [normalizeBusy, setNormalizeBusy] = useState(false);
-  const [archiveConfirmItem, setArchiveConfirmItem] = useState<Item | null>(null);
 
-
-  const canEdit = role === "owner" || role === "stocker";
-  const isStocker = role === "stocker";
-
-  const stockHealth = useQuery({
+  const metrics = useQuery({
     queryKey: ["list-metrics", "stock_health_summary"],
     queryFn: listStockHealthSummary,
+    meta: INLINE_ERROR_META,
+  });
+  const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands, meta: INLINE_ERROR_META }).data ?? [];
+  const categories = useQuery({ queryKey: ["categories"], queryFn: listCategories, meta: INLINE_ERROR_META }).data ?? [];
+  const locations = useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false), meta: INLINE_ERROR_META }).data ?? [];
+  const subLocations = useQuery({ queryKey: ["sub-locations", null], queryFn: () => listSubLocations(), meta: INLINE_ERROR_META }).data ?? [];
+
+  const filters = useMemo(() => ({
+    ...(query.brand ? { brand: query.brand } : {}),
+    ...(query.category ? { category: query.category } : {}),
+    ...(query.stock ? { stock_state: query.stock } : {}),
+    ...(query.status === "archived" ? { archived_only: true } : query.status === "all" ? { include_inactive: true } : {}),
+  }), [query.brand, query.category, query.stock, query.status]);
+
+  const list = useServerListQuery<Item>({
+    endpoint: "cmd_list_items_paged",
+    pageSize: PAGE_SIZE,
+    initialSort: { field: "name", dir: "asc" },
+    initialSearch: query.q,
+    filters,
+    clientFn: listItemsPaged,
   });
 
-  function sortFieldToServer(f: ItemSortField): string {
-    if (f === "sku") return "sku_code";
-    if (f === "stock") return "current_qty";
-    if (f === "retail") return "retail_price_paise";
-    return "name";
-  }
-
-  const serverSource = useMemo(() => ({
-    endpoint: "cmd_list_items_paged",
-    pageSize: ITEM_PAGE_SIZE,
-    filters: {
-      low_stock_only: lowStockOnly,
-      include_inactive: activeFilter === "all",
-      archived_only: activeFilter === "archived",
-    },
-    sortField: sortFieldToServer(sortField),
-    sortDir: sortDirection,
-    onSortChange: (field: string | null, dir: "asc" | "desc" | null) => {
-      if (!field || !dir) {
-        setSortField("name");
-        setSortDirection("asc");
-        return;
-      }
-      // ponytail: server uses snake_case sort fields, client uses camelCase enum.
-      // Reverse-map so column header click updates local state correctly.
-      const localField: ItemSortField =
-        field === "sku_code" ? "sku" :
-        field === "current_qty" ? "stock" :
-        field === "retail_price_paise" ? "retail" :
-        "name";
-      setSortField(localField);
-      setSortDirection(dir);
-    },
-    clientFn: listItemsPaged,
-  }), [lowStockOnly, activeFilter, sortField, sortDirection]);
-
   useEffect(() => {
-    listLocations(false)
-      .then((d) => setLocations(d ?? []))
-      .catch((e) => {
-        console.error("[ItemList] failed to load locations", e);
-        setLocations([]);
-      });
-    listSubLocations()
-      .then((d) => setSubLocations(d ?? []))
-      .catch((e) => {
-        console.error("[ItemList] failed to load sub-locations", e);
-        setSubLocations([]);
-      });
-    listBrands()
-      .then((d) => setBrands(d ?? []))
-      .catch((e) => {
-        console.error("[ItemList] failed to load brands", e);
-        setBrands([]);
-      });
-  }, []);
+    setQuery({ q: list.debouncedSearch });
+  }, [list.debouncedSearch, setQuery]);
 
-  const locationNameById = useMemo(() => {
-    const map = new Map<number, string>();
-    for (const loc of locations) map.set(loc.id, loc.name);
-    return map;
-  }, [locations]);
+  const locationName = useMemo(() => new Map(locations.map((l) => [l.id, l.name])), [locations]);
+  const subLocationName = useMemo(() => new Map(subLocations.map((s) => [s.id, s.name])), [subLocations]);
+  const brandById = useMemo(() => new Map(brands.map((b) => [b.id, b])), [brands]);
 
-  const brandPrefixById = useMemo(() => {
-    const map = new Map<number, string>();
-    for (const b of brands) if (b.prefix) map.set(b.id, b.prefix);
-    return map;
-  }, [brands]);
+  const columns = useMemo<ColumnDef<Item>[]>(() => {
+    const location = (i: Item) =>
+      [
+        i.primary_location_id != null ? locationName.get(i.primary_location_id) : null,
+        i.sub_location_id != null ? subLocationName.get(i.sub_location_id) : null,
+        i.position?.trim(),
+      ].filter(Boolean).join(" › ");
+    return [
+      {
+        id: "sku",
+        header: "SKU",
+        width: "7.5rem",
+        sortField: "sku_code",
+        sortable: true,
+        cell: (i) => <span className="font-mono text-xs text-muted-foreground">{i.sku_code}</span>,
+      },
+      {
+        id: "name",
+        header: "Item",
+        flex: true,
+        minWidth: "14rem",
+        sortField: "name",
+        sortable: true,
+        cell: (i) => {
+          const name = formatItemName(i, brands, { style: "prefix" });
+          return (
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="truncate font-medium text-foreground" title={name}>{name}</span>
+              {!i.is_active ? <Badge variant="muted" size="sm">Archived</Badge> : null}
+            </div>
+          );
+        },
+      },
+      {
+        id: "location",
+        header: "Location",
+        width: "11rem",
+        cell: (i) => <span className="truncate text-muted-foreground">{location(i)}</span>,
+      },
+      ...(isOwner
+        ? [{
+            id: "cost",
+            header: "Cost",
+            width: "7rem",
+            align: "right" as const,
+            sortField: "cost_paise",
+            sortable: true,
+            cell: (i: Item) => <Money paise={i.cost_paise} />,
+          }]
+        : []),
+      {
+        id: "retail",
+        header: "Retail",
+        width: "7rem",
+        align: "right",
+        sortField: "retail_price_paise",
+        sortable: true,
+        cell: (i) => (i.retail_price_paise ? <Money paise={i.retail_price_paise} /> : <Badge variant="warning" size="sm">Unpriced</Badge>),
+      },
+      { id: "min", header: "Min", width: "4.5rem", align: "right", cell: (i) => <span className="tabular-nums">{i.min_stock}</span> },
+      {
+        id: "stock",
+        header: "Stock",
+        width: "9rem",
+        align: "right",
+        sortField: "current_qty",
+        sortable: true,
+        cell: (i) => <StockStatusBadge qty={i.current_qty} reorderLevel={i.min_stock} unit={i.sell_unit || "pcs"} />,
+      },
+    ];
+  }, [brands, isOwner, locationName, subLocationName]);
 
-  const brandNameById = useMemo(() => {
-    const map = new Map<number, string>();
-    for (const b of brands) map.set(b.id, b.name);
-    return map;
-  }, [brands]);
+  const printLabels = (i: Item) => void seedLabels([{ item_id: i.id, qty: 1 }], `Item ${i.sku_code ?? i.name}`);
 
-  const subLocationNameById = useMemo(() => {
-    const map = new Map<number, string>();
-    for (const sl of subLocations) map.set(sl.id, sl.name);
-    return map;
-  }, [subLocations]);
+  const rowActions = (i: Item) => (
+    <ActionMenu
+      label={`Actions for ${i.name}`}
+      items={[
+        { label: "Open", icon: Eye, onSelect: () => setHash(routes.item(i.id)) },
+        ...(canEdit ? [{ label: "Edit", icon: Pencil, onSelect: () => setHash(routes.editItem(i.id)) }] : []),
+        ...(isOwner ? [{ label: "Adjust stock", icon: Scale, onSelect: () => setAdjustItem(i) }] : []),
+        { label: "Print labels", icon: Printer, onSelect: () => printLabels(i) },
+        ...(isOwner
+          ? [{ label: i.is_active ? "Archive" : "Restore", icon: Archive, danger: i.is_active, onSelect: () => setArchiveItem(i) }]
+          : []),
+      ]}
+    />
+  );
 
-  function formatLocation(item: Item): string {
-    const where =
-      item.primary_location_id != null
-        ? (locationNameById.get(item.primary_location_id) ?? "—")
-        : "—";
-    const sub =
-      item.sub_location_id != null
-        ? (subLocationNameById.get(item.sub_location_id) ?? "")
-        : "";
-    const pos = item.position?.trim() || "";
-    if (sub && pos) return `${where} › ${sub} › ${pos}`;
-    if (sub) return `${where} › ${sub}`;
-    return where;
+  async function bulkArchive() {
+    const targets = list.rows.filter((i) => selected.has(i.id));
+    const failures: string[] = [];
+    for (const i of targets) {
+      try {
+        await updateItem(i.id, { is_active: false });
+      } catch (e) {
+        failures.push(`${i.sku_code ?? i.name} failed: ${extractError(e)}`);
+      }
+    }
+    const done = targets.length - failures.length;
+    const summary = `${done} of ${targets.length} archived`;
+    if (failures.length) toast.error(`${summary}; ${failures.join("; ")}`);
+    else toast.success(summary);
+    setSelected(new Set());
+    void invalidateStockViews(queryClient);
   }
 
+  async function normalise() {
+    try {
+      const res = await normalizeItemNames();
+      toast.success(`Normalised ${res.updated} item name${res.updated === 1 ? "" : "s"}`);
+      void invalidateStockViews(queryClient);
+    } catch (e) {
+      toast.error(extractError(e));
+    }
+  }
 
+  const exportHeaders = [
+    "SKU", "Barcode", "Name", "Brand", "Brand Prefix", "Category", "Sell Unit", "Units/Pack", "Retail (₹)",
+    ...(isOwner ? ["Cost (₹)"] : []),
+    "Promo (₹)", "Min Stock", "Location", "Sub Location", "Position", "Stock", "Active",
+  ];
+
+  async function loadExportRows(): Promise<(string | number)[][]> {
+    // Page the server list so a large catalogue isn't silently truncated.
+    const all: Item[] = [];
+    for (let offset = 0; ; offset += PAGE_SIZE) {
+      const page = await listItemsPaged({ limit: PAGE_SIZE, offset, filters });
+      all.push(...page.rows);
+      if (page.rows.length < PAGE_SIZE || all.length >= page.total) break;
+    }
+    return all.map((i) => {
+      const brand = i.brand_id != null ? brandById.get(i.brand_id) : undefined;
+      return [
+        i.sku_code,
+        i.barcode ?? "",
+        i.name,
+        brand?.name ?? i.brand ?? "",
+        brand?.prefix ?? "",
+        i.category ?? "",
+        i.sell_unit ?? "",
+        i.units_per_pack ?? 1,
+        (i.retail_price_paise / 100).toFixed(2),
+        ...(isOwner ? [(i.cost_paise / 100).toFixed(2)] : []),
+        i.promo_price_paise != null ? (i.promo_price_paise / 100).toFixed(2) : "",
+        i.min_stock,
+        i.primary_location_id != null ? (locationName.get(i.primary_location_id) ?? "") : "",
+        i.sub_location_id != null ? (subLocationName.get(i.sub_location_id) ?? "") : "",
+        i.position ?? "",
+        i.current_qty,
+        i.is_active ? "Yes" : "No",
+      ];
+    });
+  }
 
   useFocusShortcut({ key: "F2", selector: '[data-shortcut="search"]', description: "Focus search" });
   useShortcut({
@@ -209,493 +254,188 @@ export function ItemList({ role }: Props) {
     scope: "page",
     description: "Refresh list",
     onMatch: () => {
-      if (mode === "list") void stockHealth.refetch();
+      void list.refetch();
+      void metrics.refetch();
     },
   });
-  useShortcut({
-    key: "F6",
-    scope: "page",
-    description: "New item",
-    onMatch: () => {
-      if (mode === "list" && canEdit) openCreate();
-    },
+  useShortcut({ key: "F6", scope: "page", description: "New item", onMatch: () => { if (canEdit) setHash(routes.newItem); } });
+
+  const m = metrics.data;
+  const narrowed = query.brand !== "" || query.category !== "" || query.stock !== "" || query.status !== "";
+  const clearFilters = () => {
+    list.setSearch("");
+    setQuery({ q: "", brand: "", category: "", stock: "", status: "" });
+  };
+  // Out and Low always show (an all-clear reads "Out 0"); a zero isn't a filter to click.
+  const chip = (state: string, label: string, n: number, tone: string) => ({
+    value:
+      n > 0 ? (
+        <button type="button" className={`font-medium hover:underline ${tone}`} onClick={() => setQuery({ stock: state })}>
+          {label} {n}
+        </button>
+      ) : (
+        `${label} 0`
+      ),
   });
-  const openCreate = useCallback(() => {
-    setEditing(null);
-    setMode("create");
-  }, []);
 
-  const openEdit = useCallback((item: Item) => {
-    setEditing(item);
-    setMode("edit");
-  }, []);
-
-  const handleSaved = useCallback((saved: Item) => {
-    toast.success(`Saved ${saved.name}`);
-    setMode("list");
-    setEditing(null);
-    void stockHealth.refetch();
-    void invalidateStockViews(queryClient);
-  }, [queryClient, stockHealth]);
-
-  const handleArchive = useCallback(async (item: Item) => {
-    try {
-      await updateItem(item.id, { is_active: !item.is_active });
-      toast.success(item.is_active ? "Archived" : "Restored");
-      void invalidateStockViews(queryClient);
-      void stockHealth.refetch();
-    } catch (e) {
-      toast.error(extractError(e));
-    }
-  }, [queryClient, stockHealth]);
-
-  const handlePrint = useCallback(async (item: Item) => {
-    if (!item.barcode) {
-      toast.error("Item has no barcode.");
-      return;
-    }
-    try {
-      await printLabel({
-        barcode: item.barcode,
-        line1: item.label_line1 ?? formatItemName(item, brands),
-        line2:
-          item.label_line2 ??
-          item.sku_code,
-      });
-      toast.success("Label PDF generated");
-    } catch (e) {
-      console.warn("printLabel failed", e);
-      toast.error("Failed to generate label");
-    }
-  }, [brands]);
-
-  const handleBulkArchive = useCallback(async () => {
-    if (selectedIds.size === 0) return;
-    try {
-      await Promise.all(
-        Array.from(selectedIds).map((id) => updateItem(id, { is_active: false }))
-      );
-      toast.success(`Archived ${selectedIds.size} item${selectedIds.size === 1 ? "" : "s"}`);
-      setSelectedIds(new Set());
-      void invalidateStockViews(queryClient);
-      void stockHealth.refetch();
-    } catch (e) {
-      toast.error(extractError(e));
-    }
-  }, [selectedIds, queryClient, stockHealth]);
-
-  const exportHeaders = [
-    "SKU", "Barcode", "Name", "Brand", "Brand Prefix", "Category",
-    "Sell Unit", "Units/Pack",
-    "Retail (₹)",
-    ...(role === "owner" ? ["Cost (₹)"] : []),
-    "Promo (₹)", "Min Stock",
-    "Location", "Sub Location", "Position",
-    "Stock", "Active",
+  const moreItems = [
+    ...(isOwner ? [{ label: "Import", icon: FileUp, onSelect: () => setImportOpen(true) }] : []),
+    ...(isOwner ? [{ label: "Normalise names", icon: Sparkles, onSelect: () => setConfirm("normalise") }] : []),
   ];
 
-  const loadExportRows = useCallback(async (): Promise<(string | number)[][]> => {
-    // list_items clamps to 500 rows, so page the server list instead — otherwise a
-    // large catalogue exports a silently truncated spreadsheet.
-    const all: Item[] = [];
-    for (let offset = 0; ; offset += ITEM_PAGE_SIZE) {
-      const page = await listItemsPaged({ limit: ITEM_PAGE_SIZE, offset });
-      all.push(...page.rows);
-      if (page.rows.length < ITEM_PAGE_SIZE || all.length >= page.total) break;
-    }
-    return all.map((item) => {
-      const fullName = brandNameById.get(item.brand_id ?? -1) ?? item.brand ?? "";
-      const prefix = brandPrefixById.get(item.brand_id ?? -1) ?? "";
-      return [
-        item.sku_code,
-        item.barcode ?? "",
-        item.name,
-        fullName,
-        prefix,
-        item.category ?? "",
-        item.sell_unit ?? "",
-        item.units_per_pack ?? 1,
-        (item.retail_price_paise / 100).toFixed(2),
-        ...(role === "owner" ? [(item.cost_paise / 100).toFixed(2)] : []),
-        item.promo_price_paise != null ? (item.promo_price_paise / 100).toFixed(2) : "",
-        item.min_stock,
-        item.primary_location_id != null ? (locationNameById.get(item.primary_location_id) ?? "") : "",
-        item.sub_location_id != null ? (subLocationNameById.get(item.sub_location_id) ?? "") : "",
-        item.position ?? "",
-        item.current_qty,
-        item.is_active ? "Yes" : "No",
-      ];
-    });
-  }, [brandNameById, brandPrefixById, locationNameById, role, subLocationNameById]);
-
-  const itemColumns: ColumnDef<Item>[] = useMemo(() => {
-    const cols: ColumnDef<Item>[] = [
-      {
-        id: "sku",
-        header: "SKU",
-        width: "9rem",
-        cell: (i) => <span className="inline-block max-w-[8rem] truncate rounded-sm bg-muted px-1.5 py-0.5 font-mono text-xs tabular-nums" title={i.sku_code}>{i.sku_code}</span>,
-        className: "px-3 py-2",
-        sortField: "sku_code",
-        sortable: true,
-      },
-      {
-        id: "name",
-        header: "Name",
-        flex: true,
-        minWidth: "14rem",
-        maxWidth: "22rem",
-        cell: (i) => (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="truncate font-medium" title={formatItemName(i, brands, { style: "prefix" })}>{formatItemName(i, brands, { style: "prefix" })}</span>
-            {!i.is_active ? <Badge variant="muted">Archived</Badge> : null}
-          </div>
-        ),
-        className: "px-3 py-2",
-        sortField: "name",
-        sortable: true,
-        searchable: true,
-      },
-      {
-        id: "unit",
-        header: "Unit",
-        width: "5rem",
-        cell: (i) => <Badge variant="muted">{i.sell_unit}</Badge>,
-        className: "px-3 py-2",
-      },
-      {
-        id: "location",
-        header: "Location",
-        width: "10rem",
-        cell: (i) => <span className="truncate text-xs" title={formatLocation(i)}>{formatLocation(i)}</span>,
-        className: "px-3 py-2 text-xs",
-      },
-    ];
-    if (role === "owner") {
-      cols.push({
-        id: "cost",
-        header: "Cost",
-        width: "6rem",
-        cell: (i) => <Money paise={i.cost_paise} />,
-        className: "px-3 py-2 text-right",
-        align: "right",
-        sortField: "cost_paise",
-        sortable: true,
-      });
-    }
-    cols.push(
-      {
-        id: "retail",
-        header: "Retail",
-        width: "6rem",
-        cell: (i) => <Money paise={i.retail_price_paise} />,
-        className: "px-3 py-2 text-right",
-        align: "right",
-        sortField: "retail_price_paise",
-        sortable: true,
-      },
-      {
-        id: "min_qty",
-        header: "Min qty",
-        width: "5rem",
-        cell: (i) => i.min_stock,
-        className: "px-3 py-2 text-right text-xs",
-        align: "right",
-      },
-      {
-        id: "stock",
-        header: "Stock",
-        width: "5rem",
-        cell: (i) => <StockDisplay currentQty={i.current_qty} minQty={i.min_stock} />,
-        className: "px-3 py-2 text-right",
-        align: "right",
-        sortField: "current_qty",
-        sortable: true,
-      },
-      {
-        id: "actions",
-        header: "",
-        width: "3.5rem",
-        cell: (i) => (
-          <ActionMenu
-            label={`Actions for ${formatItemName(i, brands)}`}
-            items={[
-              ...(canEdit ? [{ label: "Edit", icon: Edit3, onSelect: () => openEdit(i) }] : []),
-              ...(role === "owner" ? [{ label: "Adjust Stock", icon: PackagePlus, onSelect: () => { setStockAdjustItem(i); setStockAdjustQty(""); } }] : []),
-              { label: "Print Barcode", icon: Barcode, onSelect: () => void handlePrint(i), disabled: !i.barcode },
-              ...(!isStocker ? [{ label: "Add Inward", icon: ArrowDownToLine, onSelect: () => (setHash("#/inward/new")) }] : []),
-              ...(!isStocker ? [{ label: "Record Outward", icon: ArrowUpFromLine, onSelect: () => (setHash("#/sales")) }] : []),
-              ...(canDo(role, "archive_item") ? [{ label: i.is_active ? "Archive" : "Restore", icon: Archive, danger: i.is_active, onSelect: () => setArchiveConfirmItem(i) }] : []),
-            ]}
-          />
-        ),
-        className: "px-3 py-2 text-right",
-        align: "right",
-      },
-    );
-    return cols;
-  }, [brands, role, canEdit]);
-
-  const handleStockAdjust = useCallback(async (print = false) => {
-    if (!stockAdjustItem || adjustBusy) return;
-    const absQty = Number(stockAdjustQty);
-    if (!absQty || absQty <= 0) {
-      toast.error("Enter a valid quantity");
-      return;
-    }
-    setAdjustBusy(true);
-    try {
-      const qty = stockAdjustDir === "add" ? absQty : -absQty;
-      const locId = stockAdjustItem.primary_location_id ?? 1;
-      if (stockAdjustDir === "add") {
-        const req: NewPurchase = {
-          vendor_id: null,
-          notes: "Stock adjustment — add",
-          lines: [{
-            item_id: stockAdjustItem.id,
-            qty: absQty,
-            unit_type: stockAdjustItem.sell_unit || "unit",
-            unit_price_paise: stockAdjustItem.cost_paise,
-            location_id: locId,
-          }],
-        };
-        await createInward(req);
-      } else {
-        await adjustStock({
-          itemId: stockAdjustItem.id,
-          qty,
-          locationId: locId,
-          notes: "Stock adjustment — reduce",
-        });
-      }
-      toast.success(`Stock adjusted for ${formatItemName(stockAdjustItem, brands)}`);
-      // Both branches below must refresh: the print branch navigates away and returns.
-      void stockHealth.refetch();
-      void invalidateStockViews(queryClient);
-      if (print && stockAdjustItem.barcode) {
-        const raw = await getSetting("shop_name").catch(() => "");
-        const shopName = (() => { try { return JSON.parse(raw) as string; } catch { return raw; } })();
-        const itemName = formatItemName(stockAdjustItem, brands);
-        const rows: SeedRow[] = [{
-          id: 1,
-          label: {
-            barcode: stockAdjustItem.barcode,
-            line1: stockAdjustItem.label_line1 || shopName || undefined,
-            line2: stockAdjustItem.label_line2 || itemName,
-            sku: stockAdjustItem.sku_code ?? undefined,
-          },
-          itemId: stockAdjustItem.id,
-          itemName,
-        }];
-        useLabelBatchSeed.getState().setSeed(rows, `Item ${stockAdjustItem.sku_code ?? stockAdjustItem.name}`);
-        setHash("#/barcodes");
-        return;
-      }
-      setStockAdjustItem(null);
-      setStockAdjustQty("");
-      setStockAdjustDir("add");
-    } catch (e) {
-      toast.error(extractError(e));
-    } finally {
-      setAdjustBusy(false);
-    }
-  }, [stockAdjustItem, stockAdjustQty, stockAdjustDir, adjustBusy, brands, queryClient, stockHealth]);
-
-  if (mode === "create") {
-    return (
-      <ItemForm
-        mode="create"
-        onSaved={handleSaved}
-        onCancel={() => setMode("list")}
-      />
-    );
-  }
-  if (mode === "edit" && editing) {
-    return (
-      <ItemForm
-        mode="edit"
-        initial={editing}
-        onSaved={handleSaved}
-        onCancel={() => {
-          setMode("list");
-          setEditing(null);
-        }}
-      />
-    );
-  }
-
   return (
-  <Skeleton name="items-list" loading={false} select="viewport" className="min-h-0 flex-1 flex flex-col [&>[data-boneyard-content]]:min-h-0 [&>[data-boneyard-content]]:flex-1 [&>[data-boneyard-content]]:flex [&>[data-boneyard-content]]:flex-col">
     <div className="flex min-h-0 flex-1 flex-col gap-3">
-      {/* ── Metrics cards (server source) ── */}
-      <div
-        className={`grid grid-cols-2 gap-3 ${
-          (stockHealth.data?.negative_count ?? 0) > 0
-            ? "sm:grid-cols-5"
-            : "sm:grid-cols-4"
-        }`}
-      >
-        <MetricCard label="Total Items" icon={PackagePlus} tone="info">
-          <span className="text-lg font-semibold tabular-nums">
-            {stockHealth.data?.total_active_items ?? "—"}
-          </span>
-        </MetricCard>
-        <MetricCard label="Out of Stock" icon={TrendingDown} tone="destructive">
-          <span className="text-lg font-semibold tabular-nums">
-            {stockHealth.data?.zero_count ?? "—"}
-          </span>
-        </MetricCard>
-        <MetricCard label="Low Stock" icon={TriangleAlert} tone="warning">
-          <span className="text-lg font-semibold tabular-nums">
-            {stockHealth.data?.low_count ?? "—"}
-          </span>
-        </MetricCard>
-        {(stockHealth.data?.negative_count ?? 0) > 0 ? (
-          <MetricCard label="Stock Anomaly" icon={TriangleAlert} tone="destructive">
-            <span className="text-lg font-semibold tabular-nums">
-              {stockHealth.data?.negative_count ?? "—"}
-            </span>
-          </MetricCard>
-        ) : null}
-        <MetricCard label="Total Value" icon={IndianRupee} tone="primary">
-          <span className="text-lg font-semibold tabular-nums">
-            {formatRupeesFromPaise(stockHealth.data?.retail_value_paise ?? 0)}
-          </span>
-        </MetricCard>
-      </div>
-
-      {/* ── Status ── */}
-      {stockHealth.error ? (
-        <Alert title="Inventory failed to load">{stockHealth.error.message ?? "Unknown error"}</Alert>
-      ) : null}
-      {stockHealth.isLoading ? <div className="h-40 rounded-lg border border-border bg-card" /> : null}
-
-      {/* ── Empty state ── */}
-      {!stockHealth.isLoading && stockHealth.data?.total_active_items === 0 && !lowStockOnly && activeFilter === "active" ? (
-        <EmptyState icon={PackagePlus} title="No items match this view" description="Try clearing filters or add the first SKU before selling or receiving stock." primary={canEdit ? <Button type="button" onClick={openCreate}>Add Item</Button> : undefined} />
-      ) : null}
-
-      {/* ── List body ── */}
-      <DataList
-        key={`${sortField}-${sortDirection}-${lowStockOnly}-${activeFilter}`}
-        source={serverSource}
-        columns={itemColumns}
-        keyExtractor={(i) => String(i.id)}
-        fill
-        headerActions={
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="flex h-9 items-center gap-1.5 text-xs text-muted-foreground">
-              <input type="checkbox" checked={lowStockOnly} onChange={(e) => setLowStockOnly(e.target.checked)} className="h-3.5 w-3.5" />
-              Low stock
-            </label>
-            <Select value={activeFilter} onChange={(e) => { setActiveFilter(e.target.value as "active" | "archived" | "all"); }} className="w-auto" size="sm" aria-label="Filter by status" options={[{ value: "active", label: "Active" }, { value: "archived", label: "Archived" }, { value: "all", label: "All" }]} />
-          </div>
-        }
+      <PageHeader
+        title="Items"
+        titleAddon={list.isLoading || list.error ? null : <Badge variant="muted" size="sm">{list.total}</Badge>}
         actions={
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Primary: CRUD + export */}
+          <>
             {canEdit ? (
-              <>
-                <Button type="button" size="sm" variant="primary" icon={PackagePlus} onClick={openCreate} shortcut="F6">Add Item</Button>
-                {canDo(role, "import_items") ? <Button type="button" size="sm" variant="secondary" icon={FileUp} onClick={() => setImportOpen(true)}>Import</Button> : null}
-                <DownloadMenu headers={exportHeaders} rows={[]} loadRows={loadExportRows} onError={(error) => toast.error(extractError(error))} filename="items-export" title="Items Export" label="Export" />
-                <span className="hidden h-5 w-px bg-border sm:block" aria-hidden="true" />
-              </>
+              <DownloadMenu
+                headers={exportHeaders}
+                rows={[]}
+                loadRows={loadExportRows}
+                onError={(e) => toast.error(extractError(e))}
+                filename="items-export"
+                title="Items Export"
+                label="Export"
+              />
             ) : null}
-            {/* Inward — separate flow */}
-            <Button type="button" size="sm" variant="secondary" icon={ArrowDownToLine} onClick={() => setHash("#/inward/new")}>Inward</Button>
-            {/* Maintenance */}
-            {role === "owner" ? (
-              <>
-                <span className="hidden h-5 w-px bg-border sm:block" aria-hidden="true" />
-                <Button type="button" size="sm" variant="ghost" icon={Sparkles} loading={normalizeBusy} onClick={async () => {
-                  if (!confirm("Normalise all item names to title-case?")) return;
-                  setNormalizeBusy(true);
-                  try { const res = await normalizeItemNames(); toast.success(`Normalised ${res.updated} item name${res.updated === 1 ? "" : "s"}`); void stockHealth.refetch(); }
-                  catch (e) { toast.error(extractError(e)); }
-                  finally { setNormalizeBusy(false); }
-                }}>Normalise Names</Button>
-              </>
+            {moreItems.length ? <ActionMenu label="More" items={moreItems} /> : null}
+            {role !== "stocker" ? (
+              <Button type="button" size="sm" variant="outline" icon={ArrowDownToLine} onClick={() => setHash(routes.newInward)}>
+                Receive stock
+              </Button>
             ) : null}
-            {/* Danger: bulk archive (selection-only) */}
-            {selectedIds.size > 0 && canDo(role, "archive_item") ? (
-              <>
-                <span className="hidden h-5 w-px bg-border sm:block" aria-hidden="true" />
-                <Button type="button" size="sm" variant="destructive" icon={Archive} onClick={() => void handleBulkArchive()}>Archive {selectedIds.size}</Button>
-              </>
+            {canEdit ? (
+              <Button type="button" size="sm" icon={Plus} shortcut="F6" onClick={() => setHash(routes.newItem)}>
+                New item
+              </Button>
             ) : null}
-          </div>
+          </>
         }
-        selection={{
-          selected: selectedIds as Set<string | number>,
-          onChange: (next) => {
-            const ids = new Set<number>();
-            for (const k of next) ids.add(Number(k));
-            setSelectedIds(ids);
-          },
+      />
+
+      <SummaryLine
+        loading={metrics.isLoading}
+        error={metrics.error}
+        onRetry={() => void metrics.refetch()}
+        segments={m ? [
+          { label: "Active", value: m.total_active_items },
+          chip("out", "Out", m.zero_count, "text-destructive"),
+          chip("low", "Low", m.low_count, "text-warning"),
+          ...(m.negative_count > 0 ? [chip("negative", "Negative", m.negative_count, "text-destructive")] : []),
+          { label: "Retail value", value: <Money paise={m.retail_value_paise} /> },
+        ] : []}
+      />
+
+      <DataList
+        source={list}
+        columns={columns}
+        keyExtractor={(i) => i.id}
+        searchPlaceholder="Search name, SKU or barcode…"
+        fill
+        onRowClick={(i) => setHash(routes.item(i.id))}
+        rowClassName={(i) => (i.is_active ? "" : "opacity-60")}
+        rowActions={rowActions}
+        selection={isOwner ? {
+          selected: selected as Set<string | number>,
+          onChange: (next) => setSelected(new Set(Array.from(next, Number))),
           keyOf: (i: Item) => i.id,
-        }}
-        onRowClick={(i) => openEdit(i)}
+        } : undefined}
         emptyState={({ hasActiveFilter }) =>
-          hasActiveFilter ? (
-            <EmptyState icon={PackagePlus} title="No matches" description="Try clearing filters." />
+          hasActiveFilter || narrowed ? (
+            <EmptyState
+              title="No items match"
+              description="Try clearing your search or filters."
+              primary={<Button type="button" variant="outline" onClick={clearFilters}>Clear filters</Button>}
+            />
           ) : (
-            <EmptyState icon={PackagePlus} title="No items configured" description="Add the first SKU before selling or receiving stock." primary={canEdit ? <Button onClick={openCreate}>Add Item</Button> : undefined} />
+            <EmptyState
+              icon={Package}
+              title="No items yet"
+              description={canEdit ? "Add the paints and hardware the shop sells." : "Ask the owner to add items."}
+              primary={canEdit ? <Button type="button" variant="outline" icon={Plus} onClick={() => setHash(routes.newItem)}>New item</Button> : undefined}
+              secondary={isOwner ? <Button type="button" variant="ghost" icon={FileUp} onClick={() => setImportOpen(true)}>Import</Button> : undefined}
+            />
           )
         }
+        toolbar={
+          <>
+            <div role="group" aria-label="Stock" className="inline-flex gap-0.5 rounded-md border border-border p-0.5">
+              {STOCK_STATES.map(([state, label]) => (
+                <Button
+                  key={state}
+                  type="button"
+                  size="xs"
+                  variant={query.stock === state ? "secondary" : "ghost"}
+                  aria-pressed={query.stock === state}
+                  onClick={() => setQuery({ stock: state })}
+                >
+                  {label}
+                </Button>
+              ))}
+            </div>
+            <Select
+              aria-label="Brand"
+              size="sm"
+              value={query.brand}
+              onChange={(e) => setQuery({ brand: e.target.value })}
+              options={[{ value: "", label: "All brands" }, ...brands.map((b) => ({ value: b.name, label: b.name }))]}
+            />
+            <Select
+              aria-label="Category"
+              size="sm"
+              value={query.category}
+              onChange={(e) => setQuery({ category: e.target.value })}
+              options={[{ value: "", label: "All categories" }, ...categories.map((c) => ({ value: c.name, label: c.name }))]}
+            />
+            <Select
+              aria-label="Status"
+              size="sm"
+              value={query.status}
+              onChange={(e) => setQuery({ status: e.target.value })}
+              options={[{ value: "", label: "Active" }, { value: "archived", label: "Archived" }, { value: "all", label: "All" }]}
+            />
+            {selected.size > 0 ? (
+              <Button type="button" size="sm" variant="destructive" icon={Archive} onClick={() => setConfirm("bulk")}>
+                Archive {selected.size}
+              </Button>
+            ) : null}
+          </>
+        }
       />
 
-      <CsvImportDialog open={importOpen} onClose={() => setImportOpen(false)} onImported={() => { toast.success("Items imported successfully"); void stockHealth.refetch(); void invalidateList(queryClient, "cmd_list_items_paged"); }} />
+      <StockAdjustDialog item={adjustItem} onClose={() => setAdjustItem(null)} />
 
-      {stockAdjustItem ? (
-        <InlineDialog open onClose={() => { setStockAdjustItem(null); setStockAdjustQty(""); setStockAdjustDir("add"); }} title="Adjust stock" size="sm">
-          <div className="space-y-3">
-            <p className="text-sm text-muted-foreground">{stockAdjustItem.name} — current: <span className="tabular-nums text-foreground">{stockAdjustItem.current_qty}</span></p>
-            <div className="flex gap-1 rounded-md border border-border bg-surface-sunken p-1">
-              <Button type="button" className="flex-1" variant={stockAdjustDir === "add" ? "default" : "ghost"} aria-pressed={stockAdjustDir === "add"} onClick={() => setStockAdjustDir("add")} icon={ArrowUpFromLine}>Add</Button>
-              <Button type="button" className="flex-1" variant={stockAdjustDir === "reduce" ? "destructive" : "ghost"} aria-pressed={stockAdjustDir === "reduce"} onClick={() => setStockAdjustDir("reduce")} disabled={stockAdjustItem.current_qty <= 0} icon={TrendingDown}>Reduce</Button>
-            </div>
-            <input type="number" value={stockAdjustQty} onChange={(e) => setStockAdjustQty(e.target.value)} placeholder={stockAdjustDir === "add" ? "Qty to add" : `Max ${stockAdjustItem.current_qty}`} max={stockAdjustDir === "reduce" ? stockAdjustItem.current_qty : undefined} className="input tabular-nums" autoFocus onKeyDown={(e) => { if (e.key === "Enter") void handleStockAdjust(); if (e.key === "Escape") { setStockAdjustItem(null); setStockAdjustQty(""); setStockAdjustDir("add"); } }} />
-            <div className="flex justify-end gap-2">
-              <Button type="button" size="sm" variant="secondary" onClick={() => { setStockAdjustItem(null); setStockAdjustQty(""); setStockAdjustDir("add"); }}>Cancel</Button>
-              {stockAdjustDir === "add" && stockAdjustItem.barcode ? (
-                <Button type="button" size="sm" variant="secondary" icon={Printer} onClick={() => void handleStockAdjust(true)} disabled={adjustBusy || !stockAdjustQty || Number(stockAdjustQty) <= 0}>Add &amp; print label</Button>
-              ) : null}
-              <Button type="button" size="sm" onClick={() => void handleStockAdjust()}>{stockAdjustDir === "add" ? "Add Stock" : "Reduce Stock"}</Button>
-            </div>
-          </div>
-        </InlineDialog>
-      ) : null}
+      <CsvImportDialog
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImported={() => {
+          toast.success("Items imported successfully");
+          void invalidateStockViews(queryClient);
+        }}
+      />
+
+      <ArchiveItemDialog item={archiveItem} onClose={() => setArchiveItem(null)} />
 
       <ConfirmDialog
-        open={archiveConfirmItem !== null}
-        title={archiveConfirmItem?.is_active ? "Archive this item?" : "Restore this item?"}
-        body={archiveConfirmItem?.is_active ? `${archiveConfirmItem.name} will be hidden from search and sales. Existing records are kept.` : `${archiveConfirmItem?.name} will be visible again.`}
-        confirmLabel={archiveConfirmItem?.is_active ? "Archive" : "Restore"}
-        destructive={archiveConfirmItem?.is_active ?? false}
-        onConfirm={() => { if (archiveConfirmItem) { void handleArchive(archiveConfirmItem); setArchiveConfirmItem(null); } }}
-        onCancel={() => setArchiveConfirmItem(null)}
+        open={confirm !== null}
+        title={confirm === "bulk" ? `Archive ${selected.size} item${selected.size === 1 ? "" : "s"}?` : "Normalise item names?"}
+        body={
+          confirm === "bulk"
+            ? "They will be hidden from search and sales. Existing records are kept."
+            : "Every item name is rewritten in title case."
+        }
+        confirmLabel={confirm === "bulk" ? "Archive" : "Normalise"}
+        destructive={confirm === "bulk"}
+        onConfirm={() => {
+          if (confirm === "bulk") void bulkArchive();
+          else if (confirm === "normalise") void normalise();
+          setConfirm(null);
+        }}
+        onCancel={() => setConfirm(null)}
       />
     </div>
-  </Skeleton>
-  );
-}
-
-function StockDisplay({
-  currentQty,
-  minQty,
-}: {
-  currentQty: number;
-  minQty: number;
-}) {
-  const isOut = currentQty <= 0;
-  const isLow = !isOut && currentQty <= minQty;
-  const color = isOut ? "text-destructive" : isLow ? "text-warning" : "text-success";
-  const label = isOut ? "Out of stock" : isLow ? "Low stock" : "In stock";
-  return (
-    <span className={`inline-flex items-center justify-end gap-1 text-sm font-medium tabular-nums ${color}`} title={label}>
-      {(isOut || isLow) ? <TriangleAlert aria-hidden="true" className="size-3.5" /> : null}
-      <span className="sr-only">{label}: </span>{currentQty}
-    </span>
   );
 }
