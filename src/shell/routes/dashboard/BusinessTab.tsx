@@ -16,6 +16,8 @@ import type { ComparisonMetric } from "../../../pos/types";
 import { todayLocalYyyymmdd } from "../../../lib/date";
 import { useMediaQuery } from "../../../lib/hooks/useMediaQuery";
 import { routes } from "../../../lib/routes";
+import { useSecurity } from "../../../lib/security/state";
+import { roleCanOpenHref } from "../../access";
 import { DASH_QUERY_OPTS, HEADER_LINK_CLASS, QueryRegion, Row, chartRange, datesBetween, lineValue, regionState } from "./shared";
 import { TopMetricsRow, type TopMetric } from "./TopMetricsRow";
 
@@ -35,6 +37,7 @@ function Delta({ metric, prefix = "" }: { metric: ComparisonMetric; prefix?: str
 }
 
 export function BusinessTab() {
+  const role = useSecurity((s) => s.session.user?.role ?? "stocker");
   const today = todayLocalYyyymmdd();
   const [period, setPeriod] = useState({ from: today, to: today });
   const { from, to } = resolvePeriod(period);
@@ -256,7 +259,8 @@ export function BusinessTab() {
           }))}
           {...regionState(outstanding)}
           badgeTone="danger"
-          headerAction={<a href={routes.reports("customers")} className={HEADER_LINK_CLASS}>All</a>}
+          // The outstanding report is owner-only; the cashier sees this tab too.
+          headerAction={roleCanOpenHref(role, routes.reports("customers")) ? <a href={routes.reports("customers")} className={HEADER_LINK_CLASS}>All</a> : undefined}
           emptyState={{ icon: <Users />, title: "Nobody owes you" }}
         />
 

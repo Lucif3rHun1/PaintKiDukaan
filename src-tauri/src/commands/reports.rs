@@ -613,17 +613,17 @@ pub fn expense_summary(
     to_date: &str,
 ) -> Result<ExpenseSummary, ReportsError> {
     db.with_conn(|c| -> Result<ExpenseSummary, ReportsError> {
-        let grand_total: i64 = c
-            .query_row(
-                // `expenses_paise` is bound to a literal 0 by both day_close
-                // inserts; money paid out of the drawer lands in
-                // `cash_out_paise` (day_close.rs "B2 fix"). Summing the dead
-                // column reported every shop's expenses as zero.
-                "SELECT COALESCE(SUM(cash_out_paise), 0) FROM day_close WHERE day BETWEEN ?1 AND ?2",
-                params![from_date, to_date],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let grand_total: i64 = c.query_row(
+            // `expenses_paise` is bound to a literal 0 by both day_close
+            // inserts; money paid out of the drawer lands in
+            // `cash_out_paise` (day_close.rs "B2 fix"). Summing the dead
+            // column reported every shop's expenses as zero. A reopened
+            // close is superseded (its re-close is a new row), so skip it.
+            "SELECT COALESCE(SUM(cash_out_paise), 0) FROM day_close
+                 WHERE day BETWEEN ?1 AND ?2 AND reopened_at IS NULL",
+            params![from_date, to_date],
+            |r| r.get(0),
+        )?;
         Ok(ExpenseSummary { grand_total })
     })
 }
@@ -1046,22 +1046,18 @@ pub fn payment_summary(
     db.with_conn(|c| -> Result<PaymentSummary, ReportsError> {
         let from_ms = date_to_ms(from_date);
         let to_ms = date_to_ms(to_date).saturating_add(86_400_000);
-        let received: i64 = c
-            .query_row(
-                "SELECT COALESCE(SUM(amount_paise), 0) FROM customer_payments
+        let received: i64 = c.query_row(
+            "SELECT COALESCE(SUM(amount_paise), 0) FROM customer_payments
                  WHERE created_at >= ?1 AND created_at < ?2",
-                params![from_ms, to_ms],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let paid: i64 = c
-            .query_row(
-                "SELECT COALESCE(SUM(amount_paise), 0) FROM vendor_payments
+            params![from_ms, to_ms],
+            |r| r.get(0),
+        )?;
+        let paid: i64 = c.query_row(
+            "SELECT COALESCE(SUM(amount_paise), 0) FROM vendor_payments
                  WHERE created_at >= ?1 AND created_at < ?2",
-                params![from_ms, to_ms],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+            params![from_ms, to_ms],
+            |r| r.get(0),
+        )?;
         Ok(PaymentSummary {
             received_paise: received,
             paid_paise: paid,
@@ -1670,12 +1666,40 @@ mod tests {
                  VALUES ('2026-07-01', 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 999900)",
                 [],
             )?;
+            // 06-20 closed, reopened, then closed again: the reopened row is superseded.
+            c.execute(
+                "INSERT INTO day_close
+                    (day, location_id, user_id, opening_cash_paise, cash_sales_paise,
+                     card_sales_paise, upi_sales_paise, expenses_paise, closing_cash_paise,
+                     created_at, updated_at, cash_in_paise, cash_out_paise, reopened_at)
+                 VALUES ('2026-06-20', 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100000, 1)",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();
 
         let rep = expense_summary(&db, "2026-06-19", "2026-06-20").expect("summary");
-        assert_eq!(rep.grand_total, 300_000, "must sum cash_out_paise, not the always-zero expenses_paise");
+        assert_eq!(
+            rep.grand_total, 300_000,
+            "must sum cash_out_paise of live closes only"
+        );
+    }
+
+    #[test]
+    fn dashboard_sums_report_db_errors_instead_of_zero() {
+        // One table per db, so each query's error path is checked on its own.
+        for table in ["customer_payments", "vendor_payments", "day_close"] {
+            let db = crate::db::Db::open_in_memory().expect("mem db");
+            db.with_conn(|c| c.execute_batch(&format!("DROP TABLE {table};")))
+                .unwrap();
+            let failed = if table == "day_close" {
+                expense_summary(&db, "2026-06-19", "2026-06-20").is_err()
+            } else {
+                payment_summary(&db, "2026-06-19", "2026-06-20").is_err()
+            };
+            assert!(failed, "dropping {table} must surface an error");
+        }
     }
 
     #[test]

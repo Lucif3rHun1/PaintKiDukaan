@@ -9,7 +9,8 @@ import {
   roleCanReadInventoryTurnover,
   roleCanReadDayClose,
 } from "./access";
-import { roleCanAccessShellTarget } from "../../access";
+import { roleCanAccessShellTarget, roleCanOpenHref } from "../../access";
+import { routes } from "../../../lib/routes";
 
 const SHELL_TARGETS = [
   "dashboard",
@@ -148,6 +149,14 @@ describe("dashboard role access", () => {
     for (const target of adminOnly) {
       expect(roleCanAccessShellTarget("cashier", target)).toBe(false);
     }
+  });
+
+  it("offers dashboard links and alert actions only where the role can land", () => {
+    expect(roleCanOpenHref("owner", routes.reports("customers"))).toBe(true);
+    expect(roleCanOpenHref("owner", routes.newDayClose("2026-09-25"))).toBe(true);
+    expect(roleCanOpenHref("cashier", routes.reports("customers"))).toBe(false);
+    expect(roleCanOpenHref("cashier", routes.newDayClose("2026-09-25"))).toBe(false);
+    expect(roleCanOpenHref("cashier", routes.vendors)).toBe(true);
   });
 
   it("limits quick actions to role-reachable routes", () => {

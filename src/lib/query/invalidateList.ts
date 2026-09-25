@@ -11,7 +11,7 @@ export function invalidateListMetrics(qc: QueryClient, metricEndpoint: string): 
 }
 
 /** Every dashboard tile and metric. Call after any mutation that changes a
- *  figure the dashboard shows (a sale, a conversion, a day close). */
+ *  figure the dashboard shows (a sale, a conversion, a payment, a day close). */
 export function invalidateDashboard(qc: QueryClient): Promise<void> {
   return qc.invalidateQueries({ queryKey: ["dashboard"] });
 }
@@ -34,6 +34,7 @@ export function invalidateCustomerViews(qc: QueryClient): Promise<unknown> {
     qc.invalidateQueries({ queryKey: ["customer-ledger"] }),
     invalidateList(qc, "cmd_list_customers_paged"),
     invalidateListMetrics(qc, "cmd_customer_metrics"),
+    invalidateDashboard(qc),
   ]);
 }
 
@@ -49,6 +50,7 @@ export function invalidateVendorViews(qc: QueryClient): Promise<unknown> {
     invalidateList(qc, "cmd_list_vendors_paged"),
     invalidateListMetrics(qc, "cmd_vendor_metrics"),
     invalidateListMetrics(qc, "vendor_outstanding_report"),
+    invalidateDashboard(qc),
   ]);
 }
 

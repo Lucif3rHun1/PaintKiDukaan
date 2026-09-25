@@ -12,6 +12,7 @@ import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { listAlerts, markAlertRead, ALERTS_QUERY_KEY, type Alert as AlertRow, type Severity } from "../../domain/alerts";
 import { alertHref, isAlertReadBy } from "../components/AlertBell";
+import { roleCanOpenHref } from "../access";
 import { QuickActionsBar } from "./dashboard/QuickActionsBar";
 import {
   dashboardTabsForRole,
@@ -196,9 +197,12 @@ export function Dashboard() {
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span>{alert.message}</span>
-                <Button type="button" size="sm" variant="outline" onClick={() => setHash(alertHref(alert))}>
-                  {alert.kind === "day_close_overdue" ? "Close Day" : "Open"}
-                </Button>
+                {/* A cashier gets the day-close alert but can't open Close Day. */}
+                {roleCanOpenHref(role, alertHref(alert)) ? (
+                  <Button type="button" size="sm" variant="outline" onClick={() => setHash(alertHref(alert))}>
+                    {alert.kind === "day_close_overdue" ? "Close Day" : "Open"}
+                  </Button>
+                ) : null}
               </div>
             </Alert>
           ))}
