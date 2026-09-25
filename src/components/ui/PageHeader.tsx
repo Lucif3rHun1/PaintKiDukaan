@@ -10,6 +10,8 @@ export type PageHeaderAccent = "blue" | "green" | "amber" | "purple" | "red" | "
 export interface PageHeaderBack {
   readonly label: string;
   readonly href: string;
+  /** Replaces following `href`, e.g. to ask about unsaved changes first. */
+  readonly onBack?: () => void;
 }
 
 export interface PageHeaderProps {
@@ -68,11 +70,12 @@ export function PageHeader({
   );
 }
 
-function BackButton({ label, href }: PageHeaderBack) {
+function BackButton({ label, href, onBack }: PageHeaderBack) {
+  const goBack = onBack ?? (() => setHash(href));
   // Page scope: skipped while typing in a field or while a dialog or menu is open.
-  useShortcut({ key: "Escape", description: `Back to ${label}`, onMatch: () => setHash(href) });
+  useShortcut({ key: "Escape", description: `Back to ${label}`, onMatch: goBack });
   return (
-    <Button type="button" variant="ghost" size="sm" icon={ArrowLeft} shortcut="Esc" onClick={() => setHash(href)}>
+    <Button type="button" variant="ghost" size="sm" icon={ArrowLeft} shortcut="Esc" onClick={goBack}>
       {label}
     </Button>
   );

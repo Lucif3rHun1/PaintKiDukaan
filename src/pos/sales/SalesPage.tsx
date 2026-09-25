@@ -1,42 +1,30 @@
-// Production sales page — quotation vs final bill, customer picker, item
-// search + cart, split payments, recent sales, role-gated pricing.
-// The cart state machine lives in `useSaleDraft`; the create-on-the-fly
-// dialogs live in `SaleDialogs`. This file is layout + save/print wiring.
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import {
-  ArrowLeft,
-  Lock,
-  PackagePlus,
-  Paintbrush,
-  Printer,
-  Save,
-  Users,
-  X,
-} from "lucide-react";
+import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Lock, PackagePlus, Paintbrush, Plus, Printer, Save, Users } from "lucide-react";
 import {
   Alert,
-  Badge,
   Button,
   Card,
-  EmptyState,
-  Money,
+  Field,
+  KbdHint,
   MoneyInput,
   MoneyStatic,
+  PageHeader,
   Skeleton,
-  cn,
+  TabsLegacy,
+  UnsavedChangesModal,
 } from "../../components/ui";
-import { UnsavedChangesModal } from "../../components/ui/UnsavedChangesModal";
-import { CustomerAutocomplete } from "./CustomerAutocomplete";
-import { ItemSearchInput } from "@/components/ui/ItemSearchInput";
+import { ItemSearchInput, itemToSearchHit } from "@/components/ui/ItemSearchInput";
+import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
+import { CustomerChip } from "../../domain/customers/CustomerChip";
+import { customerOutstanding } from "../../domain/customers/api";
+import { CustomerPicker } from "./CustomerPicker";
 import { Cart } from "./Cart";
 import { PaymentStrip } from "./PaymentStrip";
 import { SaleDialogs, useSaleDialogs } from "./SaleDialogs";
-import { isFlagged, useSaleDraft, type SaleKind } from "./useSaleDraft";
-import { ConvertQuotationDialog } from "./ConvertDialogs";
+import { isFlagged, saleBlockReason, useSaleDraft, type SaleKind } from "./useSaleDraft";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
-import { saleStatus } from "./saleStatus";
-import { useQueryClient } from "@tanstack/react-query";
 import {
   invalidateCustomerViews,
   invalidateList,
@@ -44,300 +32,221 @@ import {
   invalidateSaleDetails,
   invalidateStockViews,
 } from "@/lib/query/invalidateList";
+import { INLINE_ERROR_META } from "../../lib/query";
 import { useSecurity } from "../../lib/security/state";
-import { useFormShortcuts } from "../../lib/shortcuts/useFormShortcuts";
-import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
-import { toTitleCase } from "../../lib/format/titleCase";
+import { isModalOpen, useShortcut } from "../../lib/shortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
-import { isModalOpen } from "../../lib/shortcuts";
 import { editSale } from "../../domain/ipc";
-import {
-  createSale,
-  deleteDraft,
-  getSale,
-  listSales,
-} from "../api";
-import { PageBadgeCtx } from "../hooks";
+import { createSale, getSale } from "../api";
 import { formatRupeesFromPaise } from "../../lib/money";
-import { formatDateForDisplay, todayLocalYyyymmdd } from "../../lib/date";
-import { ipc } from "../../shell/lib/ipc";
-import {
-  printSaleReceipt,
-  type ReceiptPrintSettings,
-} from "./printReceipt";
-import { loadString } from "../../shell/routes/settings/components/SettingsFields";
+import { todayLocalYyyymmdd } from "../../lib/date";
+import { printSale } from "./printOrDownload";
+import { KIND_LABEL } from "./saleStatus";
 import type { NewSale, Sale } from "../types";
-import type { SaleUnit } from "../../domain/types";
 import { listSaleUnits } from "../../domain/units/api";
 import { setHash } from "../../lib/navigate";
+import { routes } from "../../lib/routes";
+import { withLastQuery } from "../../lib/hooks/useHashQuery";
 
-interface Props {
+interface SalesPageProps {
   user: { id: number; name: string; role: "owner" | "cashier" | "stocker" };
-  onExit: () => void;
+  /** Edit an existing FBill instead of starting a new sale. */
   editSaleId?: number;
 }
 
-export default function SalesPage({ user, onExit, editSaleId }: Props) {
-  // ponytail: selector avoids re-render on unrelated session/phase changes
-  const canOwner = useSecurity((s) => s.session.user?.role === "owner");
+const KIND_TABS = (Object.keys(KIND_LABEL) as SaleKind[]).map((id) => ({ id, label: KIND_LABEL[id] }));
+
+/** Focuses (and selects) the first element matching `selector`; false when there is none. */
+function focusFirst(selector: string): boolean {
+  const el = document.querySelector<HTMLElement>(selector);
+  el?.focus();
+  if (el instanceof HTMLInputElement) el.select();
+  return el != null;
+}
+
+/** Failure only warns: the bill is already saved. */
+function printReceipt(sale: Sale) {
+  printSale(sale).catch((e: unknown) => toast.warning(`Receipt not printed: ${extractError(e)}`));
+}
+
+export default function SalesPage({ user, editSaleId }: SalesPageProps) {
   const queryClient = useQueryClient();
-
-  const draft = useSaleDraft({ editSaleId, onLoadFailed: onExit });
-  const {
-    kind, setKind,
-    customer, setCustomer,
-    lines,
-    billDiscount, setBillDiscount,
-    splits, setSplits,
-    validityDays, setValidityDays,
-    walkIn, setWalkIn,
-    ackFlag, setAckFlag,
-    subtotal, lineDiscountTotal, total, paid, balance,
-    isDirty, resetDirty, resetDraft,
-  } = draft;
-
+  const canOwner = useSecurity((s) => s.session.user?.role === "owner");
   const dialogs = useSaleDialogs();
-
-  const [recent, setRecent] = useState<Sale[]>([]);
-  const [loadingRecent, setLoadingRecent] = useState(false);
-  const shouldPrintAfterSaveRef = useRef(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [saleUnits, setSaleUnits] = useState<SaleUnit[]>([]);
-
-  const [convertSale, setConvertSale] = useState<Sale | null>(null);
-
-  const [showExitModal, setShowExitModal] = useState(false);
-  const [pendingExit, setPendingExit] = useState<(() => void) | null>(null);
-  const [pendingTabSwitch, setPendingTabSwitch] = useState<SaleKind | null>(null);
+  const draft = useSaleDraft({ editSaleId });
+  const {
+    kind, setKind, customer, setCustomer, lines, billDiscount, setBillDiscount, splits, setSplits,
+    validityDays, setValidityDays, walkIn, setWalkIn, ackFlag, setAckFlag,
+    subtotal, lineDiscountTotal, total, paid, balance, isDirty, resetDirty, editLoad,
+  } = draft;
   const editMode = editSaleId != null;
+  const exitHref = editMode ? routes.sale(editSaleId) : withLastQuery(routes.sales);
 
-  const clearDraft = useCallback(() => {
-    setError(null);
-    if (lines.length === 0) return;
-    // Esc used to wipe a loaded cart outright, and it fires from any button.
-    // Route it through the same confirm the Back button uses.
-    setPendingExit(() => draft.resetCart);
-    setShowExitModal(true);
-  }, [lines.length, draft.resetCart]);
+  const [busy, setBusy] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [lastSaved, setLastSaved] = useState<Sale | null>(null);
+  const [showExitModal, setShowExitModal] = useState(false);
+  const [pendingTabSwitch, setPendingTabSwitch] = useState<SaleKind | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  // Bumped to move focus into the customer picker once it has rendered.
+  const [pickerFocus, setPickerFocus] = useState(0);
 
-  // ---- Shortcuts ----
-  // Form already has native <form onSubmit>, so Enter is handled by the browser —
-  // we only wire F9 (save) and Esc (clear draft) here.
-  useFormShortcuts({
-    onSubmit: () => handleSubmit({ preventDefault: () => {} } as FormEvent),
-    onCancel: clearDraft,
-    submitOnEnter: false,
-  });
-  useFocusShortcut({
-    key: "F2",
-    selector: '[data-shortcut="scan"]',
-    description: "Focus scan input",
-  });
-  useGlobalShortcuts({
-    // A dialog on this page (new customer, item) saves itself on Ctrl+S.
-    onSave: () => {
-      if (!isModalOpen()) handleSubmit({ preventDefault: () => {} } as FormEvent);
-    },
+  const saleUnits = useQuery({ queryKey: ["sale-units"], queryFn: () => listSaleUnits(), meta: INLINE_ERROR_META });
+  const activeUnits = (saleUnits.data ?? []).filter((u) => u.is_active);
+  const outstanding = useQuery({
+    queryKey: ["customer-outstanding", customer?.id],
+    queryFn: () => customerOutstanding(customer!.id),
+    enabled: customer != null,
+    meta: INLINE_ERROR_META,
   });
 
-  // ---- Sale units (for FBill custom lines) ----
   useEffect(() => {
-    listSaleUnits()
-      .then((rows) => setSaleUnits(rows.filter((u) => u.is_active)))
-      .catch(() => setSaleUnits([]));
-  }, []);
+    if (pickerFocus > 0) document.getElementById("customer-search")?.focus();
+  }, [pickerFocus]);
 
   const customLines = lines.filter((l) => l.item_id === null && l.formula_id === null);
-  const customLineNames = customLines
-    .map((l) => (l.item_name ?? "").trim() || "untitled")
-    .join(", ");
+  const customLineNames = customLines.map((l) => l.item_name || "untitled").join(", ");
+  const flagged = isFlagged(customer);
+  const blockReason = saleBlockReason({
+    kind,
+    lines,
+    total,
+    balance,
+    hasCustomer: customer !== null,
+    flaggedUnacknowledged: flagged && !ackFlag,
+  });
 
-  // ---- Save sale / quotation ----
-  const walkInUnpaid = kind !== "quotation" && customer === null && balance > 0;
-  const canSave =
-    lines.length > 0 &&
-    !lines.every((l) => l.qty <= 0) &&
-    !(isFlagged(customer) && !ackFlag) &&
-    // Walk-in final bills must be paid in full — no credit allowed.
-    !walkInUnpaid &&
-    // FBill lines must have a positive price.
-    !(kind === "fbill" && lines.some((l) => l.price <= 0)) &&
-    // Bill total must be positive.
-    total > 0;
+  const leave = () => setHash(exitHref);
+  function requestExit() {
+    if (isDirty) setShowExitModal(true);
+    else leave();
+  }
 
-  function handleSubmit(event: FormEvent) {
-    event.preventDefault();
-    if (!canSave || busy) return;
+  function changeCustomer() {
+    setCustomer(null);
+    setWalkIn(false);
+    setAckFlag(false);
+    setPickerFocus((n) => n + 1);
+  }
+
+  async function submit(print: boolean) {
+    if (busy || blockReason) return;
     setBusy(true);
-    setError(null);
-    const finalSplits =
-      kind === "quotation" ? [] : splits.filter((s) => s.amount > 0);
-    const finalPaid =
-      kind === "quotation" ? 0 : finalSplits.reduce((sum, s) => sum + s.amount, 0);
-
-    if (editMode && editSaleId) {
-      editSale({
-        sale_id: editSaleId,
-        lines: lines.map((l) => ({
-          kind: l.kind,
-          item_id: l.item_id,
-          formula_id: l.formula_id,
-          display_name: l.item_name ?? null,
-          qty: l.qty,
-          price: l.price,
-          unit_type: l.unit_type,
-          line_discount: l.line_discount,
-          shade_note: l.shade_note ?? null,
-        })),
-        bill_discount: billDiscount,
+    setSaveError(null);
+    const finalSplits = kind === "quotation" ? [] : splits.filter((s) => s.amount > 0);
+    const finalPaid = finalSplits.reduce((sum, s) => sum + s.amount, 0);
+    try {
+      if (editMode) {
+        await editSale({
+          sale_id: editSaleId,
+          lines: lines.map((l) => ({
+            kind: l.kind,
+            item_id: l.item_id,
+            formula_id: l.formula_id,
+            display_name: l.item_name ?? null,
+            qty: l.qty,
+            price: l.price,
+            unit_type: l.unit_type,
+            line_discount: l.line_discount,
+            shade_note: l.shade_note ?? null,
+          })),
+          bill_discount: billDiscount,
+          customer_id: customer?.id ?? null,
+          paid_amount: finalPaid,
+          payment_modes: finalSplits,
+        });
+        toast.success("FBill updated");
+        void invalidateList(queryClient, "cmd_list_sales_paged");
+        void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
+        void invalidateSaleDetails(queryClient);
+        void draft.resetDraft();
+        resetDirty();
+        leave();
+        return;
+      }
+      const payload: NewSale = {
         customer_id: customer?.id ?? null,
+        kind,
+        date: todayLocalYyyymmdd(),
+        bill_discount: billDiscount,
         paid_amount: finalPaid,
         payment_modes: finalSplits,
-      })
-        .then(() => {
-          toast.success("FBill updated");
-          void invalidateList(queryClient, "cmd_list_sales_paged");
-          void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
-          void invalidateSaleDetails(queryClient);
-          resetDraft();
-          resetDirty();
-          onExit();
-        })
-        .catch((e: unknown) => {
-          setError(extractError(e));
-        })
-        .finally(() => setBusy(false));
+        validity_days: kind === "quotation" ? validityDays : null,
+        acknowledge_flag: ackFlag,
+        lines,
+      };
+      const id = await createSale(payload);
+      // Saved: clear for the next customer and go back to the scanner.
+      draft.resetCart();
+      void draft.resetDraft();
+      resetDirty();
+      void invalidateStockViews(queryClient);
+      void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
+      void invalidateCustomerViews(queryClient);
+      focusFirst('[data-shortcut="scan"]');
+      const sale = await getSale(id).catch(() => null);
+      setLastSaved(sale);
+      toast.success({
+        message: sale ? `${sale.no} saved · ${formatRupeesFromPaise(sale.total)}` : `${KIND_LABEL[kind]} saved`,
+        href: routes.sale(id),
+      });
+      if (print) {
+        if (sale) printReceipt(sale);
+        else toast.warning("Receipt not printed: couldn't load the saved bill");
+      }
+    } catch (e) {
+      // The cart stays as it was, so the cashier can fix the cause and save again.
+      setSaveError(extractError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useShortcut({
+    key: "F2",
+    allowInInputs: true,
+    description: "Scan or search item",
+    onMatch: () => focusFirst('[data-shortcut="scan"]'),
+  });
+  useShortcut({
+    key: "F3",
+    allowInInputs: true,
+    description: "Customer",
+    // A chosen customer is only cleared through Change, never by a stray F3.
+    onMatch: () => (customer ? focusFirst("#customer-change") : changeCustomer()),
+  });
+  useShortcut({
+    key: "F7",
+    allowInInputs: true,
+    description: "Payment",
+    onMatch: () => focusFirst("[data-payment-amount] input") || focusFirst("[data-payment-modes] button"),
+  });
+  useShortcut({ key: "F9", allowInInputs: true, description: "Save", onMatch: () => void submit(false) });
+  useGlobalShortcuts({ onSave: () => { if (!isModalOpen()) void submit(false); } });
+
+  function handleKindChange(next: string) {
+    const k = next as SaleKind;
+    if (k === kind) return;
+    // FBill custom lines have no catalogue item, so they can't move to a bill or quotation.
+    if (kind === "fbill" && customLines.length > 0) {
+      setPendingTabSwitch(k);
+      setShowExitModal(true);
       return;
     }
-
-    const payload: NewSale = {
-      customer_id: customer?.id ?? null,
-      kind,
-      date: todayLocalYyyymmdd(),
-      bill_discount: billDiscount,
-      paid_amount: finalPaid,
-      payment_modes: finalSplits,
-      validity_days: kind === "quotation" ? validityDays : null,
-      acknowledge_flag: ackFlag,
-      lines,
-    };
-    toast
-      .promise(createSale(payload), {
-        loading: kind === "final" ? "Saving bill…" : kind === "fbill" ? "Saving FBill…" : "Saving quotation…",
-        success: (id) => {
-          draft.resetCart();
-          void refreshRecent();
-          void invalidateStockViews(queryClient);
-          void invalidateList(queryClient, "cmd_list_sales_paged");
-          void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
-          void invalidateCustomerViews(queryClient);
-          void resetDraft();
-          resetDirty();
-          if (shouldPrintAfterSaveRef.current) {
-            shouldPrintAfterSaveRef.current = false;
-            void tryPrintReceipt(id);
-          }
-          // Stay on the page — the cashier's next customer is already waiting.
-          // The toast carries a link to the saved bill instead of navigating.
-          return {
-            message:
-              kind === "final"
-                ? `Bill #${id} saved`
-                : kind === "fbill"
-                  ? `FBill #${id} saved`
-                  : `Quotation #${id} saved`,
-            href: `#/sales/${id}`,
-          };
-        },
-        error: (e: unknown) => extractError(e),
-      })
-      .catch(() => {
-        /* toast already surfaces */
-      })
-      .finally(() => setBusy(false));
+    setKind(k);
   }
-
-  function handleSaveAndPrint() {
-    if (!canSave || busy) return;
-    shouldPrintAfterSaveRef.current = true;
-    handleSubmit({ preventDefault() {} } as FormEvent);
-  }
-
-  /**
-   * Build receipt settings from persisted shop info + default receipt printer,
-   * then route through `printSaleReceipt` (Windows thermal ESC/POS or PDF).
-   *
-   * Failures are warnings, not errors — the sale is already saved.
-   */
-  async function tryPrintReceipt(saleId: number) {
-    try {
-      const [shopName, shopAddress, shopPhone, shopGstin, printer] =
-        await Promise.all([
-          loadString(ipc.getSetting, "shop_name", ""),
-          loadString(ipc.getSetting, "address", ""),
-          loadString(ipc.getSetting, "phone", ""),
-          loadString(ipc.getSetting, "gstin", ""),
-          ipc.getDefaultPrinter("receipt").catch(() => null),
-        ]);
-      const sale = await getSale(saleId);
-      if (!sale) return;
-      const settings: ReceiptPrintSettings = {
-        receiptPrinter: printer?.name ?? null,
-        receiptPaperSize: printer?.paper_size ?? null,
-        receiptHeader: null,
-        receiptFooter: null,
-        receiptTerms: null,
-        shopName: shopName || "PaintKiDukaan",
-        shopAddress: shopAddress || undefined,
-        shopPhone: shopPhone || undefined,
-        shopGstin: shopGstin || undefined,
-      };
-      const result = await printSaleReceipt(sale, settings);
-      if (result.destination === "pdf" && result.devPdfPath) {
-        toast.success(`Receipt PDF saved: ${result.devPdfPath}`);
-      } else if (result.destination === "thermal") {
-        toast.success(`Receipt sent to ${printer?.name ?? "thermal printer"}`);
-      }
-    } catch (e: unknown) {
-      toast.warning(`Receipt not printed: ${extractError(e)}`);
-    }
-  }
-
-  // ---- Recent sales ----
-  const refreshRecent = useCallback(() => {
-    setLoadingRecent(true);
-    listSales(undefined, undefined, 10)
-      .then((d) => setRecent(d ?? []))
-      .catch((e: unknown) => setError(extractError(e)))
-      .finally(() => setLoadingRecent(false));
-  }, []);
-
-  useEffect(() => {
-    refreshRecent();
-  }, [refreshRecent]);
 
   function handleSaveDraftAndExit() {
     resetDirty();
     setShowExitModal(false);
     if (pendingTabSwitch) {
-      // Custom lines have no catalogue row to carry across. Say which ones
-      // went — this used to drop real money off the bill in silence.
-      if (customLines.length > 0) {
-        toast.info(
-          `Removed ${customLines.length} custom ${customLines.length === 1 ? "line" : "lines"}: ${customLineNames}`,
-        );
-      }
+      toast.info(`Removed ${customLines.length} custom line${customLines.length === 1 ? "" : "s"}: ${customLineNames}`);
       draft.dropCustomLines();
       setKind(pendingTabSwitch);
       setPendingTabSwitch(null);
       return;
     }
-    const exit = pendingExit ?? onExit;
-    setPendingExit(null);
-    // The 2 s autosave debounce is cancelled by the unmount `exit()` causes,
-    // so the draft has to be written here or this button saves nothing.
-    void draft.saveDraftNow().then(exit);
+    void draft.saveDraftNow().then(leave);
   }
 
   function handleDiscardAndExit() {
@@ -349,457 +258,289 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
       setPendingTabSwitch(null);
       return;
     }
-    const exit = pendingExit ?? onExit;
-    setPendingExit(null);
-    void deleteDraft(`sale-${kind}`);
-    setValidityDays(7);
-    exit();
+    void draft.resetDraft();
+    leave();
   }
 
-  function handleCancelExit() {
-    setShowExitModal(false);
-    setPendingExit(null);
-    setPendingTabSwitch(null);
+  function handleClearAll() {
+    setConfirmClear(false);
+    draft.resetCart();
+    void draft.resetDraft();
+    resetDirty();
+    setSaveError(null);
+    focusFirst('[data-shortcut="scan"]');
   }
 
-  // ---- Render ----
+  const title = editMode ? "Edit FBill" : `New ${KIND_LABEL[kind]}`;
+  const saveLabel = editMode ? "Update FBill" : `Save ${KIND_LABEL[kind].toLowerCase()}`;
+  const newOutstanding = outstanding.data ? outstanding.data.outstanding + balance : null;
+
   return (
-    <PageBadgeCtx.Provider value={{ status: draft.draftStatus, draft: draft.draft }}>
-    <div className="space-y-4">
-      {/* Header */}
-      <div className="flex flex-wrap items-center gap-3">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          icon={ArrowLeft}
-          onClick={() => {
-            if (isDirty) {
-              setPendingExit(() => onExit);
-              setShowExitModal(true);
-            } else {
-              onExit();
-            }
-          }}
-        >
-          Back to sales
-        </Button>
-        <div className="flex items-center gap-2">
-          <h1 className="text-lg font-semibold text-foreground">
-            {editMode ? "Edit FBill" : kind === "final" ? "New Bill" : kind === "fbill" ? "New FBill" : "New Quotation"}
-          </h1>
-        </div>
-        <div className="inline-flex rounded-md border border-border bg-card p-0.5 text-sm">
-          {(["final", "fbill", "quotation"] as const).map((k) => {
-            const hasCustomLines = kind === "fbill" && customLines.length > 0;
-            const isGuarded = hasCustomLines && k !== kind;
-            return (
-              <button
-                key={k}
-                type="button"
-                onClick={() => {
-                  if (isGuarded) {
-                    setPendingTabSwitch(k);
-                    setShowExitModal(true);
-                    return;
-                  }
-                  setKind(k);
-                }}
-                disabled={editMode}
-                aria-pressed={kind === k}
-                className={cn(
-                  "rounded px-3 py-1 font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
-                  kind === k
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                  editMode && "cursor-not-allowed opacity-50",
-                )}
-              >
-                {k === "final" ? "Bill" : k === "fbill" ? "FBill" : "Quotation"}
-                {isGuarded ? (
-                  <Lock className="ml-1 size-3.5" aria-label="Custom lines must be resolved before switching" />
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-        <div className="ml-auto flex items-center gap-2">
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            icon={PackagePlus}
-            onClick={() => dialogs.setOpen("item")}
-            disabled={!canOwner}
-            title="New item"
-          >
-            Item
-          </Button>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            icon={Paintbrush}
-            onClick={() => dialogs.setOpen("formula")}
-            disabled={!canOwner}
-            title="New formula"
-          >
-            Shade
-          </Button>
-        </div>
-      </div>
+    <div>
+      <PageHeader
+        back={{ label: editMode ? "Bill" : "Sales", href: exitHref, onBack: requestExit }}
+        title={title}
+        titleAddon={
+          editMode ? null : (
+            <TabsLegacy
+              ariaLabel="Sale type"
+              value={kind}
+              onChange={handleKindChange}
+              items={KIND_TABS.map((t) => ({
+                ...t,
+                icon: kind === "fbill" && customLines.length > 0 && t.id !== kind ? Lock : undefined,
+              }))}
+            />
+          )
+        }
+        actions={
+          <>
+            <Button type="button" variant="secondary" size="sm" icon={PackagePlus} disabled={!canOwner} onClick={() => dialogs.setOpen("item")}>
+              Item
+            </Button>
+            <Button type="button" variant="secondary" size="sm" icon={Paintbrush} disabled={!canOwner} onClick={() => dialogs.setOpen("formula")}>
+              Shade
+            </Button>
+          </>
+        }
+      />
 
-      {error ? (
-        <Alert title="Could not load" onDismiss={() => setError(null)}>
-          {error}
-        </Alert>
-      ) : null}
-
-      <form onSubmit={handleSubmit} className="space-y-4">
-        <div className="grid gap-4 lg:grid-cols-3">
-          {/* Left + middle: customer + cart */}
-          <div className="lg:col-span-2 space-y-4">
-            <Card depth="flat">
-              <Card.Header>
-                <h2 className="text-sm font-semibold text-foreground">Customer</h2>
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  Walk-in customers are allowed for final bills.
-                </p>
-              </Card.Header>
-              <Card.Body className="space-y-2">
-                {customer ? (
-                  <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-muted px-3 py-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5 truncate text-sm font-medium text-foreground">
-                        <span className="truncate">{toTitleCase(customer.name)}</span>
-                        {!customer.is_active ? (
-                          <Badge variant="danger" size="sm">Inactive</Badge>
-                        ) : null}
-                        {customer.is_flagged ? (
-                          <Badge variant="warning" size="sm">Flagged</Badge>
-                        ) : null}
-                      </div>
-                      {customer.phone ? (
-                        <div className="truncate text-xs text-muted-foreground">{customer.phone}</div>
-                      ) : null}
-                    </div>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      icon={X}
-                      onClick={() => {
-                        setCustomer(null);
-                        setWalkIn(false);
-                        setAckFlag(false);
-                      }}
-                      title="Change customer"
-                    >
-                      Change
-                    </Button>
-                  </div>
-                ) : walkIn ? (
-                  <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-muted px-3 py-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
-                        <Users className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
-                        <span>Walk-in</span>
-                      </div>
-                      <div className="text-xs text-muted-foreground">No customer selected</div>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      icon={X}
-                      onClick={() => {
-                        setWalkIn(false);
-                      }}
-                      title="Change customer"
-                    >
-                      Change
-                    </Button>
-                  </div>
-                ) : (
-                  <CustomerAutocomplete
-                    selectedId={null}
-                    selectedCustomer={null}
-                    onChange={(_id, c) => setCustomer(c)}
-                    onWalkIn={() => setWalkIn(true)}
-                    onCreate={() => dialogs.setOpen("customer")}
-                    display={{ showBalance: true, showType: true }}
-                  />
-                )}
-                {isFlagged(customer) ? (
-                  <Alert title="Flagged customer">
-                    This customer is flagged. Acknowledge before saving.
-                    <label className="mt-2 flex items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={ackFlag}
-                        onChange={(e) => setAckFlag(e.target.checked)}
-                      />
-                      I have verified the customer and wish to proceed.
-                    </label>
-                  </Alert>
-                ) : null}
-              </Card.Body>
-            </Card>
-
-            <Card depth="flat">
-              <Card.Header className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-foreground">Cart</h2>
-                <span className="text-xs text-muted-foreground">
-                  {lines.length} {lines.length === 1 ? "item" : "items"}
-                </span>
-              </Card.Header>
-              <Card.Body className="space-y-3">
-                <div className="flex gap-2">
-                  <div className="flex-1">
-                    <ItemSearchInput
-                      onPick={draft.handleItemPick}
-                      onCreateItem={canOwner ? () => dialogs.setOpen("item") : undefined}
-                      display={{ showBrand: true }}
-                      scanEnabled={!dialogs.anyOpen}
-                    />
-                  </div>
-                  {kind === "fbill" && (
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      onClick={draft.addCustomLine}
-                      className="shrink-0 h-10 px-3 text-sm"
-                    >
-                      <PackagePlus className="mr-1 h-3.5 w-3.5" />
-                      Custom
-                    </Button>
-                  )}
-                </div>
-
-                <Cart
-                  lines={lines}
-                  kind={kind}
-                  canOwner={canOwner}
-                  saleUnits={saleUnits}
-                  onUpdateLine={draft.updateLine}
-                  onRemoveLine={draft.removeLine}
-                  onQtyChange={draft.handleQtyChange}
-                  onAmountChange={draft.handleAmountChange}
-                  onSetLastUsedUnit={draft.setLastUsedUnit}
-                />
-              </Card.Body>
-            </Card>
-          </div>
-
-          {/* Right: bill summary */}
-          <div className="space-y-4">
-            <Card depth="raised">
-              <Card.Header>
-                <h2 className="text-sm font-semibold text-foreground">
-                  Bill summary
-                </h2>
-              </Card.Header>
-              <Card.Body className="space-y-3 text-sm">
-                <div className="grid grid-cols-[1fr_8rem] items-center gap-3">
-                  <span className="text-muted-foreground">Subtotal</span>
-                  <MoneyStatic paise={subtotal} />
-                </div>
-                {lineDiscountTotal > 0 ? (
-                  <div className="grid grid-cols-[1fr_8rem] items-center gap-3">
-                    <span className="text-muted-foreground">Line discounts</span>
-                    <MoneyStatic paise={lineDiscountTotal} tone="destructive" />
-                  </div>
-                ) : null}
-                <div className="grid grid-cols-[1fr_8rem] items-center gap-3">
-                  <span className="text-muted-foreground">Bill discount</span>
-                  <MoneyInput
-                    value={billDiscount}
-                    onChange={setBillDiscount}
-                    disabled={!canOwner}
-                    className="w-full"
-                  />
-                </div>
-                <div className="grid grid-cols-[1fr_8rem] items-center gap-3 border-t border-border pt-3 text-base font-semibold">
-                  <span>Total</span>
-                  <MoneyStatic paise={total} className="font-semibold text-base" />
-                </div>
-
-                {kind === "quotation" ? (
-                  <label className="flex items-center justify-between gap-3 pt-1">
-                    <span className="text-muted-foreground">
-                      Validity (days)
-                    </span>
-                    <input
-                      type="number"
-                      min={1}
-                      value={validityDays}
-                      onChange={(e) =>
-                        setValidityDays(Math.max(1, Number(e.target.value) || 1))
-                      }
-                      className="input h-9 w-20 text-right tabular-nums"
-                    />
-                  </label>
-                ) : (
-                  <PaymentStrip
-                    total={total}
-                    splits={splits}
-                    onChange={setSplits}
-                    paid={paid}
-                    balance={balance}
-                  />
-                )}
-              </Card.Body>
-              <Card.Footer className="flex flex-col gap-2">
-                <Button
-                  type="submit"
-                  size="lg"
-                  icon={Save}
-                  loading={busy}
-                  disabled={!canSave || busy}
-                  className="w-full"
-                  shortcut="F9"
-                >
-                  {editMode ? "Update FBill" : kind === "final" ? "Save bill" : kind === "fbill" ? "Save FBill" : "Save quotation"}
-                </Button>
-                {(kind === "final" || kind === "fbill") ? (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="md"
-                    icon={Printer}
-                    disabled={!canSave || busy}
-                    onClick={handleSaveAndPrint}
-                    className="w-full"
-                  >
-                    Save &amp; print
+      <div className="grid gap-4 p-4 xl:grid-cols-[minmax(0,2fr)_minmax(20rem,1fr)]">
+        <div className="min-w-0 space-y-4">
+          <Card as="section" depth="flat" className="space-y-3 p-4">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-foreground">
+                Cart{lines.length > 0 ? ` · ${lines.length} line${lines.length === 1 ? "" : "s"}` : ""}
+              </h2>
+              <span className="ml-auto flex gap-2">
+                {kind === "fbill" ? (
+                  <Button type="button" variant="secondary" size="sm" icon={Plus} onClick={draft.addCustomLine}>
+                    Custom line
                   </Button>
                 ) : null}
-                {!canSave && lines.length > 0 ? (
-                  <p className="text-center text-xs text-muted-foreground">
-                    {isFlagged(customer) && !ackFlag
-                      ? "Acknowledge flagged customer to save"
-                      : walkInUnpaid
-                        ? "Walk-in customers must be paid in full"
-                        : "Add at least one item with qty > 0"}
-                  </p>
-                ) : kind === "final" && balance > 0 ? (
-                  <p className="text-center text-xs text-muted-foreground">
-                    Will save with {formatRupeesFromPaise(balance)} as balance due
-                  </p>
+                {lines.length > 0 ? (
+                  <Button type="button" variant="ghost" size="sm" onClick={() => setConfirmClear(true)}>
+                    Clear all…
+                  </Button>
                 ) : null}
-              </Card.Footer>
-            </Card>
+              </span>
+            </div>
+            <ItemSearchInput
+              onPick={draft.handleItemPick}
+              onCreateItem={canOwner ? () => dialogs.setOpen("item") : undefined}
+              display={{ showBrand: true }}
+              scanEnabled={!dialogs.anyOpen}
+            />
+            {saleUnits.isError && kind === "fbill" ? (
+              <Alert variant="warning">
+                Couldn't load units for custom lines.{" "}
+                <button type="button" className="underline" onClick={() => void saleUnits.refetch()}>
+                  Retry
+                </button>
+              </Alert>
+            ) : null}
+            {editLoad.loading ? (
+              <div className="space-y-2" aria-label="Loading bill">
+                {[0, 1, 2].map((i) => (
+                  <Skeleton key={i} className="h-10 w-full" />
+                ))}
+              </div>
+            ) : editLoad.error ? (
+              <Alert variant="destructive" title="Couldn't load the bill">
+                <p>{editLoad.error}</p>
+                <div className="mt-2 flex gap-2">
+                  <Button type="button" size="sm" variant="secondary" onClick={draft.retryEditLoad}>
+                    Retry
+                  </Button>
+                  <Button type="button" size="sm" variant="ghost" onClick={leave}>
+                    Back to bill
+                  </Button>
+                </div>
+              </Alert>
+            ) : (
+              <Cart
+                lines={lines}
+                kind={kind}
+                canOwner={canOwner}
+                saleUnits={activeUnits}
+                onUpdateLine={draft.updateLine}
+                onRemoveLine={draft.removeLine}
+                onQtyChange={draft.handleQtyChange}
+                onAmountChange={draft.handleAmountChange}
+                onSetLastUsedUnit={draft.setLastUsedUnit}
+              />
+            )}
+          </Card>
+        </div>
 
-            <Card depth="flat">
-              <Card.Header className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-foreground">
-                  Recent bills
-                </h2>
+        <div className="space-y-4 xl:sticky xl:top-4 xl:self-start">
+          <Card as="section" depth="flat" className="space-y-3 p-4">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-foreground">Customer</h2>
+              <KbdHint keys="F3" />
+              {customer || walkIn ? (
+                <Button id="customer-change" type="button" variant="ghost" size="sm" className="ml-auto" onClick={changeCustomer}>
+                  Change
+                </Button>
+              ) : null}
+            </div>
+            {customer ? (
+              <CustomerChip customerId={customer.id} name={customer.name} />
+            ) : walkIn ? (
+              <p className="flex items-center gap-2 text-sm">
+                <Users className="size-4 text-muted-foreground" aria-hidden="true" />
+                <span className="font-medium text-foreground">Walk-in</span>
+                <span className="text-muted-foreground">No customer selected</span>
+              </p>
+            ) : (
+              <CustomerPicker
+                id="customer-search"
+                onPick={(c) => {
+                  setCustomer(c);
+                  setAckFlag(false);
+                }}
+                onWalkIn={() => setWalkIn(true)}
+                onCreate={() => dialogs.setOpen("customer")}
+              />
+            )}
+            {flagged ? (
+              <Alert variant="warning" title="Flagged customer">
+                <p>This customer is flagged. Acknowledge before saving.</p>
+                <label className="mt-2 flex items-center gap-2">
+                  <input type="checkbox" checked={ackFlag} onChange={(e) => setAckFlag(e.target.checked)} />
+                  I have verified the customer and wish to proceed.
+                </label>
+              </Alert>
+            ) : null}
+          </Card>
+
+          <Card as="section" depth="raised" className="space-y-3 bg-surface-raised p-4 text-sm">
+            <div className="grid grid-cols-[1fr_8rem] items-center gap-3">
+              <span className="text-muted-foreground">Subtotal</span>
+              <MoneyStatic paise={subtotal} />
+              {lineDiscountTotal > 0 ? (
+                <>
+                  <span className="text-muted-foreground">Line discounts</span>
+                  <MoneyStatic paise={-lineDiscountTotal} tone="destructive" />
+                </>
+              ) : null}
+              <span className="text-muted-foreground">Bill discount</span>
+              <MoneyInput value={billDiscount} onChange={(v) => setBillDiscount(Math.max(0, v))} min={0} disabled={!canOwner} />
+              <span className="text-base font-semibold text-foreground">Total</span>
+              <MoneyStatic paise={total} className="text-base font-semibold" />
+            </div>
+
+            {kind === "quotation" ? (
+              <Field label="Validity (days)" htmlFor="quotation-validity">
+                <input
+                  id="quotation-validity"
+                  type="number"
+                  min={1}
+                  step={1}
+                  inputMode="numeric"
+                  value={validityDays}
+                  onChange={(e) => setValidityDays(Math.max(1, Math.round(Number(e.target.value)) || 1))}
+                  className="input h-10 w-24 px-3"
+                />
+              </Field>
+            ) : (
+              <PaymentStrip total={total} splits={splits} onChange={setSplits} paid={paid} balance={balance} />
+            )}
+
+            {saveError ? (
+              <Alert variant="destructive" title={`${KIND_LABEL[kind]} not saved`} onDismiss={() => setSaveError(null)}>
+                {saveError}
+              </Alert>
+            ) : null}
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="lg"
+                icon={Save}
+                shortcut="F9"
+                loading={busy}
+                disabled={blockReason !== null}
+                onClick={() => void submit(false)}
+              >
+                {saveLabel}
+              </Button>
+              {kind !== "quotation" && !editMode ? (
                 <Button
                   type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={refreshRecent}
-                  disabled={loadingRecent}
+                  size="lg"
+                  variant="secondary"
+                  icon={Printer}
+                  disabled={busy || blockReason !== null}
+                  onClick={() => void submit(true)}
                 >
-                  Refresh
+                  Save &amp; print
                 </Button>
-              </Card.Header>
-              <Card.Body className="p-0">
-                {loadingRecent ? (
-                  <div className="space-y-1 p-3">
-                    <Skeleton className="h-12 w-full" />
-                    <Skeleton className="h-12 w-full" />
-                    <Skeleton className="h-12 w-full" />
-                  </div>
-                ) : recent.length === 0 ? (
-                  <div className="p-6">
-                    <EmptyState
-                      title="No recent bills"
-                      description="Finalised bills and quotations will show up here."
-                    />
-                  </div>
-                ) : (
-                  <ul className="divide-y divide-border">
-                    {recent.slice(0, 6).map((s) => (
-                      <li key={s.id}>
-                        <button
-                          type="button"
-                          onClick={() => (setHash(`#/sales/${s.id}`))}
-                          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm transition-colors hover:bg-muted/40 focus-visible:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
-                          aria-label={`Open ${s.status === "fbill" ? "fbill" : s.status === "final" ? "invoice" : "quotation"} ${s.no}`}
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono text-xs text-foreground tabular-nums">
-                                {s.no}
-                              </span>
-                              <Badge
-                                variant={saleStatus(s).variant}
-                                size="sm"
-                              >
-                                {saleStatus(s).text}
-                              </Badge>
-                            </div>
-                            <div className="truncate text-xs text-muted-foreground">
-                              {s.customer_name ? toTitleCase(s.customer_name) : "Walk-in"} · {formatDateForDisplay(s.date)}
-                            </div>
-                          </div>
-                          <div className="shrink-0 text-right">
-                            <Money paise={s.total} muted />
-                          </div>
-                        </button>
-                        {s.status === "quotation" ? (
-                          <div className="px-3 pb-2">
-                            <button
-                              type="button"
-                              onClick={() => setConvertSale(s)}
-                              className="rounded px-2 py-0.5 text-xs text-primary hover:bg-primary/10 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
-                            >
-                              Convert to bill
-                            </button>
-                          </div>
-                        ) : null}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </Card.Body>
+              ) : null}
+            </div>
+            {blockReason ? (
+              <p className="text-xs text-muted-foreground">{blockReason}</p>
+            ) : kind === "final" && balance > 0 ? (
+              <p className="text-xs text-warning">
+                Will save with {formatRupeesFromPaise(balance)} as balance due
+                {newOutstanding !== null ? ` · new outstanding ${formatRupeesFromPaise(newOutstanding)}` : ""}
+              </p>
+            ) : null}
+          </Card>
+
+          {lastSaved ? (
+            <Card as="section" depth="flat" className="flex flex-wrap items-center gap-x-3 gap-y-2 p-3 text-sm" aria-label="Last saved">
+              <span className="text-muted-foreground">Last saved</span>
+              <span className="font-medium text-foreground">{lastSaved.no}</span>
+              <MoneyStatic paise={lastSaved.total} className="font-medium" />
+              {lastSaved.customer_name ? <span className="text-muted-foreground">{lastSaved.customer_name}</span> : null}
+              <span className="ml-auto flex gap-2">
+                <Button type="button" variant="ghost" size="sm" icon={Printer} onClick={() => printReceipt(lastSaved)}>
+                  Print again
+                </Button>
+                <Button type="button" variant="secondary" size="sm" onClick={() => setHash(routes.sale(lastSaved.id))}>
+                  Open
+                </Button>
+              </span>
             </Card>
-          </div>
+          ) : null}
         </div>
-      </form>
+      </div>
 
       <SaleDialogs
         open={dialogs.open}
         onClose={() => dialogs.setOpen(null)}
         role={user.role}
-        onCustomerCreated={setCustomer}
+        onCustomerCreated={(c) => {
+          setCustomer(c);
+          setWalkIn(false);
+        }}
+        onItemCreated={(item) => draft.handleItemPick(itemToSearchHit(item))}
         onFormulaCreated={draft.addFormulaLine}
       />
-
-      <ConvertQuotationDialog
-        sale={convertSale}
-        onClose={() => setConvertSale(null)}
-        onConverted={() => {
-          setConvertSale(null);
-          void refreshRecent();
-        }}
+      <ConfirmDialog
+        open={confirmClear}
+        title="Clear the cart?"
+        body={`Removes all ${lines.length} line${lines.length === 1 ? "" : "s"}, the customer, the payments and the saved draft.`}
+        confirmLabel="Clear all"
+        destructive
+        onConfirm={handleClearAll}
+        onCancel={() => setConfirmClear(false)}
       />
-
       <UnsavedChangesModal
         open={showExitModal}
-        onSaveDraft={handleSaveDraftAndExit}
+        // An FBill being edited is already saved: Update it or Discard the edits.
+        onSaveDraft={editMode ? undefined : handleSaveDraftAndExit}
         onDiscard={handleDiscardAndExit}
-        onCancel={handleCancelExit}
+        onCancel={() => {
+          setShowExitModal(false);
+          setPendingTabSwitch(null);
+        }}
         description={
           pendingTabSwitch
             ? `${customLineNames} can't transfer. "Save as Draft" keeps the catalogued items and removes ${customLines.length === 1 ? "it" : "them"}; "Discard" clears the whole cart.`
             : undefined
         }
       />
-
     </div>
-    </PageBadgeCtx.Provider>
   );
 }

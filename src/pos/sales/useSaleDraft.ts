@@ -74,14 +74,33 @@ function formulaLabel(f: { id_code: string; name: string | null }): string {
   return f.name ? `${f.id_code} — ${f.name}` : f.id_code;
 }
 
+/**
+ * Why Save is disabled, or null when the cart can be saved. Mirrors the
+ * server's create/edit rules so the cashier sees the real cause.
+ */
+export function saleBlockReason(s: {
+  kind: SaleKind;
+  lines: readonly CartLine[];
+  total: number;
+  balance: number;
+  hasCustomer: boolean;
+  flaggedUnacknowledged: boolean;
+}): string | null {
+  if (s.lines.length === 0) return "Add at least one item";
+  if (s.lines.every((l) => l.qty <= 0)) return "Add at least one item with qty above 0";
+  if (s.kind === "fbill" && s.lines.some((l) => l.price <= 0)) return "Every FBill line needs a rate above ₹0";
+  if (s.total <= 0) return "The total must be above ₹0";
+  if (s.flaggedUnacknowledged) return "Acknowledge the flagged customer to save";
+  if (s.kind !== "quotation" && !s.hasCustomer && s.balance > 0) return "Walk-in customers must pay in full";
+  return null;
+}
+
 interface UseSaleDraftOptions {
   /** When set, hydrate the cart from an existing sale (edit mode). */
   editSaleId?: number;
-  /** Called when the sale to edit could not be loaded. */
-  onLoadFailed: () => void;
 }
 
-export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) {
+export function useSaleDraft({ editSaleId }: UseSaleDraftOptions) {
   const [kind, setKind] = useState<SaleKind>("final");
   const [customer, setCustomer] = useState<Customer | null>(null);
   const [lines, setLines] = useState<CartLine[]>([]);
@@ -93,18 +112,20 @@ export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) 
   const [lastUsedUnit, setLastUsedUnit] = useState("pcs");
 
   // ---- Edit mode hydration ----
+  const [editLoad, setEditLoad] = useState({ loading: editSaleId != null, error: null as string | null });
+  const [editAttempt, setEditAttempt] = useState(0);
+  const retryEditLoad = useCallback(() => setEditAttempt((n) => n + 1), []);
   useEffect(() => {
     if (!editSaleId) return;
     let cancelled = false;
-    getSale(editSaleId).then((sale) => {
+    setEditLoad({ loading: true, error: null });
+    (async () => {
+      const sale = await getSale(editSaleId);
+      if (!sale) throw new Error(`Bill #${editSaleId} doesn't exist.`);
+      // Loaded before the cart shows: saving an FBill whose customer failed to
+      // load would silently turn it into a walk-in bill.
+      const c = sale.customer_id ? await getCustomer(sale.customer_id) : null;
       if (cancelled) return;
-      // A missing id resolves to null rather than rejecting, so the .catch
-      // below never fired and the page sat on an empty "Edit FBill" form.
-      if (!sale) {
-        toast.error(`Sale #${editSaleId} not found.`);
-        onLoadFailed();
-        return;
-      }
       setKind(sale.status as SaleKind);
       setLines(
         sale.items.map((item) => ({
@@ -122,22 +143,16 @@ export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) 
       );
       setBillDiscount(sale.bill_discount);
       setSplits((sale.payment_modes ?? []) as PaymentSplit[]);
-      if (sale.customer_id) {
-        getCustomer(sale.customer_id).then((c) => {
-          if (cancelled) return;
-          if (c) {
-            setCustomer(c);
-            setWalkIn(false);
-          }
-        }).catch(() => { /* customer fetch failed; non-critical on detail */ });
+      if (c) {
+        setCustomer(c);
+        setWalkIn(false);
       }
-    }).catch((e: unknown) => {
-      if (cancelled) return;
-      toast.error(extractError(e));
-      onLoadFailed();
+      setEditLoad({ loading: false, error: null });
+    })().catch((e: unknown) => {
+      if (!cancelled) setEditLoad({ loading: false, error: extractError(e) });
     });
     return () => { cancelled = true; };
-  }, [editSaleId]);
+  }, [editSaleId, editAttempt]);
 
   // ---- Autosave ----
   const draftData = useMemo(() => ({
@@ -155,8 +170,11 @@ export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) 
   // `kind` and restore replays it, so keying on `kind` only meant that
   // switching Bill <-> Quotation re-keyed the autosave while the cart stayed
   // put -- persisting a Bill's cart under the quotation key.
+  // An FBill edit keeps no draft (nothing restores one) and its own key, so
+  // Update and Discard never delete the counter's parked "sale" cart.
+  const draftKey = editSaleId != null ? `sale-edit-${editSaleId}` : "sale";
   const { draft, loading: draftLoading, status: draftStatus, resetDraft } =
-    useAutosave("sale", draftData);
+    useAutosave(draftKey, editSaleId != null ? null : draftData);
 
   const restoringRef = useRef(false);
   useEffect(() => {
@@ -228,11 +246,11 @@ export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) 
   const saveDraftNow = useCallback(async () => {
     if (!hasMeaningfulDraftContent(lines)) return;
     try {
-      await saveDraft("sale", JSON.stringify(draftData));
+      await saveDraft(draftKey, JSON.stringify(draftData));
     } catch (e: unknown) {
       toast.error(extractError(e));
     }
-  }, [draftData, lines]);
+  }, [draftData, draftKey, lines]);
 
   // ---- Computed totals ----
   const mathLines = useMemo(() => lines.map(toMathLine), [lines]);
@@ -350,6 +368,7 @@ export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) 
             display_name: formatHitName(item),
             in_stock_at_add: item.current_qty > 0,
             current_qty_at_add: item.current_qty,
+            min_stock_at_add: item.min_stock,
             qty: 1,
             price: item.retail_price_paise,
             unit_type: item.sell_unit || "pcs",
@@ -405,7 +424,8 @@ export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) 
     handleQtyChange, handleAmountChange, handleItemPick,
     resetCart, clearLines, dropCustomLines,
     // draft / dirty
-    draft, draftStatus, resetDraft, saveDraftNow,
+    resetDraft, saveDraftNow,
+    editLoad, retryEditLoad,
     isDirty, resetDirty,
   };
 }

@@ -20,7 +20,6 @@ vi.mock("../../src/lib/feedback/toast", () => ({
 
 import { canConvertQuotation, useSaleDraft } from "../../src/pos/sales/useSaleDraft";
 import { saveDraft } from "../../src/pos/api";
-import { toast } from "../../src/lib/feedback/toast";
 import type { ItemSearchHit } from "../../src/pos/types";
 
 function hit(over: Partial<ItemSearchHit> = {}): ItemSearchHit {
@@ -80,7 +79,7 @@ describe("canConvertQuotation", () => {
 
 describe("useSaleDraft — saveDraftNow", () => {
   it("writes the cart now rather than relying on the 2 s autosave debounce", async () => {
-    const { result } = renderHook(() => useSaleDraft({ onLoadFailed: () => {} }));
+    const { result } = renderHook(() => useSaleDraft({}));
     act(() => result.current.handleItemPick(hit()));
 
     await act(async () => {
@@ -94,7 +93,7 @@ describe("useSaleDraft — saveDraftNow", () => {
   });
 
   it("does not persist an empty cart", async () => {
-    const { result } = renderHook(() => useSaleDraft({ onLoadFailed: () => {} }));
+    const { result } = renderHook(() => useSaleDraft({}));
 
     await act(async () => {
       await result.current.saveDraftNow();
@@ -106,10 +105,10 @@ describe("useSaleDraft — saveDraftNow", () => {
 
 describe("useSaleDraft — edit mode", () => {
   it("reports a missing sale instead of leaving a blank edit form", async () => {
-    const onLoadFailed = vi.fn();
-    renderHook(() => useSaleDraft({ editSaleId: 999999, onLoadFailed }));
+    const { result } = renderHook(() => useSaleDraft({ editSaleId: 999999 }));
+    expect(result.current.editLoad.loading).toBe(true);
 
-    await waitFor(() => expect(onLoadFailed).toHaveBeenCalledTimes(1));
-    expect(toast.error).toHaveBeenCalledWith("Sale #999999 not found.");
+    await waitFor(() => expect(result.current.editLoad).toEqual({ loading: false, error: "Bill #999999 doesn't exist." }));
+    expect(result.current.lines).toEqual([]);
   });
 });

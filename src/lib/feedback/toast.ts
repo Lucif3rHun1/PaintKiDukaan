@@ -68,7 +68,8 @@ function addToast(variant: ToastVariant, message: string, href?: string) {
 }
 
 export const toast = {
-  success: (msg: string, _description?: string) => addToast("success", msg),
+  success: (msg: ToastMessage, _description?: string) =>
+    typeof msg === "string" ? addToast("success", msg) : addToast("success", msg.message, msg.href),
   error: (msg: string, _description?: string) => addToast("error", msg),
   info: (msg: string, _description?: string) => addToast("info", msg),
   warning: (msg: string, _description?: string) => addToast("warning", msg),

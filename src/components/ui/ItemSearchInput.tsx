@@ -111,7 +111,7 @@ function stockLabel(item: ItemSearchHit, status: StockStatus): string {
   return `${item.current_qty} in stock`;
 }
 
-function itemToSearchHit(item: Item): ItemSearchHit {
+export function itemToSearchHit(item: Item): ItemSearchHit {
   return {
     id: item.id,
     sku_code: item.sku_code,

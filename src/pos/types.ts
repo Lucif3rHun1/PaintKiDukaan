@@ -95,6 +95,7 @@ export interface CartLine {
   display_name?: string | null;
   in_stock_at_add?: boolean;
   current_qty_at_add?: number;
+  min_stock_at_add?: number;
   qty: number;
   price: number;
   unit_type: string;

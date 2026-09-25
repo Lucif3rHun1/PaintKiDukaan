@@ -46,6 +46,7 @@ export { LedgerTable, type LedgerTableProps, type LedgerEntry, type LedgerData }
 export { StockStatusBadge } from "./StockStatusBadge";
 export { DownloadMenu } from "./DownloadMenu";
 export { Field } from "./Field";
+export { Combobox, type ComboboxProps } from "./Combobox";
 export { Tabs, TabsLegacy, TabsList, TabsTrigger, TabsContent, type TabsProps, type TabItem, type LegacyTabsProps } from "./Tabs";
 export { AppErrorBoundary } from "./AppErrorBoundary";
 export { BarcodeThumb } from "./BarcodeThumb";

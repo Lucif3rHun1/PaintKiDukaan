@@ -7,7 +7,8 @@ import { popModalScope, pushModalScope } from "../../lib/shortcuts";
 
 interface UnsavedChangesModalProps {
   readonly open: boolean;
-  readonly onSaveDraft: () => void;
+  /** Omit to hide Save as Draft, e.g. when no page would restore the draft. */
+  readonly onSaveDraft?: () => void;
   /** Omit to hide the Discard button — a caller that cannot actually discard must not offer it. */
   readonly onDiscard?: () => void;
   readonly onCancel: () => void;
@@ -121,9 +122,11 @@ export function UnsavedChangesModal({
               Discard
             </Button>
           )}
-          <Button variant="primary" onClick={onSaveDraft}>
-            Save as Draft
-          </Button>
+          {onSaveDraft && (
+            <Button variant="primary" onClick={onSaveDraft}>
+              Save as Draft
+            </Button>
+          )}
         </div>
       </Card>
     </div>,

@@ -43,6 +43,11 @@ export async function printSaleById(saleId: number): Promise<void> {
     toast.warning(`Sale #${saleId} not found.`);
     return;
   }
+  await printSale(sale);
+}
+
+/** Receipt for a sale already in hand: thermal, or a PDF in dev. */
+export async function printSale(sale: Sale): Promise<void> {
   const settings = await loadSettings();
   const result = await printSaleReceipt(sale, settings);
   if (result.destination === "pdf" && result.devPdfPath) {

@@ -18,11 +18,17 @@ export interface MoneyInputProps {
   tone?: "light" | "dark";
   /** Also takes focus when its InlineDialog opens. */
   autoFocus?: boolean;
+  /** Shown instead of 0.00 while not focused, e.g. "-" for an optional discount. */
+  zeroLabel?: string;
 }
 
 function formatEditableValue(paise: number): string {
   if (!Number.isFinite(paise) || paise === 0) return "0.00";
   return EDIT_FORMAT.format(paise / 100);
+}
+
+function idleValue(paise: number, zeroLabel: string | undefined): string {
+  return zeroLabel != null && paise === 0 ? "" : formatEditableValue(paise);
 }
 
 export function MoneyInput({
@@ -34,17 +40,18 @@ export function MoneyInput({
   className,
   tone = "light",
   autoFocus,
+  zeroLabel,
 }: MoneyInputProps) {
   const errorId = useId();
   const [focused, setFocused] = useState(false);
   const [invalid, setInvalid] = useState(false);
-  const [display, setDisplay] = useState(() => formatEditableValue(value));
+  const [display, setDisplay] = useState(() => idleValue(value, zeroLabel));
 
   useEffect(() => {
     // Never overwrite text the user has been told is invalid — that is what
     // silently turned a typo into ₹0 at the counter.
-    if (!focused && !invalid) setDisplay(formatEditableValue(value));
-  }, [focused, invalid, value]);
+    if (!focused && !invalid) setDisplay(idleValue(value, zeroLabel));
+  }, [focused, invalid, value, zeroLabel]);
 
   function commitValue() {
     const raw = display.trim();
@@ -103,6 +110,7 @@ export function MoneyInput({
           required={required}
           min={min}
           autoFocus={autoFocus}
+          placeholder={zeroLabel}
           data-autofocus={autoFocus || undefined}
           aria-invalid={invalid || undefined}
           aria-describedby={invalid ? errorId : undefined}

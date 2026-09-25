@@ -17,7 +17,7 @@ interface Props {
   balanceTenderAvailable?: boolean;
 }
 
-type QuickPaymentMode = Extract<PaymentMode, "cash" | "upi" | "bank">;
+type QuickPaymentMode = Exclude<PaymentMode, "balance">;
 
 const PAYMENT_MODE_BUTTONS: readonly {
   readonly value: QuickPaymentMode;
@@ -25,7 +25,9 @@ const PAYMENT_MODE_BUTTONS: readonly {
 }[] = [
   { value: "cash", label: "Cash" },
   { value: "upi", label: "UPI" },
+  { value: "card", label: "Card" },
   { value: "bank", label: "Bank" },
+  { value: "cheque", label: "Cheque" },
 ];
 
 export const PAYMENT_MODE_LABELS: Record<PaymentMode, string> = {
@@ -63,7 +65,10 @@ export function SplitPayment({ total, splits, onChange, balanceTenderAvailable }
       }
     } else if (
       prevTotal.current !== total &&
-      splits.length === 1
+      splits.length === 1 &&
+      // Only a split that was tracking the total follows it: a loaded FBill's
+      // or restored draft's part payment must survive the 0 -> total jump.
+      splits[0].amount === prevTotal.current
     ) {
       onChange([{ ...splits[0], amount: total }]);
     }
@@ -140,7 +145,7 @@ export function SplitPayment({ total, splits, onChange, balanceTenderAvailable }
         <p className="text-sm font-medium text-foreground">Payments</p>
       </div>
 
-      <div className="flex flex-wrap gap-2">
+      <div data-payment-modes className="flex flex-wrap gap-2">
         {PAYMENT_MODE_BUTTONS.map((mode) => (
           <Button
             key={mode.value}

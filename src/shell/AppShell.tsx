@@ -81,7 +81,7 @@ function hasPageHeader(route: Route): boolean {
     case "formulas":
       return route.view === "list";
     case "sales":
-      return route.view === "list" || route.view === "detail" || route.view === "return-new";
+      return route.view !== "return-list" && route.view !== "return-detail";
     case "inward":
       return route.view === "new";
     default:

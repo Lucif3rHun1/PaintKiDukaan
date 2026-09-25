@@ -469,7 +469,6 @@ export default function App() {
                 <div>
                   <SalesPage
                     user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
-                    onExit={() => setHash(routes.sales)}
                   />
                 </div>
               </Suspense>
@@ -532,7 +531,6 @@ export default function App() {
                 <div>
                   <SalesPage
                     user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
-                    onExit={() => setHash(routes.sales)}
                     editSaleId={route.id}
                   />
                 </div>

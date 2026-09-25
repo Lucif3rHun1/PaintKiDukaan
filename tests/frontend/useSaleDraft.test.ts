@@ -41,7 +41,7 @@ function hit(over: Partial<ItemSearchHit> = {}): ItemSearchHit {
 }
 
 function setup() {
-  return renderHook(() => useSaleDraft({ onLoadFailed: () => {} }));
+  return renderHook(() => useSaleDraft({}));
 }
 
 beforeEach(() => {

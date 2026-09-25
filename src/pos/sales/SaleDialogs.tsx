@@ -27,6 +27,7 @@ interface Props {
   onClose: () => void;
   role: "owner" | "cashier" | "stocker";
   onCustomerCreated: (c: Customer) => void;
+  onItemCreated: (item: Item) => void;
   onFormulaCreated: (f: Formula) => void;
 }
 
@@ -35,6 +36,7 @@ export function SaleDialogs({
   onClose,
   role,
   onCustomerCreated,
+  onItemCreated,
   onFormulaCreated,
 }: Props) {
   return (
@@ -68,14 +70,17 @@ export function SaleDialogs({
         description="Add a SKU with full fields."
         size="lg"
       >
-        <ItemForm
-          mode="create"
-          onSaved={(item: Item) => {
-            onClose();
-            toast.success(`Item "${item.name}" created`);
-          }}
-          onCancel={onClose}
-        />
+        {open === "item" ? (
+          <ItemForm
+            mode="create"
+            onSaved={(item: Item) => {
+              onClose();
+              toast.success(`Item "${item.name}" created and added to the bill`);
+              onItemCreated(item);
+            }}
+            onCancel={onClose}
+          />
+        ) : null}
       </InlineDialog>
 
       <InlineDialog
@@ -85,15 +90,17 @@ export function SaleDialogs({
         description="Add a shade mix with an ID the cashier can search."
         size="md"
       >
-        <FormulaForm
-          mode="create"
-          onSaved={(f: Formula) => {
-            onClose();
-            toast.success(`Formula "${f.id_code}" created`);
-            onFormulaCreated(f);
-          }}
-          onCancel={onClose}
-        />
+        {open === "formula" ? (
+          <FormulaForm
+            mode="create"
+            onSaved={(f: Formula) => {
+              onClose();
+              toast.success(`Formula "${f.id_code}" created`);
+              onFormulaCreated(f);
+            }}
+            onCancel={onClose}
+          />
+        ) : null}
       </InlineDialog>
     </>
   );
