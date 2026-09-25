@@ -2,6 +2,8 @@ use tauri::{Emitter, Manager};
 
 pub mod commands;
 pub mod crypto;
+#[cfg(debug_assertions)]
+mod dev_bridge;
 pub mod db;
 pub mod error;
 pub mod security;
@@ -387,6 +389,9 @@ pub fn run() {
             }
 
             log::info!("Setup complete");
+
+            #[cfg(debug_assertions)]
+            dev_bridge::start(handle.clone());
 
             // Scheduled local backups. Spawns and returns immediately; the
             // first evaluation is one tick away, so startup is untouched.

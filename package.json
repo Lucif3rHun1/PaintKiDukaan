@@ -12,6 +12,7 @@
     "pretauri": "pnpm run check:tauri-cli-native",
     "tauri": "tauri",
     "tauri:dev": "pnpm run check:sql && pnpm run check:tauri-cli-native && tauri dev",
+    "tauri:dev:browser": "PKB_BROWSER_BRIDGE=1 pnpm run tauri:dev",
     "tauri:dev:win": "pnpm run check:tauri-cli-native && tauri dev --target x86_64-pc-windows-msvc",
     "tauri:dev:mac": "pnpm run check:tauri-cli-native && tauri dev --target aarch64-apple-darwin",
     "tauri:dev:linux": "pnpm run check:tauri-cli-native && tauri dev --target x86_64-unknown-linux-gnu",

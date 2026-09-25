@@ -35,6 +35,10 @@ export default defineConfig({
       ],
     },
   },
+  // The browser bridge (src/dev/browserBridge.ts) is imported lazily; without
+  // this Vite discovers it on first load and re-optimizes mid-page, leaving
+  // two React copies and an "Invalid hook call".
+  optimizeDeps: { include: ["@tauri-apps/api/mocks"] },
   envPrefix: ["VITE_", "TAURI_ENV_*"],
   build: {
     target: "esnext",
