@@ -10,7 +10,9 @@ export function useDraftItemCount(formType: string): number {
     getDraft(formType)
       .then((draft) => {
         const data: unknown = draft ? JSON.parse(draft.data_json) : null;
-        const lines = typeof data === "object" && data !== null && "lines" in data && Array.isArray(data.lines) ? data.lines.length : 0;
+        // Sale and return drafts keep `lines`; the inward draft keeps `draftLines`.
+        const list = typeof data === "object" && data !== null ? ("lines" in data ? data.lines : "draftLines" in data ? data.draftLines : null) : null;
+        const lines = Array.isArray(list) ? list.length : 0;
         if (!cancelled) setCount(lines);
       })
       // A missing or unreadable draft only hides the chip.

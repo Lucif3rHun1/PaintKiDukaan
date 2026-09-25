@@ -40,12 +40,19 @@ use crate::session::{require_auth, Role};
 #[derive(Debug, Clone, Serialize)]
 pub struct Purchase {
     pub id: i64,
+    pub purchase_number: String,
     pub vendor_id: Option<i64>,
     pub vendor_name: Option<String>,
+    pub bill_number: Option<String>,
+    /// Bill date, or the entry date when the bill had none.
     pub date: String,
     pub total: i64,
-    pub user_id: i64,
+    pub created_by_name: Option<String>,
+    pub created_at: i64,
+    pub location_name: Option<String>,
     pub notes: Option<String>,
+    pub line_count: i64,
+    /// Only `get` loads them; list rows carry `line_count` instead.
     pub items: Vec<PurchaseItem>,
 }
 
@@ -62,6 +69,7 @@ impl Purchase {
         }
         for item in &mut self.items {
             item.unit_price_paise = 0;
+            item.line_total_paise = 0;
         }
     }
 }
@@ -70,9 +78,63 @@ impl Purchase {
 pub struct PurchaseItem {
     pub item_id: i64,
     pub item_name: String,
+    pub brand_id: Option<i64>,
+    pub sku_code: String,
+    /// `sale_units.code` of the line: "pcs", "mtr" or "kg".
+    pub unit: String,
     pub qty: f64,
     pub unit_price_paise: i64,
-    pub location_id: i64,
+    pub line_total_paise: i64,
+}
+
+const PURCHASE_SELECT: &str =
+    "SELECT p.id, p.purchase_number, p.vendor_id, v.name, p.bill_number, p.bill_date, p.total_paise,
+            u.name, p.created_at, l.name, p.notes,
+            (SELECT COUNT(*) FROM purchase_items pi WHERE pi.purchase_id = p.id)
+     FROM purchases p
+     LEFT JOIN vendors v ON v.id = p.vendor_id
+     LEFT JOIN users u ON u.id = p.created_by
+     LEFT JOIN locations l ON l.id = p.location_id";
+
+fn row_to_purchase(r: &rusqlite::Row<'_>) -> rusqlite::Result<Purchase> {
+    let bill_date: Option<i64> = r.get(5)?;
+    let created_at: i64 = r.get(8)?;
+    Ok(Purchase {
+        id: r.get(0)?,
+        purchase_number: r.get(1)?,
+        vendor_id: r.get(2)?,
+        vendor_name: r.get(3)?,
+        bill_number: r.get(4)?,
+        date: bill_date
+            .map(ms_to_date)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ms_to_date(created_at)),
+        total: r.get(6)?,
+        created_by_name: r.get(7)?,
+        created_at,
+        location_name: r.get(9)?,
+        notes: r.get(10)?,
+        line_count: r.get(11)?,
+        items: Vec::new(),
+    })
+}
+
+/// Inward date range on the bill date, falling back to entry time when the
+/// bill had no date. `to` is inclusive.
+fn push_date_filters(
+    from: Option<&str>,
+    to: Option<&str>,
+    wheres: &mut Vec<String>,
+    params: &mut Vec<Box<dyn rusqlite::ToSql>>,
+) {
+    if let Some(d) = from.filter(|d| !d.is_empty()) {
+        wheres.push("COALESCE(p.bill_date, p.created_at) >= ?".to_string());
+        params.push(Box::new(date_to_ms(d)));
+    }
+    if let Some(d) = to.filter(|d| !d.is_empty()) {
+        wheres.push("COALESCE(p.bill_date, p.created_at) < ?".to_string());
+        params.push(Box::new(date_to_ms(d) + 86_400_000));
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -204,8 +266,8 @@ pub fn last_cost_for_item(db: &Db, item_id: i64) -> Result<Option<i64>, Purchase
     })
 }
 
-/// List recent inward purchases for the Inward history page (E30). Date
-/// filters are inclusive.
+/// Recent inwards, newest first, without their lines. Date filters are
+/// inclusive and use the same bill-or-entry date as the paged list.
 pub fn list(
     db: &Db,
     from_date: Option<&str>,
@@ -214,94 +276,32 @@ pub fn list(
 ) -> Result<Vec<Purchase>, PurchaseError> {
     db.with_conn(|c| -> Result<Vec<Purchase>, PurchaseError> {
         let limit = limit.clamp(1, 500);
-        let mut sql = String::from(
-            "SELECT p.id, p.vendor_id, v.name, p.bill_date, p.total_paise, p.created_by, p.notes, p.created_at
-             FROM purchases p LEFT JOIN vendors v ON v.id = p.vendor_id
-             WHERE 1=1",
-        );
+        let mut wheres = vec!["1=1".to_string()];
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        if let Some(f) = from_date {
-            sql.push_str(" AND (p.bill_date >= ? OR p.bill_date IS NULL)");
-            args.push(Box::new(date_to_ms(f)));
-        }
-        if let Some(t) = to_date {
-            sql.push_str(" AND (p.bill_date < ? OR p.bill_date IS NULL)");
-            args.push(Box::new(date_to_ms(t) + 86_400_000));
-        }
-        sql.push_str(" ORDER BY p.bill_date DESC, p.id DESC LIMIT ?");
+        push_date_filters(from_date, to_date, &mut wheres, &mut args);
+        let sql = format!(
+            "{PURCHASE_SELECT} WHERE {} ORDER BY COALESCE(p.bill_date, p.created_at) DESC, p.id DESC LIMIT ?",
+            wheres.join(" AND ")
+        );
         args.push(Box::new(limit));
         let arg_refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
 
         let mut stmt = c.prepare(&sql)?;
-        let mut rows = stmt.query(arg_refs.as_slice())?;
-        let mut purchases = Vec::new();
-        while let Some(r) = rows.next()? {
-            let id: i64 = r.get(0)?;
-            let vendor_id: Option<i64> = r.get(1)?;
-            let vendor_name: Option<String> = r.get(2)?;
-            let bill_date_ms: Option<i64> = r.get(3)?;
-            let total: i64 = r.get(4)?;
-            let user_id: i64 = r.get(5)?;
-            let notes: Option<String> = r.get(6)?;
-            let created_at_ms: i64 = r.get(7)?;
-            // Fallback to created_at when bill_date is NULL (pre-migration data)
-            let date = bill_date_ms.map(ms_to_date).filter(|s| !s.is_empty())
-                .unwrap_or_else(|| ms_to_date(created_at_ms));
-            let items = load_items(c, id)?;
-            purchases.push(Purchase {
-                id,
-                vendor_id,
-                vendor_name,
-                date,
-                total,
-                user_id,
-                notes,
-                items,
-            });
-        }
+        let purchases = stmt
+            .query_map(arg_refs.as_slice(), row_to_purchase)?
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(purchases)
     })
 }
 
 pub fn get(db: &Db, id: i64) -> Result<Option<Purchase>, PurchaseError> {
     db.with_conn(|c| -> Result<Option<Purchase>, PurchaseError> {
-        let r = c.query_row(
-            "SELECT p.id, p.vendor_id, v.name, p.bill_date, p.total_paise, p.created_by, p.notes, p.created_at
-             FROM purchases p LEFT JOIN vendors v ON v.id = p.vendor_id
-             WHERE p.id = ?1",
-            params![id],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Option<i64>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, i64>(7)?,
-                ))
-            },
-        );
-        match r {
-            Ok((id, vendor_id, vendor_name, date_ms, total, user_id, notes, created_at_ms)) => {
-                let items = load_items(c, id)?;
-                let date = date_ms.map(ms_to_date).filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| ms_to_date(created_at_ms));
-                Ok(Some(Purchase {
-                    id,
-                    vendor_id,
-                    vendor_name,
-                    date,
-                    total,
-                    user_id,
-                    notes,
-                    items,
-                }))
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        let purchase = c
+            .query_row(&format!("{PURCHASE_SELECT} WHERE p.id = ?1"), params![id], row_to_purchase)
+            .optional()?;
+        let Some(mut p) = purchase else { return Ok(None) };
+        p.items = load_items(c, p.id)?;
+        Ok(Some(p))
     })
 }
 
@@ -348,17 +348,23 @@ fn load_items(
     purchase_id: i64,
 ) -> Result<Vec<PurchaseItem>, rusqlite::Error> {
     let mut stmt = c.prepare(
-        "SELECT pi.item_id, i.name, pi.qty, pi.unit_price_paise
-         FROM purchase_items pi JOIN items i ON i.id = pi.item_id
+        "SELECT pi.item_id, i.name, i.brand_id, i.sku_code, COALESCE(su.code, 'pcs'), pi.qty,
+                pi.unit_price_paise, pi.line_total_paise
+         FROM purchase_items pi
+         JOIN items i ON i.id = pi.item_id
+         LEFT JOIN sale_units su ON su.id = pi.sale_unit_id
          WHERE pi.purchase_id = ?1 ORDER BY pi.id",
     )?;
     let rows = stmt.query_map(params![purchase_id], |r| {
         Ok(PurchaseItem {
             item_id: r.get(0)?,
             item_name: r.get(1)?,
-            qty: r.get(2)?,
-            unit_price_paise: r.get(3)?,
-            location_id: 0,
+            brand_id: r.get(2)?,
+            sku_code: r.get(3)?,
+            unit: r.get(4)?,
+            qty: r.get(5)?,
+            unit_price_paise: r.get(6)?,
+            line_total_paise: r.get(7)?,
         })
     })?;
     let mut out = Vec::new();
@@ -651,6 +657,10 @@ pub fn cmd_list_purchases_paged(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    list_paged(db, &query)
+}
+
+fn list_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage<Purchase>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let sort_field =
@@ -661,64 +671,47 @@ pub fn cmd_list_purchases_paged(
         let mut wheres: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
+        if let Some(q) = query.search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            let like = format!("%{}%", q);
+            wheres.push(
+                "(p.purchase_number LIKE ? OR p.bill_number LIKE ? OR v.name LIKE ? OR p.notes LIKE ?)"
+                    .to_string(),
+            );
+            for _ in 0..4 {
+                params.push(Box::new(like.clone()));
+            }
+        }
         if let Some(vid) = query.filters.get("vendor_id").and_then(|v| v.as_i64()) {
             wheres.push("p.vendor_id = ?".to_string());
             params.push(Box::new(vid));
         }
-        if let Some(d) = query.filters.get("from_date").and_then(|v| v.as_str()) {
-            wheres.push("p.bill_date >= ?".to_string());
-            params.push(Box::new(date_to_ms(d)));
-        }
-        if let Some(d) = query.filters.get("to_date").and_then(|v| v.as_str()) {
-            wheres.push("p.bill_date < ?".to_string());
-            params.push(Box::new(date_to_ms(d) + 86_400_000));
-        }
-
-        let where_refs: Vec<&str> = wheres.iter().map(|s| s.as_str()).collect();
-        let order_by = format!(
-            " ORDER BY p.{} {} LIMIT ? OFFSET ?",
-            sort_field, sort_dir
+        push_date_filters(
+            query.filters.get("from_date").and_then(|v| v.as_str()),
+            query.filters.get("to_date").and_then(|v| v.as_str()),
+            &mut wheres,
+            &mut params,
         );
+
+        let sort_col = match sort_field.as_str() {
+            "bill_date" => "COALESCE(p.bill_date, p.created_at)".to_string(),
+            other => format!("p.{}", other),
+        };
+        let where_refs: Vec<&str> = wheres.iter().map(|s| s.as_str()).collect();
+        let order_by = format!(" ORDER BY {} {}, p.id {} LIMIT ? OFFSET ?", sort_col, sort_dir, sort_dir);
         params.push(Box::new(limit));
         params.push(Box::new(offset));
 
-        let base_select =
-            "SELECT p.id, p.vendor_id, v.name, p.bill_date, p.total_paise, p.created_by, p.notes, p.created_at \
-             FROM purchases p LEFT JOIN vendors v ON v.id = p.vendor_id";
         let count_select =
             "SELECT COUNT(*) FROM purchases p LEFT JOIN vendors v ON v.id = p.vendor_id";
 
         let (rows, total) = paged_query(
             c,
-            base_select,
+            PURCHASE_SELECT,
             count_select,
             &where_refs,
             &order_by,
             &params,
-            |r| {
-                let id: i64 = r.get(0)?;
-                let vendor_id: Option<i64> = r.get(1)?;
-                let vendor_name: Option<String> = r.get(2)?;
-                let bill_date_ms: Option<i64> = r.get(3)?;
-                let total: i64 = r.get(4)?;
-                let user_id: i64 = r.get(5)?;
-                let notes: Option<String> = r.get(6)?;
-                let created_at_ms: i64 = r.get(7)?;
-                let date = bill_date_ms
-                    .map(ms_to_date)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| ms_to_date(created_at_ms));
-                Ok(Purchase {
-                    id,
-                    vendor_id,
-                    vendor_name,
-                    date,
-                    total,
-                    user_id,
-                    notes,
-                    items: Vec::new(),
-                })
-            },
+            row_to_purchase,
         )?;
         Ok(ListPage { rows, total })
     })
@@ -746,21 +739,14 @@ pub fn cmd_purchase_period_summary(
     db.with_raw(|c| {
         let mut wheres: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        if let Some(d) = from_date.as_deref() {
-            wheres.push("bill_date >= ?".to_string());
-            params.push(Box::new(date_to_ms(d)));
-        }
-        if let Some(d) = to_date.as_deref() {
-            wheres.push("bill_date < ?".to_string());
-            params.push(Box::new(date_to_ms(d) + 86_400_000));
-        }
+        push_date_filters(from_date.as_deref(), to_date.as_deref(), &mut wheres, &mut params);
         let where_suffix = if wheres.is_empty() {
             String::new()
         } else {
             format!(" WHERE {}", wheres.join(" AND "))
         };
         let sql = format!(
-            "SELECT COUNT(*), COALESCE(SUM(total_paise), 0), CAST(COALESCE(AVG(total_paise), 0) AS INTEGER) FROM purchases{}",
+            "SELECT COUNT(*), COALESCE(SUM(total_paise), 0), CAST(COALESCE(AVG(total_paise), 0) AS INTEGER) FROM purchases p{}",
             where_suffix
         );
         let arg_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
@@ -1080,32 +1066,133 @@ mod tests {
     fn strip_cost_for_role_zeroes_cost_below_owner() {
         let p = Purchase {
             id: 1,
+            purchase_number: "PINV-0001".into(),
             vendor_id: None,
             vendor_name: None,
+            bill_number: None,
             date: "2026-06-19".into(),
             total: 54_000,
-            user_id: 1,
+            created_by_name: None,
+            created_at: 0,
+            location_name: None,
             notes: None,
+            line_count: 1,
             items: vec![PurchaseItem {
                 item_id: 1,
                 item_name: "Red Paint 4L".into(),
+                brand_id: None,
+                sku_code: "RED-1".into(),
+                unit: "pcs".into(),
                 qty: 3.0,
                 unit_price_paise: 18_000,
-                location_id: 0,
+                line_total_paise: 54_000,
             }],
         };
 
         let mut owner = p.clone();
         owner.strip_cost_for_role(&Role::Owner);
         assert_eq!(owner.items[0].unit_price_paise, 18_000);
+        assert_eq!(owner.items[0].line_total_paise, 54_000);
 
         for role in [Role::Cashier, Role::Stocker, Role::Public] {
             let mut lower = p.clone();
             lower.strip_cost_for_role(&role);
             assert_eq!(lower.items[0].unit_price_paise, 0, "{role:?} saw cost");
+            assert_eq!(lower.items[0].line_total_paise, 0, "{role:?} saw line cost");
             // Header total stays: vendor outstanding already exposes it.
             assert_eq!(lower.total, 54_000);
         }
+    }
+
+    /// B5 + B12: the paged list searches number / vendor / notes, counts lines,
+    /// and dates an inward without a bill date by its entry time; `get` carries
+    /// the audit fields and survives a NULL creator.
+    #[test]
+    fn list_paged_and_get_carry_numbers_counts_and_audit_fields() {
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        db.with_conn(|c| -> anyhow::Result<()> {
+            c.execute_batch(
+                "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, is_active, created_at, updated_at) VALUES ('Ravi','owner',X'00',X'00',6,1,0,0);
+                 INSERT INTO items (sku_code, name, unit_code, unit_label, units_per_pack, retail_price_paise, cost_paise, is_active, created_at, updated_at)
+                   VALUES ('RED-1','Red Paint 4L','L','Liter',1,25000,18000,1,0,0), ('BLU-1','Blue Paint 1L','L','Liter',1,9000,6000,1,0,0);
+                 INSERT INTO locations (name, zone, is_default, is_active, created_at, updated_at) VALUES ('Main',NULL,1,1,0,0);
+                 INSERT INTO vendors (name, opening_balance_paise, is_active, created_at, updated_at) VALUES ('Asian Paints',0,1,0,0);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let line = |item_id, qty, cost| InwardLine {
+            item_id,
+            qty,
+            unit_type: "pcs".into(),
+            unit_price_paise: cost,
+            location_id: 1,
+            ..Default::default()
+        };
+        let billed = create_inward(
+            &db,
+            1,
+            NewPurchase {
+                vendor_id: Some(1),
+                date: Some("2026-06-19".into()),
+                notes: None,
+                lines: vec![line(1, 3.0, 18_000), line(2, 2.0, 6_000)],
+            },
+        )
+        .unwrap();
+        let opening = create_inward(
+            &db,
+            1,
+            NewPurchase {
+                vendor_id: None,
+                date: None,
+                notes: Some("opening stock".into()),
+                lines: vec![line(1, 1.0, 18_000)],
+            },
+        )
+        .unwrap();
+        let entered = date_to_ms("2026-06-20") + 3_600_000;
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE purchases SET bill_date = NULL, created_by = NULL, created_at = ?1 WHERE id = ?2",
+                params![entered, opening.id],
+            )
+        })
+        .unwrap();
+
+        let ids = |search: &str, from: &str, to: &str| {
+            let mut q = ListQuery { search: Some(search.into()), ..Default::default() };
+            q.filters.insert("from_date".into(), from.into());
+            q.filters.insert("to_date".into(), to.into());
+            let page = list_paged(&db, &q).unwrap();
+            assert_eq!(page.total as usize, page.rows.len());
+            page.rows.iter().map(|p| p.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids("", "2026-06-19", "2026-06-20"), vec![opening.id, billed.id]);
+        assert_eq!(ids("", "2026-06-20", "2026-06-20"), vec![opening.id]);
+        assert_eq!(ids("asian", "2026-06-01", "2026-06-30"), vec![billed.id]);
+        assert_eq!(ids("OPENING", "2026-06-01", "2026-06-30"), vec![opening.id]);
+
+        let all = list_paged(&db, &ListQuery::default()).unwrap();
+        let row = all.rows.iter().find(|p| p.id == billed.id).unwrap();
+        assert!(row.purchase_number.starts_with("PINV-"), "{}", row.purchase_number);
+        assert_eq!(row.line_count, 2);
+        assert_eq!(ids(&row.purchase_number, "2026-06-01", "2026-06-30"), vec![billed.id]);
+
+        let p = get(&db, billed.id).unwrap().unwrap();
+        assert_eq!(p.created_by_name.as_deref(), Some("Ravi"));
+        assert_eq!(p.location_name.as_deref(), Some("Main"));
+        assert_eq!(
+            (p.items[0].sku_code.as_str(), p.items[0].unit.as_str(), p.items[0].line_total_paise),
+            ("RED-1", "pcs", 54_000)
+        );
+        let o = get(&db, opening.id).unwrap().unwrap();
+        assert_eq!((o.created_by_name, o.date.as_str()), (None, "2026-06-20"));
+
+        // The recent list uses the same bill-or-entry date and carries no lines.
+        let recent = list(&db, Some("2026-06-19"), Some("2026-06-19"), 10).unwrap();
+        assert_eq!(recent.iter().map(|p| p.id).collect::<Vec<_>>(), vec![billed.id]);
+        assert!(recent[0].items.is_empty());
     }
 
     #[test]

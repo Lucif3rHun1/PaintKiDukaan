@@ -147,20 +147,28 @@ export interface PurchaseCreated {
 export interface PurchaseItem {
   item_id: number;
   item_name: string;
+  brand_id: number | null;
+  sku_code: string;
+  unit: string;            // sale_units.code: "pcs" | "mtr" | "kg"
   qty: number;             // base units
-  unit_price_paise: number;
-  location_id: number;
+  unit_price_paise: number; // 0 below owner
+  line_total_paise: number; // 0 below owner
 }
 
 export interface Purchase {
   id: number;
+  purchase_number: string;
   vendor_id: number | null;
   vendor_name: string | null;
-  date: string;
+  bill_number: string | null;
+  date: string;            // bill date, or entry date when the bill had none
   total: number;
-  user_id: number;
+  created_by_name: string | null;
+  created_at: number;
+  location_name: string | null;
   notes: string | null;
-  items: PurchaseItem[];
+  line_count: number;
+  items: PurchaseItem[];   // only getPurchase fills it; lists carry line_count
 }
 
 export interface StockMovement {

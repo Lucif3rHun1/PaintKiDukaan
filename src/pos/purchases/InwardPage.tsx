@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, PackagePlus, Printer, Truck, X } from "lucide-react";
-import { invalidateList, invalidateStockViews } from "@/lib/query/invalidateList";
+import { invalidateList, invalidateListMetrics, invalidateStockViews, invalidateVendorViews } from "@/lib/query/invalidateList";
 import { Alert, Badge, EmptyState, Select, Skeleton } from "../../components/ui";
 
 import { Button, Money, MoneyInput, PageHeader } from "../../components/ui";
@@ -19,12 +19,10 @@ import { useShortcut } from "../../lib/shortcuts";
 import { useFormShortcuts } from "../../lib/shortcuts/useFormShortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
-import { getSetting, listBrands, listItems, previewNextBarcode, updateItem } from "../../domain/items/api";
-import { loadString } from "../../shell/routes/settings/components/SettingsFields";
+import { listBrands, listItems, updateItem } from "../../domain/items/api";
 import type { Brand } from "../../domain/types";
 import { formatItemName } from "../../domain/items/display";
-import type { BatchLabel } from "../print";
-import { useLabelBatchSeed, type SeedRow } from "../../barcodes/seed";
+import { seedLabels } from "../../barcodes/seed";
 import { listLocations } from "../../domain/locations/api";
 import { listVendors } from "../../domain/vendors/api";
 import { outstandingReport } from "../api";
@@ -204,7 +202,9 @@ export default function InwardPage({ user: _user, onExit }: Props) {
       draft.clearAfterSave();
       setRecent(await listPurchases());
       void invalidateList(queryClient, "cmd_list_purchases_paged");
+      void invalidateListMetrics(queryClient, "cmd_purchase_period_summary");
       void invalidateStockViews(queryClient);
+      void invalidateVendorViews(queryClient);
       setHash('#/inward');
       return res;
     } catch (e) {
@@ -223,41 +223,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
     }
     const res = await submit();
     if (!res) return;
-
-    const shopName = await loadString(getSetting, "shop_name", "");
-    const seedRows: SeedRow[] = [];
-    let nextId = 1;
-    for (const line of filled) {
-      const item = items.find((i) => i.id === line.item_id);
-      if (!item) continue;
-      let barcode = item.barcode;
-      if (!barcode) {
-        try {
-          barcode = await previewNextBarcode(item.brand_id ?? null, item.name);
-          await updateItem(item.id, { barcode });
-        } catch (e) {
-          console.warn(`[InwardPage] failed to generate barcode for ${item.name}:`, e);
-          continue;
-        }
-      }
-      const count = Math.max(1, baseQty(line));
-      const labelName = formatItemName(item, brands);
-      const label: BatchLabel = {
-        barcode,
-        line1: shopName || undefined,
-        line2: labelName,
-        sku: item.sku_code ?? undefined,
-      };
-      for (let i = 0; i < count; i++) {
-        seedRows.push({ id: nextId++, label: { ...label }, itemId: item.id, itemName: labelName });
-      }
-    }
-    if (seedRows.length === 0) {
-      toast.warning("No labels to print — all items missing barcodes");
-      return;
-    }
-    useLabelBatchSeed.getState().setSeed(seedRows, `Inward #${res.id}`);
-    setHash("#/barcodes");
+    await seedLabels(filled.map((l) => ({ item_id: l.item_id, qty: baseQty(l) })), `Inward #${res.id}`);
   }
 
   useFormShortcuts({
@@ -777,7 +743,7 @@ export default function InwardPage({ user: _user, onExit }: Props) {
                       {p.vendor_name ?? <span className="text-muted-foreground">—</span>}
                     </td>
                     <td className="px-3 py-1.5 text-right text-muted-foreground tabular-nums">
-                      {p.items.length}
+                      {p.line_count}
                     </td>
                     <td className="px-3 py-1.5 text-right text-foreground">
                       <Money paise={p.total} />

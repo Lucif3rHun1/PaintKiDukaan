@@ -37,6 +37,12 @@ export function invalidateCustomerViews(qc: QueryClient): Promise<unknown> {
   ]);
 }
 
+/** Everything that shows what the shop owes a vendor. Call after an inward or
+ *  a vendor payment. */
+export function invalidateVendorViews(qc: QueryClient): Promise<void> {
+  return qc.invalidateQueries({ queryKey: ["vendor-outstanding"] });
+}
+
 /** The alert bell and the dashboard alert list. */
 export function invalidateAlerts(qc: QueryClient): Promise<void> {
   return qc.invalidateQueries({ queryKey: ALERTS_QUERY_KEY });

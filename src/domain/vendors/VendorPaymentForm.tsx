@@ -2,11 +2,13 @@
  * VendorPaymentForm — record a payment against a vendor.
  */
 import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { recordVendorPayment } from "./api";
 import { Alert, Button, Card, Field, MoneyInput, DatePicker, Select } from "../../components/ui";
 import { extractError } from "../../lib/extractError";
 import { getPref, setPref } from "../../lib/storage";
 import { toast } from "../../lib/feedback/toast";
+import { invalidateVendorViews } from "../../lib/query/invalidateList";
 import { type Vendor, type VendorOutstanding } from "../types";
 
 interface Props {
@@ -25,6 +27,7 @@ const MODES = [
 ];
 
 export function VendorPaymentForm({ vendor, onSaved, onCancel }: Props) {
+  const queryClient = useQueryClient();
   const [amount, setAmount] = useState(0);
   const [mode, setMode] = useState(getPref("vendorPayment:lastMode", "upi"));
   // FIXME: aligns with C4 local-date convention — toISOString() uses UTC, not local date
@@ -49,6 +52,7 @@ export function VendorPaymentForm({ vendor, onSaved, onCancel }: Props) {
         date,
         notes: notes || null,
       });
+      void invalidateVendorViews(queryClient);
       toast.success("Payment recorded");
       setPref("vendorPayment:lastMode", mode);
       onSaved?.(out);

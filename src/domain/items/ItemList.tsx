@@ -423,7 +423,7 @@ export function ItemList({ role }: Props) {
               ...(canEdit ? [{ label: "Edit", icon: Edit3, onSelect: () => openEdit(i) }] : []),
               ...(role === "owner" ? [{ label: "Adjust Stock", icon: PackagePlus, onSelect: () => { setStockAdjustItem(i); setStockAdjustQty(""); } }] : []),
               { label: "Print Barcode", icon: Barcode, onSelect: () => void handlePrint(i), disabled: !i.barcode },
-              ...(!isStocker ? [{ label: "Add Inward", icon: ArrowDownToLine, onSelect: () => (setHash("#/inward")) }] : []),
+              ...(!isStocker ? [{ label: "Add Inward", icon: ArrowDownToLine, onSelect: () => (setHash("#/inward/new")) }] : []),
               ...(!isStocker ? [{ label: "Record Outward", icon: ArrowUpFromLine, onSelect: () => (setHash("#/sales")) }] : []),
               ...(canDo(role, "archive_item") ? [{ label: i.is_active ? "Archive" : "Restore", icon: Archive, danger: i.is_active, onSelect: () => setArchiveConfirmItem(i) }] : []),
             ]}
@@ -603,7 +603,7 @@ export function ItemList({ role }: Props) {
               </>
             ) : null}
             {/* Inward — separate flow */}
-            <Button type="button" size="sm" variant="secondary" icon={ArrowDownToLine} onClick={() => setHash("#/inward")}>Inward</Button>
+            <Button type="button" size="sm" variant="secondary" icon={ArrowDownToLine} onClick={() => setHash("#/inward/new")}>Inward</Button>
             {/* Maintenance */}
             {role === "owner" ? (
               <>

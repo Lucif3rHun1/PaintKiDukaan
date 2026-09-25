@@ -551,10 +551,7 @@ export default function App() {
             <ErrorBoundary context="Inward — list">
               <Suspense fallback={<RouteFallback />}>
                 <div className="flex h-full flex-col">
-                  <InwardListPage
-                    onCreate={() => setHash(routes.newInward)}
-                    onSelect={(id) => setHash(routes.inwardEntry(id))}
-                  />
+                  <InwardListPage onCreate={() => setHash(routes.newInward)} />
                 </div>
               </Suspense>
             </ErrorBoundary>
@@ -563,7 +560,7 @@ export default function App() {
             <ErrorBoundary context="Inward — detail">
               <Suspense fallback={<RouteFallback />}>
                 <div>
-                  <InwardDetailPage id={route.id} onBack={() => setHash(routes.inward)} />
+                  <InwardDetailPage id={route.id} />
                 </div>
               </Suspense>
             </ErrorBoundary>
