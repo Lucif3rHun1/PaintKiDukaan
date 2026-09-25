@@ -313,38 +313,6 @@ pub fn backup_gate_check(db: &Db, now_epoch_ms: i64) -> Result<BackupGate, DayCl
     })
 }
 
-/// Lock state for a (user, day). After a cashier closes a day, that user's
-/// sales for that day are read-only to that user. Owner override is allowed.
-#[derive(Debug, Clone, Serialize)]
-pub struct DayLockState {
-    pub date: String,
-    pub user_id: i64,
-    pub is_locked: bool,
-    pub day_close_id: Option<i64>,
-}
-
-pub fn lock_state(db: &Db, user_id: i64, date: &str) -> Result<DayLockState, DayCloseError> {
-    db.with_conn(|c| -> Result<DayLockState, DayCloseError> {
-        let row: Option<i64> = c
-            .query_row(
-                // A shop-mode row (user_id NULL) closes the day for everyone,
-                // so it must register as locked for whoever asks.
-                "SELECT id FROM day_close
-                 WHERE (user_id = ?1 OR user_id IS NULL) AND day = ?2
-                   AND reopened_at IS NULL",
-                params![user_id, date],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(DayLockState {
-            date: date.into(),
-            user_id,
-            is_locked: row.is_some(),
-            day_close_id: row,
-        })
-    })
-}
-
 pub fn list(db: &Db, limit: i64) -> Result<Vec<DayClose>, DayCloseError> {
     db.with_conn(|c| -> Result<Vec<DayClose>, DayCloseError> {
         let limit = limit.clamp(1, 365);
@@ -601,21 +569,6 @@ pub fn cmd_trigger_day_close<R: tauri::Runtime>(
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     Ok(trigger_day_close_shop(db, req)?)
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn cmd_lock_state(
-    state: tauri::State<'_, AppState>,
-    user_id: i64,
-    date: String,
-) -> AppResult<DayLockState> {
-    ipc_auth::authorize_err("cmd_lock_state", state.inner())?;
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    Ok(lock_state(db, user_id, &date)?)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1048,7 +1001,6 @@ mod tests {
             },
         )
         .expect("first close");
-        assert!(lock_state(&db, 1, "2026-06-19").expect("lock").is_locked);
 
         assert!(matches!(
             admin_reopen(&db, first, 1, "  "),
@@ -1061,9 +1013,7 @@ mod tests {
         assert_eq!(kept.actual_cash_paise, 3_800_000);
         assert_eq!(kept.variance_paise, -400_000);
 
-        // …but the day reads open again, and re-closing it is not blocked by
-        // the superseded row (partial unique indexes skip stamped rows).
-        assert!(!lock_state(&db, 1, "2026-06-19").expect("lock").is_locked);
+        // …but re-closing the day is not blocked by the superseded row (partial unique indexes skip stamped rows).
         let second = trigger_day_close_shop(
             &db,
             NewDayClose {
@@ -1186,32 +1136,6 @@ mod tests {
             trigger_day_close_shop(&db, req()),
             Err(DayCloseError::FutureDate { .. })
         ));
-    }
-
-    /// A shop-mode row has `user_id IS NULL`; the old predicate could never
-    /// match it, so every single-cashier shop reported the day as unlocked.
-    #[test]
-    fn lock_state_sees_a_shop_mode_close() {
-        let db = crate::db::Db::open_in_memory().expect("mem db");
-        let _ = seed_basic(&db);
-        assert!(!lock_state(&db, 1, "2026-06-19").expect("before").is_locked);
-
-        trigger_day_close_shop(
-            &db,
-            NewDayClose {
-                date: Some("2026-06-19".into()),
-                opening_cash: 0,
-                cash_in: 0,
-                cash_out: 0,
-                counted_cash: 0,
-                notes: None,
-                backup_decision: "fresh".into(),
-            },
-        )
-        .expect("shop close");
-
-        let st = lock_state(&db, 1, "2026-06-19").expect("after");
-        assert!(st.is_locked, "shop close locks the day for every user");
     }
 
     /// B8: the history list searches note/day, filters one exact day, skips

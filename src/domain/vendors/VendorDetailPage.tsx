@@ -29,7 +29,7 @@ import { toTitleCase } from "../../lib/format/titleCase";
 import { fyStartLocal, todayLocalYyyymmdd } from "../../lib/date";
 import { useHashQuery, withLastQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META, invalidateVendorViews } from "../../lib/query";
+import { invalidateVendorViews } from "../../lib/query";
 import { recordHref, reportBack, routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 import { paymentModeLabel } from "../../pos/sales/SplitPayment";
@@ -51,16 +51,14 @@ export function VendorDetailPage({ id, role }: Props) {
   const [period, setPeriod] = useHashQuery({ from: fyStartLocal(), to: todayLocalYyyymmdd(), ref: "" });
   const [dialog, setDialog] = useState<"edit" | "pay" | null>(null);
 
-  const vendorQ = useQuery({ queryKey: ["vendor", id], queryFn: () => getVendor(id), meta: INLINE_ERROR_META });
+  const vendorQ = useQuery({ queryKey: ["vendor", id], queryFn: () => getVendor(id) });
   const outstandingQ = useQuery({
     queryKey: ["vendor-outstanding", id],
     queryFn: () => vendorOutstanding(id),
-    meta: INLINE_ERROR_META,
   });
   const ledgerQ = useQuery({
     queryKey: ["vendor-ledger", id, period.from, period.to],
     queryFn: () => fetchVendorLedger(id, period.from, period.to),
-    meta: INLINE_ERROR_META,
   });
 
   const ledger = useMemo<LedgerData | undefined>(() => {

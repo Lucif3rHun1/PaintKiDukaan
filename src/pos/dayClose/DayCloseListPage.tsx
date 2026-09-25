@@ -18,7 +18,7 @@ import {
 import { formatDateTime, formatYyyymmdd, todayLocalYyyymmdd } from "../../lib/date";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META, useServerListQuery } from "../../lib/query";
+import { useServerListQuery } from "../../lib/query";
 import { routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
@@ -33,9 +33,8 @@ export function DayCloseListPage() {
   const latest = useQuery({
     queryKey: ["list", "cmd_list_day_close_paged", "latest"],
     queryFn: async () => (await listDayClose(1))[0] ?? null,
-    meta: INLINE_ERROR_META,
   });
-  const gate = useQuery({ queryKey: ["day-close", "backup-gate"], queryFn: backupGateCheck, meta: INLINE_ERROR_META });
+  const gate = useQuery({ queryKey: ["day-close", "backup-gate"], queryFn: backupGateCheck });
 
   const list = useServerListQuery<DayClose>({
     endpoint: "cmd_list_day_close_paged",

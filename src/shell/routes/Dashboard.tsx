@@ -21,7 +21,7 @@ import {
   roleCanReadDayClose,
   type DashTab,
 } from "./dashboard/access";
-import { INLINE_ERROR_META, invalidateAlerts, invalidateDashboard } from "../../lib/query";
+import { invalidateAlerts, invalidateDashboard } from "../../lib/query";
 
 const BusinessTab = lazy(() =>
   import("./dashboard/BusinessTab").then((module) => ({ default: module.BusinessTab })),
@@ -127,7 +127,6 @@ export function Dashboard() {
     queryFn: async () => dayCloseStatus(await listDayClose(5), yesterday),
     refetchInterval: STAGGER.dayClose,
     enabled: canReadDayClose,
-    meta: INLINE_ERROR_META,
   });
 
   const alerts = useQuery({
@@ -135,7 +134,6 @@ export function Dashboard() {
     queryFn: () => listAlerts(),
     refetchInterval: STAGGER.alerts,
     enabled: canReadAlerts,
-    meta: INLINE_ERROR_META,
   });
 
   const visible = useMemo(() => dashboardAlerts(alerts.data ?? [], userId), [alerts.data, userId]);

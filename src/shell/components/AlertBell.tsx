@@ -15,7 +15,7 @@ import { Badge, cn, EmptyState, LoadError } from "../../components/ui";
 import { useSecurity, type Role } from "../../lib/security/state";
 import { popModalScope, pushModalScope } from "../../lib/shortcuts";
 import { SkeletonRow } from "../../components/ui/SkeletonRow";
-import { INLINE_ERROR_META, invalidateAlerts } from "../../lib/query";
+import { invalidateAlerts } from "../../lib/query";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { setHash } from "../../lib/navigate";
@@ -94,7 +94,6 @@ export function AlertBell({ currentRole }: AlertBellProps) {
     refetchOnWindowFocus: false,
     staleTime: 15_000,
     enabled: useSecurity.getState().phase === "unlocked",
-    meta: INLINE_ERROR_META,
   });
 
   const alerts = data?.alerts ?? [];

@@ -21,7 +21,6 @@ import type { StockGroupRow } from "../../../pos/types";
 import { formatDateForDisplay, todayLocalYyyymmdd, shiftDaysLocal } from "../../../lib/date";
 import { formatQty, formatQtyNumber } from "../../../lib/format/qty";
 import { useMediaQuery } from "../../../lib/hooks/useMediaQuery";
-import { INLINE_ERROR_META } from "../../../lib/query";
 import { routes } from "../../../lib/routes";
 import { useSecurity } from "../../../lib/security/state";
 import { roleCanReadInventoryAnalytics, roleCanReadInventoryTurnover } from "./access";
@@ -86,7 +85,7 @@ export function InventoryTab() {
   const label = periodLabel(period);
   const analytics = { ...DASH_QUERY_OPTS, enabled: canReadAnalytics };
 
-  const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands, meta: INLINE_ERROR_META });
+  const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands });
   const reorder = useQuery({
     queryKey: ["dashboard", "reorder"],
     queryFn: async () => sortReorder(await listItems({ low_stock_only: true })),

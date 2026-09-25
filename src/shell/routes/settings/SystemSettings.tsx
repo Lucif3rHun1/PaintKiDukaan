@@ -11,7 +11,6 @@ import { changePin, setRecoveryPassphrase } from "../../../lib/security/pin";
 import type { SecurityPolicy } from "../../../domain/types";
 import { ipc } from "../../lib/ipc";
 import { toast } from "../../../lib/feedback/toast";
-import { INLINE_ERROR_META } from "../../../lib/query/meta";
 import { PdeSetupWizard } from "../../../lib/security/pdeSetup";
 import {
   changeDecoyPinSchema,
@@ -112,9 +111,9 @@ function ShowPinsToggle({ shown, onToggle }: { shown: boolean; onToggle: () => v
 }
 
 function PdeSettingsCard() {
-  const pde = useQuery({ queryKey: ["settings", "pde"], queryFn: () => getPdeStatus(), gcTime: 0, meta: INLINE_ERROR_META });
+  const pde = useQuery({ queryKey: ["settings", "pde"], queryFn: () => getPdeStatus(), gcTime: 0 });
   // The Safety Settings card's query: its save writes the new policy here, so the duress warning follows it.
-  const policyQ = useQuery({ queryKey: ["settings", "securityPolicy"], queryFn: ipc.getSecurityPolicy, gcTime: 0, meta: INLINE_ERROR_META });
+  const policyQ = useQuery({ queryKey: ["settings", "securityPolicy"], queryFn: ipc.getSecurityPolicy, gcTime: 0 });
   const [showWizard, setShowWizard] = useState(false);
   const [showDecoyChange, setShowDecoyChange] = useState(false);
   const [showDuressChange, setShowDuressChange] = useState(false);
@@ -333,7 +332,7 @@ function ChangeDuressPinForm({ onDone, onCancel }: { onDone: () => void; onCance
 /** The form mounts only once the saved policy loaded, so a failed read can never save a made-up policy. */
 function SecurityPolicyCard() {
   // gcTime 0: a remount reads the saved policy again instead of a cached copy.
-  const saved = useQuery({ queryKey: ["settings", "securityPolicy"], queryFn: ipc.getSecurityPolicy, gcTime: 0, meta: INLINE_ERROR_META });
+  const saved = useQuery({ queryKey: ["settings", "securityPolicy"], queryFn: ipc.getSecurityPolicy, gcTime: 0 });
 
   if (saved.error) {
     return <LoadError error={saved.error} title="Couldn't load safety settings" onRetry={() => void saved.refetch()} />;

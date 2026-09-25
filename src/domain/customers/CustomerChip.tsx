@@ -2,7 +2,6 @@ import { useQuery } from "@tanstack/react-query";
 
 import { Badge, LoadError, Money, Skeleton } from "../../components/ui";
 import { toTitleCase } from "../../lib/format/titleCase";
-import { INLINE_ERROR_META } from "../../lib/query";
 import { routes } from "../../lib/routes";
 import { getCustomer } from "../ipc";
 import { customerOutstanding } from "./api";
@@ -19,13 +18,11 @@ export function CustomerChip({ customerId, name }: Props) {
     queryKey: ["customer", customerId],
     queryFn: () => getCustomer(customerId as number),
     enabled: customerId !== null,
-    meta: INLINE_ERROR_META,
   });
   const outstanding = useQuery({
     queryKey: ["customer-outstanding", customerId],
     queryFn: () => customerOutstanding(customerId as number),
     enabled: customerId !== null,
-    meta: INLINE_ERROR_META,
   });
 
   if (customerId === null) return <p className="text-sm text-muted-foreground">Walk-in</p>;

@@ -32,7 +32,6 @@ import {
   invalidateSaleDetails,
   invalidateStockViews,
 } from "@/lib/query/invalidateList";
-import { INLINE_ERROR_META } from "../../lib/query";
 import { useSecurity } from "../../lib/security/state";
 import { isModalOpen, useShortcut } from "../../lib/shortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
@@ -91,13 +90,12 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
   // Bumped to move focus into the customer picker once it has rendered.
   const [pickerFocus, setPickerFocus] = useState(0);
 
-  const saleUnits = useQuery({ queryKey: ["sale-units"], queryFn: () => listSaleUnits(), meta: INLINE_ERROR_META });
+  const saleUnits = useQuery({ queryKey: ["sale-units"], queryFn: () => listSaleUnits() });
   const activeUnits = (saleUnits.data ?? []).filter((u) => u.is_active);
   const outstanding = useQuery({
     queryKey: ["customer-outstanding", customer?.id],
     queryFn: () => customerOutstanding(customer!.id),
     enabled: customer != null,
-    meta: INLINE_ERROR_META,
   });
 
   useEffect(() => {
@@ -328,6 +326,7 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
             <ItemSearchInput
               onPick={draft.handleItemPick}
               onCreateItem={canOwner ? () => dialogs.setOpen("item") : undefined}
+              requirePrice
               display={{ showBrand: true }}
               scanEnabled={!dialogs.anyOpen}
             />

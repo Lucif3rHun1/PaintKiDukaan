@@ -24,10 +24,7 @@ import type {
   NewCartLine,
   NewFormula,
   UpdateFormula,
-  FormulaSaleRow,
 } from "./types";
-
-// Sequence / billing helpers
 
 // Sequence / billing helpers
 export async function getNextInvoiceNumber(): Promise<string> {
@@ -120,11 +117,3 @@ export async function editSale(payload: {
 }): Promise<number> {
   return invoke<number>("cmd_edit_sale", { payload });
 }
-
-export async function listFormulaSales(
-  id: number,
-  opts: { query?: string; from_date?: string; to_date?: string } = {},
-): Promise<FormulaSaleRow[]> {
-  return invoke<FormulaSaleRow[]>("cmd_list_formula_sales", { formula_id: id, ...opts });
-}
-

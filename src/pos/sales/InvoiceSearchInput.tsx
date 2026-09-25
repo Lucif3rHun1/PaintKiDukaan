@@ -4,7 +4,6 @@ import { Combobox, MoneyStatic } from "../../components/ui";
 import { listSalesPaged } from "../api";
 import { formatYyyymmdd } from "../../lib/date";
 import { useDebounce } from "../../lib/hooks/useDebounce";
-import { INLINE_ERROR_META } from "../../lib/query";
 import type { Sale } from "../types";
 
 interface Props {
@@ -22,7 +21,6 @@ export function InvoiceSearchInput({ id, onPick }: Props) {
     queryKey: ["list", "cmd_list_sales_paged", "bill-search", q],
     queryFn: () =>
       listSalesPaged({ search: q || undefined, limit: 8, offset: 0, filters: { status: "final" }, sort_field: "date", sort_dir: "desc" }),
-    meta: INLINE_ERROR_META,
   });
 
   // Rows that don't match what is typed yet are not pickable.

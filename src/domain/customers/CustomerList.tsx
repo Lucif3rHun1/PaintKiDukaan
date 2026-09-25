@@ -11,7 +11,7 @@ import type { ColumnDef } from "../../components/ui";
 import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
-import { INLINE_ERROR_META, invalidateCustomerViews, useServerListQuery } from "../../lib/query";
+import { invalidateCustomerViews, useServerListQuery } from "../../lib/query";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
@@ -39,7 +39,6 @@ export function CustomerList({ role }: Props) {
   const metrics = useQuery({
     queryKey: ["list-metrics", "cmd_customer_metrics"],
     queryFn: listCustomerMetrics,
-    meta: INLINE_ERROR_META,
   });
 
   const filters = useMemo(() => ({

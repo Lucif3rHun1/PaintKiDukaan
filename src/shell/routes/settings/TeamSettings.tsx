@@ -5,7 +5,6 @@ import { Alert, Button, DataTable, EmptyState, Field, InlineDialog, LoadError, S
 import type { ColumnDef } from "../../../components/ui";
 import { formatDateForDisplay } from "../../../lib/date";
 import { toTitleCase } from "../../../lib/format/titleCase";
-import { INLINE_ERROR_META } from "../../../lib/query/meta";
 import { useFocusShortcut } from "../../../lib/shortcuts/useFocusShortcut";
 import { ipc, type Device } from "../../lib/ipc";
 import { extractError } from "../../../lib/extractError";
@@ -53,7 +52,7 @@ function UsersTable({ users, onDelete }: { users: UserRecord[]; onDelete: (user:
 }
 
 export function UsersSettings() {
-  const users = useQuery({ queryKey: ["settings", "users"], queryFn: ipc.listUsers, meta: INLINE_ERROR_META });
+  const users = useQuery({ queryKey: ["settings", "users"], queryFn: ipc.listUsers });
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
   const [newRole, setNewRole] = useState<string>("cashier");
@@ -199,7 +198,7 @@ function DevicesTable({ devices, onRevoke }: { devices: Device[]; onRevoke: (dev
 }
 
 export function DevicesSettings() {
-  const devices = useQuery({ queryKey: ["settings", "devices"], queryFn: ipc.listDevices, meta: INLINE_ERROR_META });
+  const devices = useQuery({ queryKey: ["settings", "devices"], queryFn: ipc.listDevices });
   const [enrolling, setEnrolling] = useState(false);
   const [newName, setNewName] = useState("");
   const [newRole, setNewRole] = useState<string>("cashier");

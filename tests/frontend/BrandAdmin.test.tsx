@@ -27,6 +27,7 @@ vi.mock("@tanstack/react-virtual", () => ({
         size: estimateSize(),
       })),
     scrollToIndex: vi.fn(),
+    measure: vi.fn(),
   }),
 }));
 

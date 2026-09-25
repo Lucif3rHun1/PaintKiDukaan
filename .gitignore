@@ -43,7 +43,6 @@ security_recheck_poc_engineer_a.json
 .commitshow/
 .claude/
 TODO_BACKEND.md
-boneyard.config.json
 
 # TypeScript build info / emitted config files
 *.tsbuildinfo
@@ -52,8 +51,6 @@ vite.config.d.ts
 vite.config.js
 
 # Tauri signing (platform-specific)
-# Legacy: updater.key/key.pub were for minisign signing; the app now uses
-# SHA-256 verified GitHub releases (commands::updater). Keep for rollback.
 src-tauri/bundle/**
 src-tauri/updater.key
 src-tauri/*.bak

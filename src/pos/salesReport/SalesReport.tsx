@@ -31,13 +31,12 @@ import { formatDateForDisplay, formatYyyymmdd, localYyyymmdd, shiftDaysLocal, to
 import { formatQtyNumber } from "../../lib/format/qty";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META } from "../../lib/query";
 import { routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 import { toast } from "../../lib/feedback/toast";
 import { paymentModeLabel } from "../sales/SplitPayment";
 
-const QUERY_OPTS = { refetchOnMount: "always", meta: INLINE_ERROR_META } as const;
+const QUERY_OPTS = { refetchOnMount: "always" } as const;
 
 /** One day of the table: modes split into the fixed columns. The totals row has `date: ""`. */
 export interface DayLine {

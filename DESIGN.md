@@ -117,6 +117,8 @@ Accepted temporary debt:
 
 - Legacy `.btn` and `.btn-primary` remain only for existing consumers; they are semantic and must not be used by new code.
 - Existing raw palette classes outside a touched wave are migrated when that surface is redesigned, not through a blind global replacement.
-- `boneyard-js` page-loading orchestration remains; shared skeleton primitives own component-level loading states.
+- Data lists use 36px rows at 768px and wider (the DataList default), although a row opens its record and §2 asks 44px for interactive rows: dense lists are the work surface and every row is a full-width target reachable by keyboard. Below 768px rows are 44px.
+
+Loading: `boneyard-js` is removed. A lazy route chunk shows the shell's `RouteFallback` skeleton; inside a page, the shared skeleton primitives own each region's loading state. No skeleton gates a whole page on one query (such as the KPI summary).
 
 Any new divergence requires a documented reason here.

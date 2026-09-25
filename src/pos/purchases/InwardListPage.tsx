@@ -18,7 +18,7 @@ import {
   periodLabel,
 } from "../../components/ui";
 import type { ColumnDef } from "../../components/ui";
-import { INLINE_ERROR_META, useServerListQuery } from "../../lib/query";
+import { useServerListQuery } from "../../lib/query";
 import { listPurchasesPaged, purchasePeriodSummary } from "../api";
 import { useDraftItemCount } from "../hooks/useDraftItemCount";
 import type { Purchase } from "../types";
@@ -46,7 +46,6 @@ export function InwardListPage({ onCreate }: Props) {
   const summary = useQuery({
     queryKey: ["list-metrics", "cmd_purchase_period_summary", query.from, query.to],
     queryFn: () => purchasePeriodSummary(query.from, query.to),
-    meta: INLINE_ERROR_META,
   });
 
   const filters = useMemo(() => ({ from_date: query.from, to_date: query.to }), [query.from, query.to]);

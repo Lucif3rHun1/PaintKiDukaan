@@ -7,7 +7,6 @@ import { canConvertQuotation, isFlagged } from "./useSaleDraft";
 import { convertQuotation, convertToFbill } from "../api";
 import { getCustomer } from "../../domain/ipc";
 import {
-  INLINE_ERROR_META,
   invalidateCustomerViews,
   invalidateDashboard,
   invalidateList,
@@ -60,7 +59,6 @@ function ConvertQuotationForm({ sale, onClose, onConverted }: ConvertQuotationDi
     queryKey: ["customer", sale.customer_id],
     queryFn: () => getCustomer(sale.customer_id as number),
     enabled: sale.customer_id !== null,
-    meta: INLINE_ERROR_META,
   });
   const flagged = isFlagged(customer.data);
   const paid = splits.reduce((sum, p) => sum + p.amount, 0);

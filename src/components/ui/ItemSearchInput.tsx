@@ -37,6 +37,8 @@ interface Props {
   onPick: (hit: ItemSearchHit | FormulaSearchHit) => void;
   allowOutOfStock?: boolean;
   onCreateItem?: () => void;
+  /** Quick-create refuses a ₹0 retail price (the sales picker, which can't sell an unpriced item). */
+  requirePrice?: boolean;
   onCreateFormula?: () => void;
   acceptFormula?: boolean;
   /**
@@ -132,6 +134,7 @@ export function ItemSearchInput({
   onPick,
   allowOutOfStock = false,
   onCreateItem,
+  requirePrice = false,
   onCreateFormula,
   acceptFormula = true,
   display,
@@ -414,6 +417,10 @@ export function ItemSearchInput({
     }
     if (quickPrice < 0) {
       setQuickError("Price cannot be negative");
+      return;
+    }
+    if (requirePrice && quickPrice === 0) {
+      setQuickError("Enter a retail price above ₹0");
       return;
     }
     const location = locations[0];

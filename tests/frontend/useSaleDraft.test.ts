@@ -167,20 +167,35 @@ describe("useSaleDraft — adding lines", () => {
     expect(result.current.subtotal).toBe(24000);
   });
 
-  it("rejects a zero-priced pick on an FBill and leaves the cart untouched", () => {
+  it.each(["fbill", "final"] as const)("rejects a zero-priced pick on a %s bill and leaves the cart untouched", (kind) => {
     const { result } = setup();
-    act(() => result.current.setKind("fbill"));
+    act(() => result.current.setKind(kind));
     act(() => result.current.handleItemPick(hit({ retail_price_paise: 0 })));
 
     expect(result.current.lines).toHaveLength(0);
-    expect(toast.warning).toHaveBeenCalledWith("Price must be greater than zero");
+    expect(toast.warning).toHaveBeenCalledWith(
+      "No retail price yet: the owner must price this item before it can be sold",
+    );
   });
 
-  it("allows a zero-priced pick on a normal bill", () => {
+  it("adds a zero-priced formula on a normal bill but rejects it on an FBill", () => {
+    const formula: FormulaSearchHit = {
+      kind: "formula",
+      id: 4,
+      id_code: "F-0",
+      name: null,
+      retail_price_paise: 0,
+      with_base: false,
+      base_item_name: null,
+    };
     const { result } = setup();
-    act(() => result.current.handleItemPick(hit({ retail_price_paise: 0 })));
-
+    act(() => result.current.handleItemPick(formula));
     expect(result.current.lines).toHaveLength(1);
+
+    act(() => result.current.setKind("fbill"));
+    act(() => result.current.handleItemPick(formula));
+    expect(result.current.lines).toHaveLength(1);
+    expect(toast.warning).toHaveBeenCalledWith("Price must be greater than zero");
   });
 });
 

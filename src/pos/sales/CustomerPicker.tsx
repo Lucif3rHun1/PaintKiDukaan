@@ -5,7 +5,6 @@ import { Badge, Combobox } from "../../components/ui";
 import { listCustomers } from "../../domain/customers/api";
 import { toTitleCase } from "../../lib/format/titleCase";
 import { useDebounce } from "../../lib/hooks/useDebounce";
-import { INLINE_ERROR_META } from "../../lib/query";
 import type { Customer } from "../../domain/types";
 
 type Option = { kind: "walk-in" } | { kind: "customer"; customer: Customer } | { kind: "new" };
@@ -27,7 +26,6 @@ export function CustomerPicker({ id, onPick, onWalkIn, onCreate }: Props) {
     queryKey: ["customer-search", q],
     queryFn: () => listCustomers(q, false),
     enabled: q !== "",
-    meta: INLINE_ERROR_META,
   });
 
   // Until the rows match what is typed, nothing is pickable: a fast Enter

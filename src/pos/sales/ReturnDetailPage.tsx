@@ -11,7 +11,6 @@ import type { SaleReturn } from "../../domain/types";
 import { CustomerChip } from "../../domain/customers/CustomerChip";
 import { computeLineValue } from "@/lib/cartMath";
 import { formatDateTimeFull, formatYyyymmdd } from "../../lib/date";
-import { INLINE_ERROR_META } from "../../lib/query";
 import { useShortcut } from "../../lib/shortcuts";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
@@ -22,7 +21,7 @@ import { paymentModeLabel } from "./SplitPayment";
 export function ReturnDetailPage({ id }: { id: number }) {
   const back = { label: "Returns", href: withLastQuery(routes.returns) };
   // Returns never change after they are saved, so nothing invalidates this key.
-  const query = useQuery({ queryKey: ["sale-return", id], queryFn: () => getSaleReturn(id), meta: INLINE_ERROR_META });
+  const query = useQuery({ queryKey: ["sale-return", id], queryFn: () => getSaleReturn(id) });
 
   if (query.data) {
     const refreshError = query.isError ? (

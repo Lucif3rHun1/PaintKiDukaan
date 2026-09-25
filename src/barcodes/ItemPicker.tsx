@@ -11,7 +11,6 @@ import { extractError } from "../lib/extractError";
 import { toast } from "../lib/feedback/toast";
 import { formatQtyNumber } from "../lib/format/qty";
 import { useDebounce } from "../lib/hooks/useDebounce";
-import { INLINE_ERROR_META } from "../lib/query";
 
 export const ITEM_PICKER_ID = "label-item-picker";
 
@@ -30,7 +29,6 @@ export function ItemPicker({ brands, onCommit, queuedCounts }: Props) {
     queryKey: ["label-picker", search],
     queryFn: () => listItemsPaged({ search, limit: 25, offset: 0 }),
     enabled: search !== "",
-    meta: INLINE_ERROR_META,
   });
   const settled = typed !== "" && search === typed;
   const options = settled ? results.data?.rows ?? [] : [];

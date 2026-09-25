@@ -23,7 +23,7 @@ import {
 import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
-import { INLINE_ERROR_META, invalidateStockViews, useServerListQuery } from "../../lib/query";
+import { invalidateStockViews, useServerListQuery } from "../../lib/query";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
@@ -63,12 +63,11 @@ export function ItemList({ role }: Props) {
   const metrics = useQuery({
     queryKey: ["list-metrics", "stock_health_summary"],
     queryFn: listStockHealthSummary,
-    meta: INLINE_ERROR_META,
   });
-  const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands, meta: INLINE_ERROR_META }).data ?? [];
-  const categories = useQuery({ queryKey: ["categories"], queryFn: listCategories, meta: INLINE_ERROR_META }).data ?? [];
-  const locations = useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false), meta: INLINE_ERROR_META }).data ?? [];
-  const subLocations = useQuery({ queryKey: ["sub-locations", null], queryFn: () => listSubLocations(), meta: INLINE_ERROR_META }).data ?? [];
+  const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands }).data ?? [];
+  const categories = useQuery({ queryKey: ["categories"], queryFn: listCategories }).data ?? [];
+  const locations = useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false) }).data ?? [];
+  const subLocations = useQuery({ queryKey: ["sub-locations", null], queryFn: () => listSubLocations() }).data ?? [];
 
   const filters = useMemo(() => ({
     ...(query.brand ? { brand: query.brand } : {}),

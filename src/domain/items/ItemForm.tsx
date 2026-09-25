@@ -34,7 +34,7 @@ import { BarcodeThumb } from "../../components/ui/BarcodeThumb";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
 import { withLastQuery } from "../../lib/hooks/useHashQuery";
-import { INLINE_ERROR_META, invalidateStockViews } from "../../lib/query";
+import { invalidateStockViews } from "../../lib/query";
 import type { Brand, Category, Item, SaleUnit, NewItem, Location, SubLocation } from "../types";
 import { listSaleUnits } from "../units/api";
 import { extractError } from "../../lib/extractError";
@@ -555,7 +555,6 @@ export function ItemFormPage({ id, role }: { id?: number; role: Role }) {
     queryKey: ["item", id],
     queryFn: () => getItem(id!),
     enabled: id !== undefined,
-    meta: INLINE_ERROR_META,
   });
   const back =
     id === undefined

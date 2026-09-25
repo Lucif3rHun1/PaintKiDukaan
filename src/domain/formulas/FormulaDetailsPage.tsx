@@ -27,7 +27,7 @@ import { extractError } from "../../lib/extractError";
 import { formatQtyNumber } from "../../lib/format/qty";
 import { withLastQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META, invalidateFormulaViews, useServerListQuery } from "../../lib/query";
+import { invalidateFormulaViews, useServerListQuery } from "../../lib/query";
 import { routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
@@ -92,7 +92,7 @@ export function FormulaDetailsPage({ id, role }: { id: number; role: Role }) {
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
 
-  const formulaQ = useQuery({ queryKey: ["formula", id], queryFn: () => getFormula(id), meta: INLINE_ERROR_META });
+  const formulaQ = useQuery({ queryKey: ["formula", id], queryFn: () => getFormula(id) });
   const filters = useMemo(
     () => ({ formula_id: id, from_date: fromDate || undefined, to_date: toDate || undefined }),
     [id, fromDate, toDate],

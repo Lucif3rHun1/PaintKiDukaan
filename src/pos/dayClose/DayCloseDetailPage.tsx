@@ -24,7 +24,7 @@ import { extractError } from "../../lib/extractError";
 import { toast } from "../../lib/feedback/toast";
 import { withLastQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META, useServerListQuery } from "../../lib/query";
+import { useServerListQuery } from "../../lib/query";
 import { invalidateDashboard, invalidateList } from "../../lib/query/invalidateList";
 import { routes } from "../../lib/routes";
 import { cashSalesFor, listReturnsPaged, listSalesPaged, reopenDay } from "../api";
@@ -117,7 +117,6 @@ function DayCloseDetail({ day, rows, back, title }: { day: string; rows: DayClos
     queryFn: () => cashSalesFor(day),
     enabled: !perCashier,
     staleTime: 0,
-    meta: INLINE_ERROR_META,
   });
   const changes = live.data
     ? laterChanges({ cash: t.cash_sales_paise, card: t.card_sales_paise, upi: t.upi_sales_paise }, live.data)

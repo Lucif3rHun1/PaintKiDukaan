@@ -16,7 +16,6 @@ import {
 } from "../../components/ui";
 import { useShortcut } from "../../lib/shortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
-import { INLINE_ERROR_META } from "../../lib/query/meta";
 import { ipc, type LogEntry } from "../lib/ipc";
 import { CID_PATTERN, groupProblems, type LogProblem } from "../lib/logs";
 
@@ -42,7 +41,6 @@ export function AdminLogs() {
   const logs = useQuery({
     queryKey: ["adminLogs"],
     queryFn: () => ipc.readSessionLogs(LINES),
-    meta: INLINE_ERROR_META,
   });
 
   useShortcut({ key: "F5", scope: "page", description: "Refresh logs", onMatch: () => void logs.refetch() });

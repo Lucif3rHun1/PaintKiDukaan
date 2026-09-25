@@ -18,7 +18,7 @@ import {
   type ColumnDef,
 } from "../../components/ui";
 import { formatDateForDisplay } from "../../lib/date";
-import { INLINE_ERROR_META, useServerListQuery } from "../../lib/query";
+import { useServerListQuery } from "../../lib/query";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
@@ -38,7 +38,6 @@ export function FormulasPage({ role }: { role: Role }) {
   const metrics = useQuery({
     queryKey: ["list-metrics", "cmd_formula_metrics"],
     queryFn: listFormulaMetrics,
-    meta: INLINE_ERROR_META,
   });
 
   const filters = useMemo(() => (filter === "all" ? {} : { active: filter === "active" }), [filter]);

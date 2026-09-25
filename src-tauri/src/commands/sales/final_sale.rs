@@ -1,5 +1,4 @@
 //! Final bill create + sale reads + create dispatcher.
-use chrono::NaiveDate;
 use rusqlite::params;
 use rusqlite::OptionalExtension;
 use crate::commands::auth::AppState;
@@ -194,53 +193,6 @@ pub fn get_by_no(db: &Db, no: &str) -> anyhow::Result<Option<Sale>> {
     })
 }
 
-pub fn list(
-    db: &Db,
-    status: Option<&str>,
-    from_date: Option<&str>,
-    to_date: Option<&str>,
-    limit: i64,
-) -> anyhow::Result<Vec<Sale>> {
-    db.with_conn(|c| {
-        let mut sql = sale_header_select();
-        let mut bound: Vec<rusqlite::types::Value> = Vec::new();
-        let mut conds: Vec<String> = Vec::new();
-        if let Some(s) = status {
-            bound.push(s.to_string().into());
-            conds.push(format!("s.status = ?{}", bound.len()));
-        }
-        if let Some(d) = from_date {
-            bound.push(d.to_string().into());
-            conds.push(format!("s.date >= ?{}", bound.len()));
-        }
-        if let Some(d) = to_date {
-            let upper = NaiveDate::parse_from_str(d, "%Y-%m-%d")
-                .ok()
-                .and_then(|nd| nd.succ_opt())
-                .map(|nd| nd.format("%Y-%m-%d").to_string())
-                .unwrap_or_else(|| d.to_string());
-            bound.push(upper.into());
-            conds.push(format!("s.date < ?{}", bound.len()));
-        }
-        if !conds.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&conds.join(" AND "));
-        }
-        sql.push_str(" ORDER BY s.date DESC, s.id DESC LIMIT ?");
-        bound.push(limit.into());
-        sql.push_str(&format!("{}", bound.len()));
-        let mut stmt = c.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(&bound), row_to_sale_header)?;
-        let mut out = Vec::new();
-        for r in rows {
-            let mut s = r?;
-            s.items = load_items(c, s.id)?;
-            out.push(s);
-        }
-        Ok(out)
-    })
-}
-
 // -----------------------------------------------------------------------------
 // Tauri command surface.
 // -----------------------------------------------------------------------------
@@ -294,30 +246,6 @@ pub fn cmd_get_sale_by_invoice_number(
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     get_by_no(db, &no).map_err(|e| AppError::Internal(e.to_string()))
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn cmd_list_sales(
-    state: tauri::State<'_, AppState>,
-    status: Option<String>,
-    from_date: Option<String>,
-    to_date: Option<String>,
-    limit: Option<i64>,
-) -> AppResult<Vec<Sale>> {
-    ipc_auth::authorize_err("cmd_list_sales", state.inner())?;
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    list(
-        db,
-        status.as_deref(),
-        from_date.as_deref(),
-        to_date.as_deref(),
-        limit.unwrap_or(100),
-    )
-    .map_err(|e| AppError::Internal(e.to_string()))
 }
 
 #[cfg(test)]

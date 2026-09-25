@@ -19,7 +19,6 @@ import { formatDateTime, todayLocalYyyymmdd } from "../../lib/date";
 import { formatQtyNumber } from "../../lib/format/qty";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META } from "../../lib/query";
 import { routes } from "../../lib/routes";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
 
@@ -54,7 +53,7 @@ const statusText = (r: StockRow) => (isOut(r) ? "Out of stock" : isLow(r) ? "Low
 
 export function StockReport() {
   const [query, setQuery] = useHashQuery({ q: "", stock: "", sort: "qty", dir: "asc" });
-  const stock = useQuery({ queryKey: ["report", "stock"], queryFn: stockReport, refetchOnMount: "always", meta: INLINE_ERROR_META });
+  const stock = useQuery({ queryKey: ["report", "stock"], queryFn: stockReport, refetchOnMount: "always" });
   useFocusShortcut({ key: "F2", selector: '[data-shortcut="search"]', description: "Focus search" });
 
   const sign = query.dir === "desc" ? -1 : 1;

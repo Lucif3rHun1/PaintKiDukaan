@@ -5,7 +5,6 @@ import { fetchMasterHealth } from "./api";
 import { Alert, Badge, Button, Card, LoadError, PageHeader, Skeleton } from "../../components/ui";
 import { formatDateTime } from "../../lib/date";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META } from "../../lib/query/meta";
 import { routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 
@@ -16,7 +15,7 @@ function formatAgeHours(hours: number): string {
 }
 
 export function MasterHealthPage() {
-  const health = useQuery({ queryKey: ["masterHealth"], queryFn: fetchMasterHealth, meta: INLINE_ERROR_META });
+  const health = useQuery({ queryKey: ["masterHealth"], queryFn: fetchMasterHealth });
   const runCheck = () => void health.refetch();
   useShortcut({ key: "F5", scope: "page", description: "Run health check", onMatch: runCheck });
 

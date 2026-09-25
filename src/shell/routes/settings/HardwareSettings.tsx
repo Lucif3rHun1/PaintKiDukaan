@@ -21,7 +21,6 @@ import {
 import { emit } from "@tauri-apps/api/event";
 import { ipc } from "../../lib/ipc";
 import { extractError } from "../../../lib/extractError";
-import { INLINE_ERROR_META } from "../../../lib/query/meta";
 import { useShortcut } from "../../../lib/shortcuts";
 import { toast } from "../../../lib/feedback/toast";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
@@ -264,7 +263,7 @@ async function loadScannerConfig(): Promise<ScannerConfig> {
 /** The form mounts only on a successful load, so a failed read can never save the defaults. */
 export function ScannerSettings() {
   // gcTime 0: a remount reads the saved values again instead of a cached copy.
-  const config = useQuery({ queryKey: ["settings", "scanner"], queryFn: loadScannerConfig, gcTime: 0, meta: INLINE_ERROR_META });
+  const config = useQuery({ queryKey: ["settings", "scanner"], queryFn: loadScannerConfig, gcTime: 0 });
   if (config.error) return <LoadError error={config.error} title="Couldn't load scanner settings" onRetry={() => void config.refetch()} />;
   if (!config.data) return <Skeleton variant="card" className="h-60" />;
   return <ScannerForm initial={config.data} />;

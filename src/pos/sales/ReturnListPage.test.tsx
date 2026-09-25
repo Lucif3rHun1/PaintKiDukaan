@@ -18,6 +18,7 @@ vi.mock("@tanstack/react-virtual", () => ({
     getTotalSize: () => count * 36,
     getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index, start: index * 36, size: 36 })),
     scrollToIndex: vi.fn(),
+    measure: vi.fn(),
   }),
 }));
 

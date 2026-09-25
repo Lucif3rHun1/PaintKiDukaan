@@ -24,7 +24,6 @@ import { formatRupeesFromPaise } from "../../lib/money";
 import { toTitleCase } from "../../lib/format/titleCase";
 import { computeLineValue } from "@/lib/cartMath";
 import { formatDateTime, formatDateTimeFull } from "../../lib/date";
-import { INLINE_ERROR_META } from "../../lib/query";
 import { useShortcut } from "../../lib/shortcuts";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
@@ -33,7 +32,7 @@ import type { Sale } from "../types";
 
 export function SaleDetailPage({ id }: { id: number }) {
   const back = { label: "Sales", href: withLastQuery(routes.sales) };
-  const query = useQuery({ queryKey: ["sale", id], queryFn: () => getSale(id), meta: INLINE_ERROR_META });
+  const query = useQuery({ queryKey: ["sale", id], queryFn: () => getSale(id) });
 
   if (query.data) {
     // A failed refresh keeps the loaded bill on screen, with a note.
@@ -374,7 +373,6 @@ function PaymentsSection({ sale }: { sale: Sale }) {
   const payments = useQuery({
     queryKey: ["sale", sale.id, "payments"],
     queryFn: () => listSalePayments(sale.id),
-    meta: INLINE_ERROR_META,
   });
   const retry = () => void payments.refetch();
   const linked = payments.data?.reduce((sum, p) => sum + p.amount_paise, 0) ?? 0;
@@ -422,7 +420,6 @@ function ReturnsSection({ saleId }: { saleId: number }) {
     queryKey: ["list", "cmd_list_sale_returns_paged", { sale_id: saleId }],
     queryFn: () =>
       listReturnsPaged({ limit: 100, offset: 0, sort_field: "created_at", sort_dir: "asc", filters: { sale_id: saleId } }),
-    meta: INLINE_ERROR_META,
   });
   const retry = () => void returns.refetch();
 

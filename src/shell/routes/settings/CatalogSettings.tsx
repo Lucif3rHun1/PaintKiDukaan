@@ -21,7 +21,6 @@ import {
   updatePurchaseUnit,
 } from "../../../domain/units/api";
 import { useHashQuery } from "../../../lib/hooks/useHashQuery";
-import { INLINE_ERROR_META } from "../../../lib/query/meta";
 import { useFocusShortcut } from "../../../lib/shortcuts/useFocusShortcut";
 
 import { extractError } from "../../../lib/extractError";
@@ -29,13 +28,12 @@ import { ConfirmDialog } from "../../components/ConfirmDialog";
 
 // The same keys and calls as the item, inward and customer screens, so a refetch here refreshes theirs.
 const useLocations = () =>
-  useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false), meta: INLINE_ERROR_META });
+  useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false) });
 const useCustomerTypes = () =>
   useQuery({
     queryKey: ["customer-types"],
     queryFn: () => listCustomerTypes(),
     select: (types) => types.map((t) => t.name),
-    meta: INLINE_ERROR_META,
   });
 
 const CATALOG_TABS = ["brands", "categories", "units", "locations", "customer-types"] as const;
@@ -96,7 +94,7 @@ function SettingsList({ items, emptyText, onRemove }: { items: string[]; emptyTe
 
 /** A location's sub-locations; a load error stays inside that location. `onError` is for add/remove. */
 function SubLocationList({ locationId, onError }: { locationId: number; onError: (msg: string) => void }) {
-  const subs = useQuery({ queryKey: ["sub-locations", locationId], queryFn: () => listSubLocations(locationId), meta: INLINE_ERROR_META });
+  const subs = useQuery({ queryKey: ["sub-locations", locationId], queryFn: () => listSubLocations(locationId) });
   const [newName, setNewName] = useState("");
   const refresh = () => void subs.refetch();
 

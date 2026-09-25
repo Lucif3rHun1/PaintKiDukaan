@@ -20,6 +20,7 @@ import { SearchInput } from "./SearchInput";
 import { PaginationControls } from "./PaginationControls";
 import type { Role, SortDirection } from "../../domain/types";
 import { useServerListQuery, type UseServerListQueryResult } from "../../lib/query/useServerListQuery";
+import { useMediaQuery } from "../../lib/hooks/useMediaQuery";
 
 export type { SortDirection } from "../../domain/types";
 
@@ -327,15 +328,18 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
     [flatItems],
   );
 
+  // Rows are 36px; below 768px they grow to 44px touch targets (DESIGN.md §10).
+  const touchRows = useMediaQuery("(max-width: 767px)");
   const rowVirtualizer = useVirtualizer({
     count: flatItems.length,
     getScrollElement: () => scrollerRef.current,
     estimateSize: (i) => {
       const it = flatItems[i];
-      return it?.kind === "group" ? 28 : 36;
+      return it?.kind === "group" ? 28 : touchRows ? 44 : 36;
     },
     overscan: 6,
   });
+  useEffect(() => rowVirtualizer.measure(), [touchRows, rowVirtualizer]);
 
   const onKeyDown = useCallback(
     (e: KeyboardEvent<HTMLDivElement>) => {

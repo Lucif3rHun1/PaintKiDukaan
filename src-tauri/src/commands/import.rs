@@ -1,4 +1,4 @@
-//! CSV import commands for items and purchases.
+//! CSV import command for items.
 //!
 //! Accepts raw CSV text from the frontend, parses it, validates each row,
 //! and bulk-inserts. Returns a summary of successes, skips, and per-row errors.
@@ -8,18 +8,12 @@
 //!   units_per_pack, retail_price (rupees), cost_price (rupees),
 //!   promo_price (rupees), min_stock, label_line1, label_line2,
 //!   stock (optional — sets stock to exact value via adjustment movement)
-//!
-//! Purchases CSV columns (header required):
-//!   item (name/sku/barcode, required), qty (required),
-//!   cost_price (rupees, required), vendor (name, required),
-//!   date (YYYY-MM-DD, optional), notes, location
 
 use rusqlite::params;
 use serde::Serialize;
 
 use crate::commands::_stock_movements::{insert_stock_movement, StockMovementKind};
 use crate::commands::auth::AppState;
-use crate::commands::sales::date_to_ms;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
 use crate::session::{require_auth, require_role, Role};
@@ -180,15 +174,9 @@ pub fn finite_qty(q: f64) -> bool {
     q.is_finite() && q.abs() <= MAX_IMPORT_QTY
 }
 
-/// Parse a CSV quantity cell, rejecting non-positive and non-finite values.
-pub fn parse_qty(s: &str) -> Option<f64> {
-    let q: f64 = s.trim().replace(',', "").parse().ok()?;
-    (finite_qty(q) && q > 0.0).then_some(q)
-}
-
-/// Parse the items CSV `stock` cell. Unlike `parse_qty` this allows 0 and
-/// negatives (a stock correction), but applies the same thousands-separator
-/// cleanup — spreadsheets write "1,250" — and the same finiteness bound.
+/// Parse the items CSV `stock` cell. Allows 0 and negatives (a stock
+/// correction), strips thousands separators — spreadsheets write "1,250" —
+/// and applies the finiteness bound.
 pub fn parse_stock_cell(s: &str) -> Option<f64> {
     let q: f64 = s.trim().replace(',', "").parse().ok()?;
     finite_qty(q).then_some(q)
@@ -615,42 +603,6 @@ fn resolve_primary_location(
     }
 }
 
-/// Resolve an inward CSV `location` cell: a location name (what the items
-/// importer accepts for the same column) or a numeric id. Errors instead of
-/// falling back, so stock is never posted to a bin the sheet never named.
-fn resolve_inward_location(
-    conn: &rusqlite::Connection,
-    cell: Option<&str>,
-    default_id: i64,
-) -> AppResult<i64> {
-    let Some(cell) = cell else {
-        return Ok(default_id);
-    };
-    if let Ok(id) = cell.parse::<i64>() {
-        return conn
-            .query_row(
-                "SELECT id FROM locations WHERE id = ?1 AND is_active = 1",
-                params![id],
-                |r| r.get::<_, i64>(0),
-            )
-            .map_err(|_| AppError::Validation(format!("location id {id} does not exist")));
-    }
-    resolve_primary_location(conn, Some(cell), default_id)
-}
-
-/// Parse an import date cell against the formats Indian spreadsheets actually
-/// write. `None` for anything else, so the row is reported rather than dated
-/// today the way `date_to_ms`'s fallback would.
-fn parse_import_date(s: &str) -> Option<i64> {
-    let s = s.trim();
-    ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"]
-        .into_iter()
-        .find_map(|f| chrono::NaiveDate::parse_from_str(s, f).ok())
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .and_then(|t| t.and_local_timezone(chrono::Local).single())
-        .map(|dt| dt.timestamp_millis())
-}
-
 fn resolve_sub_location(
     conn: &rusqlite::Connection,
     parent_id: i64,
@@ -741,348 +693,10 @@ fn import_db_error_message(e: &rusqlite::Error) -> String {
     }
 }
 
-// ── Purchases (inward) import ──────────────────────────────────────────────
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn cmd_import_inward_csv(
-    state: tauri::State<'_, AppState>,
-    csv_text: String,
-) -> AppResult<ImportResult> {
-    ipc_auth::authorize("cmd_import_inward_csv", state.inner())?;
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let user = require_auth("cmd_import_inward_csv", state.inner())?;
-    require_role(&user, &[Role::Owner])?;
-
-    let (headers, rows) = parse_csv(&csv_text);
-    if headers.is_empty() {
-        return Err(AppError::Validation("CSV has no headers".into()));
-    }
-    if rows.is_empty() {
-        return Err(AppError::Validation("CSV has headers but no data rows".into()));
-    }
-    let hmap = header_map(&headers);
-
-    // item and qty are required
-    if !hmap.contains_key("item")
-        && !hmap.contains_key("item_name")
-        && !hmap.contains_key("item_id")
-        && !hmap.contains_key("sku")
-        && !hmap.contains_key("sku_code")
-    {
-        return Err(AppError::Validation(
-            "CSV must have an 'item' column (name, SKU, or barcode)".into(),
-        ));
-    }
-    if !hmap.contains_key("qty") && !hmap.contains_key("quantity") {
-        return Err(AppError::Validation("CSV must have a 'qty' column".into()));
-    }
-
-    let mut result = ImportResult {
-        total_rows: rows.len(),
-        created: 0,
-        skipped: 0,
-        errors: Vec::new(),
-    };
-
-    // Fetch default location
-    let default_location_id = db.with_raw(|c| {
-        c.query_row(
-            "SELECT id FROM locations WHERE is_active = 1 ORDER BY is_default DESC, id LIMIT 1",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(1)
-    });
-
-    // Pre-fetch items for name/SKU/barcode lookup
-    let all_items: Vec<ItemLookupRow> = db.with_raw(|c| {
-        let mut stmt = c.prepare(
-            "SELECT id, name, sku_code, barcode, sell_unit_id, unit_code, units_per_pack, cost_paise, retail_price_paise FROM items WHERE is_active = 1",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(ItemLookupRow {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                sku_code: r.get(2)?,
-                barcode: r.get(3)?,
-                sell_unit_id: r.get(4)?,
-                _unit_code: r.get(5)?,
-                units_per_pack: r.get(6)?,
-                cost_paise: r.get(7)?,
-                _retail_price_paise: r.get(8)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
-    })?;
-
-    db.with_tx(|tx| {
-        for (i, row) in rows.iter().enumerate() {
-            let row_num = i + 2;
-
-            // Resolve item
-            let item_ref = get_field(row, &hmap, &["item", "item_name", "item_id", "sku", "sku_code", "barcode"]);
-            let item = match item_ref {
-                Some(ref q) => resolve_item(&all_items, q),
-                None => {
-                    result.errors.push(ImportRowError {
-                        row: row_num,
-                        message: "missing item".into(),
-                    });
-                    result.skipped += 1;
-                    continue;
-                }
-            };
-            let item = match item {
-                Some(it) => it,
-                None => {
-                    result.errors.push(ImportRowError {
-                        row: row_num,
-                        message: format!("item '{}' not found", item_ref.unwrap_or_else(|| "unknown".into())),
-                    });
-                    result.skipped += 1;
-                    continue;
-                }
-            };
-
-            // Qty
-            let qty_str = get_field(row, &hmap, &["qty", "quantity"]);
-            let qty: f64 = match qty_str.as_deref().and_then(parse_qty) {
-                Some(q) => q,
-                None => {
-                    result.errors.push(ImportRowError {
-                        row: row_num,
-                        message: "qty must be a finite number > 0".into(),
-                    });
-                    result.skipped += 1;
-                    continue;
-                }
-            };
-
-            // Cost price
-            let cost_paise = match get_field(row, &hmap, &["cost_price", "cost", "price", "unit_price"]) {
-                Some(s) => match parse_paise(&s) {
-                    Some(v) => v,
-                    None => {
-                        result.errors.push(ImportRowError {
-                            row: row_num,
-                            message: format!("unparseable cost_price: \"{s}\""),
-                        });
-                        result.skipped += 1;
-                        continue;
-                    }
-                },
-                None => item.cost_paise,
-            };
-            if cost_paise < 0 {
-                result.errors.push(ImportRowError {
-                    row: row_num,
-                    message: "cost must be >= 0".into(),
-                });
-                result.skipped += 1;
-                continue;
-            }
-
-            // Vendor (required)
-            let vendor_name = get_field(row, &hmap, &["vendor", "vendor_name", "supplier"]);
-            let vendor_id = match vendor_name {
-                Some(ref vn) => {
-                    // Look up or create vendor
-                    let vid = tx.query_row(
-                        "SELECT id FROM vendors WHERE LOWER(name) = LOWER(?1) AND is_active = 1",
-                        params![vn],
-                        |r| r.get::<_, i64>(0),
-                    );
-                    match vid {
-                        Ok(id) => id,
-                        Err(_) => {
-                            // Create vendor on the fly
-                            let now = chrono::Utc::now().timestamp_millis();
-                            match tx.execute(
-                                "INSERT INTO vendors (name, opening_balance_paise, is_active, created_at, updated_at) VALUES (?1, 0, 1, ?2, ?2)",
-                                params![vn, now],
-                            ) {
-                                Ok(_) => tx.last_insert_rowid(),
-                                Err(e) => {
-                                    result.errors.push(ImportRowError {
-                                        row: row_num,
-                                        message: format!("failed to create vendor '{}': {}", vn, e),
-                                    });
-                                    result.skipped += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-                None => {
-                    result.errors.push(ImportRowError {
-                        row: row_num,
-                        message: "missing vendor".into(),
-                    });
-                    result.skipped += 1;
-                    continue;
-                }
-            };
-
-            // Date — a cell we cannot read is a row error; dating it today
-            // would stack a year of vendor bills on the import date.
-            let bill_date = match get_field(row, &hmap, &["date", "bill_date"]) {
-                Some(s) => match parse_import_date(&s) {
-                    Some(ms) => ms,
-                    None => {
-                        result.errors.push(ImportRowError {
-                            row: row_num,
-                            message: format!(
-                                "unparseable date: \"{s}\" (use YYYY-MM-DD or DD-MM-YYYY)"
-                            ),
-                        });
-                        result.skipped += 1;
-                        continue;
-                    }
-                },
-                None => date_to_ms(&chrono::Local::now().format("%Y-%m-%d").to_string()),
-            };
-
-            // Location — a name (what the items importer accepts for this same
-            // column) or a numeric id. An unresolvable cell must not silently
-            // post the stock to the default bin.
-            let location_cell = get_field(row, &hmap, &["location", "location_id"]);
-            let location_id =
-                match resolve_inward_location(tx, location_cell.as_deref(), default_location_id) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        result.errors.push(ImportRowError { row: row_num, message: e.to_string() });
-                        result.skipped += 1;
-                        continue;
-                    }
-                };
-
-            // Notes
-            let notes = get_field(row, &hmap, &["notes", "note", "remarks"]);
-
-            // Compute base qty
-            let base = crate::commands::purchases::base_qty(qty, "pcs", item.units_per_pack as f64);
-            let line_total = (base * cost_paise as f64).round() as i64;
-
-            // Create purchase
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            let purchase_number = {
-                let next_id_opt: Option<i64> = tx
-                    .query_row(
-                        "INSERT INTO daily_counters(prefix, date, last_serial)
-                         VALUES ('PINV', '', 1)
-                         ON CONFLICT(prefix, date) DO UPDATE SET last_serial = last_serial + 1
-                         RETURNING last_serial",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                let Some(next_id) = next_id_opt else {
-                    result.errors.push(ImportRowError {
-                        row: row_num,
-                        message: "Failed to generate purchase number".into(),
-                    });
-                    result.skipped += 1;
-                    continue;
-                };
-                format!("PINV-{next_id:04}")
-            };
-
-            match tx.execute(
-                "INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, notes, bill_date, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![purchase_number, vendor_id, location_id, line_total, user.id, notes, bill_date, now_ms, now_ms],
-            ) {
-                Ok(_) => {}
-                Err(e) => {
-                    result.errors.push(ImportRowError {
-                        row: row_num,
-                        message: format!("DB error creating purchase: {}", e),
-                    });
-                    result.skipped += 1;
-                    continue;
-                }
-            }
-            let pid = tx.last_insert_rowid();
-
-            // Insert purchase_item
-            if let Err(e) = tx.execute(
-                "INSERT INTO purchase_items (purchase_id, item_id, qty, sale_unit_id, unit_price_paise, line_discount_paise, line_total_paise, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
-                params![pid, item.id, base, item.sell_unit_id, cost_paise, line_total, now_ms],
-            ) {
-                result.errors.push(ImportRowError {
-                    row: row_num,
-                    message: format!("DB error creating line: {}", e),
-                });
-                // Rollback orphan purchase row (transaction still open)
-                let _ = tx.execute("DELETE FROM purchases WHERE id = ?1", params![pid]);
-                continue;
-            }
-
-            // Insert stock movement
-            insert_stock_movement(
-                tx,
-                item.id,
-                location_id,
-                base,
-                StockMovementKind::Purchase,
-                Some(pid),
-                notes.as_deref(),
-                now_ms,
-                user.id,
-            )?;
-
-            result.created += 1;
-        }
-        Ok::<(), AppError>(())
-    })?;
-
-    Ok(result)
-}
-
 struct ExistingItemRow {
     id: i64,
     name: String,
     sku_code: String,
-}
-
-struct ItemLookupRow {
-    id: i64,
-    name: String,
-    sku_code: String,
-    barcode: Option<String>,
-    sell_unit_id: i64,
-    _unit_code: String,
-    units_per_pack: f64,
-    cost_paise: i64,
-    _retail_price_paise: i64,
-}
-
-/// Resolve an item by name (case-insensitive), then SKU, then barcode.
-fn resolve_item<'a>(items: &'a [ItemLookupRow], query: &str) -> Option<&'a ItemLookupRow> {
-    let q = query.trim().to_lowercase();
-    // Exact name match
-    if let Some(it) = items.iter().find(|it| it.name.to_lowercase() == q) {
-        return Some(it);
-    }
-    // SKU match
-    if let Some(it) = items.iter().find(|it| it.sku_code.to_lowercase() == q) {
-        return Some(it);
-    }
-    // Barcode match
-    if let Some(it) = items
-        .iter()
-        .find(|it| it.barcode.as_deref().map(|b| b.to_lowercase()) == Some(q.clone()))
-    {
-        return Some(it);
-    }
-    // Partial name match
-    items.iter().find(|it| it.name.to_lowercase().contains(&q))
 }
 
 #[cfg(test)]
@@ -1227,33 +841,6 @@ mod tests {
         assert_eq!(parse_stock_cell("-5"), Some(-5.0));
         assert_eq!(parse_stock_cell("inf"), None);
         assert_eq!(parse_stock_cell("abc"), None);
-    }
-
-    #[test]
-    fn import_date_accepts_indian_formats_and_rejects_the_rest() {
-        let iso = parse_import_date("2025-01-15").expect("iso date");
-        assert_eq!(parse_import_date("15-01-2025"), Some(iso));
-        assert_eq!(parse_import_date("15/01/2025"), Some(iso));
-        // No silent fallback to "today".
-        assert_eq!(parse_import_date("Jan 15 2025"), None);
-        assert_eq!(parse_import_date("45678"), None);
-        assert_eq!(parse_import_date(""), None);
-    }
-
-    #[test]
-    fn inward_location_resolves_by_name_or_id_and_errors_otherwise() {
-        let db = Db::open_in_memory().unwrap();
-        db.with_raw(|c| {
-            let godown = seed_location(c, "ImportGodown", false);
-            assert_eq!(resolve_inward_location(c, Some("importgodown"), 999).unwrap(), godown);
-            let as_id = godown.to_string();
-            assert_eq!(resolve_inward_location(c, Some(as_id.as_str()), 999).unwrap(), godown);
-            // Column absent → default, as before.
-            assert_eq!(resolve_inward_location(c, None, 999).unwrap(), 999);
-            // Unknown name and unknown id are row errors, not silent fallbacks.
-            assert!(resolve_inward_location(c, Some("Nowhere"), 999).is_err());
-            assert!(resolve_inward_location(c, Some("424242"), 999).is_err());
-        });
     }
 
     #[test]

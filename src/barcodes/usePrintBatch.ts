@@ -8,7 +8,6 @@ import { ipc } from "../shell/lib/ipc";
 import { printLabelBatch, THERMAL_SIZES, type BatchLabel, type ThermalSize } from "../pos/print";
 import { extractError } from "../lib/extractError";
 import { toast } from "../lib/feedback/toast";
-import { INLINE_ERROR_META } from "../lib/query";
 import { useLabelBatch, type HistoryRow } from "./seed";
 import { buildTsplJobs, expandBatch, groupForRecord, plural } from "./labelJobs";
 import { configFromSelect, formatFromSelect, type PrinterType } from "./usePrintConfig";
@@ -31,7 +30,6 @@ export function usePrintBatch(settings: BatchPrintSettings) {
   const history = useQuery({
     queryKey: ["label-prints", "recent"],
     queryFn: () => listLabelPrints({ limit: 50 }),
-    meta: INLINE_ERROR_META,
   });
 
   /** Send the rows one at a time; the ones not sent become `unsaved`, so a retry never duplicates one. */

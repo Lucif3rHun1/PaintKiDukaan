@@ -211,13 +211,6 @@ export interface NewDayClose {
   backup_decision: "back_up" | "skip" | "fresh";
 }
 
-export interface DayLockState {
-  date: string;
-  user_id: number;
-  is_locked: boolean;
-  day_close_id: number | null;
-}
-
 // ---- Reports ----
 
 export interface ModeTotal {

@@ -3,7 +3,6 @@
  * `lookup_item` returns a role-aware projection (owner/cashier/stocker).
  */
 import { invoke } from "../../lib/ipc";
-import { INLINE_ERROR_META } from "../../lib/query/meta";
 import type {
   Brand,
   ImportResult,
@@ -94,7 +93,6 @@ export function itemLedgerQuery(itemId: number, locationId: number | null, page 
         limit: ITEM_LEDGER_PAGE,
         offset: page * ITEM_LEDGER_PAGE,
       }),
-    meta: INLINE_ERROR_META,
   };
 }
 

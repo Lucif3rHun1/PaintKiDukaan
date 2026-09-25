@@ -44,5 +44,5 @@ pub mod settings;
 // Slice E — cross-cutting alerts feed
 pub mod alerts;
 
-// Slice F — custom SHA-256 updater (replaces tauri-plugin-updater runtime)
+// Slice F — self-update commands over tauri-plugin-updater
 pub mod updater;

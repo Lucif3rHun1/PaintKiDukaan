@@ -3,7 +3,6 @@ import { useQuery } from "@tanstack/react-query";
 
 import { Alert, Button, Card, Field, LoadError, Select } from "../../components/ui";
 import { extractError } from "../../lib/extractError";
-import { INLINE_ERROR_META } from "../../lib/query";
 import { routes } from "../../lib/routes";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { isAppError } from "../../lib/types";
@@ -36,7 +35,7 @@ export function CustomerForm({ initial, role, onSaved, onCancel }: Props) {
   const [existingId, setExistingId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const types = useQuery({ queryKey: ["customer-types"], queryFn: () => listCustomerTypes(), meta: INLINE_ERROR_META });
+  const types = useQuery({ queryKey: ["customer-types"], queryFn: () => listCustomerTypes() });
   const typeValue = typeId ?? String(types.data?.find((t) => t.name === "Retailer")?.id ?? "");
 
   useGlobalShortcuts({ onSave: () => formRef.current?.requestSubmit() });

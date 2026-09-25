@@ -14,7 +14,6 @@ import type { SaveStatus } from "../pos/hooks/useAutosave";
 import type { Draft } from "../domain/types";
 import { popModalScope, pushModalScope, useShortcut } from "../lib/shortcuts";
 import { toTitleCase } from "../lib/format/titleCase";
-import { INLINE_ERROR_META } from "../lib/query/meta";
 import { routes } from "../lib/routes";
 import { AlertBell } from "./components/AlertBell";
 import { roleCanAccessShellTarget } from "./access";
@@ -133,10 +132,9 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
     queryFn: () => ipc.backupStatus(),
     refetchInterval: 45_000,
     enabled: role === "owner",
-    // Shown in the header indicator.
-    meta: INLINE_ERROR_META,
   });
-  const shopName = shopNameQuery.data || "PaintKiDukaan";
+  // A failed load must not pass for the default name (errors never render as a plausible value).
+  const shopName = shopNameQuery.isLoadingError ? "Couldn't load shop name" : shopNameQuery.data || "PaintKiDukaan";
   const displayRole = toTitleCase(user?.role ?? "stocker");
   const title = pageTitle(route);
   const ownHeader = hasPageHeader(route);
@@ -220,7 +218,7 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
 
         <AccountMenu
           user={user}
-          shopName={shopNameQuery.data ?? null}
+          shopName={shopName}
           collapsed={collapsed}
           onLock={onLock}
           onLogout={onLogout ?? onLock}

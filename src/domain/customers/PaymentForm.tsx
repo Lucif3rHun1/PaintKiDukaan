@@ -5,7 +5,7 @@ import { Alert, Button, DatePicker, Field, Money, MoneyInput, Radio, Skeleton } 
 import { extractError } from "../../lib/extractError";
 import { toast } from "../../lib/feedback/toast";
 import { formatRupeesFromPaise } from "../../lib/money";
-import { INLINE_ERROR_META, invalidateCustomerViews, invalidateVendorViews } from "../../lib/query";
+import { invalidateCustomerViews, invalidateVendorViews } from "../../lib/query";
 import { useShortcut } from "../../lib/shortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { getPref, setPref } from "../../lib/storage";
@@ -74,7 +74,6 @@ export function PaymentForm(props: Props) {
   const balance = useQuery<{ outstanding: number }>({
     queryKey: [copy.key, party.id],
     queryFn: () => (isVendor ? vendorOutstanding(party.id) : customerOutstanding(party.id)),
-    meta: INLINE_ERROR_META,
   });
   const due = balance.data?.outstanding ?? 0;
 

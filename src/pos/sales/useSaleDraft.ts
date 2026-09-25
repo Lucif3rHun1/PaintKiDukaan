@@ -327,11 +327,18 @@ export function useSaleDraft({ editSaleId }: UseSaleDraftOptions) {
   // ponytail: uses functional setLines to avoid stale closure on rapid picks
   const handleItemPick = useCallback(
     (hit: ItemSearchHit | FormulaSearchHit) => {
-      if (kind === "fbill" && hit.retail_price_paise <= 0) {
+      const isFormula = "kind" in hit && hit.kind === "formula";
+      // Q29: an unpriced item (a stocker create saves retail ₹0) can't be picked until the owner prices it.
+      // Checked at pick only: save still takes a ₹0 line on a non-FBill bill (older bills, drafts).
+      if (!isFormula && hit.retail_price_paise <= 0) {
+        toast.warning("No retail price yet: the owner must price this item before it can be sold");
+        return;
+      }
+      if (isFormula && kind === "fbill" && hit.retail_price_paise <= 0) {
         toast.warning("Price must be greater than zero");
         return;
       }
-      if ("kind" in hit && hit.kind === "formula") {
+      if (isFormula) {
         const label = formulaLabel(hit);
         setLines((prev) => [
           ...prev,

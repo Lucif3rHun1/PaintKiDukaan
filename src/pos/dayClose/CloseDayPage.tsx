@@ -22,7 +22,6 @@ import { extractError } from "../../lib/extractError";
 import { toast } from "../../lib/feedback/toast";
 import { useHashQuery, withLastQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META } from "../../lib/query";
 import { invalidateDashboard, invalidateList } from "../../lib/query/invalidateList";
 import { routes } from "../../lib/routes";
 import { isModalOpen, useShortcut } from "../../lib/shortcuts";
@@ -82,15 +81,13 @@ export function CloseDayPage() {
     queryKey: ["day-close", "cash", date],
     queryFn: () => cashSalesFor(date),
     staleTime: 0,
-    meta: INLINE_ERROR_META,
   });
   const openingQ = useQuery({
     queryKey: ["day-close", "opening", date],
     queryFn: () => lastOpeningFor(date),
     staleTime: 0,
-    meta: INLINE_ERROR_META,
   });
-  const gate = useQuery({ queryKey: ["day-close", "backup-gate"], queryFn: backupGateCheck, meta: INLINE_ERROR_META });
+  const gate = useQuery({ queryKey: ["day-close", "backup-gate"], queryFn: backupGateCheck });
   const closedRows = useDayCloseRows(date);
   const alreadyClosed = (closedRows.data?.length ?? 0) > 0;
 

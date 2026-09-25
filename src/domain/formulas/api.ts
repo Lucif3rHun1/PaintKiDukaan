@@ -7,7 +7,6 @@ export {
   createFormula,
   updateFormula,
   deactivateFormula,
-  listFormulaSales,
 } from "../ipc";
 export type {
   Formula,

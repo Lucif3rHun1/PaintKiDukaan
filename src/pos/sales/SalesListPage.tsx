@@ -20,7 +20,7 @@ import {
 } from "../../components/ui";
 import type { ColumnDef } from "../../components/ui";
 import { ConvertToFbillDialog } from "./ConvertDialogs";
-import { INLINE_ERROR_META, useServerListQuery } from "../../lib/query";
+import { useServerListQuery } from "../../lib/query";
 import { listSalesPaged, salesPeriodSummary } from "../api";
 import { useDraftItemCount } from "../hooks/useDraftItemCount";
 import { useShortcut } from "../../lib/shortcuts";
@@ -152,7 +152,6 @@ export function SalesListPage({ onCreate }: Props) {
   const summary = useQuery({
     queryKey: ["list-metrics", "cmd_sales_period_summary", query.from, query.to],
     queryFn: () => salesPeriodSummary(query.from, query.to),
-    meta: INLINE_ERROR_META,
   });
 
   const filters = useMemo(() => ({

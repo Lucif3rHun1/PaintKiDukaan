@@ -1,4 +1,4 @@
-import { QueryClient, QueryCache, MutationCache } from "@tanstack/react-query";
+import { QueryClient, MutationCache } from "@tanstack/react-query";
 import { toast } from "../feedback/toast";
 import { extractError } from "../extractError";
 
@@ -14,17 +14,8 @@ function isAuthError(e: unknown): boolean {
 }
 
 export const queryClient = new QueryClient({
-  queryCache: new QueryCache({
-    onError: (error, query) => {
-      // Suppress toast for expected pre-login ACL denials (not_unlocked, unauthorized).
-      // These fire during boot before the security phase resolves — not real errors.
-      if (isAuthError(error)) return;
-      // Pages with explicit error= handlers suppress global toast via meta flag.
-      if (!(query.meta as { suppressGlobalErrorToast?: boolean } | undefined)?.suppressGlobalErrorToast) {
-        toast.error(extractError(error));
-      }
-    },
-  }),
+  // Queries never toast: each page renders its own load error inline (LoadError + Retry),
+  // so a failing refetch interval does not repeat a toast. Failed mutations still toast.
   mutationCache: new MutationCache({
     onError: (error) => {
       if (isAuthError(error)) return;

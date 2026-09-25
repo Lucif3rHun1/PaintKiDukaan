@@ -498,10 +498,6 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Cashier,
     },
     CommandAcl {
-        name: "cmd_list_sales",
-        min_role: Role::Cashier,
-    },
-    CommandAcl {
         name: "cmd_list_sales_paged",
         min_role: Role::Cashier,
     },
@@ -568,10 +564,6 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Owner,
     },
     CommandAcl {
-        name: "cmd_lock_state",
-        min_role: Role::Owner,
-    },
-    CommandAcl {
         name: "cmd_list_day_close",
         min_role: Role::Owner,
     },
@@ -635,10 +627,6 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     CommandAcl {
         name: "cmd_stock_health_summary",
         min_role: Role::Stocker,
-    },
-    CommandAcl {
-        name: "cmd_list_sales_report_subgroups_paged",
-        min_role: Role::Cashier,
     },
     CommandAcl {
         name: "cmd_dead_stock",
@@ -752,10 +740,6 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         name: "cmd_import_items_csv",
         min_role: Role::Owner,
     },
-    CommandAcl {
-        name: "cmd_import_inward_csv",
-        min_role: Role::Owner,
-    },
     // ── Printer CRUD (S-4) ─────────────────────────────────────────────
     CommandAcl {
         name: "cmd_list_printers",
@@ -817,10 +801,6 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     CommandAcl {
         name: "cmd_reactivate_formula",
         min_role: Role::Owner,
-    },
-    CommandAcl {
-        name: "cmd_list_formula_sales",
-        min_role: Role::Cashier,
     },
     CommandAcl {
         name: "cmd_list_formula_sales_paged",
@@ -1031,8 +1011,8 @@ mod tests {
     fn acl_covers_all_commands() {
         assert_eq!(
             COMMAND_ACL.len(),
-            198,
-            "ACL has {} entries, expected 198",
+            193,
+            "ACL has {} entries, expected 193",
             COMMAND_ACL.len()
         );
     }
@@ -1151,7 +1131,6 @@ mod tests {
             "cmd_cash_sales_for",
             "cmd_last_opening_for",
             "cmd_backup_gate_check",
-            "cmd_lock_state",
         ];
         for name in &cmds {
             assert!(
@@ -1229,7 +1208,6 @@ mod tests {
             "cmd_cash_sales_for",
             "cmd_last_opening_for",
             "cmd_backup_gate_check",
-            "cmd_lock_state",
             "cmd_trigger_day_close",
         ];
         for name in &cmds {

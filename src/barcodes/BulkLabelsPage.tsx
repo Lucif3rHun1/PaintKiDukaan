@@ -27,7 +27,6 @@ import { formatDateTime } from "../lib/date";
 import { routes } from "../lib/routes";
 import { toast } from "../lib/feedback/toast";
 import { getSetting, loadString } from "../lib/settings";
-import { INLINE_ERROR_META } from "../lib/query";
 import { generateSimpleSequence, type SequenceType } from "./sequence";
 import {
   chunkStrips, expandBatch, freeTextGroup, groupForRecord, itemGroup, labelCount, plural, sequenceGroup, splitCustomLines,
@@ -92,7 +91,6 @@ export function BulkLabelsPage() {
     queryKey: ["setting", "shop_name"],
     queryFn: () => loadString(getSetting, "shop_name"),
     staleTime: 60_000,
-    meta: INLINE_ERROR_META,
   });
   const shopName = shopNameQuery.data ?? "";
 
@@ -253,6 +251,10 @@ export function BulkLabelsPage() {
               {shopNameQuery.error && (
                 <LoadError compact error={shopNameQuery.error} onRetry={() => void shopNameQuery.refetch()}
                   title="Shop name unavailable: line 1 is blank for items without their own label line" />
+              )}
+              {brandsQuery.error && (
+                <LoadError compact error={brandsQuery.error} onRetry={() => void brandsQuery.refetch()}
+                  title="Brands unavailable: label names leave out the brand" />
               )}
               <div className="space-y-1.5">
                 <span className="text-xs font-medium text-muted-foreground">Item</span>

@@ -286,7 +286,7 @@ Version must be synced across three files before any commit:
 3. Tag: `git tag vX.Y.Z`
 4. Push tag: `git push origin vX.Y.Z`
 5. GitHub Actions builds platform artifacts and uploads them to a GitHub Release (NSIS installer + signed zip)
-6. CI generates `latest.json` with per-platform download URLs + precomputed SHA-256 hashes + Ed25519 signatures for the signed zip bundles
+6. CI generates `latest.json` with per-platform download URLs and the minisign signature of each update artifact
 
 ### Updater
 
@@ -302,7 +302,7 @@ The release-build updater uses the bundled Tauri updater plugin. See `## Roadmap
 | `UPDATER_SIGNING_KEY` | **Not used** (custom updater is on the roadmap; bundled plugin uses minisign) |
 | `updater.key` / `updater.pubkey` | **Not used** (legacy minisign on disk; the bundled plugin reads env vars, not files. Do not commit or regenerate) |
 
-See also: `docs/SELF_UPDATE.md` for the planned custom updater keypair ceremony + rotation procedure (Roadmap).
+See also: `docs/SELF_UPDATE.md` for the updater pipeline, minisign key generation and rotation.
 
 ## Roadmap
 

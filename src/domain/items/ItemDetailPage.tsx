@@ -30,7 +30,6 @@ import { formatQty } from "../../lib/format/qty";
 import { formatDateTime, formatDateTimeFull } from "../../lib/date";
 import { useHashQuery, withLastQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META } from "../../lib/query";
 import { recordHref, reportBack, routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 import type { Role } from "../../lib/security/state";
@@ -59,22 +58,20 @@ export function ItemDetailPage({ id, role }: Props) {
   const [archiving, setArchiving] = useState(false);
   const [tab, setTab] = useState<"ledger" | "prints">("ledger");
 
-  const itemQ = useQuery({ queryKey: ["item", id], queryFn: () => getItem(id), meta: INLINE_ERROR_META });
+  const itemQ = useQuery({ queryKey: ["item", id], queryFn: () => getItem(id) });
   const ledgerQ = useQuery(itemLedgerQuery(id, locationId, page));
   const printsQ = useQuery({
     queryKey: ["label-prints", id],
     queryFn: () => listLabelPrints({ itemId: id, limit: 50 }),
-    meta: INLINE_ERROR_META,
   });
-  const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands, meta: INLINE_ERROR_META }).data ?? [];
-  const locations = useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false), meta: INLINE_ERROR_META }).data ?? [];
+  const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands }).data ?? [];
+  const locations = useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false) }).data ?? [];
   const item = itemQ.data;
   const primaryId = item?.primary_location_id ?? null;
   const subLocations = useQuery({
     queryKey: ["sub-locations", primaryId],
     queryFn: () => listSubLocations(primaryId!),
     enabled: primaryId !== null,
-    meta: INLINE_ERROR_META,
   }).data ?? [];
 
   const unit = item?.sell_unit || "pcs";

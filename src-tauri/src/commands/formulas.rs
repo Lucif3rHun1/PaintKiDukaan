@@ -6,7 +6,8 @@
 //!   - `cmd_create_formula`    — create with id_code (immutable), name?, with_base, price
 //!   - `cmd_update_formula`    — edit name, with_base, price (id_code immutable)
 //!   - `cmd_deactivate_formula` — soft-delete via is_active=0 (ADR-014)
-//!   - `cmd_list_formula_sales` — history sub-section of FormulaDetailsPage (ADR-016)
+//!   - `cmd_reactivate_formula` — restore an archived formula
+//!   - `cmd_list_formula_sales_paged` — history sub-section of FormulaDetailsPage (ADR-016)
 
 use rusqlite::params;
 use rusqlite::OptionalExtension;
@@ -193,70 +194,94 @@ pub fn get_by_id(db: &Db, id: i64) -> AppResult<Option<Formula>> {
     })
 }
 
-/// History sub-section (ADR-016). `from_date` / `to_date` are `YYYY-MM-DD` strings;
-/// `None` means unbounded on that side. `query` is `LIKE` on invoice number or
-/// customer name.
-pub fn list_sales(
-    db: &Db,
-    formula_id: i64,
-    query: Option<&str>,
-    from_date: Option<&str>,
-    to_date: Option<&str>,
-    limit: i64,
-) -> AppResult<Vec<FormulaSaleRow>> {
-    let mut sql = String::from(
-        "SELECT s.id, s.no, s.date, s.status, s.customer_id, c.name, \
-                si.qty, si.price, (si.qty * si.price - si.line_discount) AS line_total, \
-                si.line_discount, si.shade_note, s.created_at, si.id \
-         FROM sale_items si \
-         JOIN sales s ON s.id = si.sale_id \
-         LEFT JOIN customers c ON c.id = s.customer_id \
-         WHERE si.formula_id = ?1 AND s.status = 'final'",
+/// History sub-section (ADR-016): one row per formula line on a final bill.
+/// Filters: `formula_id` (required), `from_date` / `to_date` (`YYYY-MM-DD`);
+/// `search` is `LIKE` on bill number or customer name.
+pub fn list_sales(db: &Db, query: &ListQuery) -> AppResult<ListPage<FormulaSaleRow>> {
+    let formula_id = query
+        .filters
+        .get("formula_id")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| AppError::Validation("formula_id is required".into()))?;
+    let limit = query.limit.unwrap_or(25).clamp(1, 100);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let sort_field = sanitize_sort(
+        query.sort_field.as_deref(),
+        FORMULA_SALES_SORT_WHITELIST,
+        "sold_at",
     );
-    let mut bound: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(formula_id)];
-    if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
-        sql.push_str(&format!(
-            " AND (s.no LIKE '%' || ?{} || '%' OR c.name LIKE '%' || ?{} || '%')",
-            bound.len() + 1,
-            bound.len() + 1,
-        ));
-        bound.push(Box::new(q.to_string()));
-    }
-    if let Some(d) = from_date {
-        sql.push_str(&format!(" AND s.date >= ?{}", bound.len() + 1));
-        bound.push(Box::new(d.to_string()));
-    }
-    if let Some(d) = to_date {
-        sql.push_str(&format!(" AND s.date <= ?{}", bound.len() + 1));
-        bound.push(Box::new(d.to_string()));
-    }
-    sql.push_str(&format!(
-        " ORDER BY s.created_at DESC, s.id DESC LIMIT ?{}",
-        bound.len() + 1
-    ));
-    bound.push(Box::new(limit));
-    let dyn_args: Vec<&dyn rusqlite::ToSql> =
-        bound.iter().map(|b| &**b as &dyn rusqlite::ToSql).collect();
+    let sort_dir = sanitize_dir(query.sort_dir.as_deref());
+
+    let sort_col = match sort_field.as_str() {
+        "sale_no" => "s.no",
+        "sale_date" => "s.date",
+        "qty" => "si.qty",
+        "price" => "si.price",
+        "line_total" => "(si.qty * si.price - si.line_discount)",
+        _ => "s.created_at",
+    };
+
     db.with_raw(|c| {
-        let mut stmt = c.prepare(&sql)?;
-        let rows = stmt.query_map(dyn_args.as_slice(), |r| {
-            Ok(FormulaSaleRow {
-                sale_id: r.get(0)?,
-                sale_no: r.get(1)?,
-                sale_date: r.get(2)?,
-                sale_kind: r.get(3)?,
-                customer_id: r.get(4)?,
-                customer_name: r.get(5)?,
-                qty: r.get(6)?,
-                price: r.get(7)?,
-                line_total: r.get(8)?,
-                line_discount: r.get(9)?,
-                shade_note: r.get(10)?,
-                sold_at: r.get::<_, i64>(11)?,
-                line_id: r.get(12)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut wheres: Vec<String> = vec!["si.formula_id = ?".to_string(), "s.status = 'final'".to_string()];
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(formula_id)];
+
+        if let Some(q) = query.search.as_ref().filter(|s| !s.is_empty()) {
+            wheres.push("(s.no LIKE '%' || ? || '%' OR c.name LIKE '%' || ? || '%')".to_string());
+            params.push(Box::new(q.clone()));
+            params.push(Box::new(q.clone()));
+        }
+        if let Some(d) = query.filters.get("from_date").and_then(|v| v.as_str()) {
+            wheres.push("s.date >= ?".to_string());
+            params.push(Box::new(d.to_string()));
+        }
+        if let Some(d) = query.filters.get("to_date").and_then(|v| v.as_str()) {
+            wheres.push("s.date <= ?".to_string());
+            params.push(Box::new(d.to_string()));
+        }
+
+        let where_refs: Vec<&str> = wheres.iter().map(|s| s.as_str()).collect();
+        let order_by = format!(" ORDER BY {sort_col} {sort_dir}, si.id {sort_dir} LIMIT ? OFFSET ?");
+        params.push(Box::new(limit));
+        params.push(Box::new(offset));
+
+        let base_select =
+            "SELECT s.id, s.no, s.date, s.status, s.customer_id, c.name, \
+                    si.qty, si.price, (si.qty * si.price - si.line_discount) AS line_total, \
+                    si.line_discount, si.shade_note, s.created_at, si.id \
+             FROM sale_items si \
+             JOIN sales s ON s.id = si.sale_id \
+             LEFT JOIN customers c ON c.id = s.customer_id";
+        let count_select =
+            "SELECT COUNT(*) FROM sale_items si \
+             JOIN sales s ON s.id = si.sale_id \
+             LEFT JOIN customers c ON c.id = s.customer_id";
+
+        let (rows, total) = paged_query(
+            c,
+            base_select,
+            count_select,
+            &where_refs,
+            &order_by,
+            &params,
+            |r| {
+                Ok(FormulaSaleRow {
+                    sale_id: r.get(0)?,
+                    sale_no: r.get(1)?,
+                    sale_date: r.get(2)?,
+                    sale_kind: r.get(3)?,
+                    customer_id: r.get(4)?,
+                    customer_name: r.get(5)?,
+                    qty: r.get(6)?,
+                    price: r.get(7)?,
+                    line_total: r.get(8)?,
+                    line_discount: r.get(9)?,
+                    shade_note: r.get(10)?,
+                    sold_at: r.get::<_, i64>(11)?,
+                    line_id: r.get(12)?,
+                })
+            },
+        )?;
+        Ok(ListPage { rows, total })
     })
 }
 
@@ -462,32 +487,6 @@ pub fn cmd_reactivate_formula(state: tauri::State<'_, AppState>, id: i64) -> App
     reactivate(db, id)
 }
 
-#[tauri::command(rename_all = "snake_case")]
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_list_formula_sales(
-    state: tauri::State<'_, AppState>,
-    formula_id: i64,
-    query: Option<String>,
-    from_date: Option<String>,
-    to_date: Option<String>,
-    limit: Option<i64>,
-) -> AppResult<Vec<FormulaSaleRow>> {
-    ipc_auth::authorize_err("cmd_list_formula_sales", state.inner())?;
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    list_sales(
-        db,
-        formula_id,
-        query.as_deref(),
-        from_date.as_deref(),
-        to_date.as_deref(),
-        limit.unwrap_or(200),
-    )
-}
-
 const FORMULAS_SORT_WHITELIST: &[&str] =
     &["id_code", "name", "is_active", "sales_count", "last_sold_at"];
 
@@ -556,7 +555,6 @@ const FORMULA_SALES_SORT_WHITELIST: &[&str] =
     &["sale_no", "sale_date", "qty", "price", "line_total", "sold_at"];
 
 #[tauri::command(rename_all = "snake_case")]
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_list_formula_sales_paged(
     state: tauri::State<'_, AppState>,
     query: ListQuery,
@@ -567,91 +565,7 @@ pub fn cmd_list_formula_sales_paged(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let formula_id = query
-        .filters
-        .get("formula_id")
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| AppError::Validation("formula_id is required".into()))?;
-    let limit = query.limit.unwrap_or(25).clamp(1, 100);
-    let offset = query.offset.unwrap_or(0).max(0);
-    let sort_field = sanitize_sort(
-        query.sort_field.as_deref(),
-        FORMULA_SALES_SORT_WHITELIST,
-        "sold_at",
-    );
-    let sort_dir = sanitize_dir(query.sort_dir.as_deref());
-
-    let sort_col = match sort_field.as_str() {
-        "sale_no" => "s.no",
-        "sale_date" => "s.date",
-        "qty" => "si.qty",
-        "price" => "si.price",
-        "line_total" => "(si.qty * si.price - si.line_discount)",
-        _ => "s.created_at",
-    };
-
-    db.with_raw(|c| {
-        let mut wheres: Vec<String> = vec!["si.formula_id = ?".to_string(), "s.status = 'final'".to_string()];
-        let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(formula_id)];
-
-        if let Some(q) = query.search.as_ref().filter(|s| !s.is_empty()) {
-            wheres.push("(s.no LIKE '%' || ? || '%' OR c.name LIKE '%' || ? || '%')".to_string());
-            params.push(Box::new(q.clone()));
-            params.push(Box::new(q.clone()));
-        }
-        if let Some(d) = query.filters.get("from_date").and_then(|v| v.as_str()) {
-            wheres.push("s.date >= ?".to_string());
-            params.push(Box::new(d.to_string()));
-        }
-        if let Some(d) = query.filters.get("to_date").and_then(|v| v.as_str()) {
-            wheres.push("s.date <= ?".to_string());
-            params.push(Box::new(d.to_string()));
-        }
-
-        let where_refs: Vec<&str> = wheres.iter().map(|s| s.as_str()).collect();
-        let order_by = format!(" ORDER BY {} {} LIMIT ? OFFSET ?", sort_col, sort_dir);
-        params.push(Box::new(limit));
-        params.push(Box::new(offset));
-
-        let base_select =
-            "SELECT s.id, s.no, s.date, s.status, s.customer_id, c.name, \
-                    si.qty, si.price, (si.qty * si.price - si.line_discount) AS line_total, \
-                    si.line_discount, si.shade_note, s.created_at, si.id \
-             FROM sale_items si \
-             JOIN sales s ON s.id = si.sale_id \
-             LEFT JOIN customers c ON c.id = s.customer_id";
-        let count_select =
-            "SELECT COUNT(*) FROM sale_items si \
-             JOIN sales s ON s.id = si.sale_id \
-             LEFT JOIN customers c ON c.id = s.customer_id";
-
-        let (rows, total) = paged_query(
-            c,
-            base_select,
-            count_select,
-            &where_refs,
-            &order_by,
-            &params,
-            |r| {
-                Ok(FormulaSaleRow {
-                    sale_id: r.get(0)?,
-                    sale_no: r.get(1)?,
-                    sale_date: r.get(2)?,
-                    sale_kind: r.get(3)?,
-                    customer_id: r.get(4)?,
-                    customer_name: r.get(5)?,
-                    qty: r.get(6)?,
-                    price: r.get(7)?,
-                    line_total: r.get(8)?,
-                    line_discount: r.get(9)?,
-                    shade_note: r.get(10)?,
-                    sold_at: r.get::<_, i64>(11)?,
-                    line_id: r.get(12)?,
-                })
-            },
-        )?;
-        Ok(ListPage { rows, total })
-    })
+    list_sales(db, &query)
 }
 
 #[derive(Debug, Serialize)]
@@ -940,6 +854,10 @@ mod tests {
         );
     }
 
+    fn sales_page(db: &Db, query: serde_json::Value) -> Vec<FormulaSaleRow> {
+        list_sales(db, &serde_json::from_value(query).expect("query")).expect("list sales").rows
+    }
+
     #[test]
     fn list_sales_returns_final_sales_only() {
         let db = open_db();
@@ -974,7 +892,7 @@ mod tests {
         })
         .expect("seed sales");
 
-        let rows = list_sales(&db, formula_id, None, None, None, 100).expect("list sales");
+        let rows = sales_page(&db, serde_json::json!({"filters": {"formula_id": formula_id}}));
         assert_eq!(
             rows.len(),
             1,
@@ -984,11 +902,15 @@ mod tests {
         assert_eq!(rows[0].price, 250);
         assert!((rows[0].line_total - 250.0).abs() < f64::EPSILON);
 
-        let from_2026_06_21 = list_sales(&db, formula_id, None, Some("2026-06-21"), None, 100)
-            .expect("from date filter");
+        let from_2026_06_21 = sales_page(
+            &db,
+            serde_json::json!({"filters": {"formula_id": formula_id, "from_date": "2026-06-21"}}),
+        );
         assert_eq!(from_2026_06_21.len(), 1);
-        let from_2026_06_22 = list_sales(&db, formula_id, None, Some("2026-06-22"), None, 100)
-            .expect("from date filter excludes");
+        let from_2026_06_22 = sales_page(
+            &db,
+            serde_json::json!({"filters": {"formula_id": formula_id, "from_date": "2026-06-22"}}),
+        );
         assert_eq!(from_2026_06_22.len(), 0);
 
         let f = get_by_id(&db, formula_id).expect("get").expect("row");
@@ -1101,7 +1023,7 @@ mod tests {
         })
         .expect("seed sale");
 
-        let rows = list_sales(&db, formula_id, None, None, None, 100).expect("list sales");
+        let rows = sales_page(&db, serde_json::json!({"filters": {"formula_id": formula_id}}));
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].sale_id, rows[1].sale_id);
         assert_ne!(rows[0].line_id, rows[1].line_id);
@@ -1132,7 +1054,7 @@ mod tests {
         })
         .expect("seed sales");
 
-        let rows = list_sales(&db, formula_id, None, None, None, 100).expect("list");
+        let rows = sales_page(&db, serde_json::json!({"filters": {"formula_id": formula_id}}));
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].sale_date, "2026-06-20");
         assert_eq!(rows[1].sale_date, "2026-06-19");
@@ -1178,7 +1100,10 @@ mod tests {
         })
         .expect("seed sales");
 
-        let rows = list_sales(&db, formula_id, Some("acme"), None, None, 100).expect("query");
+        let rows = sales_page(
+            &db,
+            serde_json::json!({"search": "acme", "filters": {"formula_id": formula_id}}),
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].customer_name.as_deref(), Some("Acme Paints"));
     }

@@ -31,7 +31,6 @@ import { toast } from "../../lib/feedback/toast";
 import { withLastQuery } from "../../lib/hooks/useHashQuery";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META } from "../../lib/query";
 import {
   invalidateCustomerViews,
   invalidateList,
@@ -112,7 +111,6 @@ export default function ReturnPage() {
     queryKey: ["sale", saleId],
     queryFn: () => getSale(saleId as number),
     enabled: saleId != null,
-    meta: INLINE_ERROR_META,
   });
   const sale = saleId != null && saleQuery.data?.status === "final" ? saleQuery.data : null;
 

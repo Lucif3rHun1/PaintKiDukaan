@@ -14,7 +14,6 @@ import { formatItemName } from "../../domain/items/display";
 import { seedLabels } from "../../barcodes/seed";
 import { formatDateTimeFull, formatYyyymmdd } from "../../lib/date";
 import { formatQty } from "../../lib/format/qty";
-import { INLINE_ERROR_META } from "../../lib/query";
 import { useShortcut } from "../../lib/shortcuts";
 import { useSecurity } from "../../lib/security/state";
 import { setHash } from "../../lib/navigate";
@@ -24,7 +23,7 @@ import { withLastQuery } from "../../lib/hooks/useHashQuery";
 export function InwardDetailPage({ id }: { id: number }) {
   const back = { label: "Inward", href: withLastQuery(routes.inward) };
   // Inwards never change after they are saved, so nothing invalidates this key.
-  const query = useQuery({ queryKey: ["purchase", id], queryFn: () => getPurchase(id), meta: INLINE_ERROR_META });
+  const query = useQuery({ queryKey: ["purchase", id], queryFn: () => getPurchase(id) });
 
   if (query.data) {
     const refreshError = query.isError ? (
@@ -74,7 +73,7 @@ function InwardDetail({
   // The backend zeroes cost below owner; hide those columns rather than show ₹0.
   const isOwner = useSecurity((s) => s.session.user?.role === "owner");
   // Until brands load (or if they fail) names show without the brand.
-  const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands, meta: INLINE_ERROR_META }).data ?? [];
+  const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands }).data ?? [];
   const [busy, setBusy] = useState(false);
   const printLabels = () => {
     if (busy || p.items.length === 0) return;
@@ -226,7 +225,6 @@ function VendorBlock({ vendorId, name }: { vendorId: number; name: string | null
   const outstanding = useQuery({
     queryKey: ["vendor-outstanding", vendorId],
     queryFn: () => vendorOutstanding(vendorId),
-    meta: INLINE_ERROR_META,
   });
   const href = routes.vendor(vendorId);
   return (

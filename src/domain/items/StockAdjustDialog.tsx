@@ -9,7 +9,7 @@ import { Button, Field, InlineDialog, LoadError, Radio, Select } from "../../com
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { formatQty } from "../../lib/format/qty";
-import { INLINE_ERROR_META, invalidateStockViews } from "../../lib/query";
+import { invalidateStockViews } from "../../lib/query";
 import { useShortcut } from "../../lib/shortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { seedLabels } from "../../barcodes/seed";
@@ -49,7 +49,7 @@ function AdjustForm({ item, onDone }: { item: Item; onDone: () => void }) {
   const reasonRef = useRef<HTMLSelectElement>(null);
   const unit = item.sell_unit || "pcs";
   const ledgerQ = useQuery(itemLedgerQuery(item.id, null));
-  const locationsQ = useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false), meta: INLINE_ERROR_META });
+  const locationsQ = useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false) });
   const locations = locationsQ.data ?? [];
   const [locationId, setLocationId] = useState<number>(item.primary_location_id ?? 0);
   // An archived primary location isn't offered; fall back to the first active one.

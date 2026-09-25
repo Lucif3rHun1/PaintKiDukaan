@@ -2,13 +2,12 @@ import { type ReactNode } from "react";
 
 import { LoadError, Skeleton, SkeletonRow, periodLabel, type PeriodRange } from "../../../components/ui";
 import { localYyyymmdd, shiftDaysLocal } from "../../../lib/date";
-import { INLINE_ERROR_META } from "../../../lib/query";
 
 /** A card header's "All" / "View all" link. */
 export const HEADER_LINK_CLASS = "text-xs font-medium text-primary hover:underline";
 
 /** Every dashboard query: refreshed every 32s, errors shown in the card. */
-export const DASH_QUERY_OPTS = { refetchInterval: 32_000, meta: INLINE_ERROR_META };
+export const DASH_QUERY_OPTS = { refetchInterval: 32_000 };
 
 export function Row({ label, value }: { label: ReactNode; value: ReactNode }) {
   return (

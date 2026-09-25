@@ -89,7 +89,7 @@ export function validateCell(
     return col?.required ? "Required" : null;
   }
   if (col?.type === "number") {
-    // Mirror the importer's rupee cleanup (parse_paise / parse_qty): it accepts
+    // Mirror the importer's rupee cleanup (parse_paise): it accepts
     // "₹1,250" and "Rs. 500/-", so flagging those would block a file the
     // backend imports fine.
     const cleaned = trimmed.replace(/₹|Rs\.?|INR|\/-|,/gi, "").trim();

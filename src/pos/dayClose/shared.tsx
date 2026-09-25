@@ -5,7 +5,6 @@ import { useQuery } from "@tanstack/react-query";
 
 import { Badge, Money } from "../../components/ui";
 import { formatRupeesFromPaise } from "../../lib/money";
-import { INLINE_ERROR_META } from "../../lib/query";
 import { ipc } from "../../shell/lib/ipc";
 import { listDayClosePaged } from "../api";
 import type { CashSalesSummary, DayClose } from "../types";
@@ -41,7 +40,6 @@ export function useDayCloseRows(day: string) {
   return useQuery({
     queryKey: ["list", "cmd_list_day_close_paged", "day", day],
     queryFn: async () => (await listDayClosePaged({ limit: 100, offset: 0, filters: { day } })).rows,
-    meta: INLINE_ERROR_META,
   });
 }
 
@@ -51,7 +49,6 @@ export function useCashierNames(rows: readonly DayClose[] | undefined): Map<numb
     queryKey: ["users"],
     queryFn: () => ipc.listUsers(),
     enabled: rows?.some((r) => r.user_id !== null) ?? false,
-    meta: INLINE_ERROR_META,
   });
   return new Map((users.data ?? []).map((u) => [u.id, u.name]));
 }

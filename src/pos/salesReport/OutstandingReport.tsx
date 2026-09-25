@@ -16,7 +16,6 @@ import { outstandingReport } from "../api";
 import { todayLocalYyyymmdd } from "../../lib/date";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META } from "../../lib/query";
 import { routes } from "../../lib/routes";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
 
@@ -39,7 +38,7 @@ const VENDOR_COLUMNS = partyColumns("payable");
 
 export function OutstandingReport() {
   const [query, setQuery] = useHashQuery({ q: "" });
-  const out = useQuery({ queryKey: ["report", "outstanding"], queryFn: outstandingReport, refetchOnMount: "always", meta: INLINE_ERROR_META });
+  const out = useQuery({ queryKey: ["report", "outstanding"], queryFn: outstandingReport, refetchOnMount: "always" });
   useFocusShortcut({ key: "F2", selector: '[data-shortcut="search"]', description: "Focus search" });
 
   const customers: Party[] = (out.data?.customers ?? []).map((c) => ({ ...c, id: c.customer_id }));

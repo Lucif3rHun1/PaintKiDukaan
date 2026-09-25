@@ -18,7 +18,7 @@ import {
   periodLabel,
 } from "../../components/ui";
 import type { ColumnDef } from "../../components/ui";
-import { INLINE_ERROR_META, useServerListQuery } from "../../lib/query";
+import { useServerListQuery } from "../../lib/query";
 import { listReturnsPaged, returnsPeriodSummary } from "../api";
 import { useDraftItemCount } from "../hooks/useDraftItemCount";
 import type { SaleReturn } from "../../domain/types";
@@ -150,7 +150,6 @@ export function ReturnListPage({ onCreate }: Props) {
   const summary = useQuery({
     queryKey: ["list-metrics", "cmd_sale_returns_period_summary", query.from, query.to],
     queryFn: () => returnsPeriodSummary(query.from, query.to),
-    meta: INLINE_ERROR_META,
   });
 
   const filters = useMemo(() => ({ from_date: query.from, to_date: query.to }), [query.from, query.to]);

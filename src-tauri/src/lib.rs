@@ -456,7 +456,6 @@ pub fn run() {
             commands::formulas::cmd_update_formula,
             commands::formulas::cmd_deactivate_formula,
             commands::formulas::cmd_reactivate_formula,
-            commands::formulas::cmd_list_formula_sales,
             commands::formulas::cmd_list_formula_sales_paged,
             // Brands (Slice B)
             commands::brands::list_brands,
@@ -516,7 +515,6 @@ pub fn run() {
             commands::sales::cmd_get_sale,
             commands::sales::cmd_get_sale_by_invoice_number,
             commands::sales::cmd_get_sale_return,
-            commands::sales::cmd_list_sales,
             commands::sales::cmd_list_sales_paged,
             commands::sales::cmd_list_sale_returns_paged,
             commands::sales::cmd_sales_period_summary,
@@ -538,7 +536,6 @@ pub fn run() {
             commands::day_close::cmd_last_opening_for,
             commands::day_close::cmd_backup_gate_check,
             commands::day_close::cmd_trigger_day_close,
-            commands::day_close::cmd_lock_state,
             commands::day_close::cmd_list_day_close,
             commands::day_close::cmd_list_day_close_paged,
             commands::day_close::cmd_get_day_close,
@@ -556,7 +553,6 @@ pub fn run() {
             commands::reports::cmd_top_items_purchased,
             commands::reports::cmd_top_vendors,
             commands::reports::cmd_stock_health_summary,
-            commands::reports::cmd_list_sales_report_subgroups_paged,
             commands::reports::cmd_dead_stock,
             commands::reports::cmd_inventory_aging,
             commands::reports::cmd_payment_summary,
@@ -605,7 +601,6 @@ pub fn run() {
             commands::printing::cmd_print_raw,
             // Bulk imports (Slice C)
             commands::import::cmd_import_items_csv,
-            commands::import::cmd_import_inward_csv,
             // Alerts (Slice E)
             commands::alerts::cmd_list_alerts,
             commands::alerts::cmd_unread_alert_count,

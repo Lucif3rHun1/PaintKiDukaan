@@ -38,7 +38,6 @@ import { formatQty } from "../../lib/format/qty";
 import { withLastQuery } from "../../lib/hooks/useHashQuery";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META } from "../../lib/query";
 import {
   invalidateList,
   invalidateListMetrics,
@@ -68,14 +67,13 @@ function focusFirst(selector: string): boolean {
 export default function InwardPage() {
   const queryClient = useQueryClient();
   const isOwner = useSecurity((s) => s.session.user?.role === "owner");
-  const vendorsQ = useQuery({ queryKey: ["vendors"], queryFn: () => listVendors(), meta: INLINE_ERROR_META });
-  const locationsQ = useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false), meta: INLINE_ERROR_META });
-  const unitsQ = useQuery({ queryKey: ["purchase-units"], queryFn: () => listPurchaseUnits(false), meta: INLINE_ERROR_META });
+  const vendorsQ = useQuery({ queryKey: ["vendors"], queryFn: () => listVendors() });
+  const locationsQ = useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false) });
+  const unitsQ = useQuery({ queryKey: ["purchase-units"], queryFn: () => listPurchaseUnits(false) });
   // Per-vendor dues for the picker; invalidateVendorViews refreshes it after an inward or payment.
   const duesQ = useQuery({
     queryKey: ["list-metrics", "vendor_outstanding_report"],
     queryFn: outstandingReport,
-    meta: INLINE_ERROR_META,
   });
 
   const draft = useInwardDraft({ purchaseUnits: unitsQ.data ?? NO_UNITS, isOwner });

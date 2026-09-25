@@ -29,7 +29,7 @@ import { toTitleCase } from "../../lib/format/titleCase";
 import { fyStartLocal, todayLocalYyyymmdd } from "../../lib/date";
 import { useHashQuery, withLastQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
-import { INLINE_ERROR_META, invalidateCustomerViews } from "../../lib/query";
+import { invalidateCustomerViews } from "../../lib/query";
 import { recordHref, reportBack, routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 import { paymentModeLabel } from "../../pos/sales/SplitPayment";
@@ -51,16 +51,14 @@ export function CustomerDetailPage({ id, role }: Props) {
   const [period, setPeriod] = useHashQuery({ from: fyStartLocal(), to: todayLocalYyyymmdd(), ref: "" });
   const [dialog, setDialog] = useState<"edit" | "pay" | null>(null);
 
-  const customerQ = useQuery({ queryKey: ["customer", id], queryFn: () => getCustomer(id), meta: INLINE_ERROR_META });
+  const customerQ = useQuery({ queryKey: ["customer", id], queryFn: () => getCustomer(id) });
   const outstandingQ = useQuery({
     queryKey: ["customer-outstanding", id],
     queryFn: () => customerOutstanding(id),
-    meta: INLINE_ERROR_META,
   });
   const ledgerQ = useQuery({
     queryKey: ["customer-ledger", id, period.from, period.to],
     queryFn: () => fetchCustomerLedger(id, period.from, period.to),
-    meta: INLINE_ERROR_META,
   });
 
   const ledger = useMemo<LedgerData | undefined>(() => {

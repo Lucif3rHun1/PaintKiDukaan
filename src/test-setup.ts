@@ -21,7 +21,7 @@ beforeEach(() => {
   mockInvoke.mockReset();
 });
 
-// Mock window.matchMedia (needed by boneyard-js dark mode hook)
+// Mock window.matchMedia (jsdom lacks it; the theme provider and useMediaQuery read it)
 Object.defineProperty(window, "matchMedia", {
   writable: true,
   value: vi.fn().mockImplementation((query: string) => ({
@@ -36,7 +36,7 @@ Object.defineProperty(window, "matchMedia", {
   })),
 });
 
-// Mock ResizeObserver (needed by boneyard-js and other UI libs)
+// Mock ResizeObserver (jsdom lacks it; overlay and menu positioning observe size)
 globalThis.ResizeObserver = class ResizeObserver {
   observe = vi.fn();
   unobserve = vi.fn();
