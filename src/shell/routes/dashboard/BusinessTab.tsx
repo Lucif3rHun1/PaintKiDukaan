@@ -1,19 +1,7 @@
-import { useMemo, useState } from "react";
-import {
-  ArrowDownToLine,
-  ArrowUpRight,
-  Banknote,
-  BarChart3,
-  CircleDollarSign,
-  Receipt,
-  ShoppingCart,
-  TrendingUp,
-  Users,
-  Wallet,
-} from "lucide-react";
+import { useState } from "react";
+import { ArrowDownToLine, Banknote, Users, Wallet } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
-import { Badge, Button, Card, Money, PeriodDropdown, resolvePeriod, Skeleton, SkeletonRow, TopItemsCard, TrendChartCard, formatQtyValue } from "../../../components/ui";
-import { INLINE_ERROR_META } from "../../../lib/query";
+import { Badge, Button, Card, Money, PeriodDropdown, periodLabel, resolvePeriod, Skeleton, SkeletonRow, TopItemsCard, TrendChartCard } from "../../../components/ui";
 import {
   comparisonMetrics,
   dailySales,
@@ -23,266 +11,169 @@ import {
   purchaseSummary,
   receivableAging,
   topCustomers,
-  topItemsPurchased,
-  topItemsSold,
 } from "../../../pos/api";
-import { todayLocalYyyymmdd, shiftDaysLocal } from "../../../lib/date";
+import type { ComparisonMetric } from "../../../pos/types";
+import { todayLocalYyyymmdd } from "../../../lib/date";
 import { useMediaQuery } from "../../../lib/hooks/useMediaQuery";
-import { QueryRegion, Row, regionState } from "./shared";
+import { routes } from "../../../lib/routes";
+import { DASH_QUERY_OPTS, HEADER_LINK_CLASS, QueryRegion, Row, chartRange, counterCollected, datesBetween, lineValue, regionState } from "./shared";
 import { TopMetricsRow, type TopMetric } from "./TopMetricsRow";
-
-const STAGGER_BUSINESS = 32_000;
 
 function valuesByDate<T>(rows: readonly T[], dates: readonly string[], dateOf: (row: T) => string, valueOf: (row: T) => number) {
   const map = new Map<string, number>();
-  for (const row of rows) {
-    map.set(dateOf(row), valueOf(row));
-  }
+  for (const row of rows) map.set(dateOf(row), valueOf(row));
   return dates.map((date) => map.get(date) ?? 0);
+}
+
+function Delta({ metric, prefix = "" }: { metric: ComparisonMetric; prefix?: string }) {
+  const up = metric.change_pct >= 0;
+  return (
+    <Badge variant={up ? "success" : "danger"} size="sm">
+      {prefix}{up ? "▲" : "▼"} {Math.abs(metric.change_pct)}% vs yesterday
+    </Badge>
+  );
 }
 
 export function BusinessTab() {
   const today = todayLocalYyyymmdd();
-  const [overviewFrom, setOverviewFrom] = useState(today);
-  const [overviewTo, setOverviewTo] = useState(today);
-  const [trendFrom, setTrendFrom] = useState(() => shiftDaysLocal(6));
-  const [trendTo, setTrendTo] = useState(today);
+  const [period, setPeriod] = useState({ from: today, to: today });
+  const { from, to } = resolvePeriod(period);
+  const label = periodLabel(period);
+  const isToday = period.from === today && period.to === today;
+  const chart = chartRange(period, today);
 
-  const { from: oFrom, to: oTo } = resolvePeriod({ from: overviewFrom, to: overviewTo });
-  const { from: tFrom, to: tTo } = resolvePeriod({ from: trendFrom, to: trendTo });
-
-  const isOverviewToday = overviewFrom === today && overviewTo === today;
-
-  const todayPurchase = useQuery({
-    queryKey: ["dashboard", "purchaseSummary", "metric", overviewFrom, overviewTo],
-    queryFn: () => purchaseSummary(oFrom, oTo),
-    refetchInterval: STAGGER_BUSINESS,
-    meta: INLINE_ERROR_META,
-  });
-  const weekPurchase = useQuery({
-    queryKey: ["dashboard", "purchaseSummary", "trend", trendFrom, trendTo],
-    queryFn: () => purchaseSummary(tFrom, tTo),
-    refetchInterval: STAGGER_BUSINESS,
-    meta: INLINE_ERROR_META,
-  });
-
-  const todayExpense = useQuery({
-    queryKey: ["dashboard", "expenseSummary", overviewFrom, overviewTo],
-    queryFn: () => expenseSummary(oFrom, oTo),
-    refetchInterval: STAGGER_BUSINESS,
-    meta: INLINE_ERROR_META,
-  });
-
-  const todayPayments = useQuery({
-    queryKey: ["dashboard", "paymentSummary", overviewFrom, overviewTo],
-    queryFn: () => paymentSummary(oFrom, oTo),
-    refetchInterval: STAGGER_BUSINESS,
-    meta: INLINE_ERROR_META,
-  });
-
-  const weekSales = useQuery({
-    queryKey: ["dashboard", "sales", "daily", trendFrom, trendTo],
-    queryFn: () => dailySales(tFrom, tTo),
-    refetchInterval: STAGGER_BUSINESS,
-    meta: INLINE_ERROR_META,
-  });
-  const overviewSales = useQuery({
-    queryKey: ["dashboard", "sales", "daily", "overview", overviewFrom, overviewTo],
-    queryFn: () => dailySales(oFrom, oTo),
-    refetchInterval: STAGGER_BUSINESS,
-    meta: INLINE_ERROR_META,
-  });
-
-  const topSold = useQuery({
-    queryKey: ["dashboard", "topItemsSold", trendFrom, trendTo],
-    queryFn: () => topItemsSold(tFrom, tTo, 5),
-    refetchInterval: STAGGER_BUSINESS,
-    meta: INLINE_ERROR_META,
-  });
-  const topCustomersQuery = useQuery({
-    queryKey: ["dashboard", "topCustomers", trendFrom, trendTo],
-    queryFn: () => topCustomers(tFrom, tTo, 5),
-    refetchInterval: STAGGER_BUSINESS,
-    meta: INLINE_ERROR_META,
-  });
-  const topPurchased = useQuery({
-    queryKey: ["dashboard", "topItemsPurchased", trendFrom, trendTo],
-    queryFn: () => topItemsPurchased(tFrom, tTo, 5),
-    refetchInterval: STAGGER_BUSINESS,
-    meta: INLINE_ERROR_META,
-  });
-  const outstanding = useQuery({
-    queryKey: ["dashboard", "outstanding"],
-    queryFn: () => outstandingReport(),
-    refetchInterval: STAGGER_BUSINESS,
-    meta: INLINE_ERROR_META,
-  });
-
-  const receivableAgingQuery = useQuery({
-    queryKey: ["dashboard", "receivableAging"],
-    queryFn: () => receivableAging(),
-    refetchInterval: STAGGER_BUSINESS,
-    meta: INLINE_ERROR_META,
-  });
-
-  const compMetrics = useQuery({
+  // Keys carry the resolved range, so the Stock tab and the chart share one entry per range.
+  const sales = useQuery({ queryKey: ["dashboard", "dailySales", from, to], queryFn: () => dailySales(from, to), ...DASH_QUERY_OPTS });
+  const purchases = useQuery({ queryKey: ["dashboard", "purchaseSummary", from, to], queryFn: () => purchaseSummary(from, to), ...DASH_QUERY_OPTS });
+  const expenses = useQuery({ queryKey: ["dashboard", "expenseSummary", from, to], queryFn: () => expenseSummary(from, to), ...DASH_QUERY_OPTS });
+  const payments = useQuery({ queryKey: ["dashboard", "paymentSummary", from, to], queryFn: () => paymentSummary(from, to), ...DASH_QUERY_OPTS });
+  const comp = useQuery({
     queryKey: ["dashboard", "comparisonMetrics", today],
     queryFn: () => comparisonMetrics(today),
-    refetchInterval: STAGGER_BUSINESS,
-    meta: INLINE_ERROR_META,
+    enabled: isToday,
+    ...DASH_QUERY_OPTS,
   });
+  const chartSales = useQuery({
+    queryKey: ["dashboard", "dailySales", chart.from, chart.to],
+    queryFn: () => dailySales(chart.from, chart.to),
+    ...DASH_QUERY_OPTS,
+  });
+  const chartPurchases = useQuery({
+    queryKey: ["dashboard", "purchaseSummary", chart.from, chart.to],
+    queryFn: () => purchaseSummary(chart.from, chart.to),
+    ...DASH_QUERY_OPTS,
+  });
+  const topCustomersQuery = useQuery({ queryKey: ["dashboard", "topCustomers", from, to], queryFn: () => topCustomers(from, to, 5), ...DASH_QUERY_OPTS });
+  const outstanding = useQuery({ queryKey: ["dashboard", "outstanding"], queryFn: () => outstandingReport(), ...DASH_QUERY_OPTS });
+  const aging = useQuery({ queryKey: ["dashboard", "receivableAging"], queryFn: () => receivableAging(), ...DASH_QUERY_OPTS });
 
-  const trendDayCount = useMemo(() => {
-    if (!trendFrom || !trendTo) return 7;
-    const a = new Date(trendFrom);
-    const b = new Date(trendTo);
-    return Math.max(Math.ceil((b.getTime() - a.getTime()) / 86400000) + 1, 1);
-  }, [trendFrom, trendTo]);
+  const s = sales.data;
+  const margin = (s?.grand_total ?? 0) - (purchases.data?.grand_total ?? 0) - (expenses.data?.grand_total ?? 0);
+  const marginPct = s && s.grand_total > 0 ? Math.round((margin / s.grand_total) * 100) : 0;
+  const pay = payments.data;
+  const netKhata = (pay?.received_paise ?? 0) - (pay?.paid_paise ?? 0);
+  const o = outstanding.data;
+  const netPosition = (o?.customer_total ?? 0) - (o?.vendor_total ?? 0);
+  const a = aging.data;
 
-  const rangeDates = useMemo(() => {
-    const start = trendFrom || shiftDaysLocal(trendDayCount - 1);
-    return Array.from({ length: trendDayCount }, (_, i) => {
-      const d = new Date(start);
-      d.setDate(d.getDate() + i);
-      const yyyy = d.getFullYear();
-      const mm = String(d.getMonth() + 1).padStart(2, "0");
-      const dd = String(d.getDate()).padStart(2, "0");
-      return `${yyyy}-${mm}-${dd}`;
-    });
-  }, [trendFrom, trendDayCount]);
-
-  const salesByDay = useMemo(() => {
-    return valuesByDate(weekSales.data?.rows ?? [], rangeDates, (r) => r.date, (r) => r.grand_total);
-  }, [weekSales.data, rangeDates]);
-  const purchasesByDay = useMemo(() => {
-    return valuesByDate(weekPurchase.data?.rows ?? [], rangeDates, (r) => r.date, (r) => r.total);
-  }, [weekPurchase.data, rangeDates]);
-
-  const totalSales = overviewSales.data?.grand_total ?? 0;
-  const avgTxnValue = overviewSales.data
-    ? overviewSales.data.bill_count > 0
-      ? overviewSales.data.grand_total / overviewSales.data.bill_count
-      : 0
-    : 0;
-  const totalExpense = todayExpense.data?.grand_total ?? 0;
-  const receivableTone = (outstanding.data?.customer_total ?? 0) > 0 ? "text-destructive" : undefined;
-  const payableTone = (outstanding.data?.vendor_total ?? 0) > 0 ? "text-destructive" : undefined;
-  const netPosition = (outstanding.data?.customer_total ?? 0) - (outstanding.data?.vendor_total ?? 0);
-  const netTone = netPosition > 0 ? "text-success" : netPosition < 0 ? "text-destructive" : undefined;
-
-  const totalPurchase = todayPurchase.data?.grand_total ?? 0;
-  const grossProfit = totalSales - totalPurchase - totalExpense;
-  const grossMargin = totalSales > 0 ? Math.round((grossProfit / totalSales) * 100) : 0;
-
-  const profitInputs = [overviewSales, todayPurchase, todayExpense];
-  const hasProfit = profitInputs.every((q) => q.data !== undefined);
-
-  const receivedPaise = todayPayments.data?.received_paise ?? 0;
-  const paidPaise = todayPayments.data?.paid_paise ?? 0;
-  const netCashFlow = receivedPaise - paidPaise;
+  const chartDates = datesBetween(chart.from, chart.to);
+  const salesByDay = valuesByDate(chartSales.data?.rows ?? [], chartDates, (r) => r.date, (r) => r.grand_total);
+  const purchasesByDay = valuesByDate(chartPurchases.data?.rows ?? [], chartDates, (r) => r.date, (r) => r.total);
 
   const isMobile = useMediaQuery("(max-width: 767px)");
   const [showAll, setShowAll] = useState(false);
   const condensed = isMobile && !showAll;
 
-  return (
-    <div className="w-full min-w-0 space-y-4">
-      <section aria-label="Business overview">
-        <div className="mb-3 flex items-center justify-between rounded-lg border-b border-border bg-muted/30 px-3 py-2">
-          <h3 className="text-sm font-semibold">Overview</h3>
-          <PeriodDropdown
-            value={{ from: overviewFrom, to: overviewTo }}
-            onChange={(f, t) => { setOverviewFrom(f); setOverviewTo(t); }}
+  const metrics: TopMetric[] = [
+    {
+      id: "business-sales",
+      label: `Sales · ${label}`,
+      icon: Banknote,
+      tone: "primary",
+      ...regionState(sales),
+      value: s ? <Money paise={s.grand_total} className="text-xl font-semibold" /> : null,
+      footer: s ? (
+        <div className="space-y-1 text-xs">
+          <Row label="Bills" value={s.bill_count} />
+          <Row label="Avg bill" value={<Money paise={s.bill_count > 0 ? Math.round(s.grand_total / s.bill_count) : 0} />} />
+          {isToday && comp.data ? (
+            <div className="flex flex-wrap gap-1 pt-1">
+              {comp.data.sales.previous > 0 ? <Delta metric={comp.data.sales} /> : null}
+              {comp.data.avg_bill_value.previous > 0 ? <Delta metric={comp.data.avg_bill_value} prefix="Avg " /> : null}
+            </div>
+          ) : null}
+        </div>
+      ) : undefined,
+    },
+    {
+      id: "business-collections",
+      // "Balance" goes on the customer's khata, so it isn't money in hand.
+      label: `Counter collected · ${label}`,
+      icon: Wallet,
+      tone: "success",
+      ...regionState(sales),
+      value: s ? <Money paise={counterCollected(s.rows)} className="text-xl font-semibold" /> : null,
+      footer: (
+        <div className="space-y-1 text-xs">
+          <Row label="Khata collected" value={lineValue([payments], () => <Money paise={pay?.received_paise ?? 0} />)} />
+          <Row label="Paid to vendors" value={lineValue([payments], () => <Money paise={pay?.paid_paise ?? 0} />)} />
+          <Row
+            label="Net (khata − vendors)"
+            value={lineValue([payments], () => <Money paise={netKhata} className={netKhata >= 0 ? "text-success" : undefined} />)}
           />
         </div>
-        <TopMetricsRow
-          label="Business metrics"
-          gridClassName="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 lg:grid-cols-4 lg:gap-5"
-          metrics={[
-            {
-              id: "business-total-sales",
-              label: isOverviewToday ? "Total Sales (today)" : "Total Sales",
-              icon: Banknote,
-              tone: "primary",
-              ...regionState(overviewSales),
-              value: overviewSales.data ? <Money paise={totalSales} className="text-xl font-semibold" /> : null,
-              footer:
-                compMetrics.data?.sales && isOverviewToday ? (
-                  <Badge variant={compMetrics.data.sales.change_pct >= 0 ? "success" : "danger"} size="sm">
-                    {compMetrics.data.sales.change_pct >= 0 ? "▲" : "▼"} {Math.abs(compMetrics.data.sales.change_pct)}% vs yesterday
-                  </Badge>
-                ) : undefined,
-            },
-            {
-              id: "business-total-purchase",
-              label: isOverviewToday ? "Total Purchase (today)" : "Total Purchase",
-              icon: ArrowDownToLine,
-              tone: "info",
-              ...regionState(todayPurchase),
-              value: todayPurchase.data ? <Money paise={totalPurchase} className="text-xl font-semibold" /> : null,
-            },
-            {
-              id: "business-expenses",
-              label: isOverviewToday ? "Expenses (today)" : "Expenses",
-              icon: Receipt,
-              tone: "warning",
-              ...regionState(todayExpense),
-              value: todayExpense.data ? <Money paise={totalExpense} className="text-xl font-semibold" /> : null,
-            },
-            {
-              id: "business-net-profit",
-              label: "Net Operating Profit",
-              icon: CircleDollarSign,
-              tone: grossProfit >= 0 ? "success" : "destructive",
-              ...regionState(...profitInputs),
-              value: hasProfit ? <Money paise={grossProfit} className="text-xl font-semibold" /> : null,
-              footer: hasProfit ? (
-                <Badge variant={grossMargin >= 0 ? "success" : "danger"} size="sm">
-                  {grossMargin}% margin
-                </Badge>
-              ) : undefined,
-            },
-            {
-              id: "business-payment-received",
-              label: "Payment Received",
-              icon: Banknote,
-              tone: "success",
-              ...regionState(todayPayments),
-              value: todayPayments.data ? <Money paise={receivedPaise} className="text-xl font-semibold" /> : null,
-            },
-            {
-              id: "business-payment-paid",
-              label: "Payment Paid",
-              icon: ArrowUpRight,
-              tone: "destructive",
-              ...regionState(todayPayments),
-              value: todayPayments.data ? <Money paise={paidPaise} className="text-xl font-semibold" /> : null,
-            },
-            {
-              id: "business-net-cash-flow",
-              label: "Net Cash Flow",
-              icon: Wallet,
-              tone: netCashFlow >= 0 ? "success" : "destructive",
-              ...regionState(todayPayments),
-              value: todayPayments.data ? <Money paise={netCashFlow} className="text-xl font-semibold" /> : null,
-            },
-            {
-              id: "business-avg-transaction",
-              label: "Avg Transaction",
-              icon: BarChart3,
-              tone: "info",
-              ...regionState(overviewSales),
-              value: overviewSales.data ? <Money paise={avgTxnValue} className="text-xl font-semibold" /> : null,
-              footer:
-                compMetrics.data?.avg_bill_value && isOverviewToday ? (
-                  <Badge variant={compMetrics.data.avg_bill_value.change_pct >= 0 ? "success" : "danger"} size="sm">
-                    {compMetrics.data.avg_bill_value.change_pct >= 0 ? "▲" : "▼"} {Math.abs(compMetrics.data.avg_bill_value.change_pct)}% vs yesterday
-                  </Badge>
-                ) : undefined,
-            },
-          ] satisfies TopMetric[]}
-        />
-      </section>
+      ),
+    },
+    {
+      id: "business-costs",
+      label: `Purchases · ${label}`,
+      icon: ArrowDownToLine,
+      tone: "info",
+      ...regionState(purchases),
+      value: purchases.data ? <Money paise={purchases.data.grand_total} className="text-xl font-semibold" /> : null,
+      footer: (
+        <div className="space-y-1 text-xs">
+          <Row label="Expenses (closed days only)" value={lineValue([expenses], () => <Money paise={expenses.data?.grand_total ?? 0} />)} />
+          <Row
+            label="Cash margin (sales − purchases − expenses)"
+            value={lineValue([sales, purchases, expenses], () => (
+              <span className="inline-flex items-center gap-1.5">
+                <Money paise={margin} className={margin >= 0 ? "text-success" : undefined} />
+                <Badge variant={marginPct >= 0 ? "success" : "danger"} size="sm">{marginPct}%</Badge>
+              </span>
+            ))}
+          />
+        </div>
+      ),
+    },
+    {
+      id: "business-parties",
+      label: "Receivable · as of now",
+      icon: Users,
+      tone: (o?.customer_total ?? 0) > 0 ? "destructive" : "success",
+      ...regionState(outstanding),
+      value: o ? <Money paise={o.customer_total} className={`text-xl font-semibold ${o.customer_total > 0 ? "text-destructive" : ""}`} /> : null,
+      footer: o ? (
+        <div className="space-y-1 text-xs">
+          <Row label="Payable" value={<Money paise={o.vendor_total} className={o.vendor_total > 0 ? "text-destructive" : undefined} />} />
+          <Row label="Net position" value={<Money paise={netPosition} className={netPosition > 0 ? "text-success" : undefined} />} />
+        </div>
+      ) : undefined,
+    },
+  ];
+
+  return (
+    <div className="w-full min-w-0 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border-b border-border bg-muted/30 px-3 py-2">
+        <h2 className="text-sm font-semibold">Business</h2>
+        <PeriodDropdown value={period} onChange={(f, t) => setPeriod({ from: f, to: t })} />
+      </div>
+
+      <TopMetricsRow
+        label="Business metrics"
+        gridClassName="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4"
+        metrics={metrics}
+      />
 
       {isMobile && (
         <div className="flex justify-center">
@@ -292,189 +183,98 @@ export function BusinessTab() {
         </div>
       )}
 
-      <section className={`grid min-w-0 grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3 lg:gap-5 ${condensed ? "hidden" : ""}`}>
-        <Card className="self-start">
-          <Card.Header className="flex items-center justify-between">
-            <div>
-              <h3 className="text-sm font-semibold">Daily Sales vs Purchases</h3>
-              <p className="text-xs text-muted-foreground">Totals, net margin proxy, and daily movement for the selected range.</p>
-            </div>
-            <PeriodDropdown
-              value={{ from: trendFrom, to: trendTo }}
-              onChange={(f, t) => { setTrendFrom(f); setTrendTo(t); }}
-            />
+      <section className={`grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-3 ${condensed ? "hidden" : ""}`}>
+        <Card size="sm" className="lg:col-span-2">
+          <Card.Header>
+            <h3 className="text-sm font-semibold">Sales vs Purchases — {chart.label}</h3>
           </Card.Header>
           <Card.Body>
-            <QueryRegion
-              queries={[weekSales, weekPurchase]}
-              name="sales trend"
-              skeleton={<Skeleton className="h-24 w-full rounded-lg" />}
-            >
+            <QueryRegion queries={[chartSales, chartPurchases]} name="sales trend" skeleton={<Skeleton className="h-48 w-full rounded-lg" />}>
               {salesByDay.every((v) => v === 0) && purchasesByDay.every((v) => v === 0) ? (
-                <p className="py-6 text-center text-xs text-muted-foreground">
-                  No sales or purchases in this range.
-                </p>
+                <p className="py-6 text-center text-xs text-muted-foreground">No sales or purchases in {chart.label}.</p>
               ) : (
-                <TrendChartCard sales={salesByDay} purchases={purchasesByDay} labels={rangeDates} />
+                <TrendChartCard sales={salesByDay} purchases={purchasesByDay} labels={chartDates} height={200} />
               )}
             </QueryRegion>
           </Card.Body>
         </Card>
 
         <TopItemsCard
-          title="Top 5 Items (Sales)"
-          items={(topSold.data ?? []).slice(0, 5).map((r) => ({
-            id: r.item_id,
-            name: r.name,
-            value: formatQtyValue(r.total_qty, r.total_value),
-          }))}
-          {...regionState(topSold)}
-          badgeTone="primary"
-          emptyState={{ icon: <Receipt />, title: "No sales in this range", description: "Top items by sales will appear here." }}
-        />
-
-        <TopItemsCard
-          title="Top 5 Customers"
-          items={(topCustomersQuery.data ?? []).slice(0, 5).map((c) => ({
-            id: c.customer_id ?? c.name,
+          title="Top customers"
+          subtitle={label}
+          columns={[{ label: "Customer" }, { label: "Bills", width: "w-12" }, { label: "Value" }]}
+          items={(topCustomersQuery.data ?? []).map((c) => ({
+            id: c.customer_id ?? "walk-in",
             name: c.name,
-            value: formatQtyValue(c.bill_count, c.total_value),
+            cells: [c.bill_count, <Money key="value" paise={c.total_value} compact />],
+            // Walk-in has no ledger.
+            href: c.customer_id != null ? routes.customer(c.customer_id) : undefined,
           }))}
           {...regionState(topCustomersQuery)}
           badgeTone="info"
-          emptyState={{ icon: <Users />, title: "No customer sales", description: "Top customers by sales will appear here." }}
+          emptyState={{
+            icon: <Users />,
+            title: `No sales in ${label}`,
+            primary: <a href={routes.newSale} className={HEADER_LINK_CLASS}>New Sale</a>,
+          }}
         />
       </section>
 
-      <section className={`grid min-w-0 grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-2 lg:gap-5 ${condensed ? "hidden" : ""}`}>
+      <section className={`grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-3 ${condensed ? "hidden" : ""}`}>
+        <Card size="sm">
+          <Card.Header>
+            <h3 className="text-sm font-semibold">Receivable aging</h3>
+            <p className="text-xs text-muted-foreground">as of now</p>
+          </Card.Header>
+          <Card.Body className="space-y-2 text-sm">
+            <QueryRegion queries={[aging]} name="receivable aging" skeleton={<SkeletonRow count={5} />}>
+              {a ? (
+                <>
+                  <Row label="0–30 days" value={<Money paise={a.bucket_0_30} compact />} />
+                  <Row label="31–60 days" value={<Money paise={a.bucket_31_60} compact />} />
+                  <Row label="61–90 days" value={<Money paise={a.bucket_61_90} compact />} />
+                  <Row
+                    label="90+ days"
+                    value={<Money paise={a.bucket_91_plus} compact className={a.bucket_91_plus > 0 ? "text-destructive" : undefined} />}
+                  />
+                  <Row label="Opening balance only" value={<Money paise={a.bucket_opening} compact />} />
+                </>
+              ) : null}
+            </QueryRegion>
+          </Card.Body>
+        </Card>
+
         <TopItemsCard
-          title="Top 5 Items (Purchase)"
-          items={(topPurchased.data ?? []).slice(0, 5).map((r) => ({
-            id: r.item_id,
-            name: r.name,
-            value: formatQtyValue(r.total_qty, r.total_value),
+          title="Who owes us"
+          subtitle="Top 5 · as of now"
+          columns={[{ label: "Customer" }, { label: "Phone", width: "w-24" }, { label: "Outstanding" }]}
+          items={o?.customers.slice(0, 5).map((c) => ({
+            id: c.customer_id,
+            name: c.name,
+            cells: [c.phone || "—", <Money key="due" paise={c.outstanding} compact balance="receivable" />],
+            href: routes.customer(c.customer_id),
           }))}
-          {...regionState(topPurchased)}
-          badgeTone="warning"
-          emptyState={{ icon: <ArrowDownToLine />, title: "No purchases in this range", description: "Top items purchased will appear here." }}
+          {...regionState(outstanding)}
+          badgeTone="danger"
+          headerAction={<a href={routes.reports("customers")} className={HEADER_LINK_CLASS}>All</a>}
+          emptyState={{ icon: <Users />, title: "Nobody owes you" }}
         />
 
-        <Card>
-          <Card.Header className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold">Business Overview</h3>
-          </Card.Header>
-          <Card.Body className="space-y-2 text-sm">
-            <QueryRegion queries={[overviewSales, todayPurchase, todayExpense, todayPayments]} name="business overview" skeleton={<SkeletonRow count={5} />}>
-              <Row icon={Banknote} label="Total Sales" value={<Money paise={totalSales} compact />} />
-              <Row
-                icon={ArrowDownToLine}
-                label="Total Purchase"
-                value={
-                  <Money
-                    paise={todayPurchase.data?.grand_total ?? 0}
-                    compact
-                  />
-                }
-              />
-              <Row
-                icon={Receipt}
-                label="Total Expense"
-                value={<Money paise={totalExpense} compact />}
-              />
-              <Row
-                icon={TrendingUp}
-                label="Payment Received"
-                value={<Money paise={todayPayments.data?.received_paise ?? 0} compact />}
-              />
-              <Row
-                icon={ArrowUpRight}
-                label="Payment Paid"
-                value={<Money paise={todayPayments.data?.paid_paise ?? 0} compact />}
-              />
-            </QueryRegion>
-          </Card.Body>
-        </Card>
-      </section>
-
-      <section className={`grid min-w-0 grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-2 lg:gap-5 ${condensed ? "hidden" : ""}`}>
-        <Card>
-          <Card.Header>
-            <h3 className="text-sm font-semibold">Party Overview</h3>
-          </Card.Header>
-          <Card.Body className="space-y-2 text-sm">
-            <QueryRegion queries={[outstanding]} name="party balances">
-              <Row
-                icon={Banknote}
-                label="Total Receivable"
-                value={
-                  <Money
-                    paise={outstanding.data?.customer_total ?? 0}
-                    compact
-                    className={receivableTone}
-                  />
-                }
-              />
-              <Row
-                icon={ArrowUpRight}
-                label="Total Payable"
-                value={
-                  <Money
-                    paise={outstanding.data?.vendor_total ?? 0}
-                    compact
-                    className={payableTone}
-                  />
-                }
-              />
-              <Row
-                icon={ShoppingCart}
-                label="Net Position"
-                value={
-                  <Money
-                    paise={netPosition}
-                    compact
-                    className={netTone}
-                  />
-                }
-              />
-            </QueryRegion>
-          </Card.Body>
-        </Card>
-
-        <Card>
-          <Card.Header>
-            <h3 className="text-sm font-semibold">Receivable Aging</h3>
-          </Card.Header>
-          <Card.Body className="space-y-2 text-sm">
-            <QueryRegion queries={[receivableAgingQuery]} name="receivable aging" skeleton={<SkeletonRow count={4} />}>
-              <Row
-                icon={Banknote}
-                label="0–30 days"
-                value={<Money paise={receivableAgingQuery.data?.bucket_0_30 ?? 0} compact />}
-              />
-              <Row
-                icon={Banknote}
-                label="31–60 days"
-                value={<Money paise={receivableAgingQuery.data?.bucket_31_60 ?? 0} compact />}
-              />
-              <Row
-                icon={Banknote}
-                label="61–90 days"
-                value={<Money paise={receivableAgingQuery.data?.bucket_61_90 ?? 0} compact />}
-              />
-              <Row
-                icon={Banknote}
-                label="90+ days"
-                value={
-                  <Money
-                    paise={receivableAgingQuery.data?.bucket_91_plus ?? 0}
-                    compact
-                    className={(receivableAgingQuery.data?.bucket_91_plus ?? 0) > 0 ? "text-destructive" : undefined}
-                  />
-                }
-              />
-            </QueryRegion>
-          </Card.Body>
-        </Card>
+        <TopItemsCard
+          title="Whom we owe"
+          subtitle="Top 5 · as of now"
+          columns={[{ label: "Vendor" }, { label: "Outstanding" }]}
+          items={o?.vendors.slice(0, 5).map((v) => ({
+            id: v.vendor_id,
+            name: v.name,
+            cells: [<Money key="due" paise={v.outstanding} compact balance="payable" />],
+            href: routes.vendor(v.vendor_id),
+          }))}
+          {...regionState(outstanding)}
+          badgeTone="warning"
+          headerAction={<a href={routes.vendors} className={HEADER_LINK_CLASS}>All</a>}
+          emptyState={{ icon: <ArrowDownToLine />, title: "Nothing owed to vendors" }}
+        />
       </section>
     </div>
   );

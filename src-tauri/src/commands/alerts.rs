@@ -374,15 +374,16 @@ fn upsert_alert(
 fn refresh_low_stock_alerts(conn: &rusqlite::Connection) -> Result<(), AppError> {
     // ponytail: SUM(sb.qty) needed because items can have multiple stock_balances
     // rows (one per location). Without SUM, an arbitrary single row was picked.
-    let mut stmt = conn.prepare(
+    let reorder = crate::commands::reports::stock_reorder_sql("COALESCE(SUM(sb.qty), 0)", "i.min_stock");
+    let mut stmt = conn.prepare(&format!(
         "SELECT i.id, COALESCE(b.name || ' · ' || i.name, i.name), COALESCE(SUM(sb.qty), 0) as balance
          FROM items i
          LEFT JOIN brands b ON b.id = i.brand_id
          LEFT JOIN stock_balances sb ON sb.item_id = i.id
          WHERE i.is_active = 1
          GROUP BY i.id
-         HAVING balance <= i.min_stock",
-    )?;
+         HAVING {reorder}"
+    ))?;
     let rows = stmt.query_map([], |row| {
         let id: i64 = row.get(0)?;
         let name: String = row.get(1)?;
@@ -405,15 +406,17 @@ fn refresh_low_stock_alerts(conn: &rusqlite::Connection) -> Result<(), AppError>
     }
     // Resolve alerts for items that are no longer low stock
     conn.execute(
-        "UPDATE alerts SET resolved_at = ?1
-         WHERE kind = 'low_stock' AND resolved_at IS NULL
-         AND entity_id NOT IN (
-             SELECT CAST(i.id AS TEXT) FROM items i
-             LEFT JOIN stock_balances sb ON sb.item_id = i.id
-             WHERE i.is_active = 1
-             GROUP BY i.id
-             HAVING COALESCE(SUM(sb.qty), 0) <= i.min_stock
-         )",
+        &format!(
+            "UPDATE alerts SET resolved_at = ?1
+             WHERE kind = 'low_stock' AND resolved_at IS NULL
+             AND entity_id NOT IN (
+                 SELECT CAST(i.id AS TEXT) FROM items i
+                 LEFT JOIN stock_balances sb ON sb.item_id = i.id
+                 WHERE i.is_active = 1
+                 GROUP BY i.id
+                 HAVING {reorder}
+             )"
+        ),
         params![now_ms()],
     )?;
     Ok(())
@@ -441,9 +444,10 @@ fn refresh_day_close_alerts(conn: &rusqlite::Connection) -> Result<(), AppError>
         Ok((id, name))
     })?;
     // A shop-mode close (`user_id IS NULL`) clears everyone; a per-cashier row
-    // only clears that cashier. Prepared once — this runs per active user.
+    // only clears that cashier; a reopened day is open again. Prepared once —
+    // this runs per active user.
     let mut closed_stmt = conn.prepare(
-        "SELECT 1 FROM day_close WHERE day = ?1 AND (user_id = ?2 OR user_id IS NULL) LIMIT 1",
+        "SELECT 1 FROM day_close WHERE day = ?1 AND (user_id = ?2 OR user_id IS NULL) AND reopened_at IS NULL LIMIT 1",
     )?;
     for user in users {
         let (user_id, name) = user?;
@@ -767,6 +771,11 @@ mod tests {
             ).unwrap();
             conn.execute(
                 "INSERT INTO day_close (user_id, day, location_id, created_at, updated_at) VALUES (3, ?1, 1, 0, 0)",
+                params![yesterday],
+            ).unwrap();
+            // A reopened shop close is open again: it clears nobody.
+            conn.execute(
+                "INSERT INTO day_close (user_id, day, location_id, created_at, updated_at, reopened_at) VALUES (NULL, ?1, 1, 0, 0, 1)",
                 params![yesterday],
             ).unwrap();
             Ok::<(), AppError>(())

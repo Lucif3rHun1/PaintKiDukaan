@@ -46,7 +46,8 @@ interface Props {
 
 const PAGE_SIZE = 100;
 
-const STOCK_STATES: [string, string][] = [["", "All"], ["low", "Low"], ["out", "Out"], ["negative", "Negative"]];
+// "reorder" is at or below the minimum (the dashboard's Reorder now list and the low-stock alerts).
+const STOCK_STATES: [string, string][] = [["", "All"], ["reorder", "Reorder"], ["low", "Low"], ["out", "Out"], ["negative", "Negative"]];
 
 export function ItemList({ role }: Props) {
   const isOwner = role === "owner";

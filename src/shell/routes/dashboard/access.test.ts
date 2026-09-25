@@ -45,14 +45,7 @@ describe("dashboard role access", () => {
     expect(roleCanReadInventoryTurnover("owner")).toBe(true);
     expect(roleCanReadDayClose("owner")).toBe(true);
     expect(roleCanReadAlerts("owner")).toBe(true);
-    expect(quickActionIdsForRole("owner")).toEqual([
-      "new-sale",
-      "new-inward",
-      "day-close",
-      "add-customer",
-      "scan-barcode",
-      "reports",
-    ]);
+    expect(quickActionIdsForRole("owner")).toEqual(["new-sale", "new-return", "new-inward", "day-close"]);
   });
 
   it("matches the backend ACL for cashier", () => {
@@ -62,12 +55,7 @@ describe("dashboard role access", () => {
     expect(roleCanReadInventoryTurnover("cashier")).toBe(false);
     expect(roleCanReadDayClose("cashier")).toBe(false);
     expect(roleCanReadAlerts("cashier")).toBe(true);
-    expect(quickActionIdsForRole("cashier")).toEqual([
-      "new-sale",
-      "new-inward",
-      "add-customer",
-      "scan-barcode",
-    ]);
+    expect(quickActionIdsForRole("cashier")).toEqual(["new-sale", "new-return", "new-inward"]);
   });
 
   it("keeps stocker on stocker-safe dashboard paths", () => {
@@ -158,12 +146,10 @@ describe("dashboard role access", () => {
 
   it("limits quick actions to role-reachable routes", () => {
     expect(quickActionIdsForRole("owner")).toContain("day-close");
-    expect(quickActionIdsForRole("owner")).toContain("reports");
     expect(quickActionIdsForRole("cashier")).not.toContain("day-close");
-    expect(quickActionIdsForRole("cashier")).not.toContain("reports");
     expect(quickActionIdsForRole("stocker")).toEqual(["items", "barcodes"]);
     expect(quickActionIdsForRole("stocker")).not.toContain("new-sale");
+    expect(quickActionIdsForRole("stocker")).not.toContain("new-return");
     expect(quickActionIdsForRole("stocker")).not.toContain("new-inward");
-    expect(quickActionIdsForRole("stocker")).not.toContain("add-customer");
   });
 });

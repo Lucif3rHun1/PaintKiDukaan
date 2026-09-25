@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import type React from "react";
 import { describe, expect, it, vi } from "vitest";
 
-import { DonutCard, TrendChartCard } from "../../../components/ui";
+import { TrendChartCard } from "../../../components/ui";
 
 vi.mock("recharts", async () => {
   const actual = await vi.importActual<typeof import("recharts")>("recharts");
@@ -32,47 +32,6 @@ function withChartSize(node: React.ReactNode) {
 }
 
 describe("dashboard shared charts", () => {
-  it("renders stock donut segments with legend", () => {
-    // Given: every stock state is present.
-    render(
-      <DonutCard
-        segments={[
-          { name: "Healthy", value: 10, colorClass: "bg-success", fill: "hsl(var(--success))" },
-          { name: "Low", value: 2, colorClass: "bg-warning", fill: "hsl(var(--warning))" },
-          { name: "Zero", value: 1, colorClass: "bg-destructive", fill: "hsl(var(--destructive))" },
-          { name: "Negative", value: 1, colorClass: "bg-info", fill: "hsl(var(--info))" },
-        ]}
-      />,
-    );
-
-    // When: the donut and legend render.
-    // Then: every legend row is present with its count.
-    expect(screen.getByText("Healthy")).toBeInTheDocument();
-    expect(screen.getByText("10")).toBeInTheDocument();
-    expect(screen.getByText("Low")).toBeInTheDocument();
-    expect(screen.getByText("2")).toBeInTheDocument();
-    expect(screen.getByText("Zero")).toBeInTheDocument();
-    expect(screen.getByText("Negative")).toBeInTheDocument();
-  });
-
-  it("drops zero-value segments from the donut", () => {
-    // Given: a segment has zero value.
-    const { container } = render(
-      <DonutCard
-        segments={[
-          { name: "Healthy", value: 5, colorClass: "bg-success", fill: "hsl(var(--success))" },
-          { name: "Zero", value: 0, colorClass: "bg-destructive", fill: "hsl(var(--destructive))" },
-        ]}
-      />,
-    );
-
-    // When: the donut renders.
-    // Then: only the non-zero segment is present.
-    expect(screen.getByText("Healthy")).toBeInTheDocument();
-    expect(screen.queryByText("Zero")).not.toBeInTheDocument();
-    expect(container.querySelectorAll("li")).toHaveLength(1);
-  });
-
   it("renders guarded actual trend lines before forecast threshold", () => {
     // Given: enough history to show actual trend lines, but not enough to forecast.
     render(

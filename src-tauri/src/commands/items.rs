@@ -588,10 +588,8 @@ pub fn list_items(state: State<'_, AppState>, filter: ItemFilter) -> AppResult<V
         args.push(Box::new(c.clone()));
     }
     if filter.low_stock_only {
-        sql.push_str(
-            " AND i.id IN (SELECT item_id FROM stock_balances GROUP BY item_id \
-             HAVING SUM(qty) <= (SELECT min_stock FROM items i2 WHERE i2.id = item_id))",
-        );
+        sql.push_str(" AND ");
+        sql.push_str(&crate::commands::reports::stock_reorder_sql("COALESCE(sb.qty, 0)", "i.min_stock"));
     }
     sql.push_str(" ORDER BY i.name COLLATE NOCASE");
     let limit = filter.limit.unwrap_or(500).clamp(1, 500);
@@ -680,6 +678,7 @@ pub fn cmd_list_items_paged(
             Some("low") => wheres.push(crate::commands::reports::stock_low_sql(QTY, "i.min_stock")),
             Some("out") => wheres.push(format!("{QTY} = 0")),
             Some("negative") => wheres.push(format!("{QTY} < 0")),
+            Some("reorder") => wheres.push(crate::commands::reports::stock_reorder_sql(QTY, "i.min_stock")),
             _ => {}
         }
 

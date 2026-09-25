@@ -1,16 +1,17 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { Alert, LoadError, PageHeader, SkeletonRow, TabsLegacy, type TabItem } from "../../components/ui";
-import { todayLocalYyyymmdd } from "../../lib/date";
+import { Alert, Badge, Button, LoadError, PageHeader, Skeleton, TabsLegacy, type TabItem } from "../../components/ui";
+import { formatYyyymmdd, shiftDaysLocal } from "../../lib/date";
 import { listDayClose } from "../../pos/api";
 import { useSecurity } from "../../lib/security/state";
-import {
-  listAlerts,
-  markAlertRead,
-  ALERTS_QUERY_KEY,
-  type Severity,
-} from "../../domain/alerts";
+import { useShortcut } from "../../lib/shortcuts";
+import { setHash } from "../../lib/navigate";
+import { routes } from "../../lib/routes";
+import { toast } from "../../lib/feedback/toast";
+import { extractError } from "../../lib/extractError";
+import { listAlerts, markAlertRead, ALERTS_QUERY_KEY, type Alert as AlertRow, type Severity } from "../../domain/alerts";
+import { alertHref, isAlertReadBy } from "../components/AlertBell";
 import { QuickActionsBar } from "./dashboard/QuickActionsBar";
 import {
   dashboardTabsForRole,
@@ -19,7 +20,7 @@ import {
   roleCanReadDayClose,
   type DashTab,
 } from "./dashboard/access";
-import { INLINE_ERROR_META, invalidateAlerts } from "../../lib/query";
+import { INLINE_ERROR_META, invalidateAlerts, invalidateDashboard } from "../../lib/query";
 
 const BusinessTab = lazy(() =>
   import("./dashboard/BusinessTab").then((module) => ({ default: module.BusinessTab })),
@@ -38,10 +39,6 @@ const DASH_TABS: ReadonlyArray<TabItem<DashTab>> = [
   { id: "inventory", label: "Stock" },
 ];
 
-function startOfTodayIso(): string {
-  return todayLocalYyyymmdd();
-}
-
 const severityToAlertVariant: Record<Severity, "destructive" | "warning" | "info"> = {
   error: "destructive",
   warning: "warning",
@@ -54,9 +51,48 @@ const severityRank: Record<Severity, number> = {
   info: 2,
 };
 
+const MAX_ALERT_LINES = 3;
+
+/** Unresolved alerts this user hasn't dismissed: low stock folds into one count
+ *  (one alert per item would crowd out the rest), others by severity then recency. */
+export function dashboardAlerts(alerts: readonly AlertRow[], userId: number | undefined) {
+  const open = alerts.filter((a) => !a.resolved_at && !isAlertReadBy(a, userId));
+  const lowStock = open.filter((a) => a.kind === "low_stock").length;
+  const others = open
+    .filter((a) => a.kind !== "low_stock")
+    .sort((a, b) => severityRank[a.severity] - severityRank[b.severity] || b.created_at - a.created_at);
+  const room = MAX_ALERT_LINES - (lowStock > 0 ? 1 : 0);
+  return { lowStock, shown: others.slice(0, room), more: Math.max(0, others.length - room) };
+}
+
+/** Overdue = yesterday not closed, the backend alert's rule (alerts.rs
+ *  refresh_day_close_alerts); today stays open until it's closed. `rows` are
+ *  newest first with reopened days left out (cmd_list_day_close). */
+export function dayCloseStatus(rows: readonly { day: string }[], yesterday: string) {
+  return { latest: rows[0]?.day ?? null, overdue: !rows.some((r) => r.day === yesterday) };
+}
+
+function DashboardSkeleton() {
+  return (
+    <div className="space-y-4" aria-hidden="true">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-28 rounded-lg" />)}
+      </div>
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+        <Skeleton className="h-64 rounded-lg lg:col-span-2" />
+        <Skeleton className="h-64 rounded-lg" />
+      </div>
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+        {[0, 1, 2].map((i) => <Skeleton key={i} className="h-56 rounded-lg" />)}
+      </div>
+    </div>
+  );
+}
+
 export function Dashboard() {
   const queryClient = useQueryClient();
   const role = useSecurity((state) => state.session.user?.role ?? "stocker");
+  const userId = useSecurity((state) => state.session.user?.id);
   const canReadBusiness = roleCanReadBusiness(role);
   const canReadDayClose = roleCanReadDayClose(role);
   const canReadAlerts = roleCanReadAlerts(role);
@@ -64,19 +100,30 @@ export function Dashboard() {
   const availableTabs = DASH_TABS.filter((tab) => availableTabIds.includes(tab.id));
   const [dashTab, setDashTab] = useState<DashTab>(() => canReadBusiness ? "business" : "inventory");
 
-  const today = startOfTodayIso();
-
   useEffect(() => {
     if (!availableTabIds.includes(dashTab)) setDashTab(canReadBusiness ? "business" : "inventory");
   }, [availableTabIds, canReadBusiness, dashTab]);
 
-  const dayClose = useQuery({
-    queryKey: ["dashboard", "dayClose", "latest"],
-    queryFn: async () => {
-      const list = await listDayClose(1);
-      const latest = list[0]?.day ?? null;
-      return { latest, overdue: !latest || latest < today };
+  useShortcut({
+    key: "F6",
+    scope: "page",
+    description: "New sale",
+    onMatch: () => {
+      if (role !== "stocker") setHash(routes.newSale);
     },
+  });
+  useShortcut({
+    key: "F5",
+    scope: "page",
+    description: "Refresh dashboard",
+    onMatch: () => void invalidateDashboard(queryClient),
+  });
+
+  const yesterday = shiftDaysLocal(1);
+  const dayClose = useQuery({
+    queryKey: ["dashboard", "dayClose", "latest", yesterday],
+    // Yesterday, if closed, is within the newest few rows.
+    queryFn: async () => dayCloseStatus(await listDayClose(5), yesterday),
     refetchInterval: STAGGER.dayClose,
     enabled: canReadDayClose,
     meta: INLINE_ERROR_META,
@@ -90,25 +137,19 @@ export function Dashboard() {
     meta: INLINE_ERROR_META,
   });
 
-  const topAlerts = useMemo(
-    () =>
-      (alerts.data ?? [])
-        .filter((a) => !a.resolved_at)
-        .sort(
-          (a, b) =>
-            severityRank[a.severity] - severityRank[b.severity] || b.created_at - a.created_at,
-        )
-        .slice(0, 3),
-    [alerts.data],
-  );
+  const visible = useMemo(() => dashboardAlerts(alerts.data ?? [], userId), [alerts.data, userId]);
 
-  const handleDismissAlert = async (id: number) => {
-    await markAlertRead(id);
-    void invalidateAlerts(queryClient);
+  const dismiss = async (id: number) => {
+    try {
+      await markAlertRead(id);
+      void invalidateAlerts(queryClient);
+    } catch (e) {
+      toast.error(`Couldn't dismiss: ${extractError(e)}`);
+    }
   };
 
   return (
-    <div className="mx-auto w-full max-w-screen-xl min-w-0 space-y-4">
+    <div className="mx-auto w-full max-w-screen-xl min-w-0 space-y-3">
       <PageHeader
         title="Dashboard"
         description={canReadBusiness
@@ -126,42 +167,57 @@ export function Dashboard() {
         ) : null}
       </PageHeader>
 
-      {alerts.error ? (
-        <LoadError
-          compact
-          error={alerts.error}
-          title={alerts.data ? "Couldn't refresh alerts" : "Couldn't load alerts"}
-          onRetry={() => void alerts.refetch()}
-        />
+      <QuickActionsBar role={role} dayCloseOverdue={Boolean(dayClose.data?.overdue)} />
+
+      {canReadDayClose ? (
+        dayClose.error && !dayClose.data ? (
+          <LoadError compact error={dayClose.error} title="Couldn't load day-close status" onRetry={() => void dayClose.refetch()} />
+        ) : dayClose.data ? (
+          <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+            <span>{dayClose.data.latest ? `Last close: ${formatYyyymmdd(dayClose.data.latest)}` : "No day closed yet"}</span>
+            {dayClose.data.latest === yesterday ? <span>· Today open</span> : null}
+            {dayClose.data.overdue ? <Badge variant="warning" size="sm">Overdue</Badge> : null}
+          </p>
+        ) : null
       ) : null}
 
-      {topAlerts.length > 0 && (
-        <section aria-label="Alerts" className="space-y-3">
-          {topAlerts.map((alert) => (
+      {canReadAlerts && alerts.error && !alerts.data ? (
+        <LoadError compact error={alerts.error} title="Couldn't load alerts" onRetry={() => void alerts.refetch()} />
+      ) : null}
+
+      {visible.shown.length > 0 || visible.lowStock > 0 ? (
+        <section aria-label="Alerts" className="space-y-2">
+          {visible.shown.map((alert) => (
             <Alert
               key={alert.id}
               title={alert.title}
               variant={severityToAlertVariant[alert.severity]}
-              onDismiss={() => handleDismissAlert(alert.id)}
+              onDismiss={() => void dismiss(alert.id)}
             >
-              {alert.message}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>{alert.message}</span>
+                <Button type="button" size="sm" variant="outline" onClick={() => setHash(alertHref(alert))}>
+                  {alert.kind === "day_close_overdue" ? "Close Day" : "Open"}
+                </Button>
+              </div>
             </Alert>
           ))}
+          {visible.lowStock > 0 ? (
+            <Alert variant="warning" title={`${visible.lowStock} item${visible.lowStock === 1 ? "" : "s"} at or below minimum stock`}>
+              <div className="flex justify-end">
+                <Button type="button" size="sm" variant="outline" onClick={() => setDashTab("inventory")}>
+                  Reorder list
+                </Button>
+              </div>
+            </Alert>
+          ) : null}
+          {visible.more > 0 ? (
+            <p className="text-xs text-muted-foreground">+{visible.more} more in the bell</p>
+          ) : null}
         </section>
-      )}
-
-      {dayClose.error ? (
-        <LoadError
-          compact
-          error={dayClose.error}
-          title={dayClose.data ? "Couldn't refresh day-close status" : "Couldn't load day-close status"}
-          onRetry={() => void dayClose.refetch()}
-        />
       ) : null}
 
-      <QuickActionsBar role={role} dayCloseOverdue={Boolean(dayClose.data?.overdue)} />
-
-      <Suspense fallback={<SkeletonRow count={4} />}>
+      <Suspense fallback={<DashboardSkeleton />}>
         {dashTab === "business" && canReadBusiness ? <BusinessTab /> : <InventoryTab />}
       </Suspense>
     </div>

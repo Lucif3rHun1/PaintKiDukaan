@@ -43,19 +43,28 @@ function alertTitle(alert: Alert): string {
   return alert.title;
 }
 
-/** Where a row click lands. Low stock and flagged customers open the lists until item and ledger pages exist. */
-function alertHref(alert: Alert): string {
+/** Where a row click (or the dashboard's Open) lands. */
+export function alertHref(alert: Alert): string {
+  const id = Number(alert.entity_id);
+  const hasId = Number.isInteger(id) && id > 0;
   switch (alert.kind) {
     case "sale_edited":
-    case "sale_voided": {
-      const id = Number(alert.entity_id);
-      return Number.isInteger(id) && id > 0 ? routes.sale(id) : routes.sales;
+    case "sale_voided":
+      return hasId ? routes.sale(id) : routes.sales;
+    case "day_close_overdue": {
+      // entity_id is "<user_id>/<day at 00:00 UTC in ms>" (alerts.rs).
+      const ms = Number(alert.entity_id?.split("/")[1]);
+      return routes.newDayClose(Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString().slice(0, 10) : undefined);
     }
-    case "day_close_overdue": return routes.dayClose;
     case "backup_overdue": return routes.settings("system/backup");
-    case "low_stock": return routes.items;
+    case "low_stock": return hasId ? routes.item(id) : routes.items;
     case "flagged_customer": return routes.customers;
   }
+}
+
+/** Read by this user; `read_by` holds every user's reads. */
+export function isAlertReadBy(alert: Alert, userId: number | undefined): boolean {
+  return userId !== undefined && String(userId) in alert.read_by;
 }
 
 interface AlertBellProps {
@@ -72,6 +81,7 @@ export function AlertBell({ currentRole }: AlertBellProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const queryClient = useQueryClient();
+  const userId = useSecurity((s) => s.session.user?.id);
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: [...ALERTS_QUERY_KEY, "withCount"],
@@ -213,7 +223,7 @@ export function AlertBell({ currentRole }: AlertBellProps) {
             )}
 
             {alerts.map((alert) => {
-              const isRead = Object.keys(alert.read_by).length > 0;
+              const isRead = isAlertReadBy(alert, userId);
               return (
                 <div
                   key={alert.id}

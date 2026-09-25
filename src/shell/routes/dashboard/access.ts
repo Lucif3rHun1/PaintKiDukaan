@@ -3,30 +3,16 @@ import type { Role } from "../../../lib/security/state";
 export type DashTab = "inventory" | "business";
 export type QuickActionId =
   | "new-sale"
+  | "new-return"
   | "new-inward"
   | "day-close"
-  | "add-customer"
-  | "scan-barcode"
-  | "reports"
   | "items"
   | "barcodes";
 
 const BUSINESS_TABS = ["business", "inventory"] as const;
 const STOCKER_TABS = ["inventory"] as const;
-const OWNER_ACTIONS = [
-  "new-sale",
-  "new-inward",
-  "day-close",
-  "add-customer",
-  "scan-barcode",
-  "reports",
-] as const;
-const CASHIER_ACTIONS = [
-  "new-sale",
-  "new-inward",
-  "add-customer",
-  "scan-barcode",
-] as const;
+const OWNER_ACTIONS = ["new-sale", "new-return", "new-inward", "day-close"] as const;
+const CASHIER_ACTIONS = ["new-sale", "new-return", "new-inward"] as const;
 const STOCKER_ACTIONS = ["items", "barcodes"] as const;
 
 export function dashboardTabsForRole(role: Role): readonly DashTab[] {

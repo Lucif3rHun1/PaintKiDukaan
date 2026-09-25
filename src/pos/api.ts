@@ -156,7 +156,7 @@ export const inventoryTurnover = (): Promise<InventoryTurnoverReport> =>
 export const receivableAging = (): Promise<ReceivableAgingReport> =>
   isTauri()
     ? tauriInvoke<ReceivableAgingReport>("cmd_receivable_aging")
-    : Promise.resolve({ bucket_0_30: 0, bucket_31_60: 0, bucket_61_90: 0, bucket_91_plus: 0 });
+    : Promise.resolve({ bucket_0_30: 0, bucket_31_60: 0, bucket_61_90: 0, bucket_91_plus: 0, bucket_opening: 0 });
 
 // ── PR-5: paged list + summary wrappers ──────────────────────────────────
 

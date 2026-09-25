@@ -1,20 +1,20 @@
 import { type ReactNode } from "react";
 
-import { LoadError, SkeletonRow } from "../../../components/ui";
+import { LoadError, Skeleton, SkeletonRow, periodLabel, type PeriodRange } from "../../../components/ui";
+import { localYyyymmdd, shiftDaysLocal } from "../../../lib/date";
+import { INLINE_ERROR_META } from "../../../lib/query";
+import type { DailySalesRow } from "../../../pos/types";
 
-interface RowProps {
-  icon: React.ElementType<{ className?: string }>;
-  label: string;
-  value: ReactNode;
-}
+/** A card header's "All" / "View all" link. */
+export const HEADER_LINK_CLASS = "text-xs font-medium text-primary hover:underline";
 
-export function Row({ icon: Icon, label, value }: RowProps) {
+/** Every dashboard query: refreshed every 32s, errors shown in the card. */
+export const DASH_QUERY_OPTS = { refetchInterval: 32_000, meta: INLINE_ERROR_META };
+
+export function Row({ label, value }: { label: ReactNode; value: ReactNode }) {
   return (
     <div className="flex items-center justify-between gap-3">
-      <span className="flex items-center gap-2 text-muted-foreground">
-        <Icon className="h-4 w-4" />
-        {label}
-      </span>
+      <span className="text-muted-foreground">{label}</span>
       <span className="font-medium tabular-nums">{value}</span>
     </div>
   );
@@ -59,4 +59,53 @@ export function QueryRegion({
       {error ? <LoadError compact error={error} title="Couldn't refresh" onRetry={onRetry} className="pt-1" /> : null}
     </>
   );
+}
+
+/** A KPI footer figure fed by its own queries: a failed input shows "—" and Retry on this line only. */
+export function lineValue(queries: RegionQuery[], render: () => ReactNode): ReactNode {
+  const { loading, error, onRetry } = regionState(...queries);
+  if (loading) return <Skeleton className="h-3.5 w-14" />;
+  if (queries.some((q) => q.data === undefined)) {
+    return error ? (
+      <span>
+        —{" "}
+        <button type="button" onClick={onRetry} className="text-xs font-normal text-destructive hover:underline">
+          Retry
+        </button>
+      </span>
+    ) : (
+      "—"
+    );
+  }
+  return render();
+}
+
+/** The chart's days: the period itself, except Today widens to the last 7 days and All time shows the last 30. */
+export function chartRange(period: PeriodRange, today: string): PeriodRange & { label: string } {
+  if (period.from === today && period.to === today) return { from: shiftDaysLocal(6), to: today, label: "last 7 days" };
+  if (!period.from && !period.to) return { from: shiftDaysLocal(29), to: today, label: "last 30 days" };
+  return { ...period, label: periodLabel(period) };
+}
+
+/** Every local calendar day from `from` to `to`, inclusive, as YYYY-MM-DD. */
+export function datesBetween(from: string, to: string): string[] {
+  const [y, m, d] = from.split("-").map(Number);
+  const dates: string[] = [];
+  for (const day = new Date(y, m - 1, d); ; day.setDate(day.getDate() + 1)) {
+    const ymd = localYyyymmdd(day);
+    if (ymd > to) return dates;
+    dates.push(ymd);
+  }
+}
+
+/** Money taken at the counter: every bill payment mode except "balance", which goes on the customer's khata. */
+export function counterCollected(rows: readonly DailySalesRow[]): number {
+  return rows.reduce((sum, row) => sum + row.by_mode.reduce((s, m) => (m.mode === "balance" ? s : s + m.amount), 0), 0);
+}
+
+/** Reorder order: negative stock, then out of stock, then the lowest quantity against its minimum. */
+export function sortReorder<T extends { current_qty: number; min_stock: number }>(items: readonly T[]): T[] {
+  const rank = (i: T) => (i.current_qty < 0 ? 0 : i.current_qty === 0 ? 1 : 2);
+  const ratio = (i: T) => (i.min_stock > 0 ? i.current_qty / i.min_stock : i.current_qty);
+  return [...items].sort((a, b) => rank(a) - rank(b) || ratio(a) - ratio(b));
 }

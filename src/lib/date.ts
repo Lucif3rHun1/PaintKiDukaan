@@ -21,11 +21,7 @@ export function formatDateForDisplay(date: string | number | Date | null | undef
  * perceives themselves to be working in.
  */
 export function todayLocalYyyymmdd(): string {
-  const d = new Date();
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
+  return localYyyymmdd(new Date());
 }
 
 /** True for a real calendar date (YYYY-MM-DD) that is today or earlier, local. */
@@ -46,10 +42,11 @@ export function fyStartLocal(): string {
 export function shiftDaysLocal(daysBack: number): string {
   const d = new Date();
   d.setDate(d.getDate() - daysBack);
-  return todayLocalYyyymmddFrom(d);
+  return localYyyymmdd(d);
 }
 
-function todayLocalYyyymmddFrom(d: Date): string {
+/** `d`'s local calendar date as YYYY-MM-DD. */
+export function localYyyymmdd(d: Date): string {
   const yyyy = d.getFullYear();
   const mm = String(d.getMonth() + 1).padStart(2, "0");
   const dd = String(d.getDate()).padStart(2, "0");

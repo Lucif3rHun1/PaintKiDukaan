@@ -54,6 +54,8 @@ export interface ReceivableAgingReport {
   bucket_31_60: number;
   bucket_61_90: number;
   bucket_91_plus: number;
+  /** Owed by customers with no unpaid bill: only their opening balance is left. */
+  bucket_opening: number;
 }
 
 
@@ -66,7 +68,8 @@ export interface StockHealthSummary {
   retail_value_paise: number;
 }
 export interface TopCustomerRow {
-  customer_id: number;
+  /** null for walk-in bills. */
+  customer_id: number | null;
   name: string;
   total_value: number;
   bill_count: number;

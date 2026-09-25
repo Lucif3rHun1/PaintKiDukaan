@@ -17,7 +17,6 @@ import {
   BarcodeThumb,
   Button,
   Card,
-  ConcernCard,
   DataTable,
   DatePicker,
   EmptyState,
@@ -213,8 +212,17 @@ export function PrimitiveShowcase() {
 
         <Section title="Tier C · responsive composition" description="Dense lists remain flat; focal summaries rise; long content truncates or wraps without viewport overflow.">
           <div className="grid gap-3 lg:grid-cols-2">
-            <TopItemsCard title="Top items" subtitle="Long labels and tabular values" items={showcaseTopItems} badgeTone="primary" />
-            <ConcernCard title="Stock concerns" subtitle="Risk plus explicit text" items={showcaseConcerns} statusFn={(item) => item.stock === 0 ? "destructive" : "warning"} renderStatus={(item) => `${item.stock} remaining`} />
+            <TopItemsCard title="Top items" subtitle="Long labels and tabular values" columns={[{ label: "Item" }, { label: "Stock" }, { label: "Price", width: "w-24" }]} items={showcaseTopItems} badgeTone="primary" />
+            <TopItemsCard
+              title="Stock concerns"
+              subtitle="Unranked worklist with a status column"
+              columns={[{ label: "Item" }, { label: "Status", width: "w-24" }]}
+              ranked={false}
+              items={showcaseConcerns.map((item) => ({
+                ...item,
+                cells: [<Badge key="status" variant={item.stock === 0 ? "danger" : "warning"} size="sm">{item.stock} remaining</Badge>],
+              }))}
+            />
           </div>
           <Card>
             <Card.Header><h3 className="text-base font-semibold">Barcode preview and passive content</h3></Card.Header>

@@ -48,14 +48,12 @@ export const showcaseSelectOptions = [
 export const showcaseTopItems = showcaseItems.map((item) => ({
   id: item.id,
   name: item.name,
-  subtitle: `${item.sku} · ${item.stock} ${item.unit}`,
-  value: `₹${(item.pricePaise / 100).toLocaleString("en-IN", { minimumFractionDigits: 2 })}`,
+  cells: [`${item.stock} ${item.unit}`, `₹${(item.pricePaise / 100).toLocaleString("en-IN", { minimumFractionDigits: 2 })}`],
 }));
 
 export const showcaseConcerns = showcaseItems.slice(1).map((item) => ({
   id: item.id,
   name: item.name,
-  status: item.status,
   stock: item.stock,
 }));
 

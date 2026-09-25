@@ -852,6 +852,13 @@ pub fn stock_low_sql(qty: &str, min: &str) -> String {
     format!("({qty} > 0 AND {min} > 0 AND {qty} <= {min})")
 }
 
+/// "Needs reordering": at or below the minimum, with a never-stocked item at 0.
+/// One rule for the low-stock alerts, `list_items(low_stock_only)` (the
+/// dashboard's reorder list) and the items list's `stock_state=reorder`.
+pub fn stock_reorder_sql(qty: &str, min: &str) -> String {
+    format!("({qty} <= {min})")
+}
+
 pub fn stock_health_summary(db: &Db) -> Result<StockHealthSummary, ReportsError> {
     let low = stock_low_sql("total_qty", "min_stock");
     db.with_conn(|c| -> Result<StockHealthSummary, ReportsError> {
@@ -862,7 +869,8 @@ pub fn stock_health_summary(db: &Db) -> Result<StockHealthSummary, ReportsError>
                 COALESCE(SUM(CASE WHEN {low} THEN 1 ELSE 0 END), 0) AS low_count,
                 COALESCE(SUM(CASE WHEN total_qty = 0 THEN 1 ELSE 0 END), 0) AS zero_count,
                 COALESCE(SUM(CASE WHEN total_qty < 0 THEN 1 ELSE 0 END), 0) AS negative_count,
-                CAST(COALESCE(SUM(CASE WHEN total_qty > 0 THEN total_qty * retail_price_paise ELSE 0 END), 0) AS INTEGER) AS retail_value_paise
+                -- Negative rows count too, so this matches the stock-by-group totals.
+                CAST(COALESCE(SUM(total_qty * retail_price_paise), 0) AS INTEGER) AS retail_value_paise
              FROM (
                 SELECT i.id, i.min_stock, i.retail_price_paise,
                        COALESCE(SUM(sb.qty), 0) AS total_qty
@@ -915,16 +923,17 @@ pub fn dead_stock(db: &Db, days_idle: i64) -> Result<Vec<DeadStockRow>, ReportsE
         let threshold_ms =
             chrono::Utc::now().timestamp_millis() - days_idle.saturating_mul(86_400_000);
         let mut stmt = c.prepare(
+            // Last sale as a subquery: joining the movements would repeat each
+            // stock_balances row once per sale and inflate SUM(sb.qty).
             "SELECT i.id, COALESCE(b.name || ' · ' || i.name, i.name), COALESCE(SUM(sb.qty), 0) AS current_qty,
-                    MAX(sm.created_at) AS last_sale_ms
+                    (SELECT MAX(sm.created_at) FROM stock_movements sm
+                     WHERE sm.item_id = i.id AND sm.ref_kind = 'sale') AS last_sale_ms
              FROM items i
              LEFT JOIN brands b ON b.id = i.brand_id
              LEFT JOIN stock_balances sb ON sb.item_id = i.id
-LEFT JOIN stock_movements sm
-                   ON sm.item_id = i.id AND sm.ref_kind = 'sale' AND sm.created_at >= ?1
              WHERE i.is_active = 1 AND i.created_at <= ?1
              GROUP BY i.id
-             HAVING current_qty > 0 AND last_sale_ms IS NULL
+             HAVING current_qty > 0 AND (last_sale_ms IS NULL OR last_sale_ms < ?1)
              ORDER BY COALESCE(b.name || ' · ' || i.name, i.name)
              LIMIT 50",
         )?;
@@ -1182,56 +1191,49 @@ pub struct ReceivableAgingReport {
     pub bucket_31_60: i64,
     pub bucket_61_90: i64,
     pub bucket_91_plus: i64,
+    /// Owed by customers with no unpaid bill: only their opening balance is left.
+    pub bucket_opening: i64,
 }
 
 pub fn receivable_aging(db: &Db) -> Result<ReceivableAgingReport, ReportsError> {
+    // Same balance as the customer list, aged by the oldest bill still unpaid
+    // after payments and credit settle it (`bill_paid`). A customer who owes
+    // only their opening balance has no such bill and goes in its own bucket.
+    let sql = format!(
+        "{cte}, customer_balances AS (
+            SELECT {outstanding} AS outstanding,
+                   (SELECT MIN(s2.date)
+                    FROM sales s2 JOIN bill_paid bp ON bp.sale_id = s2.id
+                    WHERE s2.customer_id = c.id AND s2.status = 'final' AND s2.total > bp.paid)
+                       AS oldest_unpaid_date
+            FROM customers c
+        ),
+        bucketed AS (
+            SELECT outstanding,
+                   CAST(julianday(date('now', 'localtime')) - julianday(oldest_unpaid_date) AS INTEGER) AS days_old
+            FROM customer_balances
+            WHERE outstanding > 0
+        )
+        SELECT
+            COALESCE(SUM(CASE WHEN days_old <= 30 THEN outstanding ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN days_old > 30 AND days_old <= 60 THEN outstanding ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN days_old > 60 AND days_old <= 90 THEN outstanding ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN days_old > 90 THEN outstanding ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN days_old IS NULL THEN outstanding ELSE 0 END), 0)
+        FROM bucketed",
+        cte = crate::commands::customers::bill_paid_cte(),
+        outstanding = crate::commands::customers::OUTSTANDING_SQL,
+    );
     db.with_conn(|c| -> Result<ReceivableAgingReport, ReportsError> {
-        let row = c.query_row(
-            "WITH customer_balances AS (
-                SELECT
-                    c.id,
-                    COALESCE(c.opening_balance_paise, 0)
-                        + COALESCE((SELECT SUM(s.total - s.paid_amount)
-                                    FROM sales s
-                                    WHERE s.customer_id = c.id AND s.status = 'final'), 0)
-                        - COALESCE((SELECT SUM(cp.amount_paise)
-                                    FROM customer_payments cp
-                                    WHERE cp.customer_id = c.id), 0)
-                        AS outstanding,
-                    (SELECT MIN(s2.date)
-                     FROM sales s2
-                     WHERE s2.customer_id = c.id
-                       AND s2.status = 'final'
-                       AND s2.total > s2.paid_amount) AS oldest_unpaid_date
-                FROM customers c
-            ),
-            bucketed AS (
-                SELECT
-                    outstanding,
-                    CASE
-                        WHEN oldest_unpaid_date IS NULL THEN 999
-                        ELSE CAST(julianday(date('now', 'localtime'))
-                                  - julianday(oldest_unpaid_date) AS INTEGER)
-                    END AS days_old
-                FROM customer_balances
-                WHERE outstanding > 0
-            )
-            SELECT
-                COALESCE(SUM(CASE WHEN days_old <= 30 THEN outstanding ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN days_old > 30 AND days_old <= 60 THEN outstanding ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN days_old > 60 AND days_old <= 90 THEN outstanding ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN days_old > 90 OR days_old = 999 THEN outstanding ELSE 0 END), 0)
-            FROM bucketed",
-            [],
-            |r| {
-                Ok(ReceivableAgingReport {
-                    bucket_0_30: r.get(0)?,
-                    bucket_31_60: r.get(1)?,
-                    bucket_61_90: r.get(2)?,
-                    bucket_91_plus: r.get(3)?,
-                })
-            },
-        )?;
+        let row = c.query_row(&sql, [], |r| {
+            Ok(ReceivableAgingReport {
+                bucket_0_30: r.get(0)?,
+                bucket_31_60: r.get(1)?,
+                bucket_61_90: r.get(2)?,
+                bucket_91_plus: r.get(3)?,
+                bucket_opening: r.get(4)?,
+            })
+        })?;
         Ok(row)
     })
 }
@@ -1785,5 +1787,78 @@ mod tests {
         assert_eq!((h.total_active_items, h.healthy_count, h.retail_value_paise), (0, 0, 0));
         let a = inventory_aging(&db).expect("aging");
         assert_eq!((a.bucket_0_30, a.bucket_91_plus), (0, 0));
+    }
+
+    #[test]
+    fn receivable_aging_uses_bill_paid_and_splits_opening() {
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        seed(&db);
+        db.with_conn(|c| -> anyhow::Result<()> {
+            let bill = |no: &str, cust: i64, days: i64, total: i64, paid: i64| {
+                c.execute(
+                    "INSERT INTO sales (no, customer_id, date, status, subtotal, total, paid_amount, user_id)
+                     VALUES (?1, ?2, date('now', 'localtime', ?3), 'final', ?4, ?4, ?5, 1)",
+                    params![no, cust, format!("-{days} days"), total, paid],
+                )
+            };
+            // A: an on-account payment settles the old bill, so A ages by the recent one.
+            bill("A1", 1, 100, 20_000, 0)?;
+            bill("A2", 1, 5, 7_000, 0)?;
+            c.execute(
+                "INSERT INTO customer_payments (customer_id, mode, amount_paise, created_at) VALUES (1, 'cash', 20000, 0)",
+                [],
+            )?;
+            // B: the whole balance ages by the oldest unpaid bill.
+            bill("B1", 2, 100, 20_000, 0)?;
+            bill("B2", 2, 10, 10_000, 4_000)?;
+            // C: opening balance only.
+            c.execute("UPDATE customers SET opening_balance_paise = 5000 WHERE id = 3", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let a = receivable_aging(&db).expect("aging");
+        assert_eq!(
+            (a.bucket_0_30, a.bucket_31_60, a.bucket_61_90, a.bucket_91_plus, a.bucket_opening),
+            (7_000, 0, 0, 26_000, 5_000)
+        );
+    }
+
+    #[test]
+    fn dead_stock_reports_last_sale_and_stock_value_counts_negative_rows() {
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        seed(&db);
+        db.with_conn(|c| -> anyhow::Result<()> {
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, last_movement_id, updated_at) VALUES (1, 1, 3, NULL, 0)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, last_movement_id, updated_at) VALUES (2, 1, 2, NULL, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let _ = sell(&db, "2026-06-19", 10000, "cash");
+        let _ = sell(&db, "2026-06-19", 10000, "cash");
+        // Sold just now: not dead yet.
+        assert!(dead_stock(&db, 60).unwrap().iter().all(|r| r.item_id != 1));
+
+        // Movements are append-only, so age them by moving the cutoff to now.
+        let last_ms: i64 = db
+            .with_conn(|c| c.query_row("SELECT MAX(created_at) FROM stock_movements WHERE ref_kind = 'sale'", [], |r| r.get(0)))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let dead = dead_stock(&db, 0).unwrap();
+        let red = dead.iter().find(|r| r.item_id == 1).expect("item 1 dead");
+        // Two sales must not double the on-hand qty.
+        assert_eq!((red.current_qty, red.last_sale_ms), (1.0, Some(last_ms)));
+        let blue = dead.iter().find(|r| r.item_id == 2).expect("item 2 dead");
+        assert_eq!(blue.last_sale_ms, None);
+
+        db.with_conn(|c| c.execute("UPDATE stock_balances SET qty = -1 WHERE item_id = 2", []))
+            .unwrap();
+        // 1 × ₹100 − 1 × ₹150: negative stock lowers the value.
+        assert_eq!(stock_health_summary(&db).unwrap().retail_value_paise, 10_000 - 15_000);
     }
 }

@@ -1127,6 +1127,38 @@ fn list_paged_stock_state_filters_low_out_negative() {
 }
 
 #[test]
+fn list_items_low_stock_only_matches_the_alert_rule() {
+    let app = app_with_role("owner");
+    let mk = |barcode: &str| {
+        let mut n = sample_new_item(0, 0);
+        n.barcode = Some(barcode.into());
+        n.min_stock = Some(5.0);
+        items::create_item(app.state::<AppState>(), n).unwrap().id
+    };
+    let (never, low, fine) = (mk("8900000301"), mk("8900000302"), mk("8900000303"));
+    app.state::<AppState>().db.lock().unwrap().as_ref().unwrap().with_raw(|c| {
+        for (id, qty) in [(low, 2.0), (fine, 9.0)] {
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, updated_at) VALUES (?1, ?2, ?3, 0)",
+                rusqlite::params![id, LOCATION_ID, qty],
+            )
+            .unwrap();
+        }
+    });
+    let f = ItemFilter { low_stock_only: true, ..Default::default() };
+    let mut ids: Vec<i64> = items::list_items(app.state::<AppState>(), f).unwrap().iter().map(|r| r.id).collect();
+    // A never-stocked item with a minimum needs reordering too.
+    assert!(ids.contains(&never) && ids.contains(&low) && !ids.contains(&fine), "{ids:?}");
+    // The dashboard's "View all" (#/items?stock=reorder) lists the same items.
+    let mut q = blank_list_query();
+    q.filters.insert("stock_state".into(), serde_json::Value::from("reorder"));
+    let mut paged: Vec<i64> = items::cmd_list_items_paged(app.state::<AppState>(), q).unwrap().rows.iter().map(|r| r.id).collect();
+    ids.sort_unstable();
+    paged.sort_unstable();
+    assert_eq!(paged, ids);
+}
+
+#[test]
 fn update_null_clears_and_absent_keeps() {
     let p: ItemUpdate = serde_json::from_str(r#"{"promo_price_paise":null,"position":null}"#).unwrap();
     assert_eq!((p.promo_price_paise, p.position, p.category), (Some(None), Some(None), None));
