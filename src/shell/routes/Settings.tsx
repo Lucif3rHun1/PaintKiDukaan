@@ -1,195 +1,94 @@
-import { useEffect, useMemo, useSyncExternalStore, type ComponentType } from "react";
-import {
-  BadgeIndianRupee,
-  Building2,
-  ChevronLeft,
-  ClipboardList,
-  DatabaseBackup,
-  HardDrive,
-  MapPin,
-  Monitor,
-  PaintBucket,
-  RefreshCw,
-  ScanLine,
-  ShieldCheck,
-  Tags,
-  Users,
-  type LucideIcon,
-} from "lucide-react";
+import { useEffect, useSyncExternalStore, type ComponentType } from "react";
 
-import { SETTINGS_CATEGORIES, type SettingsCategoryId } from "../settingsCategories";
-import { Button, PageHeader } from "../../components/ui";
+import { PageHeader, Select, cn } from "../../components/ui";
 import { setHash } from "../../lib/navigate";
-import { CustomerTypesSettings, LocationsSettings, CatalogSettingsCombined } from "./settings/CatalogSettings";
-import { HardwareSettings } from "./settings/HardwareSettings";
-import { SettingsCategory } from "./settings/SettingsCategory";
-import { ShopInfoSettings, CurrencySettings } from "./settings/ShopSettings";
-import { BackupSettings, MasterHealthSettings, OwnerSecuritySettings, SecuritySettings, ThemeSettings } from "./settings/SystemSettings";
+import { routes } from "../../lib/routes";
+import { SETTINGS_PAGES, settingsRedirect, type SettingsPage } from "../routing";
+import { CatalogSettings } from "./settings/CatalogSettings";
+import { PrintersSettings, ScannerSettings } from "./settings/HardwareSettings";
+import { ShopInfoSettings } from "./settings/ShopSettings";
+import { BackupSettings, OwnerSecuritySettings, SecuritySettings, ThemeSettings } from "./settings/SystemSettings";
 import { UsersSettings, DevicesSettings } from "./settings/TeamSettings";
 import { Updates } from "../settings/Updates";
 import type { UpdaterController } from "../hooks/useUpdater";
 
-type SettingsItemId =
-  | "shop-info"
-  | "currency"
-  | "customer-types"
-  | "locations"
-  | "catalog"
-  | "hardware"
-  | "devices"
-  | "users"
-  | "backup"
-  | "security"
-  | "owner-security"
-  | "theme"
-  | "updates"
-  | "master-health";
-
-interface SettingsItem {
-  id: SettingsItemId;
-  category: SettingsCategoryId;
-  title: string;
-  description: string;
-  icon: LucideIcon;
-  Component: ComponentType<{ updater: UpdaterController }>;
-}
-
-interface ParsedSettingsRoute {
-  category: SettingsCategoryId;
-  item: SettingsItemId | null;
-  redirect?: string;
-}
-
-const CATEGORY_DESCRIPTIONS: Record<SettingsCategoryId, string> = {
-  shop: "Identity, currency, and tax defaults for this local shop profile.",
-  catalog: "Manage inventory categories, brands, units, and locations.",
-  printing: "Printers and barcode scanners used for receipts, labels, and stock ops.",
-  team: "Users, devices, and permissions for sign-in.",
-  system: "Backup, security, and health checks.",
+const GROUP_LABELS: Record<string, string> = {
+  shop: "Shop",
+  catalog: "Catalog",
+  printing: "Hardware",
+  team: "Team",
+  system: "System",
 };
 
-const SETTINGS_ITEMS: SettingsItem[] = [
-  { id: "shop-info", category: "shop", title: "Shop info", description: "Name, phone, GSTIN, and address shown on shop documents.", icon: Building2, Component: ShopInfoSettings },
-  { id: "currency", category: "shop", title: "Currency", description: "Currency code, symbol, and decimal display precision.", icon: BadgeIndianRupee, Component: CurrencySettings },
-  { id: "customer-types", category: "catalog", title: "Customer types", description: "Maintain customer groups used in billing and reporting.", icon: Tags, Component: CustomerTypesSettings },
-  { id: "locations", category: "catalog", title: "Locations", description: "Configure stock locations for inventory movement.", icon: MapPin, Component: LocationsSettings },
-  { id: "catalog", category: "catalog", title: "Catalog", description: "Brands, categories, and units used across items and billing.", icon: PaintBucket, Component: CatalogSettingsCombined },
-  { id: "hardware", category: "printing", title: "Hardware", description: "Discover and manage printers (receipt or label) and tune the barcode scanner.", icon: ScanLine, Component: HardwareSettings },
-  { id: "users", category: "team", title: "Users", description: "Create accounts and assign permissions.", icon: Users, Component: UsersSettings },
-  { id: "devices", category: "team", title: "Enrolled devices", description: "Devices allowed to unlock the app and their permissions.", icon: HardDrive, Component: DevicesSettings },
-  { id: "backup", category: "system", title: "Backup", description: "Create protected backups and manage restore points.", icon: DatabaseBackup, Component: BackupSettings },
-  { id: "security", category: "system", title: "Security", description: "Idle auto-lock and lockout policy for this device.", icon: ShieldCheck, Component: SecuritySettings },
-  { id: "owner-security", category: "system", title: "Owner PIN & recovery", description: "Change owner PIN and manage recovery password.", icon: ShieldCheck, Component: OwnerSecuritySettings },
-  { id: "theme", category: "system", title: "Appearance", description: "Theme mode — system, light, or dark.", icon: Monitor, Component: ThemeSettings },
-  { id: "updates", category: "system", title: "Updates", description: "Check the installed version and apply required releases.", icon: RefreshCw, Component: Updates },
-  { id: "master-health", category: "system", title: "Master health", description: "Run diagnostics across data, network, and operations.", icon: ClipboardList, Component: MasterHealthSettings },
-];
+const PAGES: Record<SettingsPage, { title: string; description: string; Component: ComponentType<{ updater: UpdaterController }> }> = {
+  "shop/shop-info": { title: "Shop info", description: "Name, phone, GSTIN and address printed on bills.", Component: ShopInfoSettings },
+  "catalog/catalog": { title: "Catalog lists", description: "Brands, categories, units, locations and customer types.", Component: CatalogSettings },
+  "printing/printers": { title: "Printers", description: "Receipt and label printers used by this computer.", Component: PrintersSettings },
+  "printing/scanner": { title: "Scanner", description: "Tune how barcode scanner input is told apart from typing.", Component: ScannerSettings },
+  "team/users": { title: "Users", description: "Accounts that can sign in, and their roles.", Component: UsersSettings },
+  "team/devices": { title: "Devices", description: "Devices allowed to unlock the app, and their roles.", Component: DevicesSettings },
+  "system/backup": { title: "Backup & restore", description: "Protected backups, test restores and recovery.", Component: BackupSettings },
+  "system/security": { title: "Security", description: "Decoy and duress PINs and emergency response.", Component: SecuritySettings },
+  "system/owner-security": { title: "Owner PIN", description: "Change the owner PIN and the recovery password.", Component: OwnerSecuritySettings },
+  "system/theme": { title: "Appearance", description: "Light, dark, or match the computer.", Component: ThemeSettings },
+  "system/updates": { title: "Updates", description: "The installed version and new releases.", Component: Updates },
+};
 
-const CATEGORY_IDS = new Set<SettingsCategoryId>(SETTINGS_CATEGORIES.map((category) => category.id));
-const ITEM_IDS = new Set<SettingsItemId>(SETTINGS_ITEMS.map((item) => item.id));
+const groupOf = (page: SettingsPage) => page.split("/")[0];
+const GROUPS = [...new Set(SETTINGS_PAGES.map(groupOf))];
 
-function subscribeHashChange(onStoreChange: () => void) {
-  window.addEventListener("hashchange", onStoreChange);
-  return () => window.removeEventListener("hashchange", onStoreChange);
+function subscribeHash(onChange: () => void) {
+  window.addEventListener("hashchange", onChange);
+  return () => window.removeEventListener("hashchange", onChange);
 }
 
-function getHashSnapshot() {
-  return typeof window === "undefined" ? "#/settings/shop" : window.location.hash;
-}
-
-function getServerHashSnapshot() {
-  return "#/settings/shop";
-}
-
-function parseSettingsHash(hash: string): ParsedSettingsRoute {
-  const path = hash.replace(/^#\/?/, "").split("?")[0];
-  const parts = path.split("/").filter(Boolean);
-
-  if (parts[0] !== "settings") {
-    return { category: "shop", item: null, redirect: "#/settings/shop" };
-  }
-
-  const first = parts[1];
-  const second = parts[2];
-
-  if (!first) {
-    return { category: "shop", item: null, redirect: "#/settings/shop" };
-  }
-
-  if (CATEGORY_IDS.has(first as SettingsCategoryId)) {
-    const category = first as SettingsCategoryId;
-    if (second && ITEM_IDS.has(second as SettingsItemId)) {
-      const item = SETTINGS_ITEMS.find((candidate) => candidate.id === second && candidate.category === category);
-      return item ? { category, item: item.id } : { category, item: null };
-    }
-    return { category, item: null };
-  }
-
-  if (ITEM_IDS.has(first as SettingsItemId)) {
-    const item = SETTINGS_ITEMS.find((candidate) => candidate.id === first);
-    return { category: item?.category ?? "shop", item: item?.id ?? null };
-  }
-
-  return { category: "shop", item: null, redirect: "#/settings/shop" };
-}
-
+/** Two panes: the settings rail (a Select below lg) and the open page. */
 export function Settings({ updater }: { updater: UpdaterController }) {
-  const hash = useSyncExternalStore(subscribeHashChange, getHashSnapshot, getServerHashSnapshot);
-  const route = parseSettingsHash(hash);
+  const hash = useSyncExternalStore(subscribeHash, () => window.location.hash);
+  const redirect = settingsRedirect(hash);
 
   useEffect(() => {
-    if (route.redirect && typeof window !== "undefined") {
-      setHash(route.redirect);
-    }
-  }, [route.redirect]);
+    // replace, not assign: Back must not land on a hash that redirects forward again.
+    if (redirect) window.location.replace(redirect);
+  }, [redirect]);
+  if (redirect) return null;
 
-  const category = SETTINGS_CATEGORIES.find((candidate) => candidate.id === route.category) ?? SETTINGS_CATEGORIES[0];
-  const item = route.item ? SETTINGS_ITEMS.find((candidate) => candidate.id === route.item && candidate.category === route.category) ?? null : null;
+  const current = hash.split("?")[0].replace(/^#\/settings\//, "").replace(/\/+$/, "") as SettingsPage;
+  const { title, description, Component } = PAGES[current];
 
-  const categoryItems = useMemo(
-    () => SETTINGS_ITEMS.filter((candidate) => candidate.category === category.id).map((candidate) => ({
-      id: candidate.id,
-      title: candidate.title,
-      description: candidate.description,
-      icon: candidate.icon,
-      href: `#/settings/${category.id}/${candidate.id}`,
-    })),
-    [category.id],
-  );
-
-  if (item) {
-    const Page = item.Component;
-    return (
-      <div className="space-y-5">
-        <SettingsSubPageHeader categoryLabel={category.label} itemTitle={item.title} description={item.description} backHref={`#/settings/${category.id}`} />
-        <Page updater={updater} />
+  return (
+    <div className="flex flex-col gap-4 lg:flex-row lg:gap-6">
+      <nav aria-label="Settings" className="hidden w-[200px] shrink-0 self-start lg:sticky lg:top-0 lg:block">
+        {GROUPS.map((group) => (
+          <div key={group} className="mb-3">
+            <p className="px-2 pb-1 text-xs font-medium text-muted-foreground">{GROUP_LABELS[group]}</p>
+            {SETTINGS_PAGES.filter((page) => groupOf(page) === group).map((page) => (
+              <a
+                key={page}
+                href={routes.settings(page)}
+                aria-current={page === current ? "page" : undefined}
+                className={cn(
+                  "block rounded-md px-2 py-1.5 text-sm text-foreground/80 hover:bg-muted hover:text-foreground",
+                  page === current && "bg-muted font-medium text-foreground",
+                )}
+              >
+                {PAGES[page].title}
+              </a>
+            ))}
+          </div>
+        ))}
+      </nav>
+      <Select
+        aria-label="Settings page"
+        className="lg:hidden"
+        value={current}
+        onChange={(e) => setHash(routes.settings(e.target.value))}
+        options={SETTINGS_PAGES.map((page) => ({ value: page, label: `${GROUP_LABELS[groupOf(page)]} · ${PAGES[page].title}` }))}
+      />
+      <div className="min-w-0 flex-1 space-y-4">
+        <PageHeader title={title} description={description} />
+        <Component updater={updater} />
       </div>
-    );
-  }
-
-  return (
-    <SettingsCategory
-      title={category.label}
-      description={CATEGORY_DESCRIPTIONS[category.id]}
-      items={categoryItems}
-    />
-  );
-}
-
-function SettingsSubPageHeader({ categoryLabel, itemTitle, description, backHref }: { categoryLabel: string; itemTitle: string; description: string; backHref: string }) {
-  return (
-    <PageHeader
-      title={itemTitle}
-      description={`${categoryLabel} settings. ${description}`}
-      accent="slate"
-      actions={
-        <Button type="button" variant="ghost" size="sm" onClick={() => {
-          setHash(backHref);
-        }}>
-          <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-          Back to {categoryLabel}
-        </Button>
-      }
-    />
+    </div>
   );
 }

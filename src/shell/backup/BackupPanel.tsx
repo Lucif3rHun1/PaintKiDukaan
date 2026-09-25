@@ -5,6 +5,7 @@ import { backupNow, listTargets, status } from "./api";
 import type { BackupStatus, BackupTarget } from "../lib/ipc";
 import { RestoreDialog } from "./RestoreDialog";
 import { extractError } from "../../lib/extractError";
+import { toast } from "../../lib/feedback/toast";
 import { Alert, Badge, Button, Card, LoadError, Skeleton } from "../../components/ui";
 
 export function BackupPanel() {
@@ -42,6 +43,7 @@ export function BackupPanel() {
     try {
       await backupNow(passphrase);
       setPassphrase("");
+      toast.success("Backup created");
       refresh();
     } catch (e) {
       setError(extractError(e));
@@ -154,6 +156,7 @@ export function BackupPanel() {
               Restore from file…
             </Button>
           </div>
+          {error ? <Alert variant="destructive" title="Backup action failed">{error}</Alert> : null}
         </Card.Body>
       </Card>
 
@@ -174,8 +177,6 @@ export function BackupPanel() {
           </Card.Body>
         </Card>
       ) : null}
-
-      {error ? <Alert variant="destructive" title="Backup action failed">{error}</Alert> : null}
 
       <RestoreDialog
         open={restoreOpen}

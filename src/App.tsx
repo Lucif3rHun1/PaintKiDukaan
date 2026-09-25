@@ -14,7 +14,7 @@ import { z } from "zod";
 import { FirstLaunch } from "./lib/security/firstLaunch";
 import { LockScreen } from "./lib/security/lockScreen";
 import { RestoreFromRecovery } from "./lib/security/restoreFromRecovery";
-import { type Bootstrap, type User, useSecurity } from "./lib/security/state";
+import { type Bootstrap, LOCKED_SESSION, type User, useSecurity } from "./lib/security/state";
 import { RoleGuard } from "./lib/security/roleGuard";
 import { queryClient } from "./lib/query/queryClient";
 
@@ -122,7 +122,6 @@ const MasterHealthPage = lazy(() =>
 const THIRTY_SECONDS = 30_000;
 const FIFTEEN_MINUTES = 15 * 60 * 1_000;
 const BOOTSTRAP_TIMEOUT_MS = 30_000;
-const LOCKED_SESSION = { user: null, locked: true, pinRole: "real" as const };
 
 const BootstrapUnlockedSchema = z.object({
   kind: z.literal("unlocked"),
@@ -314,10 +313,17 @@ export default function App() {
     };
   }, [phase, setPhase, setSession]);
 
+  /* ── Locked however it happened (button, idle, tray, backend session gone):
+        no shop data stays in the query cache or the window title. ── */
+  useEffect(() => {
+    if (phase === "unlocked") return;
+    queryClient.clear();
+    document.title = "PaintKiDukaan";
+  }, [phase]);
+
   /* ── Lock action ───────────────────────────────────────── */
   async function lockNow() {
     try { await lock(); } catch { /* backend already dropped the session (idle expiry, e.g. after sleep) */ } finally {
-      queryClient.clear();
       setSession(LOCKED_SESSION);
       setPhase("locked");
     }
@@ -327,7 +333,6 @@ export default function App() {
     try {
       setLoginUsers(await securityLogoutForSwitch());
     } finally {
-      queryClient.clear();
       setSession(LOCKED_SESSION);
       setPhase("locked");
     }

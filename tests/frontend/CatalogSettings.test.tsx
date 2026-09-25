@@ -6,10 +6,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 const ipcMocks = vi.hoisted(() => ({
   addLocation: vi.fn(),
   removeLocation: vi.fn(),
-  listSubLocations: vi.fn(),
   createSubLocation: vi.fn(),
   deactivateSubLocation: vi.fn(),
-  listCustomerTypes: vi.fn(),
   addCustomerType: vi.fn(),
   removeCustomerType: vi.fn(),
 }));
@@ -26,11 +24,15 @@ const unitsApiMocks = vi.hoisted(() => ({
 
 const locationsApiMocks = vi.hoisted(() => ({
   listLocations: vi.fn(),
+  listSubLocations: vi.fn(),
   renameLocation: vi.fn(),
 }));
 
+const customerTypesApiMocks = vi.hoisted(() => ({ listCustomerTypes: vi.fn() }));
+
 vi.mock("../../src/shell/lib/ipc", () => ({ ipc: ipcMocks }));
 vi.mock("../../src/domain/locations/api", () => locationsApiMocks);
+vi.mock("../../src/domain/customerTypes/api", () => customerTypesApiMocks);
 vi.mock("../../src/domain/units/api", () => unitsApiMocks);
 vi.mock("../../src/lib/feedback/toast", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
@@ -75,17 +77,14 @@ const SAMPLE_UNITS = [
 ];
 
 beforeEach(() => {
-  tauriInvokeMock.mockReset().mockImplementation((cmd: string) => {
-    if (cmd === "list_locations") return Promise.resolve([]);
-    return Promise.resolve(undefined);
-  });
+  tauriInvokeMock.mockReset().mockResolvedValue(undefined);
   locationsApiMocks.listLocations.mockReset().mockResolvedValue([]);
   ipcMocks.addLocation.mockReset().mockResolvedValue(undefined);
   ipcMocks.removeLocation.mockReset().mockResolvedValue(undefined);
-  ipcMocks.listSubLocations.mockReset().mockResolvedValue([]);
+  locationsApiMocks.listSubLocations.mockReset().mockResolvedValue([]);
   ipcMocks.createSubLocation.mockReset().mockResolvedValue(undefined);
   ipcMocks.deactivateSubLocation.mockReset().mockResolvedValue(undefined);
-  ipcMocks.listCustomerTypes.mockReset().mockResolvedValue([]);
+  customerTypesApiMocks.listCustomerTypes.mockReset().mockResolvedValue([]);
   ipcMocks.addCustomerType.mockReset().mockResolvedValue([]);
   ipcMocks.removeCustomerType.mockReset().mockResolvedValue([]);
   unitsApiMocks.listSaleUnits.mockReset().mockResolvedValue([]);
@@ -119,10 +118,7 @@ describe("LocationsSettings", () => {
 
   it("removes a location", async () => {
     const user = userEvent.setup();
-    tauriInvokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "list_locations") return Promise.resolve(SAMPLE_LOCATIONS);
-      return Promise.resolve(undefined);
-    });
+    locationsApiMocks.listLocations.mockResolvedValue(SAMPLE_LOCATIONS);
     render(<LocationsSettings />, { wrapper: createWrapper() });
 
     await screen.findByText("Warehouse");
@@ -243,5 +239,39 @@ describe("CatalogUnitsSettings", () => {
     render(<CatalogUnitsSettings />, { wrapper: createWrapper() });
     await screen.findByText("No sale units");
     expect(screen.getByRole("button", { name: "Add sale unit" })).toBeDisabled();
+  });
+});
+
+describe("catalog load errors", () => {
+  it("shows Retry instead of an empty list when locations fail to load", async () => {
+    const user = userEvent.setup();
+    locationsApiMocks.listLocations.mockRejectedValueOnce(new Error("db offline")).mockResolvedValue(SAMPLE_LOCATIONS);
+    render(<LocationsSettings />, { wrapper: createWrapper() });
+
+    expect(await screen.findByText("Couldn't load locations")).toBeInTheDocument();
+    expect(screen.queryByText("No locations configured")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Warehouse")).toBeInTheDocument();
+  });
+
+  it("shows a sub-location load error inside its location, with Retry", async () => {
+    const user = userEvent.setup();
+    locationsApiMocks.listLocations.mockResolvedValue(SAMPLE_LOCATIONS);
+    locationsApiMocks.listSubLocations.mockRejectedValueOnce(new Error("db offline")).mockResolvedValue([]);
+    render(<LocationsSettings />, { wrapper: createWrapper() });
+
+    await user.click(await screen.findByRole("button", { name: /^Warehouse/ }));
+    expect(await screen.findByText("Couldn't load sub-locations")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByText("Couldn't load sub-locations")).not.toBeInTheDocument());
+    expect(locationsApiMocks.listSubLocations).toHaveBeenCalledWith(1);
+  });
+
+  it("shows Retry instead of an empty list when customer types fail to load", async () => {
+    customerTypesApiMocks.listCustomerTypes.mockRejectedValue(new Error("db offline"));
+    render(<CustomerTypesSettings />, { wrapper: createWrapper() });
+
+    expect(await screen.findByText("Couldn't load customer types")).toBeInTheDocument();
+    expect(screen.queryByText("No customer types configured")).not.toBeInTheDocument();
   });
 });

@@ -24,7 +24,6 @@ import { useGlobalShortcuts } from "../lib/shortcuts/useGlobalShortcuts";
 import type { UpdaterController } from "./hooks/useUpdater";
 import { NAV, type NavEntry } from "./nav";
 import { parseHash, type Route } from "./routing";
-import { categoryForSettingsItemHash } from "./settingsCategories";
 
 interface AppShellUser {
   name?: string;
@@ -82,20 +81,20 @@ function hasPageHeader(route: Route): boolean {
     case "sales":
     case "inward":
     case "formulas":
+    case "health":
+    case "logs":
       return true;
     default:
       return false;
   }
 }
 
-/** The entry to highlight. Where several entries share a page (Sales/Returns, the settings
- *  categories) the longest href the current path sits under wins. */
+/** The entry to highlight. Where several entries share a page (Sales/Returns, Reports)
+ *  the longest href the current path sits under wins. */
 function activeEntryId(entries: readonly NavEntry[], route: Route, hash: string): string | undefined {
   const candidates = entries.filter((entry) => parseHash(entry.href).tab === route.tab);
   if (candidates.length <= 1) return candidates[0]?.id;
-  const path = hash.split("?")[0];
-  const category = categoryForSettingsItemHash(path);
-  const current = category ? routes.settings(category) : path;
+  const current = hash.split("?")[0];
   return candidates
     .filter((entry) => current === entry.href || current.startsWith(`${entry.href}/`))
     .sort((a, b) => b.href.length - a.href.length)[0]?.id;
@@ -158,7 +157,7 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
   const shortcutGroups: ShortcutGroup[] = [
     {
       title: "Global Navigation",
-      items: altEntries.map((entry) => ({ key: entry.alt, alt: true, label: entry.id.startsWith("settings-") ? "Settings" : entry.label })),
+      items: altEntries.map((entry) => ({ key: entry.alt, alt: true, label: entry.label })),
     },
     {
       title: "Global Actions",

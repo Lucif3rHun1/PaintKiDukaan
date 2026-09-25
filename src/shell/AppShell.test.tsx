@@ -42,31 +42,19 @@ function expectActive(label: string) {
 }
 
 describe("AppShell Settings navigation", () => {
-  it("updates the active category when the hash changes within Settings", () => {
-    // Given: the Settings shell starts on Shop.
-    const { rerender } = render(shell("#/settings/shop"));
-    expectActive("Shop");
+  it("keeps the one Settings entry active on every settings page", () => {
+    const { rerender } = render(shell("#/settings/shop/shop-info"));
+    expectActive("Settings");
 
-    // When: navigation changes only the Settings category hash.
-    rerender(shell("#/settings/system"));
-
-    // Then: System is highlighted without changing the active top-level tab.
-    expectActive("System");
-    expect(screen.getByRole("button", { name: "Shop" })).not.toHaveClass("bg-sidebar-primary");
-  });
-
-  it("highlights the category for a legacy bare item route", () => {
-    // Given/When: the shell renders on a legacy Shop item hash.
-    render(shell("#/settings/shop-info"));
-
-    // Then: the owning Shop category is highlighted.
-    expectActive("Shop");
+    rerender(shell("#/settings/system/backup"));
+    expectActive("Settings");
+    expect(screen.getByRole("button", { name: "Logs" })).not.toHaveClass("bg-sidebar-primary");
   });
 });
 
 describe("AppShell menus", () => {
   it("keeps the Esc that closes the account menu from reaching page shortcuts (Esc = back)", () => {
-    render(shell("#/settings/shop"));
+    render(shell("#/settings/shop/shop-info"));
     const trigger = screen.getByRole("button", { name: /Owner/, expanded: false });
     fireEvent.click(trigger);
     expect(trigger).toHaveAttribute("aria-expanded", "true");

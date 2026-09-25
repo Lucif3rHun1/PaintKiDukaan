@@ -83,27 +83,9 @@ export async function invoke<T>(
   try {
     return await tauriInvokeRaw<T>(cmd, args);
   } catch (e) {
-    if (expectAppError && isAppError(e)) {
-      const err = e as AppError;
-      // Forward structured errors to backend log with correlation ID
-      tauriInvokeRaw("log_frontend", {
-        level: "error",
-        message: `[IPC:APP_ERROR] cmd=${cmd} code=${err.code} msg=${err.message}`,
-      }).catch((logErr: unknown) => {
-        console.error("[lib/ipc.ts] failed to forward app error", logErr);
-      });
-      throw err;
-    }
-    const wrapped: AppError = {
-      code: "internal",
-      message: extractError(e),
-    };
-    tauriInvokeRaw("log_frontend", {
-      level: "error",
-      message: `[IPC:WRAPPED] cmd=${cmd} ${wrapped.message}`,
-    }).catch((logErr: unknown) => {
-      console.error("[lib/ipc.ts] failed to forward wrapped error", logErr);
-    });
+    // tauriInvoke already logged the failure with its cid; logging it again doubled the Logs counts.
+    if (expectAppError && isAppError(e)) throw e;
+    const wrapped: AppError = { code: "internal", message: extractError(e) };
     throw wrapped;
   }
 }

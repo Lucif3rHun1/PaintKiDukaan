@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { isAnyFormDirty } from "../../../pos/hooks/useDirtyForm";
-import { CurrencySettings, ShopInfoSettings } from "./ShopSettings";
+import { ShopInfoSettings } from "./ShopSettings";
 import { ipc } from "../../lib/ipc";
 
 vi.mock("../../lib/ipc", () => ({
@@ -35,7 +35,7 @@ describe("Shop settings state", () => {
     // When: the name changes and the form is saved.
     await user.type(name, "Paint House");
     expect(isAnyFormDirty()).toBe(true);
-    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(screen.getByRole("button", { name: /^Save/ }));
 
     // Then: writes occur in key order and the saved baseline is clean.
     await waitFor(() => expect(setSetting).toHaveBeenCalledTimes(4));
@@ -51,27 +51,36 @@ describe("Shop settings state", () => {
 
     // When: an invalid GSTIN is entered and Save is pressed.
     await user.type(gstin, "invalid");
-    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(screen.getByRole("button", { name: /^Save/ }));
 
     // Then: inline validation blocks persistence.
     expect(screen.getByText("Enter a valid 15-character GSTIN or leave it blank.")).toBeInTheDocument();
     expect(setSetting).not.toHaveBeenCalled();
   });
 
-  it("shows Default and rejects decimal precision outside 0 to 4", async () => {
-    // Given: no currency setting has been persisted.
+  it("shows the load error and no form when shop info can't be read, so blanks can't be saved", async () => {
+    // Given: the settings read fails.
     const user = userEvent.setup({ delay: null });
-    render(<CurrencySettings />);
-    expect(await screen.findByText("Default")).toBeInTheDocument();
+    getSetting.mockRejectedValue(new Error("session expired"));
+    render(<ShopInfoSettings />);
 
-    // When: decimal precision is outside the supported range.
-    const decimals = screen.getByLabelText("Decimal places");
-    await user.clear(decimals);
-    await user.type(decimals, "5");
-    await user.click(screen.getByRole("button", { name: "Save" }));
-
-    // Then: inline validation blocks persistence.
-    expect(screen.getByText("Use a whole number from 0 to 4.")).toBeInTheDocument();
+    // Then: an error with Retry replaces the form, and Ctrl+S writes nothing.
+    expect(await screen.findByText("Couldn't load shop info")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Shop name")).toBeNull();
+    await user.keyboard("{Control>}s{/Control}");
     expect(setSetting).not.toHaveBeenCalled();
+
+    // When: the read works on Retry, the saved values fill the form.
+    getSetting.mockImplementation(async (key: string) => (key === "shop_name" ? "Paint House" : null));
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByDisplayValue("Paint House")).toBeInTheDocument();
+  });
+
+  it("stores the GSTIN uppercased", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<ShopInfoSettings />);
+    await user.type(await screen.findByLabelText("GSTIN"), "27aapfu0939f1zv");
+    await user.click(screen.getByRole("button", { name: /^Save/ }));
+    await waitFor(() => expect(setSetting).toHaveBeenCalledWith("gstin", "27AAPFU0939F1ZV"));
   });
 });

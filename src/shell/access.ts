@@ -18,11 +18,6 @@ const SHELL_TARGET_MIN_ROLE: Readonly<Record<string, Role>> = {
   "reports-outstanding": "owner",
   "day-close": "owner",
   settings: "owner",
-  "settings-shop": "owner",
-  "settings-catalog": "owner",
-  "settings-printing": "owner",
-  "settings-team": "owner",
-  "settings-system": "owner",
   health: "owner",
   logs: "owner",
 };

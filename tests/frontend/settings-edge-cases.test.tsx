@@ -10,10 +10,8 @@ import type { Brand, Location } from "../../src/domain/types";
 const ipcMocks = vi.hoisted(() => ({
   addLocation: vi.fn(),
   removeLocation: vi.fn(),
-  listSubLocations: vi.fn(),
   createSubLocation: vi.fn(),
   deactivateSubLocation: vi.fn(),
-  listCustomerTypes: vi.fn(),
   addCustomerType: vi.fn(),
   removeCustomerType: vi.fn(),
 }));
@@ -35,8 +33,11 @@ const unitsApiMocks = vi.hoisted(() => ({
 
 const locationsApiMocks = vi.hoisted(() => ({
   listLocations: vi.fn(),
+  listSubLocations: vi.fn(),
   renameLocation: vi.fn(),
 }));
+
+const customerTypesApiMocks = vi.hoisted(() => ({ listCustomerTypes: vi.fn() }));
 
 const apiMocks = vi.hoisted(() => ({
   listBrands: vi.fn(),
@@ -57,6 +58,7 @@ const toastMocks = vi.hoisted(() => ({
 
 vi.mock("../../src/shell/lib/ipc", () => ({ ipc: ipcMocks }));
 vi.mock("../../src/domain/locations/api", () => locationsApiMocks);
+vi.mock("../../src/domain/customerTypes/api", () => customerTypesApiMocks);
 vi.mock("../../src/domain/units/api", () => unitsApiMocks);
 vi.mock("../../src/domain/items/api", () => apiMocks);
 vi.mock("../../src/lib/feedback/toast", () => toastMocks);
@@ -98,18 +100,15 @@ const SAMPLE_LOCATIONS: Location[] = [
 ];
 
 beforeEach(() => {
-  tauriInvokeMock.mockReset().mockImplementation((cmd: string) => {
-    if (cmd === "list_locations") return Promise.resolve([]);
-    return Promise.resolve(undefined);
-  });
+  tauriInvokeMock.mockReset().mockResolvedValue(undefined);
   locationsApiMocks.listLocations.mockReset().mockResolvedValue([]);
   locationsApiMocks.renameLocation.mockReset().mockResolvedValue(SAMPLE_LOCATIONS[0]);
   ipcMocks.addLocation.mockReset().mockResolvedValue(undefined);
   ipcMocks.removeLocation.mockReset().mockResolvedValue(undefined);
-  ipcMocks.listSubLocations.mockReset().mockResolvedValue([]);
+  locationsApiMocks.listSubLocations.mockReset().mockResolvedValue([]);
   ipcMocks.createSubLocation.mockReset().mockResolvedValue(undefined);
   ipcMocks.deactivateSubLocation.mockReset().mockResolvedValue(undefined);
-  ipcMocks.listCustomerTypes.mockReset().mockResolvedValue([]);
+  customerTypesApiMocks.listCustomerTypes.mockReset().mockResolvedValue([]);
   ipcMocks.addCustomerType.mockReset().mockResolvedValue([]);
   ipcMocks.removeCustomerType.mockReset().mockResolvedValue([]);
   unitsApiMocks.listSaleUnits.mockReset().mockResolvedValue([]);
@@ -132,10 +131,7 @@ beforeEach(() => {
 
 describe("Soft-delete dependency handling", () => {
   it("location removal calls ipc.removeLocation (soft-delete)", async () => {
-    tauriInvokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "list_locations") return Promise.resolve(SAMPLE_LOCATIONS);
-      return Promise.resolve(undefined);
-    });
+    locationsApiMocks.listLocations.mockResolvedValue(SAMPLE_LOCATIONS);
     ipcMocks.removeLocation.mockResolvedValue(undefined);
     const user = userEvent.setup();
     const wrapper = createWrapper();
@@ -337,7 +333,7 @@ describe("UI state edge cases", () => {
   });
 
   it("Enter key submits customer type form via combined keystroke", async () => {
-    ipcMocks.listCustomerTypes.mockResolvedValue([]);
+    customerTypesApiMocks.listCustomerTypes.mockResolvedValue([]);
     ipcMocks.addCustomerType.mockResolvedValue(["Retailer"]);
     const user = userEvent.setup();
     const wrapper = createWrapper();

@@ -18,23 +18,30 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
   const [passphrase, setPassphrase] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
+  /** A passing test of exactly this file and password; Recover stays disabled until then. */
+  const [tested, setTested] = useState(false);
+  const [pickError, setPickError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState(false);
 
   const reset = () => {
     setPath("");
     setPassphrase("");
     setError(null);
-    setSuccess(null);
+    setTested(false);
+    setPickError(null);
     setConfirm(false);
   };
 
   const handleBrowse = async () => {
+    setPickError(null);
     try {
       const picked = await ipc.pickBackupFile();
-      if (picked) setPath(picked);
-    } catch {
-      // noop
+      if (picked) {
+        setPath(picked);
+        setTested(false);
+      }
+    } catch (e) {
+      setPickError(extractError(e));
     }
   };
 
@@ -51,13 +58,13 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
     }
     setBusy(true);
     setError(null);
-    setSuccess(null);
+    setTested(false);
     try {
       const r = await testRestore(path, passphrase);
       if (!r.ok) {
         setError(`quick_check: ${r.db_quick_check} — ${r.message}`);
       } else {
-        setSuccess("Test restore OK. Confirm to apply.");
+        setTested(true);
       }
     } catch (e) {
       setError(extractError(e));
@@ -69,7 +76,6 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
   const runRestore = async () => {
     setBusy(true);
     setError(null);
-    setSuccess(null);
     try {
       await restore(path, passphrase);
       onDone();
@@ -104,7 +110,10 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
                   <input
                     type="text"
                     value={path}
-                    onChange={(e) => setPath(e.target.value)}
+                    onChange={(e) => {
+                      setPath(e.target.value);
+                      setTested(false);
+                    }}
                     className="input min-w-0 flex-1 font-mono text-xs"
                     placeholder="/abs/path/to/backup.pkb1"
                   />
@@ -119,6 +128,7 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
                     Browse…
                   </Button>
                 </div>
+                {pickError ? <span role="alert" className="mt-1 block text-xs text-destructive">Couldn't open the file picker: {pickError}</span> : null}
               </label>
 
               <label className="block text-sm">
@@ -126,7 +136,10 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
                 <input
                   type="password"
                   value={passphrase}
-                  onChange={(e) => setPassphrase(e.target.value)}
+                  onChange={(e) => {
+                    setPassphrase(e.target.value);
+                    setTested(false);
+                  }}
                   className="input"
                 />
               </label>
@@ -135,7 +148,7 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
 
           {error ? <Alert variant="destructive" title="Recovery check failed">{error}</Alert> : null}
 
-          {success ? <Alert variant="success" title="Backup verified">{success}</Alert> : null}
+          {tested ? <Alert variant="success" title="Backup verified">Test restore OK. Confirm to apply.</Alert> : null}
 
           <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-4">
             <Button
@@ -160,7 +173,7 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
               type="button"
               variant="danger"
               size="sm"
-              disabled={busy}
+              disabled={busy || !tested}
               onClick={() => setConfirm(true)}
             >
               Recover…

@@ -169,11 +169,6 @@ export const ipc = {
     }),
 
   // Sub-locations
-  listSubLocations: (locationId?: number) =>
-    tauriInvoke<Array<{ id: number; location_id: number; name: string; position: string | null; is_active: boolean }>>(
-      "list_sub_locations",
-      { location_id: locationId ?? null, include_inactive: false },
-    ),
   createSubLocation: (locationId: number, name: string, position?: string) =>
     tauriInvoke<{ id: number; location_id: number; name: string }>(
       "create_sub_location",
@@ -182,10 +177,6 @@ export const ipc = {
   deactivateSubLocation: (id: number) =>
     tauriInvoke<void>("deactivate_sub_location", { id }),
 
-  listCustomerTypes: () =>
-    tauriInvoke<Array<{ id: number; name: string; is_active: boolean }>>("list_customer_types").then(
-      (types) => types.map((t) => t.name),
-    ),
   addCustomerType: (customerType: string) =>
     tauriInvoke("add_customer_type", { payload: { name: customerType } }).then(() =>
       tauriInvoke<Array<{ id: number; name: string }>>("list_customer_types").then((types) =>

@@ -957,9 +957,13 @@ pub fn authorize(cmd_name: &str, state: &AppState) -> Result<(), AppError> {
     }
 }
 
-pub fn authorize_err(cmd_name: &str, state: &AppState) -> Result<(), crate::error::AppError> {
-    authorize(cmd_name, state)
-        .map_err(|_| crate::error::AppError::Unauthorized(format!("command '{cmd_name}' denied")))
+/// [`authorize`] for commands returning `AppError`. Keeps the denial reason: the frontend shows
+/// the lock screen on "session expired" / "no session", and a role denial must not do that.
+pub fn authorize_err(cmd_name: &str, state: &AppState) -> Result<(), AppError> {
+    authorize(cmd_name, state).map_err(|e| match e {
+        AppError::Unauthorized(_) => e,
+        _ => AppError::Unauthorized(format!("command '{cmd_name}' denied")),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,6 +1284,19 @@ mod tests {
             authorize("unlock", &state).is_err(),
             "inactive owner should be denied"
         );
+    }
+
+    #[test]
+    fn authorize_err_keeps_the_denial_reason() {
+        let reason = |state: &AppState| authorize_err("create_user", state).unwrap_err().to_string();
+        assert_eq!(reason(&make_state(None)), "unauthorized: command 'create_user' denied: no session");
+        assert_eq!(
+            reason(&make_state(Some("cashier"))),
+            "unauthorized: command 'create_user' denied: insufficient role"
+        );
+        let idle = make_state(Some("owner"));
+        idle.last_activity.store(now_unix() - SESSION_TIMEOUT_SECS - 1, Ordering::Relaxed);
+        assert_eq!(reason(&idle), "unauthorized: session expired due to inactivity");
     }
 
     // -- Idle timeout ------------------------------------------------------

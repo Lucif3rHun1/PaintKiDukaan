@@ -43,17 +43,17 @@ interface SecurityState {
   isDuress(): boolean;
 }
 
-const emptySession: Session = { user: null, locked: true, pinRole: "real" };
+export const LOCKED_SESSION: Session = { user: null, locked: true, pinRole: "real" };
 
 export const useSecurity: UseBoundStore<StoreApi<SecurityState>> = create<SecurityState>(
   (set, get) => ({
     phase: "loading",
-    session: emptySession,
+    session: LOCKED_SESSION,
     loginUsers: [],
     setPhase: (phase) => set({ phase }),
     setSession: (session) => set({ session }),
     setLoginUsers: (loginUsers) => set({ loginUsers }),
-    reset: () => set({ phase: "loading", session: emptySession, loginUsers: [] }),
+    reset: () => set({ phase: "loading", session: LOCKED_SESSION, loginUsers: [] }),
     isUnlocked: () => get().phase === "unlocked" && get().session.user !== null,
     isOwner: () => get().session.user?.role === "owner",
     isDecoy: () => get().session.pinRole === "decoy",

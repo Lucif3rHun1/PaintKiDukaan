@@ -11,7 +11,7 @@
  */
 
 import { listen as tauriListen, type Event, type UnlistenFn } from "@tauri-apps/api/event";
-import { useSecurity } from "./state";
+import { LOCKED_SESSION, useSecurity } from "./state";
 
 let cidCounter = 0;
 
@@ -57,8 +57,22 @@ export async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>
       // eslint-disable-next-line no-console
       console.error("[tauri.ts] failed to forward IPC error", logErr);
     });
+    lockIfSessionGone(e);
     throw e;
   }
+}
+
+/** Backend messages meaning its session ended under an unlocked UI (idle timeout, e.g. while
+ *  the Mac slept) or its database is locked. "denied: insufficient role" is not one of them. */
+const SESSION_GONE = /session expired|denied: no session|no user signed in|please unlock first/;
+
+/** Show the lock screen once instead of a denial on every page and query. */
+function lockIfSessionGone(e: unknown): void {
+  const message = typeof e === "object" && e !== null ? (e as { message?: unknown }).message : e;
+  const security = useSecurity.getState();
+  if (security.phase !== "unlocked" || !SESSION_GONE.test(String(message))) return;
+  security.setSession(LOCKED_SESSION);
+  security.setPhase("locked");
 }
 
 export { generateCorrelationId };

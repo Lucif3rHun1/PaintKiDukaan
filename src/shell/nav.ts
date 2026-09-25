@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Scale,
   ScrollText,
+  Settings,
   ShoppingCart,
   Truck,
   UserCheck,
@@ -19,7 +20,6 @@ import {
 } from "lucide-react";
 
 import { routes } from "../lib/routes";
-import { SETTINGS_CATEGORIES } from "./settingsCategories";
 
 export interface NavEntry {
   /** Access target for roleCanAccessShellTarget (src/shell/access.ts). */
@@ -48,15 +48,7 @@ export const NAV: readonly NavEntry[] = [
   { id: "sales-report", label: "Reports", icon: BarChart3, href: routes.reports("sales"), group: "Reports", alt: "5" },
   { id: "reports-stock", label: "Stock", icon: Boxes, href: routes.reports("inventory"), group: "Reports" },
   { id: "reports-outstanding", label: "Outstanding", icon: Scale, href: routes.reports("customers"), group: "Reports" },
-  // ponytail: one entry per settings category until the two-pane settings hub replaces them with a single "Settings".
-  ...SETTINGS_CATEGORIES.map((category) => ({
-    id: `settings-${category.id}`,
-    label: category.label,
-    icon: category.icon,
-    href: routes.settings(category.id),
-    group: "Admin",
-    alt: category.id === "shop" ? "6" : undefined,
-  })),
+  { id: "settings", label: "Settings", icon: Settings, href: routes.settings("shop/shop-info"), group: "Admin", alt: "6" },
   { id: "health", label: "Health", icon: HeartPulse, href: routes.health, group: "Admin" },
   { id: "logs", label: "Logs", icon: ScrollText, href: routes.logs, group: "Admin" },
 ];

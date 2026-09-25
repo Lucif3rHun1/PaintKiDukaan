@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 
 import { toast } from "../../../lib/feedback/toast";
-import { Alert, Badge, Button, Card, DataTable, EmptyState, InlineDialog, Section } from "../../../components/ui";
+import { Alert, Badge, Button, Card, DataTable, EmptyState, InlineDialog, LoadError, Section, TabsLegacy } from "../../../components/ui";
 import type { ColumnDef } from "../../../components/ui";
 import { SkeletonRow } from "../../../components/ui/SkeletonRow";
 import { ipc } from "../../lib/ipc";
-import { tauriInvoke } from "../../../lib/security/tauri";
 import { BrandAdmin } from "../../../domain/items/BrandAdmin";
 import { CategoryAdmin } from "../../../domain/items/CategoryAdmin";
-import type { SaleUnit, PurchaseUnit } from "../../../domain/types";
+import { listCustomerTypes } from "../../../domain/customerTypes/api";
+import { listLocations, listSubLocations } from "../../../domain/locations/api";
+import type { Location, SaleUnit, PurchaseUnit } from "../../../domain/types";
 import {
   listSaleUnits,
   createSaleUnit,
@@ -18,9 +20,61 @@ import {
   createPurchaseUnit,
   updatePurchaseUnit,
 } from "../../../domain/units/api";
+import { useHashQuery } from "../../../lib/hooks/useHashQuery";
+import { INLINE_ERROR_META } from "../../../lib/query/meta";
+import { useFocusShortcut } from "../../../lib/shortcuts/useFocusShortcut";
 
 import { extractError } from "../../../lib/extractError";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
+
+// The same keys and calls as the item, inward and customer screens, so a refetch here refreshes theirs.
+const useLocations = () =>
+  useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false), meta: INLINE_ERROR_META });
+const useCustomerTypes = () =>
+  useQuery({
+    queryKey: ["customer-types"],
+    queryFn: () => listCustomerTypes(),
+    select: (types) => types.map((t) => t.name),
+    meta: INLINE_ERROR_META,
+  });
+
+const CATALOG_TABS = ["brands", "categories", "units", "locations", "customer-types"] as const;
+type CatalogTab = (typeof CATALOG_TABS)[number];
+
+/** Settings › Catalog lists: one page, the open list in the hash (`?tab=units`). */
+export function CatalogSettings() {
+  const [query, setQuery] = useHashQuery({ tab: "brands" });
+  const tab: CatalogTab = (CATALOG_TABS as readonly string[]).includes(query.tab) ? (query.tab as CatalogTab) : "brands";
+  const locations = useLocations();
+  const customerTypes = useCustomerTypes();
+  // Only the open tab is mounted, so F6 reaches that tab's add field and no other.
+  useFocusShortcut({ key: "F6", selector: "#catalog-panel input[type=text]", description: "Add to this list" });
+
+  return (
+    <div className="space-y-4">
+      <TabsLegacy
+        ariaLabel="Catalog lists"
+        value={tab}
+        onChange={(next) => setQuery({ tab: next })}
+        items={[
+          { id: "brands", label: "Brands" },
+          { id: "categories", label: "Categories" },
+          { id: "units", label: "Units" },
+          { id: "locations", label: "Locations", badge: locations.data?.length },
+          { id: "customer-types", label: "Customer types", badge: customerTypes.data?.length },
+        ]}
+      />
+      <div id="catalog-panel">
+        {tab === "brands" && <BrandAdmin role="owner" />}
+        {tab === "categories" && <CategoryAdmin role="owner" />}
+        {tab === "units" && <CatalogUnitsSettings />}
+        {tab === "locations" && <LocationsSettings />}
+        {tab === "customer-types" && <CustomerTypesSettings />}
+      </div>
+    </div>
+  );
+}
+
 function SettingsList({ items, emptyText, onRemove }: { items: string[]; emptyText: string; onRemove: (item: string) => void }) {
   if (items.length === 0) {
     return <EmptyState title={emptyText} description="Add one above to make it available across billing and catalog workflows." className="rounded-md border border-border py-8" />;
@@ -40,27 +94,11 @@ function SettingsList({ items, emptyText, onRemove }: { items: string[]; emptyTe
   );
 }
 
-interface LocationItem {
-  id: number;
-  name: string;
-}
-
-interface SubLocationItem {
-  id: number;
-  location_id: number;
-  name: string;
-  position: string | null;
-}
-
+/** A location's sub-locations; a load error stays inside that location. `onError` is for add/remove. */
 function SubLocationList({ locationId, onError }: { locationId: number; onError: (msg: string) => void }) {
-  const [subs, setSubs] = useState<SubLocationItem[]>([]);
+  const subs = useQuery({ queryKey: ["sub-locations", locationId], queryFn: () => listSubLocations(locationId), meta: INLINE_ERROR_META });
   const [newName, setNewName] = useState("");
-
-  const refresh = () => {
-    ipc.listSubLocations(locationId).then((d) => setSubs(d ?? [])).catch((e: unknown) => onError(extractError(e)));
-  };
-
-  useEffect(refresh, [locationId]);
+  const refresh = () => void subs.refetch();
 
   const add = async () => {
     const trimmed = newName.trim();
@@ -87,9 +125,13 @@ function SubLocationList({ locationId, onError }: { locationId: number; onError:
 
   return (
     <div className="ml-6 mt-2 space-y-2">
-      {subs.length > 0 && (
+      {subs.error ? (
+        <LoadError error={subs.error} title="Couldn't load sub-locations" onRetry={refresh} />
+      ) : subs.isPending ? (
+        <SkeletonRow count={2} />
+      ) : subs.data.length > 0 && (
         <ul className="divide-y divide-border rounded border border-border text-xs">
-          {subs.map((s) => (
+          {subs.data.map((s) => (
             <li key={s.id} className="flex items-center justify-between gap-2 px-2 py-1">
               <span>{s.name}{s.position ? ` (${s.position})` : ""}</span>
               <Button type="button" size="sm" variant="ghost" onClick={() => void remove(s.id)} className="text-destructive hover:bg-destructive/10">
@@ -106,9 +148,10 @@ function SubLocationList({ locationId, onError }: { locationId: number; onError:
           onChange={(e) => setNewName(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter") void add(); }}
           placeholder="New sub-location"
+          aria-label="New sub-location"
           className="input text-xs"
         />
-        <Button type="button" size="sm" onClick={() => void add()} disabled={!newName.trim()} shortcut="F6">
+        <Button type="button" size="sm" onClick={() => void add()} disabled={!newName.trim()}>
           Add
         </Button>
       </div>
@@ -117,19 +160,11 @@ function SubLocationList({ locationId, onError }: { locationId: number; onError:
 }
 
 export function LocationsSettings() {
-  const [locations, setLocations] = useState<LocationItem[]>([]);
+  const locations = useLocations();
   const [newLocation, setNewLocation] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [expandedLocations, setExpandedLocations] = useState<Set<number>>(new Set());
-  const [confirmRemoveLocation, setConfirmRemoveLocation] = useState<LocationItem | null>(null);
-
-  const refresh = () => {
-    tauriInvoke<LocationItem[]>("list_locations")
-      .then((d) => setLocations(d ?? []))
-      .catch((e: unknown) => setError(extractError(e)));
-  };
-
-  useEffect(refresh, []);
+  const [confirmRemoveLocation, setConfirmRemoveLocation] = useState<Location | null>(null);
 
   const add = async () => {
     const trimmed = newLocation.trim();
@@ -138,7 +173,7 @@ export function LocationsSettings() {
     try {
       await ipc.addLocation(trimmed);
       setNewLocation("");
-      refresh();
+      void locations.refetch();
       toast.success("Location added");
     } catch (e) {
       const message = extractError(e);
@@ -147,16 +182,12 @@ export function LocationsSettings() {
     }
   };
 
-  const remove = (location: LocationItem) => {
-    setConfirmRemoveLocation(location);
-  };
-
   const confirmRemoveLocationAction = async () => {
     if (!confirmRemoveLocation) return;
     setError(null);
     try {
       await ipc.removeLocation(confirmRemoveLocation.name);
-      refresh();
+      void locations.refetch();
       toast.success("Location removed");
     } catch (e) {
       const message = extractError(e);
@@ -182,7 +213,7 @@ export function LocationsSettings() {
   return (
     <Card depth="flat">
       <Card.Body>
-      <Section title="Stock locations" description="Locations group stock and make inventory movement easier to audit. Sub-locations add another layer of precision (e.g. Rack → Shelf)." action={<Badge variant={locations.length > 0 ? "success" : "warning"}>{locations.length} configured</Badge>}>
+      <Section title="Stock locations" description="Locations group stock and make inventory movement easier to audit. Sub-locations add another layer of precision (e.g. Rack → Shelf).">
         <div className="space-y-4 text-sm">
           <div className="flex gap-2">
             <input
@@ -193,18 +224,23 @@ export function LocationsSettings() {
                 if (e.key === "Enter") void add();
               }}
               placeholder="New location name"
+              aria-label="New location name"
               className="input"
             />
-            <Button type="button" onClick={() => void add()} disabled={!newLocation.trim()} shortcut="F6">
+            <Button type="button" onClick={() => void add()} disabled={!newLocation.trim()}>
               Add
             </Button>
           </div>
           {error ? <Alert>{error}</Alert> : null}
-          {locations.length === 0 ? (
+          {locations.error ? (
+            <LoadError error={locations.error} title="Couldn't load locations" onRetry={() => void locations.refetch()} />
+          ) : locations.isPending ? (
+            <SkeletonRow count={3} />
+          ) : locations.data.length === 0 ? (
             <EmptyState title="No locations configured" description="Add one above to make it available across billing and catalog workflows." className="rounded-md border border-border py-8" />
           ) : (
             <ul className="divide-y divide-border rounded-md border border-border">
-              {locations.map((loc) => {
+              {locations.data.map((loc) => {
                 const isExpanded = expandedLocations.has(loc.id);
                 return (
                   <li key={loc.id} className="px-3 py-2">
@@ -221,7 +257,7 @@ export function LocationsSettings() {
                         </span>
                         {loc.name}
                       </button>
-                      <Button type="button" size="sm" variant="ghost" aria-label={`Remove ${loc.name}`} onClick={() => remove(loc)} className="text-destructive hover:bg-destructive/10">
+                      <Button type="button" size="sm" variant="ghost" aria-label={`Remove ${loc.name}`} onClick={() => setConfirmRemoveLocation(loc)} className="text-destructive hover:bg-destructive/10">
                         Remove
                       </Button>
                     </div>
@@ -255,49 +291,38 @@ export function LocationsSettings() {
 }
 
 export function CustomerTypesSettings() {
-  const [customerTypes, setCustomerTypes] = useState<string[]>([]);
+  const customerTypes = useCustomerTypes();
   const [newType, setNewType] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  const refresh = () => {
-    ipc.listCustomerTypes().then((d) => setCustomerTypes(d ?? [])).catch((e: unknown) => setError(extractError(e)));
+  const change = async (run: () => Promise<unknown>, done: string, failed: string) => {
+    setError(null);
+    try {
+      await run();
+      void customerTypes.refetch();
+      toast.success(done);
+      return true;
+    } catch (e) {
+      const message = extractError(e);
+      setError(message);
+      toast.error(failed, message);
+      return false;
+    }
   };
-
-  useEffect(refresh, []);
 
   const add = async () => {
     const trimmed = newType.trim();
     if (!trimmed) return;
-    setError(null);
-    try {
-      const updated = await ipc.addCustomerType(trimmed);
-      setCustomerTypes(updated);
-      setNewType("");
-      toast.success("Customer type added");
-    } catch (e) {
-      const message = extractError(e);
-      setError(message);
-      toast.error("Failed to add customer type", message);
-    }
+    if (await change(() => ipc.addCustomerType(trimmed), "Customer type added", "Failed to add customer type")) setNewType("");
   };
 
-  const remove = async (customerType: string) => {
-    setError(null);
-    try {
-      const updated = await ipc.removeCustomerType(customerType);
-      setCustomerTypes(updated);
-      toast.success("Customer type removed");
-    } catch (e) {
-      const message = extractError(e);
-      setError(message);
-      toast.error("Failed to remove customer type", message);
-    }
-  };
+  const remove = (customerType: string) =>
+    void change(() => ipc.removeCustomerType(customerType), "Customer type removed", "Failed to remove customer type");
 
   return (
     <Card depth="flat">
       <Card.Body>
-      <Section title="Customer types" description="Reusable customer groups for pricing, reporting, and segmentation." action={<Badge variant={customerTypes.length > 0 ? "success" : "warning"}>{customerTypes.length} configured</Badge>}>
+      <Section title="Customer types" description="Reusable customer groups for pricing, reporting, and segmentation.">
         <div className="space-y-4 text-sm">
           <div className="flex gap-2">
             <input
@@ -308,24 +333,26 @@ export function CustomerTypesSettings() {
                 if (e.key === "Enter") void add();
               }}
               placeholder="New customer type"
+              aria-label="New customer type"
               className="input"
             />
-            <Button type="button" onClick={() => void add()} disabled={!newType.trim()} shortcut="F6">
+            <Button type="button" onClick={() => void add()} disabled={!newType.trim()}>
               Add
             </Button>
           </div>
           {error ? <Alert>{error}</Alert> : null}
-          <SettingsList items={customerTypes} emptyText="No customer types configured" onRemove={(customerType) => void remove(customerType)} />
+          {customerTypes.error ? (
+            <LoadError error={customerTypes.error} title="Couldn't load customer types" onRetry={() => void customerTypes.refetch()} />
+          ) : customerTypes.isPending ? (
+            <SkeletonRow count={3} />
+          ) : (
+            <SettingsList items={customerTypes.data} emptyText="No customer types configured" onRemove={remove} />
+          )}
         </div>
       </Section>
       </Card.Body>
     </Card>
   );
-}
-
-
-export function CatalogBrandsSettings() {
-  return <BrandAdmin role="owner" />;
 }
 
 export function CatalogUnitsSettings() {
@@ -334,30 +361,6 @@ export function CatalogUnitsSettings() {
       <SaleUnitsSettings />
       <PurchaseUnitsSettings />
     </div>
-  );
-}
-
-export function CatalogSettingsCombined() {
-  const [tab, setTab] = useState<"brands" | "categories" | "units">("brands");
-
-  return (
-    <Card depth="flat">
-      <Card.Body>
-      <Section title="Catalog" description="Manage brands, categories, and units used across items and billing." action={<Badge variant="info">{tab} active</Badge>}>
-        <div className="flex gap-1 border-b border-border mb-4">
-          {(["brands", "categories", "units"] as const).map((t) => (
-            <button key={t} onClick={() => setTab(t)}
-              className={`min-h-11 px-3 text-sm capitalize whitespace-nowrap ${tab === t ? "border-b-2 border-primary text-foreground font-medium" : "text-muted-foreground hover:text-foreground"}`}
-            >{t}</button>
-          ))}
-        </div>
-
-        {tab === "brands" && <BrandAdmin role="owner" />}
-        {tab === "categories" && <CategoryAdmin role="owner" />}
-        {tab === "units" && <CatalogUnitsSettings />}
-      </Section>
-      </Card.Body>
-    </Card>
   );
 }
 
@@ -527,11 +530,11 @@ function SaleUnitsSettings() {
       cell: (u) =>
         editingId === u.id ? (
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => void saveEdit()} disabled={busy} className="min-h-10 rounded bg-primary px-3 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-50">Save</button>
-            <button type="button" onClick={cancelEdit} disabled={busy} className="min-h-10 rounded border border-border px-3 text-xs text-muted-foreground hover:bg-card disabled:opacity-50">Cancel</button>
+            <Button type="button" size="sm" onClick={() => void saveEdit()} disabled={busy}>Save</Button>
+            <Button type="button" size="sm" variant="secondary" onClick={cancelEdit} disabled={busy}>Cancel</Button>
           </div>
         ) : (
-          <button type="button" onClick={() => startEdit(u)} disabled={busy} className="min-h-10 rounded border border-border px-3 text-xs text-muted-foreground hover:bg-card disabled:opacity-50">Edit</button>
+          <Button type="button" size="sm" variant="secondary" onClick={() => startEdit(u)} disabled={busy}>Edit</Button>
         ),
     },
   ];
@@ -722,11 +725,11 @@ function PurchaseUnitsSettings() {
       cell: (u) =>
         editingId === u.id ? (
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => void saveEdit()} disabled={busy} className="min-h-10 rounded bg-primary px-3 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-50">Save</button>
-            <button type="button" onClick={() => setEditingId(null)} disabled={busy} className="min-h-10 rounded border border-border px-3 text-xs text-muted-foreground hover:bg-card disabled:opacity-50">Cancel</button>
+            <Button type="button" size="sm" onClick={() => void saveEdit()} disabled={busy}>Save</Button>
+            <Button type="button" size="sm" variant="secondary" onClick={() => setEditingId(null)} disabled={busy}>Cancel</Button>
           </div>
         ) : (
-          <button type="button" onClick={() => startEdit(u)} disabled={busy} className="min-h-10 rounded border border-border px-3 text-xs text-muted-foreground hover:bg-card disabled:opacity-50">Edit</button>
+          <Button type="button" size="sm" variant="secondary" onClick={() => startEdit(u)} disabled={busy}>Edit</Button>
         ),
     },
   ];
@@ -745,7 +748,7 @@ function PurchaseUnitsSettings() {
               placeholder="e.g. Carton, Roll, Sack"
               className="input"
             />
-            <Button type="button" onClick={() => void add()} disabled={!newLabel.trim() || busy} shortcut="F6">
+            <Button type="button" onClick={() => void add()} disabled={!newLabel.trim() || busy}>
               Add purchase unit
             </Button>
           </div>

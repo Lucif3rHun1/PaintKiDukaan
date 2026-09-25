@@ -3,7 +3,7 @@
 import { describe, it, expect } from "vitest";
 
 import { routes } from "../../src/lib/routes";
-import { parseHash, type Route } from "../../src/shell/routing";
+import { parseHash, settingsRedirect, type Route } from "../../src/shell/routing";
 
 const cases: ReadonlyArray<readonly [string, Route]> = [
   ["", { tab: "dashboard" }],
@@ -105,5 +105,26 @@ describe("parseHash", () => {
       [routes.logs, "logs"],
     ];
     for (const [hash, tab] of built) expect(parseHash(hash).tab, hash).toBe(tab);
+  });
+});
+
+describe("settingsRedirect", () => {
+  it("keeps real pages and moves everything else onto one", () => {
+    expect(settingsRedirect("#/settings/system/backup")).toBeNull();
+    expect(settingsRedirect("#/settings/catalog/catalog?tab=units")).toBeNull();
+    const moved: ReadonlyArray<readonly [string, string]> = [
+      ["#/settings", "#/settings/shop/shop-info"],
+      ["#/settings/", "#/settings/shop/shop-info"],
+      ["#/settings/printing", "#/settings/printing/printers"],
+      ["#/settings/catalog", "#/settings/catalog/catalog"],
+      ["#/settings/users", "#/settings/team/users"],
+      ["#/settings/security", "#/settings/system/security"],
+      ["#/settings/shop/currency", "#/settings/shop/shop-info"],
+      ["#/settings/catalog/locations", "#/settings/catalog/catalog?tab=locations"],
+      ["#/settings/printing/hardware", "#/settings/printing/printers"],
+      ["#/settings/system/master-health", "#/health"],
+      ["#/settings/nonsense", "#/settings/shop/shop-info"],
+    ];
+    for (const [from, to] of moved) expect(settingsRedirect(from), from).toBe(to);
   });
 });

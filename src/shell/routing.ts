@@ -34,6 +34,46 @@ export const HASH_REDIRECTS: Readonly<Record<string, string>> = {
   "#/items/barcodes": "#/barcodes",
 };
 
+/** Settings pages as category/item, in rail order; a category opens on its first page. */
+export const SETTINGS_PAGES = [
+  "shop/shop-info",
+  "catalog/catalog",
+  "printing/printers",
+  "printing/scanner",
+  "team/users",
+  "team/devices",
+  "system/backup",
+  "system/security",
+  "system/owner-security",
+  "system/theme",
+  "system/updates",
+] as const;
+export type SettingsPage = (typeof SETTINGS_PAGES)[number];
+
+/** Old settings items that moved or merged, by their last path segment. */
+const SETTINGS_MOVED: Readonly<Record<string, string>> = {
+  currency: "#/settings/shop/shop-info",
+  "customer-types": "#/settings/catalog/catalog?tab=customer-types",
+  locations: "#/settings/catalog/catalog?tab=locations",
+  hardware: "#/settings/printing/printers",
+  "master-health": "#/health",
+};
+
+/** Null when `hash` is a settings page; otherwise the hash it lives at now
+ *  (bare #/settings, a category, an old flat item, or a moved item). */
+export function settingsRedirect(hash: string): string | null {
+  const path = hash.split("?")[0].replace(/^#\/settings\/?/, "").replace(/\/+$/, "");
+  if ((SETTINGS_PAGES as readonly string[]).includes(path)) return null;
+  const parts = path.split("/");
+  const name = parts[parts.length - 1];
+  if (SETTINGS_MOVED[name]) return SETTINGS_MOVED[name];
+  const page =
+    SETTINGS_PAGES.find((candidate) => candidate.endsWith(`/${name}`)) ??
+    SETTINGS_PAGES.find((candidate) => candidate.startsWith(`${parts[0]}/`)) ??
+    SETTINGS_PAGES[0];
+  return `#/settings/${page}`;
+}
+
 // Matched against the path with "#/", the query string and trailing slashes removed.
 // Ids are numeric everywhere; anything else is Not found rather than a silent fallback.
 const ROUTES: ReadonlyArray<readonly [RegExp, (m: RegExpMatchArray) => Route]> = [
@@ -60,7 +100,7 @@ const ROUTES: ReadonlyArray<readonly [RegExp, (m: RegExpMatchArray) => Route]> =
   [/^formulas\/new$/, () => ({ tab: "formulas", view: "new" })],
   [/^formulas\/(\d+)$/, (m) => ({ tab: "formulas", view: "detail", id: Number(m[1]) })],
   [/^reports(?:\/(sales|inventory|customers))?$/, (m) => ({ tab: "sales-report", section: (m[1] ?? "sales") as ReportSection })],
-  // Settings owns its sub-paths (category/item) and redirects unknown ones itself.
+  // Settings owns its sub-paths (category/item); settingsRedirect maps the rest onto them.
   [/^settings(?:\/.*)?$/, () => ({ tab: "settings" })],
   [/^day-close$/, () => ({ tab: "day-close", view: "list" })],
   [/^day-close\/new$/, () => ({ tab: "day-close", view: "new" })],

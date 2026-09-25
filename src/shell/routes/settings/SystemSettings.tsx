@@ -1,21 +1,17 @@
-import { useEffect, useState } from "react";
+import { useState, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useForm } from "react-hook-form";
-import {
-  AlertCircle,
-  Eye,
-  EyeOff,
-  Shield,
-} from "lucide-react";
+import { useForm, type UseFormRegisterReturn } from "react-hook-form";
+import { AlertCircle, Eye, EyeOff, Shield } from "lucide-react";
 
-import { Card, Section, Button, Badge, Select, Alert } from "../../../components/ui";
+import { Card, Section, Button, Badge, Select, Alert, Field, LoadError } from "../../../components/ui";
 import { SkeletonRow } from "../../../components/ui/SkeletonRow";
 import { getPdeStatus, changeDecoyPin, changeDuressPin } from "../../../lib/security/ipc";
 import { changePin, setRecoveryPassphrase } from "../../../lib/security/pin";
-import type { PdeStatus, SecurityPolicy } from "../../../domain/types";
-import { ipc, type MasterHealth } from "../../lib/ipc";
-import { fetchMasterHealth } from "../../health/api";
+import type { SecurityPolicy } from "../../../domain/types";
+import { ipc } from "../../lib/ipc";
 import { toast } from "../../../lib/feedback/toast";
+import { INLINE_ERROR_META } from "../../../lib/query/meta";
 import { PdeSetupWizard } from "../../../lib/security/pdeSetup";
 import {
   changeDecoyPinSchema,
@@ -55,149 +51,90 @@ export function SecuritySettings() {
   );
 }
 
-export function MasterHealthSettings() {
-  const [data, setData] = useState<MasterHealth | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    fetchMasterHealth()
-      .then((d) => setData(d ?? null))
-      .catch((e: unknown) => setError(extractError(e)))
-      .finally(() => setLoading(false));
-  }, []);
-
-  if (loading) return <SkeletonRow count={6} />;
-  if (error) {
-    return (
-      <Alert variant="destructive" title="Health check failed">{error}</Alert>
-    );
-  }
-
-  const overallVariant = data?.overall === "ok" ? "success" : data?.overall === "warn" ? "warning" : "danger";
-  const overallLabel = data?.overall === "ok" ? "Healthy" : data?.overall === "warn" ? "Attention needed" : "Action required";
-
+/** A labelled secret input; the label stays visible, the error lands in its description. */
+function SecretField({ label, error, visible = false, numeric = true, field }: {
+  label: string;
+  error?: string;
+  visible?: boolean;
+  numeric?: boolean;
+  field: UseFormRegisterReturn;
+}) {
   return (
-    <div className="space-y-3 text-sm">
-      <Card depth="raised">
-        <Card.Body className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-base font-semibold text-foreground">System health</h2>
-              {data ? <Badge variant={overallVariant}>{overallLabel}</Badge> : null}
-            </div>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {data?.checked_at ? <>Last checked at <span className="font-mono tabular-nums text-foreground">{data.checked_at}</span>.</> : "No diagnostics recorded yet."}
-            </p>
-          </div>
-          <Badge variant="info">Owner view</Badge>
-        </Card.Body>
-      </Card>
+    <Field label={label} error={error}>
+      <input
+        className="input"
+        autoComplete="off"
+        inputMode={numeric ? "numeric" : undefined}
+        maxLength={numeric ? 6 : undefined}
+        type={visible ? "text" : "password"}
+        {...field}
+      />
+    </Field>
+  );
+}
 
-      {data?.overall === "ok" ? (
-        <Alert variant="success" title="No health risks detected">
-          Continue normal operation. Re-run diagnostics after system or hardware changes.
-        </Alert>
-      ) : (
-        <Alert variant={data?.overall === "warn" ? "warning" : "destructive"} title={overallLabel}>
-          Review the detailed checks below, correct the reported condition, then run the health check again from the Master health page.
-        </Alert>
+function SecretForm({ title, error, onSubmit, onCancel, submitting, submitLabel, action, children }: {
+  title: string;
+  error: string | null;
+  onSubmit: () => void;
+  onCancel: () => void;
+  submitting: boolean;
+  submitLabel: string;
+  action?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <form onSubmit={onSubmit} className="space-y-3 rounded-lg border border-border bg-surface-sunken p-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-sm font-medium text-foreground">{title}</p>
+        {action}
+      </div>
+      {error && (
+        <p className="flex items-center gap-1.5 text-sm text-destructive" role="alert">
+          <AlertCircle className="h-4 w-4" />{error}
+        </p>
       )}
-
-      <Card depth="flat">
-        <Card.Body className="grid gap-3 lg:grid-cols-2">
-          <HealthSection title="App">
-            <HealthRow k="Version" v={data?.app.version} />
-            <HealthRow k="Browser engine" v={data?.app.webview2} />
-            <HealthRow k="Database engine" v={data?.app.sqlcipher} />
-            <HealthRow k="Last backup" v={data?.app.last_backup} />
-            <HealthRow k="Last test-restore" v={data?.app.last_test_restore} />
-          </HealthSection>
-
-          <HealthSection title="System">
-            <HealthRow k="Drive protection (C:)" v={data?.system.bitlocker_c_drive} />
-            <HealthRow k="Disk free (GB)" v={data?.system.disk_free_gb?.toFixed(1)} />
-            <HealthRow k="Sleep prevented" v={data?.system.sleep_prevented ? "yes" : "no"} />
-            <HealthRow k="Auto-lock policy" v={data?.system.auto_lock_policy} />
-          </HealthSection>
-
-          <HealthSection title="Data">
-            <HealthRow k="Data health" v={data?.data.db_integrity} />
-            <HealthRow
-              k="Rows"
-              v={data?.data.rows_count
-                ? `sales=${data.data.rows_count.sales}, items=${data.data.rows_count.items}, customers=${data.data.rows_count.customers}`
-                : undefined}
-            />
-            <HealthRow
-              k="Backup age (h)"
-              v={data?.data.backup_age_hours != null
-                ? (data.data.backup_age_hours < 0 ? "never" : String(data.data.backup_age_hours))
-                : undefined}
-            />
-          </HealthSection>
-
-          <HealthSection title="Network">
-            <HealthRow k="Network discovery" v={data?.network.mdns_active ? "yes" : "no"} />
-            <HealthRow k="LAN IP" v={data?.network.lan_ip || "—"} />
-            <HealthRow k="Connected devices" v={data?.network.connected_devices != null ? String(data.network.connected_devices) : undefined} />
-          </HealthSection>
-
-          <HealthSection title="Ops">
-            <HealthRow k="Day-close age (h)" v={data?.ops.day_close_age_hours != null ? String(data.ops.day_close_age_hours) : undefined} />
-            <HealthRow k="Low-stock count" v={data?.ops.low_stock_count != null ? String(data.ops.low_stock_count) : undefined} />
-            <HealthRow k="Pending sales" v={data?.ops.pending_sales != null ? String(data.ops.pending_sales) : undefined} />
-          </HealthSection>
-        </Card.Body>
-      </Card>
-    </div>
+      <div className="space-y-2">{children}</div>
+      <div className="flex gap-2">
+        <Button variant="ghost" size="sm" type="button" onClick={onCancel}>Cancel</Button>
+        <Button size="sm" type="submit" loading={submitting}>{submitLabel}</Button>
+      </div>
+    </form>
   );
 }
 
-function HealthSection({ title, children }: { title: string; children: React.ReactNode }) {
+function ShowPinsToggle({ shown, onToggle }: { shown: boolean; onToggle: () => void }) {
   return (
-    <div className="rounded-md border border-border bg-surface-sunken p-3">
-      <h4 className="mb-2 text-sm font-semibold text-foreground">{title}</h4>
-      <div className="space-y-1">{children}</div>
-    </div>
-  );
-}
-
-function HealthRow({ k, v }: { k: string; v: string | undefined }) {
-  return (
-    <div className="flex justify-between gap-3 text-sm">
-      <span className="text-muted-foreground">{k}</span>
-      <span className="min-w-0 break-all text-right font-mono tabular-nums text-foreground">{v ?? "—"}</span>
-    </div>
+    <Button type="button" variant="ghost" size="sm" onClick={onToggle} icon={shown ? EyeOff : Eye}>
+      {shown ? "Hide PINs" : "Show PINs"}
+    </Button>
   );
 }
 
 function PdeSettingsCard() {
-  const [pdeStatus, setPdeStatus] = useState<PdeStatus | null>(null);
-  const [policy, setPolicy] = useState<SecurityPolicy | null>(null);
-  const [loading, setLoading] = useState(true);
+  const pde = useQuery({ queryKey: ["settings", "pde"], queryFn: () => getPdeStatus(), gcTime: 0, meta: INLINE_ERROR_META });
+  // The Safety Settings card's query: its save writes the new policy here, so the duress warning follows it.
+  const policyQ = useQuery({ queryKey: ["settings", "securityPolicy"], queryFn: ipc.getSecurityPolicy, gcTime: 0, meta: INLINE_ERROR_META });
   const [showWizard, setShowWizard] = useState(false);
   const [showDecoyChange, setShowDecoyChange] = useState(false);
   const [showDuressChange, setShowDuressChange] = useState(false);
+  const reload = () => void pde.refetch();
 
-  async function loadStatus() {
-    try {
-      const [status, pol] = await Promise.all([getPdeStatus(), ipc.getSecurityPolicy()]);
-      setPdeStatus(status);
-      setPolicy(pol);
-    } catch (err) {
-      setPdeStatus({ enabled: false, has_decoy: false, has_duress: false });
-      toast.error("Failed to load PDE status", extractError(err));
-    } finally {
-      setLoading(false);
-    }
+  const loadError = pde.error ?? policyQ.error;
+  if (loadError) {
+    return (
+      <LoadError
+        error={loadError}
+        title="Couldn't load decoy and duress PIN status"
+        onRetry={() => {
+          void pde.refetch();
+          void policyQ.refetch();
+        }}
+      />
+    );
   }
 
-  useEffect(() => {
-    void loadStatus();
-  }, []);
-
-  if (loading) {
+  if (!pde.data || !policyQ.data) {
     return (
       <Card>
         <Section title="Plausible Deniability" description="Decoy and duress PIN setup.">
@@ -214,7 +151,7 @@ function PdeSettingsCard() {
           <PdeSetupWizard
             onComplete={() => {
               setShowWizard(false);
-              void loadStatus();
+              reload();
             }}
             onCancel={() => setShowWizard(false)}
           />
@@ -223,20 +160,23 @@ function PdeSettingsCard() {
     );
   }
 
+  const pdeStatus = pde.data;
+  const policy = policyQ.data;
+
   return (
     <Card>
       <Section
         title="Plausible Deniability"
         description="Decoy and duress PIN setup for emergencies."
         action={
-          pdeStatus?.enabled ? (
+          pdeStatus.enabled ? (
             <Badge variant="success">Enabled</Badge>
           ) : (
             <Badge variant="muted">Disabled</Badge>
           )
         }
       >
-        {!pdeStatus?.enabled ? (
+        {!pdeStatus.enabled ? (
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">
               PDE creates a separate protected shop data store with fake data. Use the decoy PIN to show
@@ -249,7 +189,7 @@ function PdeSettingsCard() {
           </div>
         ) : (
           <div className="space-y-4">
-            {pdeStatus?.has_duress && policy && !policy.wipe_on_duress && (
+            {pdeStatus.has_duress && !policy.wipe_on_duress && (
               <Alert variant="warning" title="Duress PIN without self-destruct">
                 The emergency PIN currently shows the same fake shop as your decoy PIN.
                 Enable "Delete data on duress" in Safety Settings for the emergency PIN to actually protect your data.
@@ -285,13 +225,13 @@ function PdeSettingsCard() {
 
             {showDecoyChange && (
               <ChangeDecoyPinForm
-                onDone={() => { setShowDecoyChange(false); void loadStatus(); }}
+                onDone={() => { setShowDecoyChange(false); reload(); }}
                 onCancel={() => setShowDecoyChange(false)}
               />
             )}
             {showDuressChange && (
               <ChangeDuressPinForm
-                onDone={() => { setShowDuressChange(false); void loadStatus(); }}
+                onDone={() => { setShowDuressChange(false); reload(); }}
                 onCancel={() => setShowDuressChange(false)}
               />
             )}
@@ -330,64 +270,19 @@ function ChangeDecoyPinForm({ onDone, onCancel }: { onDone: () => void; onCancel
   }
 
   return (
-    <form onSubmit={handleSubmit(onSubmit)} className="space-y-3 rounded-lg border border-border bg-surface-sunken p-3">
-      <p className="text-sm font-medium text-foreground">Change decoy PIN</p>
-      {error && (
-        <p className="flex items-center gap-1.5 text-sm text-destructive" role="alert">
-          <AlertCircle className="h-4 w-4" />{error}
-        </p>
-      )}
-      <div className="space-y-2">
-        <div className="relative">
-          <input
-            className="input"
-            placeholder="Current real PIN"
-            autoComplete="off"
-            inputMode="numeric"
-            maxLength={6}
-            type={showPins ? "text" : "password"}
-            {...register("currentRealPin")}
-          />
-          <button
-            type="button"
-            onClick={() => setShowPins((v) => !v)}
-            aria-label={showPins ? "Hide PINs" : "Show PINs"}
-            className="absolute right-0 top-1/2 inline-flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-          >
-            {showPins ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-          </button>
-        </div>
-        {errors.currentRealPin && <p className="text-xs text-destructive">{errors.currentRealPin.message}</p>}
-        <div className="relative">
-          <input
-            className="input"
-            placeholder="New decoy PIN"
-            autoComplete="off"
-            inputMode="numeric"
-            maxLength={6}
-            type={showPins ? "text" : "password"}
-            {...register("newDecoyPin")}
-          />
-        </div>
-        {errors.newDecoyPin && <p className="text-xs text-destructive">{errors.newDecoyPin.message}</p>}
-        <div className="relative">
-          <input
-            className="input"
-            placeholder="Confirm new decoy PIN"
-            autoComplete="off"
-            inputMode="numeric"
-            maxLength={6}
-            type={showPins ? "text" : "password"}
-            {...register("newDecoyPinConfirm")}
-          />
-        </div>
-        {errors.newDecoyPinConfirm && <p className="text-xs text-destructive">{errors.newDecoyPinConfirm.message}</p>}
-      </div>
-      <div className="flex gap-2">
-        <Button variant="ghost" size="sm" type="button" onClick={onCancel}>Cancel</Button>
-        <Button size="sm" type="submit" loading={isSubmitting}>Save</Button>
-      </div>
-    </form>
+    <SecretForm
+      title="Change decoy PIN"
+      error={error}
+      onSubmit={handleSubmit(onSubmit)}
+      onCancel={onCancel}
+      submitting={isSubmitting}
+      submitLabel="Save"
+      action={<ShowPinsToggle shown={showPins} onToggle={() => setShowPins((v) => !v)} />}
+    >
+      <SecretField label="Current real PIN" visible={showPins} error={errors.currentRealPin?.message} field={register("currentRealPin")} />
+      <SecretField label="New decoy PIN" visible={showPins} error={errors.newDecoyPin?.message} field={register("newDecoyPin")} />
+      <SecretField label="Confirm new decoy PIN" visible={showPins} error={errors.newDecoyPinConfirm?.message} field={register("newDecoyPinConfirm")} />
+    </SecretForm>
   );
 }
 
@@ -419,91 +314,54 @@ function ChangeDuressPinForm({ onDone, onCancel }: { onDone: () => void; onCance
   }
 
   return (
-    <form onSubmit={handleSubmit(onSubmit)} className="space-y-3 rounded-lg border border-border bg-surface-sunken p-3">
-      <p className="text-sm font-medium text-foreground">Change duress PIN</p>
-      {error && (
-        <p className="flex items-center gap-1.5 text-sm text-destructive" role="alert">
-          <AlertCircle className="h-4 w-4" />{error}
-        </p>
-      )}
-      <div className="space-y-2">
-        <div className="relative">
-          <input
-            className="input"
-            placeholder="Current real PIN"
-            autoComplete="off"
-            inputMode="numeric"
-            maxLength={6}
-            type={showPins ? "text" : "password"}
-            {...register("currentRealPin")}
-          />
-          <button
-            type="button"
-            onClick={() => setShowPins((v) => !v)}
-            aria-label={showPins ? "Hide PINs" : "Show PINs"}
-            className="absolute right-0 top-1/2 inline-flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-          >
-            {showPins ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-          </button>
-        </div>
-        {errors.currentRealPin && <p className="text-xs text-destructive">{errors.currentRealPin.message}</p>}
-        <input
-          className="input"
-          placeholder="New duress PIN"
-          autoComplete="off"
-          inputMode="numeric"
-          maxLength={6}
-          type={showPins ? "text" : "password"}
-          {...register("newDuressPin")}
-        />
-        {errors.newDuressPin && <p className="text-xs text-destructive">{errors.newDuressPin.message}</p>}
-        <input
-          className="input"
-          placeholder="Confirm new duress PIN"
-          autoComplete="off"
-          inputMode="numeric"
-          maxLength={6}
-          type={showPins ? "text" : "password"}
-          {...register("newDuressPinConfirm")}
-        />
-        {errors.newDuressPinConfirm && <p className="text-xs text-destructive">{errors.newDuressPinConfirm.message}</p>}
-      </div>
-      <div className="flex gap-2">
-        <Button variant="ghost" size="sm" type="button" onClick={onCancel}>Cancel</Button>
-        <Button size="sm" type="submit" loading={isSubmitting}>Save</Button>
-      </div>
-    </form>
+    <SecretForm
+      title="Change duress PIN"
+      error={error}
+      onSubmit={handleSubmit(onSubmit)}
+      onCancel={onCancel}
+      submitting={isSubmitting}
+      submitLabel="Save"
+      action={<ShowPinsToggle shown={showPins} onToggle={() => setShowPins((v) => !v)} />}
+    >
+      <SecretField label="Current real PIN" visible={showPins} error={errors.currentRealPin?.message} field={register("currentRealPin")} />
+      <SecretField label="New duress PIN" visible={showPins} error={errors.newDuressPin?.message} field={register("newDuressPin")} />
+      <SecretField label="Confirm new duress PIN" visible={showPins} error={errors.newDuressPinConfirm?.message} field={register("newDuressPinConfirm")} />
+    </SecretForm>
   );
 }
 
+/** The form mounts only once the saved policy loaded, so a failed read can never save a made-up policy. */
 function SecurityPolicyCard() {
-  const [policy, setPolicy] = useState<SecurityPolicy>({
-    wipe_on_duress: true,
-    wipe_timeout_minutes: 5,
-    hostile_response: "lock",
-  });
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  // gcTime 0: a remount reads the saved policy again instead of a cached copy.
+  const saved = useQuery({ queryKey: ["settings", "securityPolicy"], queryFn: ipc.getSecurityPolicy, gcTime: 0, meta: INLINE_ERROR_META });
 
-  useEffect(() => {
-    loadPolicy();
-  }, []);
-
-  async function loadPolicy() {
-    try {
-      const loaded = await ipc.getSecurityPolicy();
-      setPolicy(loaded);
-    } catch (e) {
-      toast.error("Failed to load safety settings", extractError(e));
-    } finally {
-      setLoading(false);
-    }
+  if (saved.error) {
+    return <LoadError error={saved.error} title="Couldn't load safety settings" onRetry={() => void saved.refetch()} />;
   }
+
+  return (
+    <Card>
+      {saved.data ? (
+        <SecurityPolicyForm initial={saved.data} />
+      ) : (
+        <Section title="Safety Settings" description="Emergency response and duress behavior.">
+          <SkeletonRow count={3} />
+        </Section>
+      )}
+    </Card>
+  );
+}
+
+function SecurityPolicyForm({ initial }: { initial: SecurityPolicy }) {
+  const [policy, setPolicy] = useState(initial);
+  const [saving, setSaving] = useState(false);
+  const queryClient = useQueryClient();
 
   async function handleSave() {
     setSaving(true);
     try {
       await ipc.updateSecurityPolicy(policy);
+      queryClient.setQueryData(["settings", "securityPolicy"], policy);
       toast.success("Safety settings saved");
     } catch (e) {
       toast.error("Failed to save safety settings", extractError(e));
@@ -512,95 +370,83 @@ function SecurityPolicyCard() {
     }
   }
 
-  if (loading) {
-    return (
-      <Card>
-        <Section title="Safety Settings" description="Emergency response and duress behavior.">
-          <SkeletonRow count={3} />
-        </Section>
-      </Card>
-    );
-  }
-
   return (
-    <Card>
-      <Section
-        title="Safety Settings"
-        description="Emergency response and duress behavior."
-        action={
-          <Button onClick={handleSave} loading={saving} size="sm">
-            Save
-          </Button>
-        }
-      >
-        <div className="space-y-4">
-          <label className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface-sunken p-3">
-            <div>
-              <span className="text-sm font-medium text-foreground">Delete data on duress</span>
-              <p className="text-xs text-muted-foreground">Silently delete real data when duress PIN is used.</p>
-            </div>
-            <input
-              type="checkbox"
-              className="h-5 w-5 rounded border-border bg-card text-primary focus:ring-primary"
-              checked={policy.wipe_on_duress}
-              onChange={(e) =>
-                setPolicy((p) => ({ ...p, wipe_on_duress: e.target.checked }))
-              }
-            />
-          </label>
-
-          <div className="space-y-1.5">
-            <label className="text-sm font-medium text-foreground" htmlFor="wipeTimeout">
-              Delete timeout (minutes)
-            </label>
-            <input
-              id="wipeTimeout"
-              type="range"
-              min={1}
-              max={30}
-              value={policy.wipe_timeout_minutes}
-              onChange={(e) =>
-                setPolicy((p) => ({
-                  ...p,
-                  wipe_timeout_minutes: Number(e.target.value),
-                }))
-              }
-              className="w-full accent-accent"
-            />
-            <div className="flex justify-between text-xs text-muted-foreground">
-              <span>1 min</span>
-              <span className="font-medium text-foreground">{policy.wipe_timeout_minutes} min</span>
-              <span>30 min</span>
-            </div>
+    <Section
+      title="Safety Settings"
+      description="Emergency response and duress behavior."
+      action={
+        <Button onClick={handleSave} loading={saving} size="sm">
+          Save
+        </Button>
+      }
+    >
+      <div className="space-y-4">
+        <label className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface-sunken p-3">
+          <div>
+            <span className="text-sm font-medium text-foreground">Delete data on duress</span>
+            <p className="text-xs text-muted-foreground">Silently delete real data when duress PIN is used.</p>
           </div>
+          <input
+            type="checkbox"
+            className="h-5 w-5 rounded border-border bg-card text-primary focus:ring-primary"
+            checked={policy.wipe_on_duress}
+            onChange={(e) =>
+              setPolicy((p) => ({ ...p, wipe_on_duress: e.target.checked }))
+            }
+          />
+        </label>
 
-          <div className="space-y-1.5">
-            <label className="text-sm font-medium text-foreground" htmlFor="hostileResponse">
-              Emergency response
-            </label>
-            <Select
-              id="hostileResponse"
-              value={policy.hostile_response}
-              onChange={(e) =>
-                setPolicy((p) => ({
-                  ...p,
-                  hostile_response: e.target.value as "warn" | "lock" | "wipe",
-                }))
-              }
-              options={[
-                { value: "warn", label: "Warn — show alert to user" },
-                { value: "lock", label: "Lock — auto-lock the app immediately" },
-                { value: "wipe", label: "Delete — erase real data" },
-              ]}
-              size="md"
-            />
-            <p className="text-xs text-muted-foreground">
-              What to do when suspicious activity is detected (e.g., USB debugging, screen recording).
-            </p>
+        <div className="space-y-1.5">
+          <label className="text-sm font-medium text-foreground" htmlFor="wipeTimeout">
+            Delete timeout (minutes)
+          </label>
+          <input
+            id="wipeTimeout"
+            type="range"
+            min={1}
+            max={30}
+            value={policy.wipe_timeout_minutes}
+            onChange={(e) =>
+              setPolicy((p) => ({
+                ...p,
+                wipe_timeout_minutes: Number(e.target.value),
+              }))
+            }
+            className="w-full accent-accent"
+          />
+          <div className="flex justify-between text-xs text-muted-foreground">
+            <span>1 min</span>
+            <span className="font-medium text-foreground">{policy.wipe_timeout_minutes} min</span>
+            <span>30 min</span>
           </div>
         </div>
-      </Section>
-    </Card>
+
+        <div className="space-y-1.5">
+          <label className="text-sm font-medium text-foreground" htmlFor="hostileResponse">
+            Emergency response
+          </label>
+          <Select
+            id="hostileResponse"
+            value={policy.hostile_response}
+            onChange={(e) =>
+              setPolicy((p) => ({
+                ...p,
+                hostile_response: e.target.value as "warn" | "lock" | "wipe",
+              }))
+            }
+            options={[
+              { value: "warn", label: "Warn — show alert to user" },
+              { value: "lock", label: "Lock — auto-lock the app immediately" },
+              { value: "wipe", label: "Delete — erase real data" },
+            ]}
+            size="md"
+          />
+          <p className="text-xs text-muted-foreground">
+            What to do when suspicious activity is detected (e.g., USB debugging, screen recording).
+          </p>
+        </div>
+      </div>
+    </Section>
   );
 }
 
@@ -633,56 +479,11 @@ function ChangeOwnerPinForm({ onDone, onCancel }: { onDone: () => void; onCancel
   }
 
   return (
-    <form onSubmit={handleSubmit(onSubmit)} className="space-y-3 rounded-lg border border-border bg-surface-sunken p-3">
-      <p className="text-sm font-medium text-foreground">Change owner PIN</p>
-      {error && (
-        <p className="flex items-center gap-1.5 text-sm text-destructive" role="alert">
-          <AlertCircle className="h-4 w-4" />{error}
-        </p>
-      )}
-      <div className="space-y-2">
-        <div className="relative">
-          <input
-            className="input"
-            placeholder="Current PIN"
-            autoComplete="off"
-            inputMode="numeric"
-            maxLength={6}
-            type="password"
-            {...register("oldPin")}
-          />
-        </div>
-        {errors.oldPin && <p className="text-xs text-destructive">{errors.oldPin.message}</p>}
-        <div className="relative">
-          <input
-            className="input"
-            placeholder="New PIN"
-            autoComplete="off"
-            inputMode="numeric"
-            maxLength={6}
-            type="password"
-            {...register("newPin")}
-          />
-        </div>
-        {errors.newPin && <p className="text-xs text-destructive">{errors.newPin.message}</p>}
-        <div className="relative">
-          <input
-            className="input"
-            placeholder="Confirm new PIN"
-            autoComplete="off"
-            inputMode="numeric"
-            maxLength={6}
-            type="password"
-            {...register("newPinConfirm")}
-          />
-        </div>
-        {errors.newPinConfirm && <p className="text-xs text-destructive">{errors.newPinConfirm.message}</p>}
-      </div>
-      <div className="flex gap-2">
-        <Button variant="ghost" size="sm" type="button" onClick={onCancel}>Cancel</Button>
-        <Button size="sm" type="submit" loading={isSubmitting}>Change PIN</Button>
-      </div>
-    </form>
+    <SecretForm title="Change owner PIN" error={error} onSubmit={handleSubmit(onSubmit)} onCancel={onCancel} submitting={isSubmitting} submitLabel="Change PIN">
+      <SecretField label="Current PIN" error={errors.oldPin?.message} field={register("oldPin")} />
+      <SecretField label="New PIN" error={errors.newPin?.message} field={register("newPin")} />
+      <SecretField label="Confirm new PIN" error={errors.newPinConfirm?.message} field={register("newPinConfirm")} />
+    </SecretForm>
   );
 }
 
@@ -715,52 +516,11 @@ function SetRecoveryPassphraseForm({ onDone, onCancel }: { onDone: () => void; o
   }
 
   return (
-    <form onSubmit={handleSubmit(onSubmit)} className="space-y-3 rounded-lg border border-border bg-surface-sunken p-3">
-      <p className="text-sm font-medium text-foreground">Set recovery password</p>
-      {error && (
-        <p className="flex items-center gap-1.5 text-sm text-destructive" role="alert">
-          <AlertCircle className="h-4 w-4" />{error}
-        </p>
-      )}
-      <div className="space-y-2">
-        <div className="relative">
-          <input
-            className="input"
-            placeholder="Current PIN (for verification)"
-            autoComplete="off"
-            inputMode="numeric"
-            maxLength={6}
-            type="password"
-            {...register("currentPin")}
-          />
-        </div>
-        {errors.currentPin && <p className="text-xs text-destructive">{errors.currentPin.message}</p>}
-        <div className="relative">
-          <input
-            className="input"
-            placeholder="New recovery password"
-            autoComplete="off"
-            type="password"
-            {...register("newPassphrase")}
-          />
-        </div>
-        {errors.newPassphrase && <p className="text-xs text-destructive">{errors.newPassphrase.message}</p>}
-        <div className="relative">
-          <input
-            className="input"
-            placeholder="Confirm recovery password"
-            autoComplete="off"
-            type="password"
-            {...register("newPassphraseConfirm")}
-          />
-        </div>
-        {errors.newPassphraseConfirm && <p className="text-xs text-destructive">{errors.newPassphraseConfirm.message}</p>}
-      </div>
-      <div className="flex gap-2">
-        <Button variant="ghost" size="sm" type="button" onClick={onCancel}>Cancel</Button>
-        <Button size="sm" type="submit" loading={isSubmitting}>Set Password</Button>
-      </div>
-    </form>
+    <SecretForm title="Set recovery password" error={error} onSubmit={handleSubmit(onSubmit)} onCancel={onCancel} submitting={isSubmitting} submitLabel="Set Password">
+      <SecretField label="Current PIN (for verification)" error={errors.currentPin?.message} field={register("currentPin")} />
+      <SecretField label="New recovery password" numeric={false} error={errors.newPassphrase?.message} field={register("newPassphrase")} />
+      <SecretField label="Confirm recovery password" numeric={false} error={errors.newPassphraseConfirm?.message} field={register("newPassphraseConfirm")} />
+    </SecretForm>
   );
 }
 

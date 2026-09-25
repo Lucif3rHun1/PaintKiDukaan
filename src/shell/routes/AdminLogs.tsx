@@ -1,9 +1,26 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, FileText, RefreshCw, ScrollText } from "lucide-react";
-import { Alert, Badge, Button, Card, DataTable, EmptyState, Select, Skeleton, type ColumnDef } from "../../components/ui";
+import { RefreshCw } from "lucide-react";
+import {
+  Badge,
+  Button,
+  DataTable,
+  EmptyState,
+  LoadError,
+  PageHeader,
+  SearchInput,
+  Select,
+  SkeletonRow,
+  TabsLegacy,
+  type LegacyColumnDef,
+} from "../../components/ui";
+import { useShortcut } from "../../lib/shortcuts";
+import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
+import { INLINE_ERROR_META } from "../../lib/query/meta";
 import { ipc, type LogEntry } from "../lib/ipc";
-import { extractError } from "../../lib/extractError";
+import { CID_PATTERN, groupProblems, type LogProblem } from "../lib/logs";
+
+const LINES = 500;
 
 const LEVEL_OPTIONS = [
   { value: "all", label: "All levels" },
@@ -14,130 +31,169 @@ const LEVEL_OPTIONS = [
   { value: "TRACE", label: "Trace" },
 ];
 
-const columns: ColumnDef<LogEntry>[] = [
-  {
-    header: "Timestamp",
-    id: "timestamp",
-    width: "200px",
-    cell: (row) => (
-      <span className="font-mono text-xs text-muted-foreground">{row.timestamp}</span>
-    ),
-  },
-  {
-    header: "Level",
-    id: "level",
-    width: "80px",
-    cell: (row) => <LevelBadge level={row.level} />,
-  },
-  {
-    header: "Message",
-    id: "message",
-    flex: true,
-    minWidth: "16rem",
-    cell: (row) => (
-      <span className="whitespace-pre-wrap break-all text-xs">{row.message}</span>
-    ),
-  },
-];
+type LogsTab = "problems" | "all";
 
 export function AdminLogs() {
-  const [levelFilter, setLevelFilter] = useState("all");
+  // null until the owner picks a tab: Problems first whenever there are any.
+  const [tab, setTab] = useState<LogsTab | null>(null);
+  const [level, setLevel] = useState("all");
+  const [search, setSearch] = useState("");
 
-  const { data, isLoading, error, refetch, isFetching } = useQuery({
+  const logs = useQuery({
     queryKey: ["adminLogs"],
-    queryFn: () => ipc.readSessionLogs(500),
+    queryFn: () => ipc.readSessionLogs(LINES),
+    meta: INLINE_ERROR_META,
   });
 
-  const filtered = (data ?? []).filter(
-    (entry) => levelFilter === "all" || entry.level === levelFilter,
+  useShortcut({ key: "F5", scope: "page", description: "Refresh logs", onMatch: () => void logs.refetch() });
+  useFocusShortcut({ key: "/", selector: "#logs-search", description: "Search logs" });
+
+  const entries = logs.data ?? [];
+  const problems = groupProblems(entries);
+  const levelCount = (lvl: string) => entries.filter((entry) => entry.level === lvl).length;
+  const activeTab = tab ?? (problems.length > 0 ? "problems" : "all");
+  const needle = search.trim().toLowerCase();
+  const filtered = entries.filter(
+    (entry) => (level === "all" || entry.level === level) && (!needle || entry.message.toLowerCase().includes(needle)),
   );
-  const errorCount = (data ?? []).filter((entry) => entry.level === "ERROR").length;
-  const warningCount = (data ?? []).filter((entry) => entry.level === "WARN").length;
+
+  function showAll(query: string, nextLevel = "all") {
+    setSearch(query);
+    setLevel(nextLevel);
+    setTab("all");
+  }
+
+  const problemColumns: LegacyColumnDef<LogProblem>[] = [
+    {
+      header: "Command",
+      id: "command",
+      cell: (problem) => (
+        <Button
+          type="button"
+          variant="link"
+          size="xs"
+          className="h-auto px-0 font-mono"
+          onClick={() => (problem.command ? showAll(problem.command) : showAll("", "ERROR"))}
+        >
+          {problem.command ?? "Other errors"}
+        </Button>
+      ),
+    },
+    { header: "Count", id: "count", align: "right", width: "80px", cell: (problem) => problem.count },
+    {
+      header: "Last seen",
+      id: "last-seen",
+      width: "180px",
+      cell: (problem) => <span className="font-mono text-xs text-muted-foreground">{problem.last.timestamp}</span>,
+    },
+    {
+      header: "Last message",
+      id: "message",
+      cell: (problem) => <span className="line-clamp-2 break-all text-xs">{problem.last.message}</span>,
+    },
+  ];
+
+  const entryColumns: LegacyColumnDef<LogEntry>[] = [
+    {
+      header: "Time",
+      id: "timestamp",
+      width: "180px",
+      cell: (row) => <span className="font-mono text-xs text-muted-foreground">{row.timestamp}</span>,
+    },
+    { header: "Level", id: "level", width: "80px", cell: (row) => <LevelBadge level={row.level} /> },
+    {
+      header: "Message",
+      id: "message",
+      cell: (row) => <LogMessage message={row.message} onCid={(cid) => showAll(cid)} />,
+    },
+  ];
 
   return (
     <div className="space-y-3">
-      <Card depth="raised">
-        <Card.Body className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div className="grid flex-1 gap-3 sm:grid-cols-3">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <ScrollText className="h-4 w-4" aria-hidden="true" />
-                Session entries
-              </div>
-              {isLoading ? <Skeleton className="h-7 w-16" /> : <p className="text-2xl font-bold leading-7 tabular-nums text-foreground">{data?.length ?? 0}</p>}
-            </div>
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <AlertTriangle className="h-4 w-4" aria-hidden="true" />
-                Errors
-              </div>
-              {isLoading ? <Skeleton className="h-7 w-16" /> : <p className="text-2xl font-bold leading-7 tabular-nums text-foreground">{errorCount}</p>}
-            </div>
-            <div className="space-y-1">
-              <div className="text-xs text-muted-foreground">Warnings</div>
-              {isLoading ? <Skeleton className="h-7 w-16" /> : <p className="text-2xl font-bold leading-7 tabular-nums text-foreground">{warningCount}</p>}
-            </div>
-          </div>
-          <Button type="button" onClick={() => refetch()} loading={isFetching} icon={RefreshCw}>
-            Refresh logs
+      <PageHeader
+        title="Logs"
+        description={
+          logs.data
+            ? `Last ${LINES} lines of today's log · ${levelCount("ERROR")} errors · ${levelCount("WARN")} warnings`
+            : `Last ${LINES} lines of today's log`
+        }
+        actions={
+          <Button type="button" variant="secondary" icon={RefreshCw} shortcut="F5" loading={logs.isFetching} onClick={() => void logs.refetch()}>
+            Refresh
           </Button>
-        </Card.Body>
-      </Card>
+        }
+      />
 
-      {error ? (
-        <Alert variant="destructive" title="Logs could not be loaded">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <span>{extractError(error)}</span>
-            <Button type="button" variant="destructive" size="sm" onClick={() => refetch()} loading={isFetching}>Try again</Button>
-          </div>
-        </Alert>
-      ) : errorCount > 0 ? (
-        <Alert variant="destructive" title={`${errorCount} error ${errorCount === 1 ? "entry" : "entries"} need review`}>
-          Filter to Error, inspect the latest failure, then refresh after taking corrective action.
-        </Alert>
-      ) : warningCount > 0 ? (
-        <Alert variant="warning" title={`${warningCount} warning ${warningCount === 1 ? "entry" : "entries"} recorded`}>
-          Review warnings for degraded operations. No session errors are currently recorded.
-        </Alert>
+      {logs.error ? (
+        <LoadError error={logs.error} title="Couldn't load logs" onRetry={() => void logs.refetch()} />
+      ) : logs.isPending ? (
+        <SkeletonRow count={8} />
       ) : (
-        <Alert variant="success" title="No errors or warnings recorded">
-          The current session log contains no entries requiring attention.
-        </Alert>
-      )}
-
-      <Card depth="flat">
-        <Card.Header className="flex-row items-center justify-between">
-          <div>
-            <h2 className="text-base font-semibold text-foreground">Admin logs</h2>
-            <p className="text-xs text-muted-foreground">Showing {filtered.length} of {data?.length ?? 0} entries</p>
-          </div>
-          <Select
-            options={LEVEL_OPTIONS}
-            value={levelFilter}
-            onChange={(e) => setLevelFilter(e.target.value)}
-            size="sm"
-            className="w-36"
-            aria-label="Filter by log level"
+        <>
+          <TabsLegacy
+            ariaLabel="Log views"
+            value={activeTab}
+            onChange={setTab}
+            items={[
+              { id: "problems", label: "Problems", badge: problems.length },
+              { id: "all", label: "All entries", badge: entries.length },
+            ]}
           />
-        </Card.Header>
-        <Card.Body>
-          <DataTable
-            data={filtered}
-            columns={columns}
-            keyExtractor={(row, i) => `${row.timestamp}-${i}`}
-            loading={isLoading}
-            stickyHeader
-            emptyState={
-              <EmptyState
-                icon={FileText}
-                title="No log entries"
-                description={levelFilter !== "all" ? `No ${levelFilter} entries found.` : "The session log is empty."}
+          {activeTab === "problems" ? (
+            <DataTable
+              data={problems}
+              columns={problemColumns}
+              keyExtractor={(problem) => problem.command ?? ""}
+              stickyHeader
+              emptyState={<EmptyState title="No errors" description={`None of the last ${LINES} log lines is an error.`} />}
+            />
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <SearchInput
+                  id="logs-search"
+                  value={search}
+                  onChange={setSearch}
+                  placeholder="Search text, cid or cmd  ( / )"
+                  ariaLabel="Search logs"
+                  className="min-w-64 flex-1"
+                />
+                <Select
+                  options={LEVEL_OPTIONS}
+                  value={level}
+                  onChange={(e) => setLevel(e.target.value)}
+                  size="sm"
+                  className="w-36"
+                  aria-label="Filter by log level"
+                />
+              </div>
+              <DataTable
+                data={filtered}
+                columns={entryColumns}
+                keyExtractor={(row, i) => `${row.timestamp}-${i}`}
+                stickyHeader
+                emptyState={<EmptyState title="No matching entries" description="Clear the search or pick another level." />}
               />
-            }
-          />
-        </Card.Body>
-      </Card>
+            </>
+          )}
+        </>
+      )}
     </div>
+  );
+}
+
+/** The message with its cid as a button that filters to every line of that operation. */
+function LogMessage({ message, onCid }: { message: string; onCid: (cid: string) => void }) {
+  const match = CID_PATTERN.exec(message);
+  if (!match) return <span className="whitespace-pre-wrap break-all text-xs">{message}</span>;
+  return (
+    <span className="whitespace-pre-wrap break-all text-xs">
+      {message.slice(0, match.index)}
+      <button type="button" className="font-mono text-primary hover:underline" onClick={() => onCid(match[1])} title="Show every line of this operation">
+        {match[0]}
+      </button>
+      {message.slice(match.index + match[0].length)}
+    </span>
   );
 }
 

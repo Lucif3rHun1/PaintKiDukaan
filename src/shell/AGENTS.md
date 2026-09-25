@@ -35,7 +35,7 @@ System-level features: backup, health monitoring, settings, admin logs, and app 
 ├── routing.ts           parseHash(): the one hash router (tested in tests/frontend/routing.test.ts)
 ├── routes/              Page components
 │   ├── Dashboard.tsx      Dashboard page
-│   ├── Settings.tsx       Settings page
+│   ├── Settings.tsx       Settings two-pane: rail + page (SETTINGS_PAGES, settingsRedirect in routing.ts)
 │   └── AdminLogs.tsx      Admin log viewer
 └── store/               Zustand stores (non-auth)
 ```
@@ -58,7 +58,7 @@ System-level features: backup, health monitoring, settings, admin logs, and app 
 | Route     | Component          | Nav Label | Purpose                    |
 | --------- | ------------------ | --------- | -------------------------- |
 | `#/`        | `Dashboard`        | Dashboard | Overview/stats             |
-| `#/settings`| `SettingsPage`     | Settings  | App configuration          |
+| `#/settings/<category>/<item>`| `SettingsPage` | Settings | App configuration (two-pane) |
 | `#/health`  | `MasterHealthPage` | Health    | System health checks       |
 | `#/logs`    | `AdminLogs`        | Logs      | Admin log viewer           |
 
