@@ -7,7 +7,7 @@ import { Section } from "../../../components/ui/Section";
 import { Radio } from "../../../components/ui/Radio";
 import { Select } from "../../../components/ui/Select";
 import { InlineDialog } from "../../../components/ui/InlineDialog";
-import { Alert, Badge, Skeleton } from "../../../components/ui";
+import { Alert, Badge, LoadError, Skeleton } from "../../../components/ui";
 import { emit } from "@tauri-apps/api/event";
 import { ipc } from "../../lib/ipc";
 import { extractError } from "../../../lib/extractError";
@@ -94,15 +94,17 @@ function PrintersPanel() {
   const [discoverLoaded, setDiscoverLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [modal, setModal] = useState<ModalState>(null);
   const defaultPrinter = printers?.find((printer) => printer.is_default) ?? null;
 
   const reload = useCallback(async () => {
     setError(null);
+    setLoadError(null);
     try {
       setPrinters(await ipc.listPrinters());
     } catch (e) {
-      setError(extractError(e));
+      setLoadError(e);
     }
   }, []);
 
@@ -173,9 +175,9 @@ function PrintersPanel() {
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-semibold text-foreground">Printer state</h2>
-              {printers === null ? <Skeleton className="h-5 w-20" /> : <Badge variant={printers.length > 0 ? "info" : "warning"}>{printers.length} configured</Badge>}
+              {printers === null ? (loadError ? null : <Skeleton className="h-5 w-20" />) : <Badge variant={printers.length > 0 ? "info" : "warning"}>{printers.length} configured</Badge>}
             </div>
-            <p className="mt-1 text-sm text-muted-foreground">{defaultPrinter ? `${defaultPrinter.name} is the current default.` : "No default printer is configured."}</p>
+            {printers === null ? null : <p className="mt-1 text-sm text-muted-foreground">{defaultPrinter ? `${defaultPrinter.name} is the current default.` : "No default printer is configured."}</p>}
           </div>
           <Button size="md" onClick={() => setModal({ mode: "add" })} shortcut="F6" icon={Plus}>Add printer</Button>
         </Card.Body>
@@ -198,8 +200,15 @@ function PrintersPanel() {
           </div>
         }
       >
+        {printers !== null && loadError ? (
+          <LoadError compact error={loadError} title="Couldn't refresh printers" onRetry={() => void reload()} className="mb-3" />
+        ) : null}
         {printers === null ? (
-          <SkeletonRows />
+          loadError ? (
+            <LoadError error={loadError} title="Couldn't load printers" onRetry={() => void reload()} />
+          ) : (
+            <SkeletonRows />
+          )
         ) : printers.length === 0 ? (
           <EmptyState
             icon={<Printer className="h-8 w-8" />}

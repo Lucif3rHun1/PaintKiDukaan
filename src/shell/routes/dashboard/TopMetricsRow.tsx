@@ -21,6 +21,9 @@ export interface TopMetric {
   value: ReactNode;
   /** Optional footer line (e.g. "vs yesterday", mini-list) */
   footer?: ReactNode;
+  /** Query error; see MetricCard. Pass `value: null` when there is no data. */
+  error?: unknown;
+  onRetry?: () => void;
 }
 
 interface TopMetricsRowProps {
@@ -51,6 +54,8 @@ export function TopMetricsRow({ metrics, label = "Top metrics", gridClassName }:
             loading={m.loading}
             tone={m.tone}
             footer={m.footer}
+            error={m.error}
+            onRetry={m.onRetry}
           >
             {m.value}
           </MetricCard>

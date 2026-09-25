@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useDebounce } from "../hooks/useDebounce";
 import type { ListPage, ListQuery, Role, SortDirection } from "../../domain/types";
 import { invoke } from "../ipc";
+import { INLINE_ERROR_META } from "./meta";
 
 const DEFAULT_DEBOUNCE_MS = 100;
 
@@ -110,6 +111,8 @@ export function useServerListQuery<T>(opts: UseServerListQueryOptions<T>): UseSe
   const query = useQuery<ListPage<T>, Error>({
     queryKey,
     enabled,
+    // DataList renders this error inline with Retry.
+    meta: INLINE_ERROR_META,
     queryFn: async (): Promise<ListPage<T>> => {
       if (clientFn) {
         const raw = await clientFn(args);

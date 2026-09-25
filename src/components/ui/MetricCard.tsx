@@ -1,5 +1,6 @@
 import { type ElementType, type ReactNode } from "react";
 import { Card } from "./Card";
+import { LoadError } from "./LoadError";
 import { Money } from "./Money";
 import { Skeleton } from "./Skeleton";
 
@@ -10,8 +11,12 @@ function cnTone(...c: string[]): string {
 export interface MetricCardProps {
   icon: ElementType<{ className?: string }>;
   label: string;
+  /** The value. Pass null when there is none yet, so a failed query shows Retry instead of a fake 0. */
   children: ReactNode;
   loading?: boolean;
+  /** Query error. With no value: an unavailable state with Retry. With a cached value: a "Couldn't refresh" note. */
+  error?: unknown;
+  onRetry?: () => void;
   tone?: "primary" | "success" | "warning" | "info" | "destructive";
   footer?: ReactNode;
 }
@@ -39,6 +44,8 @@ export function MetricCard({
   loading,
   tone = "primary",
   footer,
+  error,
+  onRetry,
 }: MetricCardProps) {
   return (
     <Card className="h-full" depth="raised" size="sm">
@@ -51,6 +58,8 @@ export function MetricCard({
         </div>
         {loading ? (
           <Skeleton className="h-8 w-28" />
+        ) : error && children == null ? (
+          <LoadError compact error={error} title="Couldn't load" onRetry={onRetry} className="min-h-7" />
         ) : (
           <div
             className={cnTone(
@@ -61,6 +70,9 @@ export function MetricCard({
             {children}
           </div>
         )}
+        {error && children != null && !loading ? (
+          <LoadError compact error={error} title="Couldn't refresh" onRetry={onRetry} />
+        ) : null}
         {footer && <div className="mt-auto pt-2">{footer}</div>}
       </Card.Body>
     </Card>

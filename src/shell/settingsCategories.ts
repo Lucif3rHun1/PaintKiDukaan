@@ -7,9 +7,9 @@ export type SettingsCategoryId = "shop" | "catalog" | "printing" | "team" | "sys
 
 export const SETTINGS_CATEGORIES: ReadonlyArray<{ id: SettingsCategoryId; label: string; icon: LucideIcon }> = [
   { id: "shop", label: "Shop", icon: Building2 },
-  { id: "catalog", label: "Inventory", icon: Package },
+  { id: "catalog", label: "Catalog", icon: Package },
   { id: "printing", label: "Printing", icon: Printer },
-  { id: "team", label: "Team & Devices", icon: Users },
+  { id: "team", label: "Team & devices", icon: Users },
   { id: "system", label: "System", icon: HardDrive },
 ];
 

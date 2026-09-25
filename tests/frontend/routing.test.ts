@@ -1,56 +1,91 @@
-// Covers the hash parser the app actually runs: the private readSalesSubRoute
-// in src/App.tsx. (This test used to read a byte-identical copy in
-// src/shell/router.tsx, which nothing imports — so every fix to the live
-// parser shipped untested.)
+// Covers the one hash router the app runs (src/shell/routing.ts) and the route builders.
 
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
 
-const app = readFileSync("src/App.tsx", "utf8");
-const fnStart = app.indexOf("function readSalesSubRoute");
-if (fnStart < 0) throw new Error("readSalesSubRoute not found in App.tsx");
-const fnEnd = app.indexOf("\n}\n", fnStart) + 2;
-const fnSrc = app.slice(fnStart, fnEnd);
+import { routes } from "../../src/lib/routes";
+import { parseHash, type Route } from "../../src/shell/routing";
 
-// Strip TS type annotations on parameters and return type so the function is
-// valid JS in a sandboxed Function constructor. Specifically, drop the
-// return-type annotation right after the `()`.
-const jsSrc = fnSrc.replace(
-  /function readSalesSubRoute\(\)\s*:\s*[^{]+\{/,
-  "function readSalesSubRoute() {",
-);
-
-const cases = [
-  { url: "#/sales",                     expect: "list" },
-  { url: "#/sales/",                    expect: "list" },
-  { url: "#/sales/new",                 expect: "new" },
-  { url: "#/sales/new?restore=1",       expect: "new" },
-  { url: "#/sales/return",              expect: "return-list" },
-  { url: "#/sales/return?preLink=42",   expect: "return-list" },
-  { url: "#/sales/return/new",          expect: "return" },
-  { url: "#/sales/return/7",            expect: "return-detail" },
-  { url: "#/sales/42",                  expect: "sale-detail" },
-  { url: "#/sales/edit/42",             expect: "edit" },
-  // Ids are numeric. A deep link that is not must not silently render the
-  // list while the address bar still shows the broken URL.
-  { url: "#/sales/return/RET-001-2025-06-24-001", expect: "not-found" },
-  { url: "#/sales/edit/abc",            expect: "not-found" },
-  { url: "#/sales/edit/-1",             expect: "not-found" },
-  { url: "#/sales/edit/1e9",            expect: "not-found" },
-  { url: "#/salesXYZ",                  expect: "not-found" },
+const cases: ReadonlyArray<readonly [string, Route]> = [
+  ["", { tab: "dashboard" }],
+  ["#", { tab: "dashboard" }],
+  ["#/", { tab: "dashboard" }],
+  ["#/sales", { tab: "sales", view: "list" }],
+  ["#/sales/", { tab: "sales", view: "list" }],
+  ["#/sales/new", { tab: "sales", view: "new" }],
+  ["#/sales/new?restore=1", { tab: "sales", view: "new" }],
+  ["#/sales/42", { tab: "sales", view: "detail", id: 42 }],
+  ["#/sales/edit/42", { tab: "sales", view: "edit", id: 42 }],
+  ["#/sales/return", { tab: "sales", view: "return-list" }],
+  ["#/sales/return/new?preLink=42", { tab: "sales", view: "return-new" }],
+  ["#/sales/return/new", { tab: "sales", view: "return-new" }],
+  ["#/sales/return/new?restore=1", { tab: "sales", view: "return-new" }],
+  ["#/sales/return/7", { tab: "sales", view: "return-detail", id: 7 }],
+  ["#/inward", { tab: "inward", view: "list" }],
+  ["#/inward/new", { tab: "inward", view: "new" }],
+  ["#/inward/new?restore=1", { tab: "inward", view: "new" }],
+  ["#/inward/9", { tab: "inward", view: "detail", id: 9 }],
+  ["#/formulas", { tab: "formulas", view: "list" }],
+  ["#/formulas?filter=unused", { tab: "formulas", view: "list" }],
+  ["#/formulas/3", { tab: "formulas", view: "detail", id: 3 }],
+  ["#/reports", { tab: "sales-report", section: "sales" }],
+  ["#/reports/sales", { tab: "sales-report", section: "sales" }],
+  ["#/reports/inventory", { tab: "sales-report", section: "inventory" }],
+  ["#/reports/customers", { tab: "sales-report", section: "customers" }],
+  ["#/settings", { tab: "settings" }],
+  ["#/settings/system/backup", { tab: "settings" }],
+  ["#/items", { tab: "items" }],
+  ["#/barcodes", { tab: "barcodes" }],
+  ["#/customers", { tab: "customers" }],
+  ["#/vendors", { tab: "vendors" }],
+  ["#/day-close", { tab: "day-close" }],
+  ["#/health", { tab: "health" }],
+  ["#/logs", { tab: "logs" }],
+  // Legacy links redirect.
+  ["#/pos", { tab: "sales", view: "list" }],
+  ["#/pos/inward", { tab: "inward", view: "list" }],
+  ["#/pos/day-close", { tab: "day-close" }],
+  ["#/sales-report", { tab: "sales-report", section: "sales" }],
+  ["#/items/barcodes", { tab: "barcodes" }],
+  // Ids are numeric; a broken deep link is Not found, never a silent fallback.
+  ["#/sales/return/RET-001-2025-06-24-001", { tab: "not-found" }],
+  ["#/sales/edit/abc", { tab: "not-found" }],
+  ["#/sales/edit/-1", { tab: "not-found" }],
+  ["#/sales/edit/1e9", { tab: "not-found" }],
+  ["#/salesXYZ", { tab: "not-found" }],
+  ["#/reports/nope", { tab: "not-found" }],
+  ["#/items/5", { tab: "not-found" }],
+  ["#/nowhere", { tab: "not-found" }],
 ];
 
-describe("readSalesSubRoute", () => {
-  for (const c of cases) {
-    it(`returns "${c.expect}" for ${c.url}`, () => {
-      // eslint-disable-next-line no-new-func
-      const fn = new Function(
-        "window",
-        "hashValue",
-        `${jsSrc}; Object.defineProperty(window.location, "hash", { configurable: true, get: () => hashValue }); return readSalesSubRoute();`,
-      );
-      const result = fn({ location: {} }, c.url);
-      expect(result).toBe(c.expect);
-    });
-  }
+describe("parseHash", () => {
+  it.each(cases)("parses %s", (hash, expected) => {
+    expect(parseHash(hash)).toEqual(expected);
+  });
+
+  it("round-trips every route builder", () => {
+    const built: ReadonlyArray<readonly [string, Route["tab"]]> = [
+      [routes.dashboard, "dashboard"],
+      [routes.sales, "sales"],
+      [routes.newSale, "sales"],
+      [routes.sale(1), "sales"],
+      [routes.editSale(1), "sales"],
+      [routes.returns, "sales"],
+      [routes.newReturn, "sales"],
+      [routes.saleReturn(1), "sales"],
+      [routes.inward, "inward"],
+      [routes.newInward, "inward"],
+      [routes.inwardEntry(1), "inward"],
+      [routes.dayClose, "day-close"],
+      [routes.customers, "customers"],
+      [routes.vendors, "vendors"],
+      [routes.items, "items"],
+      [routes.formulas, "formulas"],
+      [routes.labels, "barcodes"],
+      [routes.reports("inventory"), "sales-report"],
+      [routes.settings("system/backup"), "settings"],
+      [routes.health, "health"],
+      [routes.logs, "logs"],
+    ];
+    for (const [hash, tab] of built) expect(parseHash(hash).tab, hash).toBe(tab);
+  });
 });

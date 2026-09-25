@@ -31,8 +31,9 @@ System-level features: backup, health monitoring, settings, admin logs, and app 
 ├── health/              Master health page
 ├── hooks/               Shared React hooks
 ├── lib/                 Shell utilities
+├── nav.ts               NAV array: sidebar, rail, mobile nav, Alt shortcuts, cheatsheet
+├── routing.ts           parseHash(): the one hash router (tested in tests/frontend/routing.test.ts)
 ├── routes/              Page components
-│   ├── App.tsx            Separate ShellApp (not used by root)
 │   ├── Dashboard.tsx      Dashboard page
 │   ├── Settings.tsx       Settings page
 │   └── AdminLogs.tsx      Admin log viewer
@@ -59,13 +60,11 @@ System-level features: backup, health monitoring, settings, admin logs, and app 
 | `#/`        | `Dashboard`        | Dashboard | Overview/stats             |
 | `#/settings`| `SettingsPage`     | Settings  | App configuration          |
 | `#/health`  | `MasterHealthPage` | Health    | System health checks       |
-| `#/logs`    | `AdminLogs`        | —         | Admin log viewer (hidden)  |
+| `#/logs`    | `AdminLogs`        | Logs      | Admin log viewer           |
 
-## Two App Shells
+## Routing
 
-**Important**: `src/shell/routes/App.tsx` exists as a separate `ShellApp` component with its own routing. It is **NOT imported** by the root `src/App.tsx`. The root app uses inline tab rendering instead.
-
-This is a known deviation — the ShellApp appears to be an earlier or alternative implementation.
+`src/App.tsx` keeps the raw hash in state and renders from `parseHash(hash)` (`src/shell/routing.ts`). Unknown hashes render Not found. Build links with `routes` from `src/lib/routes.ts`, not string literals.
 
 ## Backup
 
@@ -104,9 +103,9 @@ Before creating ANY UI element in this slice:
 ## Adding a New Shell Page
 
 1. Create `src/shell/routes/{Name}.tsx`
-2. Add to `NAV_ITEMS` array in `src/App.tsx`
-3. Add to `readTab()` parser in `App.tsx`
-4. Add tab type to `AppTab` union in `App.tsx`
+2. Add a pattern and `Route` variant in `src/shell/routing.ts` (and a case in its test)
+3. Add a builder to `routes` in `src/lib/routes.ts` and an entry to `NAV` in `src/shell/nav.ts`
+4. Render it in `src/App.tsx`; set its minimum role in `src/shell/access.ts`
 5. Add backend command if needed in `src-tauri/src/commands/`
 6. **Import shared components** — never rebuild UI patterns
 

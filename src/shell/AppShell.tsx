@@ -1,26 +1,6 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { LucideIcon } from "lucide-react";
-import {
-  BarChart3,
-  Barcode,
-  ChevronDown,
-  ClipboardCheck,
-  Activity,
-  HeartPulse,
-  LayoutDashboard,
-  Lock,
-  LogOut,
-  Package,
-  Paintbrush,
-  RotateCcw,
-  ScrollText,
-  Settings,
-  ShoppingCart,
-  Truck,
-  UserCheck,
-  Users,
-} from "lucide-react";
+import { Activity, ChevronDown, Lock, LogOut, Plus } from "lucide-react";
 
 import logo32 from "../assets/logo-32.png";
 import logo64 from "../assets/logo-64.png";
@@ -33,27 +13,17 @@ import { ShortcutOverlay, type ShortcutGroup } from "../components/ui/ShortcutOv
 import { usePageBadge } from "../pos/hooks";
 import { useShortcut } from "../lib/shortcuts";
 import { toTitleCase } from "../lib/format/titleCase";
+import { INLINE_ERROR_META } from "../lib/query/meta";
+import { routes } from "../lib/routes";
 import { AlertBell } from "./components/AlertBell";
 import { roleCanAccessShellTarget } from "./access";
-import { useSecurity, type Role } from "../lib/security/state";
-import { ipc } from "./lib/ipc";
+import type { Role } from "../lib/security/state";
+import { ipc, type BackupStatus } from "./lib/ipc";
 import { useGlobalShortcuts } from "../lib/shortcuts/useGlobalShortcuts";
 import type { UpdaterController } from "./hooks/useUpdater";
-
-export type AppShellTab =
-  | "dashboard"
-  | "sales"
-  | "inward"
-  | "items"
-  | "barcodes"
-  | "formulas"
-  | "customers"
-  | "vendors"
-  | "sales-report"
-  | "day-close"
-  | "settings"
-  | "health"
-  | "logs";
+import { NAV, type NavEntry } from "./nav";
+import { parseHash, type Route } from "./routing";
+import { categoryForSettingsItemHash } from "./settingsCategories";
 
 interface AppShellUser {
   name?: string;
@@ -61,164 +31,80 @@ interface AppShellUser {
 }
 
 interface AppShellProps {
-  activeTab: AppShellTab;
+  route: Route;
+  /** Raw `location.hash`; picks the active settings category, which `route` does not carry. */
+  hash: string;
   user: AppShellUser | null;
   bootstrapError?: string | null;
-  onNavigate: (tab: AppShellTab, hash?: string) => void;
+  onNavigate: (hash: string) => void;
   onLock: () => void;
   onLogout?: () => void;
-  onSwitchUser?: () => void;
   children: ReactNode;
   updater: UpdaterController;
 }
 
-interface SidebarLink {
-  id: string;
-  label: string;
-  icon: LucideIcon;
-  tab: AppShellTab;
-  hash?: string;
-  category?: SettingsCategoryId;
-}
+const ALT_ORDER = "1234567890";
 
-interface SidebarGroup {
-  id: string;
-  label: string;
-  icon: LucideIcon;
-  items: SidebarLink[];
-}
-
-import { SETTINGS_CATEGORIES, categoryForSettingsItemHash, type SettingsCategoryId } from "./settingsCategories";
-
-// ponytail: useSyncExternalStore so isLinkActive re-reads window.location.hash
-// when the hash changes within the same tab (e.g. settings/shop → settings/system).
-function subscribeHashChange(onStoreChange: () => void) {
-  window.addEventListener("hashchange", onStoreChange);
-  return () => window.removeEventListener("hashchange", onStoreChange);
-}
-function getHashSnapshot() {
-  return typeof window === "undefined" ? "" : window.location.hash;
-}
-function getServerHashSnapshot() {
-  return "";
-}
-
-const dashboardLink: SidebarLink = {
-  id: "dashboard",
-  label: "Dashboard",
-  icon: LayoutDashboard,
-  tab: "dashboard",
-  hash: "#/",
+const PAGE_TITLES: Record<Route["tab"], string> = {
+  dashboard: "Dashboard",
+  sales: "Sales",
+  inward: "Inward",
+  items: "Items",
+  barcodes: "Barcode labels",
+  formulas: "Shade formulas",
+  customers: "Customers",
+  vendors: "Vendors",
+  "sales-report": "Reports",
+  "day-close": "Day close",
+  settings: "Settings",
+  health: "Health",
+  logs: "Logs",
+  "not-found": "Page not found",
 };
 
-const mobileLinks: SidebarLink[] = [
-  dashboardLink,
-  { id: "sales", label: "Sales", icon: ShoppingCart, tab: "sales", hash: "#/sales" },
-  { id: "inward", label: "Inward", icon: Truck, tab: "inward", hash: "#/inward" },
-  { id: "items", label: "Items", icon: Package, tab: "items", hash: "#/items" },
-  { id: "formulas", label: "Formulas", icon: Paintbrush, tab: "formulas", hash: "#/formulas" },
-  { id: "customers", label: "Customers", icon: Users, tab: "customers", hash: "#/customers" },
-  { id: "vendors", label: "Vendors", icon: UserCheck, tab: "vendors", hash: "#/vendors" },
-  { id: "sales-report", label: "Reports", icon: BarChart3, tab: "sales-report", hash: "#/reports/sales" },
-  { id: "day-close", label: "Close Day", icon: ClipboardCheck, tab: "day-close", hash: "#/day-close" },
-  { id: "sales-return", label: "Returns", icon: RotateCcw, tab: "sales", hash: "#/sales/return" },
-  { id: "barcode-labels", label: "Barcodes", icon: Barcode, tab: "barcodes", hash: "#/barcodes" },
-  { id: "settings", label: "Settings", icon: Settings, tab: "settings", hash: "#/settings" },
-];
+function pageTitle(route: Route): string {
+  return route.tab === "sales" && route.view.startsWith("return") ? "Returns" : PAGE_TITLES[route.tab];
+}
 
-const groups: SidebarGroup[] = [
-  {
-    id: "transactions",
-    label: "Transactions",
-    icon: ShoppingCart,
-    items: [
-      { id: "sales", label: "Sales", icon: ShoppingCart, tab: "sales", hash: "#/sales" },
-      { id: "sales-return", label: "Returns", icon: RotateCcw, tab: "sales", hash: "#/sales/return" },
-      { id: "day-close", label: "Close Day", icon: ClipboardCheck, tab: "day-close", hash: "#/day-close" },
-    ],
-  },
-  {
-    id: "inventory",
-    label: "Inventory",
-    icon: Package,
-    items: [
-      { id: "inward", label: "Inward", icon: Truck, tab: "inward", hash: "#/inward" },
-      { id: "items", label: "Items", icon: Package, tab: "items", hash: "#/items" },
-      { id: "formulas", label: "Shade formulas", icon: Paintbrush, tab: "formulas", hash: "#/formulas" },
-      { id: "barcode-labels", label: "Barcode Labels", icon: Barcode, tab: "barcodes", hash: "#/barcodes" },
-    ],
-  },
-  {
-    id: "parties",
-    label: "Parties",
-    icon: Users,
-    items: [
-      { id: "customers", label: "Customers", icon: Users, tab: "customers", hash: "#/customers" },
-      { id: "vendors", label: "Vendors", icon: UserCheck, tab: "vendors", hash: "#/vendors" },
-    ],
-  },
-  {
-    id: "reports",
-    label: "Reports",
-    icon: BarChart3,
-    items: [
-      { id: "sales-report", label: "Sales Report", icon: BarChart3, tab: "sales-report", hash: "#/reports/sales" },
-    ],
-  },
-  {
-    id: "settings",
-    label: "Settings",
-    icon: Settings,
-    items: SETTINGS_CATEGORIES.map((category) => ({
-      id: `settings-${category.id}`,
-      label: category.label,
-      icon: category.icon,
-      tab: "settings",
-      hash: `#/settings/${category.id}`,
-      category: category.id,
-    })),
-  },
-  {
-    id: "diagnostics",
-    label: "Diagnostics",
-    icon: Activity,
-    items: [
-      // ponytail: Health is in Settings > System > Master Health — no duplicate entry
-      { id: "logs", label: "Logs", icon: ScrollText, tab: "logs", hash: "#/logs" },
-    ],
-  },
-];
+// ponytail: pages that render their own PageHeader, so the desktop header doesn't repeat the title.
+// Add a page here when it gets a PageHeader; drop the shell title once every page has one.
+function hasPageHeader(route: Route): boolean {
+  switch (route.tab) {
+    case "dashboard":
+    case "items":
+    case "barcodes":
+    case "sales-report":
+    case "settings":
+    case "day-close":
+      return true;
+    case "formulas":
+      return route.view === "list";
+    case "sales":
+      return route.view === "return-new";
+    case "inward":
+      return route.view === "new";
+    default:
+      return false;
+  }
+}
 
-const sectionLabels = ["Main", "Transactions", "Inventory", "Parties", "Reports", "Settings", "Diagnostics"] as const;
+/** The entry to highlight. Where several entries share a page (Sales/Returns, the settings
+ *  categories) the longest href the current path sits under wins. */
+function activeEntryId(entries: readonly NavEntry[], route: Route, hash: string): string | undefined {
+  const candidates = entries.filter((entry) => parseHash(entry.href).tab === route.tab);
+  if (candidates.length <= 1) return candidates[0]?.id;
+  const path = hash.split("?")[0];
+  const category = categoryForSettingsItemHash(path);
+  const current = category ? routes.settings(category) : path;
+  return candidates
+    .filter((entry) => current === entry.href || current.startsWith(`${entry.href}/`))
+    .sort((a, b) => b.href.length - a.href.length)[0]?.id;
+}
 
-const SIDEBAR_SHORTCUTS: Record<string, string> = {
-  dashboard: "Alt+1",
-  sales: "Alt+2",
-  inward: "Alt+3",
-  customers: "Alt+4",
-  "sales-report": "Alt+5",
-  "settings-shop": "Alt+6",
-  items: "Alt+7",
-  vendors: "Alt+8",
-  "sales-return": "Alt+9",
-  "barcode-labels": "Alt+0",
-};
-
-
-export function AppShell({ activeTab, user, bootstrapError, onNavigate, onLock, onLogout, onSwitchUser, children, updater }: AppShellProps) {
+export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock, onLogout, children, updater }: AppShellProps) {
   const wide = useMediaQuery("(min-width: 1280px)");
   const collapsed = !wide;
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({
-    transactions: true,
-    sales: true,
-    inventory: true,
-    parties: true,
-    reports: true,
-    settings: true,
-    diagnostics: true,
-  });
   const [showShortcuts, setShowShortcuts] = useState(false);
-  useSyncExternalStore(subscribeHashChange, getHashSnapshot, getServerHashSnapshot);
 
   const contextPageBadge = usePageBadge();
   const [pageBadge, setPageBadge] = useState(contextPageBadge);
@@ -235,6 +121,7 @@ export function AppShell({ activeTab, user, bootstrapError, onNavigate, onLock, 
   const role = user?.role ?? "stocker";
   const isOwner = role === "owner";
   const isStocker = role === "stocker";
+  const canSell = roleCanAccessShellTarget(role, "sales");
   // ponytail: isOwner/isStocker only kept where fine-grained checks are still needed
   // (backup badge, AlertBell, desktop/mobile header visibility).
   const shopNameQuery = useQuery({
@@ -248,41 +135,36 @@ export function AppShell({ activeTab, user, bootstrapError, onNavigate, onLock, 
     queryFn: () => ipc.backupStatus(),
     refetchInterval: 45_000,
     enabled: role === "owner",
+    // Shown in the header indicator.
+    meta: INLINE_ERROR_META,
   });
   const shopName = shopNameQuery.data || "PaintKiDukaan";
   const displayRole = toTitleCase(user?.role ?? "stocker");
-  useShortcut({ key: "1", alt: true, scope: "global", description: "Dashboard", onMatch: () => onNavigate("dashboard") });
-  useShortcut({ key: "2", alt: true, scope: "global", description: "Sales", onMatch: () => roleCanAccessShellTarget(role, "sales") && onNavigate("sales", "#/sales") });
-  useShortcut({ key: "3", alt: true, scope: "global", description: "Inward", onMatch: () => roleCanAccessShellTarget(role, "inward") && onNavigate("inward", "#/inward") });
-  useShortcut({ key: "4", alt: true, scope: "global", description: "Customers", onMatch: () => roleCanAccessShellTarget(role, "customers") && onNavigate("customers", "#/customers") });
-  useShortcut({ key: "5", alt: true, scope: "global", description: "Sales Report", onMatch: () => roleCanAccessShellTarget(role, "sales-report") && onNavigate("sales-report", "#/reports/sales") });
-  useShortcut({ key: "6", alt: true, scope: "global", description: "Settings (Shop)", onMatch: () => roleCanAccessShellTarget(role, "settings") && onNavigate("settings", "#/settings/shop") });
-  useShortcut({ key: "7", alt: true, scope: "global", description: "Items", onMatch: () => onNavigate("items", "#/items") });
-  useShortcut({ key: "8", alt: true, scope: "global", description: "Vendors", onMatch: () => roleCanAccessShellTarget(role, "vendors") && onNavigate("vendors", "#/vendors") });
-  useShortcut({ key: "9", alt: true, scope: "global", description: "Returns", onMatch: () => roleCanAccessShellTarget(role, "sales-return") && onNavigate("sales", "#/sales/return") });
-  useShortcut({ key: "0", alt: true, scope: "global", description: "Barcodes", onMatch: () => onNavigate("barcodes", "#/barcodes") });
+  const title = pageTitle(route);
+  const ownHeader = hasPageHeader(route);
 
+  useEffect(() => {
+    document.title = `${title} · PaintKiDukaan`;
+  }, [title]);
+
+  const visible = NAV.filter((entry) => roleCanAccessShellTarget(role, entry.id));
+  const activeId = activeEntryId(visible, route, hash);
+  const altEntries = visible
+    .filter((entry): entry is NavEntry & { alt: string } => entry.alt !== undefined)
+    .sort((a, b) => ALT_ORDER.indexOf(a.alt) - ALT_ORDER.indexOf(b.alt));
+
+  useShortcut({ key: "n", ctrl: true, description: "New sale", onMatch: () => canSell && onNavigate(routes.newSale) });
   useGlobalShortcuts({ onHelp: () => setShowShortcuts((v) => !v) });
 
   const shortcutGroups: ShortcutGroup[] = [
     {
       title: "Global Navigation",
-      items: [
-        { key: "1", alt: true, label: "Dashboard" },
-        ...(roleCanAccessShellTarget(role, "sales") ? [{ key: "2", alt: true, label: "Sales" }] : []),
-        ...(roleCanAccessShellTarget(role, "inward") ? [{ key: "3", alt: true, label: "Inward" }] : []),
-        ...(roleCanAccessShellTarget(role, "customers") ? [{ key: "4", alt: true, label: "Customers" }] : []),
-        ...(roleCanAccessShellTarget(role, "sales-report") ? [{ key: "5", alt: true, label: "Sales Report" }] : []),
-        ...(roleCanAccessShellTarget(role, "settings") ? [{ key: "6", alt: true, label: "Settings" }] : []),
-        { key: "7", alt: true, label: "Items" },
-        ...(roleCanAccessShellTarget(role, "vendors") ? [{ key: "8", alt: true, label: "Vendors" }] : []),
-        ...(roleCanAccessShellTarget(role, "sales-return") ? [{ key: "9", alt: true, label: "Returns" }] : []),
-        { key: "0", alt: true, label: "Barcodes" },
-      ],
+      items: altEntries.map((entry) => ({ key: entry.alt, alt: true, label: entry.id.startsWith("settings-") ? "Settings" : entry.label })),
     },
     {
       title: "Global Actions",
       items: [
+        ...(canSell ? [{ key: "N", ctrl: true, label: "New sale" }] : []),
         { key: "S", ctrl: true, label: "Save" },
         { key: "Esc", label: "Close / Cancel" },
         { key: "?", shift: true, label: "Toggle this cheatsheet" },
@@ -327,82 +209,15 @@ export function AppShell({ activeTab, user, bootstrapError, onNavigate, onLock, 
           ) : null}
         </div>
 
-        <nav className="mt-2 flex-1 overflow-y-auto overflow-x-hidden">
-          <SidebarSectionLabel collapsed={collapsed}>{sectionLabels[0]}</SidebarSectionLabel>
-          <SidebarLinkButton link={dashboardLink} active={activeTab === "dashboard"} collapsed={collapsed} onNavigate={onNavigate} />
-
-          {(() => {
-            const visibleGroups = groups
-              .map((g) => ({ ...g, items: g.items.filter((item) => roleCanAccessShellTarget(role, item.id)) }))
-              .filter((g) => g.items.length > 0);
-            // Flatten every sidebar link across all groups so isLinkActive can
-            // detect cross-group yield (e.g. "Sales" at #/sales must yield to
-            // "Returns" at #/sales/return even though they live in different
-            // groups). Without this both entries would light up simultaneously
-            // when the user is on a Returns sub-route.
-            const allLinks: SidebarLink[] = visibleGroups.flatMap((g) => g.items);
-            return visibleGroups.map((group, index) => {
-            const singleItem = group.items.length === 1;
-            if (singleItem && collapsed) {
-              return (
-                <div key={group.id} className="mt-2">
-                  <SidebarLinkButton
-                    link={group.items[0]}
-                    active={isLinkActive(group.items[0], activeTab)}
-                    collapsed={collapsed}
-                    onNavigate={onNavigate}
-                  />
-                </div>
-              );
-            }
-            if (singleItem && !collapsed) {
-              return (
-                <div key={group.id} className="mt-2">
-                  <SidebarSectionLabel collapsed={collapsed}>{group.label}</SidebarSectionLabel>
-                  <SidebarLinkButton
-                    link={group.items[0]}
-                    active={isLinkActive(group.items[0], activeTab)}
-                    collapsed={collapsed}
-                    onNavigate={onNavigate}
-                  />
-                </div>
-              );
-            }
-            return (
-              <div key={group.id} className="mt-1">
-                <SidebarSectionLabel collapsed={collapsed}>{group.label}</SidebarSectionLabel>
-                <button
-                  type="button"
-                  onClick={() => setExpanded((current) => ({ ...current, [group.id]: !current[group.id] }))}
-                  aria-expanded={expanded[group.id]}
-                  aria-controls={`sidebar-group-${group.id}`}
-                  className={cn(
-                    "flex h-8 w-full items-center gap-2 rounded-md px-2 text-sm text-sidebar-foreground/70 outline-none transition-colors duration-fast hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring motion-reduce:transition-none",
-                    collapsed && "justify-center px-0",
-                  )}
-                >
-                  <group.icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  {!collapsed ? <span className="flex-1 text-left">{group.label}</span> : null}
-                  {!collapsed ? <ChevronDown className={cn("h-4 w-4 transition-transform motion-reduce:transition-none", !expanded[group.id] && "-rotate-90")} /> : null}
-                </button>
-                {expanded[group.id] && !collapsed ? (
-                  <div id={`sidebar-group-${group.id}`} className="mt-0.5 space-y-0.5">
-                    {group.items.map((item) => (
-                      <SidebarLinkButton
-                        key={item.id}
-                        link={item}
-                        active={isLinkActive(item, activeTab, allLinks)}
-                        collapsed={collapsed}
-                        onNavigate={onNavigate}
-                        nested
-                      />
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-            );
-            });
-          })()}
+        <nav className="mt-2 flex-1 space-y-0.5 overflow-y-auto overflow-x-hidden">
+          {visible.map((entry, index) => (
+            <Fragment key={entry.id}>
+              {entry.group && entry.group !== visible[index - 1]?.group ? (
+                <SidebarGroupLabel collapsed={collapsed}>{entry.group}</SidebarGroupLabel>
+              ) : null}
+              <SidebarLinkButton entry={entry} active={entry.id === activeId} collapsed={collapsed} onNavigate={onNavigate} />
+            </Fragment>
+          ))}
         </nav>
 
         <AccountMenu
@@ -411,25 +226,27 @@ export function AppShell({ activeTab, user, bootstrapError, onNavigate, onLock, 
           collapsed={collapsed}
           onLock={onLock}
           onLogout={onLogout ?? onLock}
-          onSwitchUser={onSwitchUser}
         />
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Desktop top bar */}
-        <header className="hidden h-14 items-center justify-between border-b border-border bg-surface-panel px-4 md:flex">
-          <div className="flex items-center gap-2 text-sm font-semibold text-foreground tracking-tight">
-            <span>{tabTitle(activeTab)}</span>
-            {activeTab !== "dashboard" ? <DraftBadge draft={pageBadge.draft} /> : null}
-            {activeTab === "dashboard" ? (
-              <span className="font-normal text-muted-foreground">
-                {" · "}{shopName}{" · "}{displayRole}
-              </span>
-            ) : null}
+        <header className="hidden h-14 items-center justify-between gap-3 border-b border-border bg-surface-panel px-4 md:flex">
+          <div className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground tracking-tight">
+            {ownHeader ? null : <span className="truncate">{title}</span>}
+            {route.tab !== "dashboard" ? <DraftBadge draft={pageBadge.draft} /> : null}
+            <span className={cn("truncate font-normal text-muted-foreground", !ownHeader && "hidden lg:inline")}>
+              {ownHeader ? null : " · "}{shopName}{" · "}{displayRole}
+            </span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
+            {canSell ? (
+              <Button type="button" variant="primary" size="sm" icon={Plus} shortcut="Ctrl+N" onClick={() => onNavigate(routes.newSale)}>
+                New sale
+              </Button>
+            ) : null}
             {!isStocker ? <AlertBell currentRole={user?.role} /> : null}
-            {isOwner ? <BackupActivity backupAge={backupQuery.data?.backup_age_hours ?? null} /> : null}
+            {isOwner ? <BackupActivity status={backupQuery.data} error={backupQuery.error} /> : null}
             <Button
               variant="ghost"
               size="sm"
@@ -442,16 +259,16 @@ export function AppShell({ activeTab, user, bootstrapError, onNavigate, onLock, 
         </header>
 
         <header className="flex min-h-14 items-center justify-between border-b border-sidebar-border bg-sidebar px-4 py-2 md:hidden">
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2">
             <img src={LOGO_64} alt="PaintKiDukaan" width={28} height={28} className="h-7 w-7 rounded-md object-contain" />
-            <span className="flex flex-col leading-tight">
-              <span className="text-sm font-semibold text-sidebar-foreground">{shopName}</span>
-              <span className="text-xs text-sidebar-foreground/60">{displayRole}</span>
+            <span className="flex min-w-0 flex-col leading-tight">
+              <span className="truncate text-sm font-semibold text-sidebar-foreground">{title}</span>
+              <span className="truncate text-xs text-sidebar-foreground/60">{shopName}{" · "}{displayRole}</span>
             </span>
           </div>
           <div className="flex items-center gap-1">
             {!isStocker ? <AlertBell currentRole={user?.role} /> : null}
-            {isOwner ? <BackupActivity backupAge={backupQuery.data?.backup_age_hours ?? null} /> : null}
+            {isOwner ? <BackupActivity status={backupQuery.data} error={backupQuery.error} /> : null}
             <Button
               variant="ghost"
               size="sm"
@@ -465,18 +282,11 @@ export function AppShell({ activeTab, user, bootstrapError, onNavigate, onLock, 
 
         <div className="flex min-h-11 border-b border-sidebar-border bg-sidebar px-2 py-1 md:hidden">
           <nav className="flex min-w-0 flex-1 overflow-x-auto" aria-label="Primary navigation">
-            {mobileLinks
-              .filter((item) => roleCanAccessShellTarget(role, item.id))
-              .slice(0, 7)
-              .map((item) => (
-                <SidebarLinkButton key={item.id} link={item} active={isLinkActive(item, activeTab)} collapsed={false} onNavigate={onNavigate} mobile />
-              ))}
+            {visible.slice(0, 7).map((entry) => (
+              <SidebarLinkButton key={entry.id} entry={entry} active={entry.id === activeId} collapsed={false} onNavigate={onNavigate} mobile />
+            ))}
           </nav>
-          <MobileMoreMenu
-            links={mobileLinks.filter((item) => roleCanAccessShellTarget(role, item.id)).slice(7)}
-            activeTab={activeTab}
-            onNavigate={onNavigate}
-          />
+          <MobileMoreMenu entries={visible.slice(7)} activeId={activeId} onNavigate={onNavigate} />
         </div>
 
         <main className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-surface-canvas px-4 pb-4 pt-3 text-foreground sm:px-6 sm:pb-6 sm:pt-4">
@@ -488,6 +298,9 @@ export function AppShell({ activeTab, user, bootstrapError, onNavigate, onLock, 
           {children}
         </main>
       </div>
+      {altEntries.map((entry) => (
+        <NavShortcut key={entry.id} entry={entry} onNavigate={onNavigate} />
+      ))}
       <Toaster />
       <ShortcutOverlay open={showShortcuts} onClose={() => setShowShortcuts(false)} groups={shortcutGroups} />
       <UpdateBanner pending={updater.pending} apply={updater.apply} />
@@ -495,116 +308,85 @@ export function AppShell({ activeTab, user, bootstrapError, onNavigate, onLock, 
   );
 }
 
-function SidebarSectionLabel({ collapsed, children }: { collapsed: boolean; children: ReactNode }) {
-  if (collapsed) return <div className="mt-2" />;
-  return <div className="mb-1 mt-2 px-2 text-xs font-semibold uppercase tracking-wider text-sidebar-foreground/60">{children}</div>;
+/** Alt+<digit> for one nav entry; rendered only for entries the role can open. */
+function NavShortcut({ entry, onNavigate }: { entry: NavEntry & { alt: string }; onNavigate: (hash: string) => void }) {
+  useShortcut({ key: entry.alt, alt: true, scope: "global", description: entry.label, onMatch: () => onNavigate(entry.href) });
+  return null;
 }
 
-function isLinkActive(
-  link: SidebarLink,
-  activeTab: AppShellTab,
-  siblings: SidebarLink[] = [],
-): boolean {
-  if (link.tab !== activeTab) return false;
-  if (typeof window === "undefined") return true;
-  const hash = window.location.hash;
-  if (link.tab === "settings") {
-    if (link.category) {
-      if (hash === link.hash || hash.startsWith(`${link.hash}/`)) return true;
-      return categoryForSettingsItemHash(hash) === link.category;
-    }
-    return hash === "" || hash === "#/" || hash === "#/settings";
-  }
-  // A parent link (e.g. "Items" at #/items) must yield to a more specific
-  // sibling (e.g. "Barcode Labels" at #/items/barcodes) when one exists in
-  // the same sidebar group. Otherwise both light up simultaneously.
-  if (!link.hash) return false;
-  const linkHash = link.hash;
-  const hasMoreSpecificSibling = siblings.some(
-    (other) =>
-      other !== link &&
-      !!other.hash &&
-      other.hash.length > linkHash.length &&
-      hash.startsWith(other.hash),
-  );
-  if (hasMoreSpecificSibling) return false;
-  return hash === linkHash || (linkHash !== "#/" && hash.startsWith(`${linkHash}/`));
+function SidebarGroupLabel({ collapsed, children }: { collapsed: boolean; children: ReactNode }) {
+  if (collapsed) return <div className="mx-2 my-2 h-px bg-sidebar-border" aria-hidden="true" />;
+  return <div className="mb-1 mt-3 px-2 text-xs text-sidebar-foreground/60">{children}</div>;
 }
 
 function SidebarLinkButton({
-  link,
+  entry,
   active,
   collapsed,
-  nested = false,
   mobile = false,
   onNavigate,
 }: {
-  link: SidebarLink;
+  entry: NavEntry;
   active: boolean;
   collapsed: boolean;
-  nested?: boolean;
   mobile?: boolean;
-  onNavigate: (tab: AppShellTab, hash?: string) => void;
+  onNavigate: (hash: string) => void;
 }) {
-  const Icon = link.icon;
-  const shortcut = SIDEBAR_SHORTCUTS[link.id];
+  const Icon = entry.icon;
+  const shortcut = entry.alt ? `Alt+${entry.alt}` : undefined;
   return (
     <button
       type="button"
-      onClick={() => onNavigate(link.tab, link.hash)}
+      onClick={() => onNavigate(entry.href)}
+      aria-current={active ? "page" : undefined}
+      aria-label={collapsed ? entry.label : undefined}
       className={cn(
         "flex items-center gap-2 rounded-md text-sm outline-none transition-colors duration-fast focus-visible:ring-2 focus-visible:ring-sidebar-ring motion-reduce:transition-none",
         mobile ? "min-h-11 shrink-0 px-3 text-xs" : "h-9 w-full px-2",
-        nested && "pl-9",
-        collapsed && !mobile && "justify-center px-0",
+        collapsed && "justify-center px-0",
         active ? "bg-sidebar-primary text-sidebar-primary-foreground" : mobile ? "text-sidebar-foreground/60 hover:text-sidebar-foreground" : "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
       )}
-      title={collapsed ? link.label : undefined}
+      title={collapsed ? (shortcut ? `${entry.label} (${shortcut})` : entry.label) : undefined}
     >
       <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-      {!collapsed || mobile ? <span className="truncate">{link.label}</span> : null}
+      {!collapsed ? <span className="truncate">{entry.label}</span> : null}
       {shortcut && !collapsed && !mobile ? <KbdHint keys={shortcut} /> : null}
     </button>
   );
 }
 
-function tabTitle(tab: AppShellTab): string {
-  switch (tab) {
-    case "dashboard": return "Dashboard";
-    case "sales": return "Sales";
-    case "inward": return "Inward";
-    case "items": return "Items";
-    case "barcodes": return "Barcode Labels";
-    case "formulas": return "Shade formulas";
-    case "customers": return "Customers";
-    case "vendors": return "Vendors";
-    case "sales-report": return "Sales Report";
-    case "day-close": return "Close Day";
-    case "settings": return "Settings";
-    case "health": return "Health";
-    case "logs": return "Logs";
-    default: return "PaintKiDukaan";
-  }
-}
-
-function BackupActivity({ backupAge }: { backupAge: number | null }) {
-  const tone = backupAge === null ? "text-muted-foreground" : backupAge > 24 ? "text-destructive" : backupAge > 12 ? "text-warning" : "text-success";
-  const status = backupAge === null ? "Backup status unknown" : backupAge > 24 ? "Backup overdue" : backupAge > 12 ? "Backup aging" : "Backup healthy";
+function BackupActivity({ status, error }: { status: BackupStatus | undefined; error: unknown }) {
+  const [label, tone] = error
+    ? ["Couldn't check backup", "text-muted-foreground"]
+    : !status
+      ? ["Checking backup", "text-muted-foreground"]
+      : status.last_backup_unix_ms === null
+        ? ["Never backed up", "text-destructive"]
+        : status.is_due
+          ? ["Backup overdue", "text-destructive"]
+          : ["Backup healthy", "text-success"];
+  const alarm = tone === "text-destructive";
   return (
     <div className="group relative">
-      <button type="button" className="flex size-10 items-center justify-center rounded-md outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/40" aria-label={status} aria-describedby="backup-activity-details">
+      <a
+        href={routes.settings("system/backup")}
+        className="flex h-10 min-w-10 items-center justify-center gap-1.5 rounded-md px-2 outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/40"
+        aria-label={label}
+        aria-describedby="backup-activity-details"
+      >
         <Activity className={cn("h-4 w-4", tone)} aria-hidden="true" />
-      </button>
+        {alarm ? <span className={cn("hidden text-xs font-medium lg:inline", tone)}>{label}</span> : null}
+      </a>
       <div id="backup-activity-details" role="tooltip" className="pointer-events-none absolute right-0 top-full z-20 mt-2 whitespace-nowrap rounded-lg border border-border bg-popover px-3 py-2 text-xs text-popover-foreground opacity-0 shadow-overlay transition-opacity duration-fast group-hover:opacity-100 group-focus-within:opacity-100">
-        <div className="font-medium">Backup Status</div>
-        <div>{status}</div>
-        <div>Age: {backupAge === null ? "Unknown" : `${Math.round(backupAge)}h`}</div>
+        <div className="font-medium">Backup status</div>
+        <div>{label}</div>
+        {!error && status && status.last_backup_unix_ms !== null ? <div>Last backup {Math.round(status.backup_age_hours)}h ago</div> : null}
       </div>
     </div>
   );
 }
 
-function AccountMenu({ user, shopName, collapsed, onLock, onLogout, onSwitchUser }: { user: AppShellUser | null; shopName?: string | null; collapsed: boolean; onLock: () => void; onLogout: () => void; onSwitchUser?: () => void }) {
+function AccountMenu({ user, shopName, collapsed, onLock, onLogout }: { user: AppShellUser | null; shopName?: string | null; collapsed: boolean; onLock: () => void; onLogout: () => void }) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const firstItemRef = useRef<HTMLButtonElement | null>(null);
@@ -612,8 +394,6 @@ function AccountMenu({ user, shopName, collapsed, onLock, onLogout, onSwitchUser
   const [open, setOpen] = useState(false);
   const [isClosing, setIsClosing] = useState(false);
   const [isVisible, setIsVisible] = useState(false);
-  const [hasOtherUsers, setHasOtherUsers] = useState(false);
-  const phase = useSecurity((s) => s.phase);
 
   const closeMenu = useCallback(() => {
     if (!open) return;
@@ -644,11 +424,6 @@ function AccountMenu({ user, shopName, collapsed, onLock, onLogout, onSwitchUser
       enterFrameRef.current = null;
     });
   }
-
-  useEffect(() => {
-    if (phase !== "unlocked") return;
-    ipc.listUsers().then((users) => setHasOtherUsers(users.length > 1)).catch(() => setHasOtherUsers(false));
-  }, [phase]);
 
   useEffect(() => {
     if (!open) return;
@@ -750,17 +525,6 @@ function AccountMenu({ user, shopName, collapsed, onLock, onLogout, onSwitchUser
             <Lock className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
             Lock
           </button>
-          {hasOtherUsers && onSwitchUser ? (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => { onSwitchUser(); closeMenu(); }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-foreground transition-colors hover:bg-muted focus:bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-            >
-              <UserCheck className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
-              Switch User
-            </button>
-          ) : null}
           <button
             type="button"
             role="menuitem"
@@ -776,7 +540,7 @@ function AccountMenu({ user, shopName, collapsed, onLock, onLogout, onSwitchUser
   );
 }
 
-function MobileMoreMenu({ links, activeTab, onNavigate }: { links: SidebarLink[]; activeTab: AppShellTab; onNavigate: (tab: AppShellTab, hash?: string) => void }) {
+function MobileMoreMenu({ entries, activeId, onNavigate }: { entries: readonly NavEntry[]; activeId: string | undefined; onNavigate: (hash: string) => void }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -801,6 +565,8 @@ function MobileMoreMenu({ links, activeTab, onNavigate }: { links: SidebarLink[]
     };
   }, [open]);
 
+  if (entries.length === 0) return null;
+
   return (
     <div className="relative shrink-0" ref={ref}>
       <button
@@ -815,24 +581,24 @@ function MobileMoreMenu({ links, activeTab, onNavigate }: { links: SidebarLink[]
         More ▾
       </button>
       {open && (
-        <div id="mobile-more-menu" role="menu" className="absolute right-0 z-30 mt-1 w-40 rounded-lg border border-border bg-popover p-1 shadow-overlay">
-          {links.map((item, index) => (
+        <div id="mobile-more-menu" role="menu" className="absolute right-0 z-30 mt-1 w-44 rounded-lg border border-border bg-popover p-1 shadow-overlay">
+          {entries.map((entry, index) => (
             <button
               ref={index === 0 ? firstItemRef : undefined}
-              key={item.id}
+              key={entry.id}
               type="button"
               role="menuitem"
               onClick={() => {
-                onNavigate(item.tab, item.hash);
+                onNavigate(entry.href);
                 setOpen(false);
               }}
               className={cn(
                 "flex min-h-10 w-full items-center gap-2 rounded-md px-3 text-left text-sm",
-                isLinkActive(item, activeTab) ? "bg-primary text-primary-foreground" : "hover:bg-muted"
+                entry.id === activeId ? "bg-primary text-primary-foreground" : "hover:bg-muted"
               )}
             >
-              <item.icon className="h-4 w-4" aria-hidden="true" />
-              <span>{item.label}</span>
+              <entry.icon className="h-4 w-4" aria-hidden="true" />
+              <span>{entry.label}</span>
             </button>
           ))}
         </div>

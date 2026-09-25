@@ -35,8 +35,9 @@ export const queryClient = new QueryClient({
     queries: {
       staleTime: 30_000,
       gcTime: 5 * 60_000,
-      // ponytail: skip retry on auth errors (not_unlocked, unauthorized, forbidden)
-      retry: (_count, error) => !isAuthError(error),
+      // Auth errors (not_unlocked, unauthorized, forbidden) never retry. Others retry twice, then
+      // surface as `error` so inline LoadError/Retry renders instead of an endless skeleton.
+      retry: (count, error) => !isAuthError(error) && count < 2,
       refetchOnWindowFocus: false,
       structuralSharing: true,
     },

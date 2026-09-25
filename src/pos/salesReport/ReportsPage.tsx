@@ -12,6 +12,7 @@ import {
   Card,
   DataTable,
   DownloadMenu,
+  LoadError,
   Money,
   PageHeader,
   Section,
@@ -26,7 +27,7 @@ import type { ColumnDef } from "../../components/ui";
 import { useShortcut } from "../../lib/shortcuts";
 import { formatDateForDisplay, todayLocalYyyymmdd, shiftDaysLocal } from "../../lib/date";
 import { setHash } from "../../lib/navigate";
-import { extractError } from "../../lib/extractError";
+import { routes } from "../../lib/routes";
 import { toast } from "../../lib/feedback/toast";
 import { dailySales, stockReport, outstandingReport, listDayClose, salesBreakdown, comparisonMetrics } from "../api";
 import type {
@@ -41,8 +42,7 @@ import type {
   ComparisonMetric,
 } from "../types";
 import { Skeleton as BoneSkeleton } from "boneyard-js/react";
-
-type ReportSection = "sales" | "inventory" | "customers";
+import type { ReportSection } from "../../shell/routing";
 
 // DataTable and the stock lists render one node per row with no virtualisation,
 // so a 20k-item shop would mount hundreds of thousands of DOM nodes in a single
@@ -52,15 +52,7 @@ const ROW_RENDER_CAP = 500;
 
 interface Props {
   user: { id: number; name: string; role: "owner" | "cashier" | "stocker" };
-  section?: ReportSection;
-}
-
-function readSection(): ReportSection {
-  if (typeof window === "undefined") return "sales";
-  const h = window.location.hash;
-  if (h.startsWith("#/reports/inventory")) return "inventory";
-  if (h.startsWith("#/reports/customers")) return "customers";
-  return "sales";
+  section: ReportSection;
 }
 
 const salesColumns: ColumnDef<DailySalesRow>[] = [
@@ -173,29 +165,25 @@ function OutstandingList({
   );
 }
 
-function ReportSubNav({ active, onSelect }: { active: ReportSection; onSelect: (s: ReportSection) => void }) {
+function ReportSubNav({ active }: { active: ReportSection }) {
   const tabs: { id: ReportSection; label: string }[] = [
     { id: "sales", label: "Sales" },
-    { id: "inventory", label: "Inventory" },
+    { id: "inventory", label: "Stock" },
     { id: "customers", label: "Outstanding" },
   ];
   return (
     <TabsLegacy
       items={tabs}
       value={active}
-      onChange={(id) => {
-        setHash(`#/reports/${id}`);
-        onSelect(id);
-      }}
+      onChange={(id) => setHash(routes.reports(id))}
       ariaLabel="Report sections"
     />
   );
 }
 
-export default function ReportsPage({ user }: Props) {
+export default function ReportsPage({ user, section }: Props) {
   const [from, setFrom] = useState(() => shiftDaysLocal(7));
   const [to, setTo] = useState(() => todayLocalYyyymmdd());
-  const [activeSection, setActiveSection] = useState<ReportSection>(() => readSection());
   const [sales, setSales] = useState<DailySalesReport | null>(null);
   const [stock, setStock] = useState<StockReport | null>(null);
   const [out, setOut] = useState<OutstandingReport | null>(null);
@@ -206,12 +194,11 @@ export default function ReportsPage({ user }: Props) {
   const [stockSearch, setStockSearch] = useState("");
   const [outstandingSearch, setOutstandingSearch] = useState("");
   const [comparison, setComparison] = useState<ComparisonMetricsReport | null>(null);
-
-  useEffect(() => {
-    const onHash = () => setActiveSection(readSection());
-    window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+  // Load failures render inline in the section that needs the data (with Retry), never as an empty list.
+  const [baseError, setBaseError] = useState<unknown>(null);
+  const [salesError, setSalesError] = useState<unknown>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const retry = () => setReloadKey((k) => k + 1);
 
   // Non-date-dependent queries — fetch once per role
   useEffect(() => {
@@ -226,36 +213,43 @@ export default function ReportsPage({ user }: Props) {
       setLoading(false);
       return;
     }
+    setBaseError(null);
     Promise.all([stockReport(), outstandingReport(), listDayClose(60)])
       .then(([st, o, c]) => {
         setStock(st);
         setOut(o);
         setCloses(c ?? []);
       })
-      .catch((e) => setStatus(`Failed: ${extractError(e)}`));
-  }, [user.role]);
+      .catch(setBaseError);
+  }, [user.role, reloadKey]);
 
   // Date-dependent queries — refetch when from/to change
   useEffect(() => {
     if (user.role !== "owner") return;
     setLoading(true);
+    setSalesError(null);
     Promise.all([dailySales(from, to), salesBreakdown(from, to)])
       .then(([s, b]) => {
         setSales(s);
         setBreakdown(b);
       })
-      .catch((e) => setStatus(`Failed: ${extractError(e)}`))
+      .catch((e) => {
+        // Drop the previous range's figures so they are not read as this range's.
+        setSales(null);
+        setBreakdown(null);
+        setSalesError(e);
+      })
       .finally(() => setLoading(false));
-  }, [user.role, from, to]);
+  }, [user.role, from, to, reloadKey]);
 
   useEffect(() => {
-    if (activeSection === "sales" && user.role === "owner") {
+    if (section === "sales" && user.role === "owner") {
       const dateToUse = to || todayLocalYyyymmdd();
       comparisonMetrics(dateToUse)
         .then(setComparison)
         .catch(() => setComparison(null));
     }
-  }, [user.role, activeSection, to]);
+  }, [user.role, section, to]);
 
   // Day-close snapshots overlay live sales data when present for that date.
   const frozenByDay = useMemo(() => {
@@ -449,7 +443,7 @@ export default function ReportsPage({ user }: Props) {
         description="Analyze sales, stock health, and outstanding balances across the shop."
         accent="purple"
       >
-        <ReportSubNav active={activeSection} onSelect={setActiveSection} />
+        <ReportSubNav active={section} />
       </PageHeader>
 
       {status && (
@@ -458,7 +452,7 @@ export default function ReportsPage({ user }: Props) {
         </p>
       )}
 
-      {activeSection === "sales" ? (
+      {section === "sales" ? (
         <Section
           title="Sales report"
           description="Daily sales summary for the selected period."
@@ -528,9 +522,14 @@ export default function ReportsPage({ user }: Props) {
               </div>
             </Card>
           )}
+          {baseError ? (
+            <LoadError compact error={baseError} title="Couldn't load day-close figures" onRetry={retry} className="mb-2" />
+          ) : null}
           <Card>
             {loading ? (
               <Skeleton variant="card" className="h-40" />
+            ) : salesError ? (
+              <LoadError error={salesError} title="Couldn't load sales report" onRetry={retry} />
             ) : (
               <div className="space-y-2">
                 <DataTable
@@ -560,7 +559,7 @@ export default function ReportsPage({ user }: Props) {
               </div>
             )}
           </Card>
-          {!loading ? (
+          {!loading && !salesError ? (
             <div className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-3">
               <AnalyticsCard
                 title="Payment Modes"
@@ -582,7 +581,7 @@ export default function ReportsPage({ user }: Props) {
         </Section>
       ) : null}
 
-      {activeSection === "inventory" ? (
+      {section === "inventory" ? (
         <Section
           title="Stock on hand"
           description={
@@ -602,10 +601,13 @@ export default function ReportsPage({ user }: Props) {
           }
         >
           <Card className="p-5">
-            {loading ? (
+            {baseError && !stock ? (
+              <LoadError error={baseError} title="Couldn't load stock report" onRetry={retry} />
+            ) : loading || !stock ? (
               <Skeleton variant="card" className="h-32" />
             ) : (
               <div className="space-y-4">
+                {baseError ? <LoadError compact error={baseError} title="Couldn't refresh stock report" onRetry={retry} /> : null}
                 <input
                   type="text"
                   placeholder="Search items..."
@@ -703,7 +705,7 @@ export default function ReportsPage({ user }: Props) {
         </Section>
       ) : null}
 
-      {activeSection === "customers" ? (
+      {section === "customers" ? (
         <Section
           title="Outstanding"
           description="Unpaid customer credit and vendor payables."
@@ -719,10 +721,13 @@ export default function ReportsPage({ user }: Props) {
           }
         >
           <Card className="p-5">
-            {loading ? (
+            {baseError && !out ? (
+              <LoadError error={baseError} title="Couldn't load outstanding balances" onRetry={retry} />
+            ) : loading || !out ? (
               <Skeleton variant="card" className="h-32" />
             ) : (
               <div className="space-y-4">
+                {baseError ? <LoadError compact error={baseError} title="Couldn't refresh outstanding balances" onRetry={retry} /> : null}
                 <SearchInput
                   placeholder="Search customers or vendors…"
                   value={outstandingSearch}
@@ -732,14 +737,14 @@ export default function ReportsPage({ user }: Props) {
                 <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
                   <OutstandingList
                     title="Customers"
-                    total={out?.customer_total ?? 0}
+                    total={out.customer_total}
                     rows={filteredCustomers.map((c) => ({ id: c.customer_id, name: c.name, outstanding: c.outstanding }))}
                     hasSearch={outstandingSearch.trim().length > 0}
                     negative={false}
                   />
                   <OutstandingList
                     title="Vendors"
-                    total={out?.vendor_total ?? 0}
+                    total={out.vendor_total}
                     rows={filteredVendors.map((v) => ({ id: v.vendor_id, name: v.name, outstanding: v.outstanding }))}
                     hasSearch={outstandingSearch.trim().length > 0}
                     negative={true}

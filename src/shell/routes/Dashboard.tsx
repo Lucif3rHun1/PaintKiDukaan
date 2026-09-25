@@ -1,9 +1,8 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { Alert, PageHeader, SkeletonRow, TabsLegacy, type TabItem } from "../../components/ui";
+import { Alert, LoadError, PageHeader, SkeletonRow, TabsLegacy, type TabItem } from "../../components/ui";
 import { todayLocalYyyymmdd } from "../../lib/date";
-import { extractError } from "../../lib/extractError";
 import { listDayClose } from "../../pos/api";
 import { useSecurity } from "../../lib/security/state";
 import {
@@ -20,7 +19,7 @@ import {
   roleCanReadDayClose,
   type DashTab,
 } from "./dashboard/access";
-import { invalidateAlerts } from "../../lib/query";
+import { INLINE_ERROR_META, invalidateAlerts } from "../../lib/query";
 
 const BusinessTab = lazy(() =>
   import("./dashboard/BusinessTab").then((module) => ({ default: module.BusinessTab })),
@@ -36,7 +35,7 @@ const STAGGER = {
 
 const DASH_TABS: ReadonlyArray<TabItem<DashTab>> = [
   { id: "business", label: "Business" },
-  { id: "inventory", label: "Inventory" },
+  { id: "inventory", label: "Stock" },
 ];
 
 function startOfTodayIso(): string {
@@ -80,6 +79,7 @@ export function Dashboard() {
     },
     refetchInterval: STAGGER.dayClose,
     enabled: canReadDayClose,
+    meta: INLINE_ERROR_META,
   });
 
   const alerts = useQuery({
@@ -87,16 +87,8 @@ export function Dashboard() {
     queryFn: () => listAlerts(),
     refetchInterval: STAGGER.alerts,
     enabled: canReadAlerts,
+    meta: INLINE_ERROR_META,
   });
-
-  const anyError = dayClose.error || alerts.error;
-
-  const errorMsg = anyError
-    ? [dayClose.error, alerts.error]
-        .map((e) => extractError(e))
-        .filter(Boolean)
-        .join(" • ")
-    : null;
 
   const topAlerts = useMemo(
     () =>
@@ -134,11 +126,14 @@ export function Dashboard() {
         ) : null}
       </PageHeader>
 
-      {errorMsg && (
-        <Alert title="Some dashboard data is unavailable" variant="warning">
-          {errorMsg}
-        </Alert>
-      )}
+      {alerts.error ? (
+        <LoadError
+          compact
+          error={alerts.error}
+          title={alerts.data ? "Couldn't refresh alerts" : "Couldn't load alerts"}
+          onRetry={() => void alerts.refetch()}
+        />
+      ) : null}
 
       {topAlerts.length > 0 && (
         <section aria-label="Alerts" className="space-y-3">
@@ -154,6 +149,15 @@ export function Dashboard() {
           ))}
         </section>
       )}
+
+      {dayClose.error ? (
+        <LoadError
+          compact
+          error={dayClose.error}
+          title={dayClose.data ? "Couldn't refresh day-close status" : "Couldn't load day-close status"}
+          onRetry={() => void dayClose.refetch()}
+        />
+      ) : null}
 
       <QuickActionsBar role={role} dayCloseOverdue={Boolean(dayClose.data?.overdue)} />
 

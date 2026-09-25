@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Card } from "./Card";
 import { EmptyState } from "./EmptyState";
+import { LoadError } from "./LoadError";
 import { SkeletonRow } from "./SkeletonRow";
 import { Badge } from "./Badge";
 
@@ -28,6 +29,9 @@ export interface ConcernCardProps<T extends ConcernCardItem = ConcernCardItem> {
   headerAction?: ReactNode;
   /** Empty state shown when items array is empty (after loading). */
   emptyState?: { icon?: ReactNode; title: string; description?: string };
+  /** Query error. With no items: "Couldn't load" + Retry instead of the empty state. With cached items: a "Couldn't refresh" note. */
+  error?: unknown;
+  onRetry?: () => void;
   /** Optional className for the Card */
   className?: string;
 }
@@ -55,6 +59,8 @@ export function ConcernCard<T extends ConcernCardItem>({
   skeletonRows = 5,
   headerAction,
   emptyState,
+  error,
+  onRetry,
   className,
 }: ConcernCardProps<T>) {
   return (
@@ -69,6 +75,8 @@ export function ConcernCard<T extends ConcernCardItem>({
       <Card.Body className="p-0">
         {loading ? (
           <div className="p-3"><SkeletonRow count={skeletonRows} /></div>
+        ) : error && !items?.length ? (
+          <LoadError compact error={error} title="Couldn't load" onRetry={onRetry} className="justify-center px-4 py-8" />
         ) : !items || items.length === 0 ? (
           emptyState ? (
             <div className="px-3">
@@ -95,6 +103,9 @@ export function ConcernCard<T extends ConcernCardItem>({
             })}
           </ul>
         )}
+        {error && items?.length && !loading ? (
+          <LoadError compact error={error} title="Couldn't refresh" onRetry={onRetry} className="border-t border-border px-4 py-2" />
+        ) : null}
       </Card.Body>
     </Card>
   );

@@ -8,6 +8,7 @@ export { Badge, type BadgeProps } from "./Badge";
 export { Button, type ButtonProps } from "./Button";
 export { Card, CardHeader, CardFooter, CardTitle, CardAction, CardDescription, CardContent } from "./Card";
 export { EmptyState } from "./EmptyState";
+export { LoadError, type LoadErrorProps } from "./LoadError";
 export { ErrorBoundary } from "./ErrorBoundary";
 export { ActionMenu } from "./ActionMenu";
 export { InlineDialog, type InlineDialogProps } from "./InlineDialog";

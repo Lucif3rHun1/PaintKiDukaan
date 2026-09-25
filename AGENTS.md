@@ -73,7 +73,7 @@ Slice D (shell)    → depends on Slice A (auth) + Slice B (settings entities)
 
 - **Single app shell**: `src/App.tsx`. `src/shell/routes/` holds route components
   (`Dashboard.tsx`, `Settings.tsx`, `AdminLogs.tsx`), not a second shell.
-- **Custom hash routing** (not TanStack Router): `window.location.hash` with `readTab()` parser
+- **Custom hash routing** (not TanStack Router): `window.location.hash` parsed by `parseHash` (src/shell/routing.ts); build links with `routes` (src/lib/routes.ts)
 - **Security phases**: loading → first-launch | locked | restore-recovery | user-management → unlocked
 - **Tauri invoke**: `src/lib/security/tauri.ts` wraps `__TAURI_INTERNALS__` with error normalization
 - **Domain invoke**: `src/domain/ipc.ts` wraps `tauriInvoke` with `AppError` typing

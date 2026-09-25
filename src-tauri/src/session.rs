@@ -184,48 +184,33 @@ pub fn cmd_read_session_logs(
 /// Parse a log line. Handles two formats:
 /// - Old: `2025-01-15T10:30:45.123Z [INFO] some message`
 /// - New: `[2026-07-06][19:40:57][tauri_runtime_wry][DEBUG] web content process terminated`
+///
+/// The level is the first bracket naming a level; later tags in the message
+/// (`[IPC:ERR]`, `[DB]`, `[cid:…]`) are message text. No level bracket → INFO.
 fn parse_log_line(line: &str) -> LogEntry {
+    const LEVELS: [&str; 5] = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
     let trimmed = line.trim();
 
-    let mut last_bs = None;
-    let mut last_be = None;
     let mut pos = 0;
-    while pos < trimmed.len() {
-        if let Some(bs) = trimmed[pos..].find('[') {
-            let abs_bs = pos + bs;
-            if let Some(be) = trimmed[abs_bs + 1..].find(']') {
-                let abs_be = abs_bs + 1 + be;
-                last_bs = Some(abs_bs);
-                last_be = Some(abs_be);
-                pos = abs_be + 1;
-            } else {
-                break;
-            }
-        } else {
+    while let Some(bs) = trimmed[pos..].find('[').map(|i| pos + i) {
+        let Some(be) = trimmed[bs + 1..].find(']').map(|i| bs + 1 + i) else {
             break;
+        };
+        let tag = trimmed[bs + 1..be].trim();
+        if LEVELS.iter().any(|l| l.eq_ignore_ascii_case(tag)) {
+            return LogEntry {
+                timestamp: extract_timestamp(&trimmed[..bs]),
+                level: tag.to_ascii_uppercase(),
+                message: trimmed[be + 1..].trim().to_string(),
+            };
         }
+        pos = be + 1;
     }
 
-    let (bs, be) = match (last_bs, last_be) {
-        (Some(s), Some(e)) => (s, e),
-        _ => {
-            return LogEntry {
-                timestamp: String::new(),
-                level: "info".into(),
-                message: trimmed.to_string(),
-            }
-        }
-    };
-
-    let prefix = &trimmed[..bs];
-    let level = trimmed[bs + 1..be].trim().to_string();
-    let message = trimmed[be + 1..].trim().to_string();
-    let timestamp = extract_timestamp(prefix);
-
     LogEntry {
-        timestamp,
-        level,
-        message,
+        timestamp: String::new(),
+        level: "INFO".into(),
+        message: trimmed.to_string(),
     }
 }
 
@@ -301,5 +286,26 @@ mod tests {
     fn scrub_now_noop_when_missing() {
         let result = scrub_now();
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn parse_log_line_takes_the_leading_level_bracket() {
+        let ipc = parse_log_line(
+            r#"[2026-09-24][18:31:58][paintkiduakan_lib][ERROR] [cid:mufvcddn-8sx5uf-00db] [IPC:ERR] cmd=cmd_stock_health_summary cid=x {"code":"db"}"#,
+        );
+        assert_eq!(ipc.level, "ERROR");
+        assert_eq!(ipc.timestamp, "2026-09-24 18:31:58");
+        assert!(ipc.message.starts_with("[cid:mufvcddn-8sx5uf-00db] [IPC:ERR] cmd=cmd_stock_health_summary"));
+
+        let db = parse_log_line(
+            "[2026-09-24][18:31:58][paintkiduakan_lib::db][WARN] [DB] ROLLBACK cid=0b97 tables=47",
+        );
+        assert_eq!(db.level, "WARN");
+        assert_eq!(db.message, "[DB] ROLLBACK cid=0b97 tables=47");
+
+        let old = parse_log_line("2025-01-15T10:30:45Z [info] started");
+        assert_eq!((old.timestamp.as_str(), old.level.as_str(), old.message.as_str()), ("2025-01-15T10:30:45Z", "INFO", "started"));
+
+        assert_eq!(parse_log_line("no level [here]").level, "INFO");
     }
 }

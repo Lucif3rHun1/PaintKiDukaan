@@ -14,7 +14,7 @@ import { ChevronDown, ChevronUp, ChevronsUpDown, X } from "lucide-react";
 import { cn } from "./cn";
 import { Button } from "./Button";
 import { EmptyState } from "./EmptyState";
-import { Alert } from "./Alert";
+import { LoadError } from "./LoadError";
 import { SkeletonRow } from "./SkeletonRow";
 import { SearchInput } from "./SearchInput";
 import { PaginationControls } from "./PaginationControls";
@@ -115,7 +115,6 @@ export interface DataListProps<T> {
   rowActions?: (row: T, index: number) => ReactNode;
   onExport?: (rows: T[]) => void;
   emptyState?: (ctx: { total: number; hasActiveFilter: boolean }) => ReactNode;
-  errorState?: (error: Error) => ReactNode;
   footer?: ReactNode;
   className?: string;
   rowClassName?: string | ((row: T, index: number) => string);
@@ -184,6 +183,7 @@ interface InternalSource<T> {
   isLoading: boolean;
   isFetching: boolean;
   error: Error | null;
+  refetch?: () => void;
   search: string;
   setSearch: (v: string) => void;
   page: number;
@@ -232,6 +232,7 @@ function ClientDataList<T>(props: Omit<DataListProps<T>, "source"> & { source: D
     isLoading: source.loading ?? false,
     isFetching: false,
     error: source.error ?? null,
+    refetch: source.refetch,
     search: source.search ?? "",
     setSearch: source.onSearchChange ?? (() => undefined),
     page: source.page ?? 1,
@@ -244,7 +245,7 @@ function ClientDataList<T>(props: Omit<DataListProps<T>, "source"> & { source: D
   }), [
     source.data, source.loading, source.error, source.search, source.onSearchChange,
     source.page, source.onPageChange, source.totalPages, source.totalItems, source.pageSize,
-    source.sortField, source.sortDir, source.onSortChange, props.pageSize,
+    source.sortField, source.sortDir, source.onSortChange, source.refetch, props.pageSize,
   ]);
   return <DataListInner<T> {...props} source={result} />;
 }
@@ -265,7 +266,6 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
     rowActions,
     onExport,
     emptyState,
-    errorState,
     footer,
     className,
     rowClassName,
@@ -285,6 +285,7 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
     isLoading,
     isFetching,
     error,
+    refetch,
     search,
     setSearch,
     page,
@@ -422,10 +423,6 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
 
   const finalColumns: ColumnDef<T>[] = checkboxColumn ? [checkboxColumn, ...visibleColumns] : visibleColumns;
 
-  if (error && errorState) {
-    return <div className={className}>{errorState(error)}</div>;
-  }
-
   return (
     <div className={cn("flex min-h-0 flex-col gap-3", fill && "flex-1", className)} data-testid={testId}>
       {headerMetrics ? <div className="flex flex-wrap gap-3">{headerMetrics}</div> : null}
@@ -464,9 +461,11 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
         </div>
       </div>
       {error ? (
-        <Alert variant="destructive" title="Failed to load data">
-          {error.message}
-        </Alert>
+        <LoadError
+          error={error}
+          title={rows.length > 0 ? "Couldn't refresh" : "Couldn't load data"}
+          onRetry={refetch ? () => void refetch() : undefined}
+        />
       ) : null}
       <div
         ref={scrollerRef}
@@ -560,7 +559,7 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
             <div className="p-3">
               <SkeletonRow count={8} />
             </div>
-          ) : rows.length === 0 ? (
+          ) : error && rows.length === 0 ? null : rows.length === 0 ? (
             <div className="p-3">
               {emptyState ? (
                 emptyState({ total, hasActiveFilter })

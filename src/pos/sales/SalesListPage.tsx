@@ -36,6 +36,7 @@ import { formatRupeesFromPaise } from "../../lib/money";
 import type { Sale } from "../types";
 import type { Draft } from "../../domain/types";
 import { setHash } from "../../lib/navigate";
+import { routes } from "../../lib/routes";
 import {
   safeDownloadSalePdfById,
   safePrintSaleById,
@@ -226,7 +227,7 @@ export function SalesListPage({ onCreate }: Props) {
                 label: "Return items",
                 icon: RotateCcw,
                 onSelect: () => {
-                  setHash(`#/sales/return?preLink=${s.id}`);
+                  setHash(`${routes.newReturn}?preLink=${s.id}`);
                 },
               },
             ]

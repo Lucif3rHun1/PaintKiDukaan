@@ -5,7 +5,7 @@ import { backupNow, listTargets, status } from "./api";
 import type { BackupStatus, BackupTarget } from "../lib/ipc";
 import { RestoreDialog } from "./RestoreDialog";
 import { extractError } from "../../lib/extractError";
-import { Alert, Badge, Button, Card, Skeleton } from "../../components/ui";
+import { Alert, Badge, Button, Card, LoadError, Skeleton } from "../../components/ui";
 
 export function BackupPanel() {
   const [targets, setTargets] = useState<BackupTarget[]>([]);
@@ -13,15 +13,17 @@ export function BackupPanel() {
   const [passphrase, setPassphrase] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [restoreOpen, setRestoreOpen] = useState(false);
 
   const refresh = () => {
+    setLoadError(null);
     void Promise.all([listTargets(), status()])
       .then(([t, s]) => {
         setTargets(t);
         setSt(s);
       })
-      .catch((e: unknown) => setError(extractError(e)));
+      .catch(setLoadError);
   };
 
   useEffect(refresh, []);
@@ -104,6 +106,8 @@ export function BackupPanel() {
             </div>
           </Card.Body>
         </Card>
+      ) : loadError ? (
+        <LoadError error={loadError} title="Couldn't load backup status" onRetry={refresh} />
       ) : (
         <div className="grid gap-3 sm:grid-cols-3" aria-label="Loading backup status">
           <Skeleton variant="card" />
@@ -111,6 +115,9 @@ export function BackupPanel() {
           <Skeleton variant="card" />
         </div>
       )}
+      {st && loadError ? (
+        <LoadError compact error={loadError} title="Couldn't refresh backup status" onRetry={refresh} />
+      ) : null}
 
       {!st ? null : st.is_due || targets.length === 0 ? (
         <Alert variant="warning" title="Backup protection needs attention">

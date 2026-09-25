@@ -122,10 +122,7 @@ export function initSessionLog() {
   });
 
   window.addEventListener("unhandledrejection", (event) => {
-    const reason = event.reason instanceof Error
-      ? (event.reason.stack ?? event.reason.message)
-      : String(event.reason);
-    sendToBackend("error", `[FE:UNHANDLED_PROMISE] ${reason}`);
+    sendToBackend("error", `[FE:UNHANDLED_PROMISE] ${safeStringify(event.reason)}`);
   });
 
   sendToBackend("info", `[FE:SESSION] Frontend session log initialized at ${new Date().toISOString()}`);

@@ -11,6 +11,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { Card, EmptyState, Money, PeriodDropdown, Skeleton, TopItemsCard, formatQtyValue, ConcernCard, DonutCard, Button } from "../../../components/ui";
 import { TopMetricsRow, type TopMetric } from "./TopMetricsRow";
+import { QueryRegion, regionState } from "./shared";
 import {
   dailySales,
   deadStock,
@@ -25,6 +26,7 @@ import { listBrands, listItems } from "../../../domain/items/api";
 import { formatItemName } from "../../../domain/items/display";
 import { formatDateForDisplay, todayLocalYyyymmdd, shiftDaysLocal } from "../../../lib/date";
 import { useMediaQuery } from "../../../lib/hooks/useMediaQuery";
+import { INLINE_ERROR_META } from "../../../lib/query";
 import { useSecurity } from "../../../lib/security/state";
 import {
   roleCanReadInventoryAnalytics,
@@ -35,7 +37,7 @@ import {
 const STAGGER_INVENTORY = 32_000;
 
 export function InventoryTab() {
-  const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands });
+  const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands, meta: INLINE_ERROR_META });
   const role = useSecurity((s) => s.session.user?.role ?? "stocker");
   const isStocker = role === "stocker";
   const canReadAnalytics = roleCanReadInventoryAnalytics(role);
@@ -48,6 +50,7 @@ export function InventoryTab() {
     queryKey: ["dashboard", "stockHealth"],
     queryFn: () => stockHealthSummary(),
     refetchInterval: STAGGER_INVENTORY,
+    meta: INLINE_ERROR_META,
     enabled: canReadAnalytics,
   });
 
@@ -58,6 +61,7 @@ export function InventoryTab() {
     queryKey: ["dashboard", "stockGroups"],
     queryFn: () => stockGroupSummary(),
     refetchInterval: STAGGER_INVENTORY,
+    meta: INLINE_ERROR_META,
     enabled: canReadAnalytics,
   });
 
@@ -65,12 +69,14 @@ export function InventoryTab() {
     queryKey: ["dashboard", "lowStock"],
     queryFn: () => listItems({ low_stock_only: true, limit: 8 }),
     refetchInterval: STAGGER_INVENTORY,
+    meta: INLINE_ERROR_META,
   });
 
   const deadStockQuery = useQuery({
     queryKey: ["dashboard", "deadStock", 60],
     queryFn: () => deadStock(60),
     refetchInterval: STAGGER_INVENTORY,
+    meta: INLINE_ERROR_META,
     enabled: canReadAnalytics,
   });
 
@@ -78,6 +84,7 @@ export function InventoryTab() {
     queryKey: ["dashboard", "inventoryAging"],
     queryFn: () => inventoryAging(),
     refetchInterval: STAGGER_INVENTORY,
+    meta: INLINE_ERROR_META,
     enabled: canReadAnalytics,
   });
 
@@ -85,6 +92,7 @@ export function InventoryTab() {
     queryKey: ["dashboard", "inventoryTurnover"],
     queryFn: () => inventoryTurnover(),
     refetchInterval: STAGGER_INVENTORY,
+    meta: INLINE_ERROR_META,
     enabled: canReadTurnover,
   });
 
@@ -92,6 +100,7 @@ export function InventoryTab() {
     queryKey: ["dashboard", "sales", "period", fromDate, toDate],
     queryFn: () => dailySales(fromDate, toDate),
     refetchInterval: STAGGER_INVENTORY,
+    meta: INLINE_ERROR_META,
     enabled: canReadAnalytics,
   });
 
@@ -99,12 +108,14 @@ export function InventoryTab() {
     queryKey: ["dashboard", "topItemsSold", fromDate, toDate],
     queryFn: () => topItemsSold(fromDate || undefined, toDate || undefined, 5),
     refetchInterval: STAGGER_INVENTORY,
+    meta: INLINE_ERROR_META,
     enabled: canReadAnalytics,
   });
   const topPurchased = useQuery({
     queryKey: ["dashboard", "topItemsPurchased", fromDate, toDate],
     queryFn: () => topItemsPurchased(fromDate || undefined, toDate || undefined, 5),
     refetchInterval: STAGGER_INVENTORY,
+    meta: INLINE_ERROR_META,
     enabled: canReadAnalytics,
   });
 
@@ -141,7 +152,7 @@ export function InventoryTab() {
             id: item.id,
             name: formatItemName(item, brands.data ?? []),
           }))}
-          loading={lowStock.isLoading}
+          {...regionState(lowStock)}
           statusFn={(item) => ((lowStock.data ?? []).find((candidate) => candidate.id === item.id)?.current_qty ?? 0) <= 0 ? "destructive" : "warning"}
           renderStatus={(item) => {
             const raw = (lowStock.data ?? []).find((candidate) => candidate.id === item.id);
@@ -183,8 +194,8 @@ export function InventoryTab() {
             label: "Total Items (active)",
             icon: PackageOpen,
             tone: "info",
-            loading: stockHealth.isLoading,
-            value: <span className="text-xl font-semibold tabular-nums">{health?.total_active_items ?? 0}</span>,
+            ...regionState(stockHealth),
+            value: health ? <span className="text-xl font-semibold tabular-nums">{health.total_active_items}</span> : null,
           },
           ...(canReadAnalytics
             ? [{
@@ -192,8 +203,8 @@ export function InventoryTab() {
                 label: "Stock Value (retail)",
                 icon: Banknote,
                 tone: "primary",
-                loading: stockHealth.isLoading,
-                value: <Money paise={health?.retail_value_paise ?? 0} className="text-xl font-semibold" />,
+                ...regionState(stockHealth),
+                value: health ? <Money paise={health.retail_value_paise} className="text-xl font-semibold" /> : null,
               }]
             : []),
           {
@@ -201,16 +212,16 @@ export function InventoryTab() {
             label: "Low Stock",
             icon: AlertTriangle,
             tone: "warning",
-            loading: stockHealth.isLoading,
-            value: <span className="text-xl font-semibold tabular-nums">{health?.low_count ?? 0}</span>,
+            ...regionState(stockHealth),
+            value: health ? <span className="text-xl font-semibold tabular-nums">{health.low_count}</span> : null,
           },
           {
             id: "inventory-zero-stock",
             label: "Zero Stock",
             icon: Receipt,
             tone: "destructive",
-            loading: stockHealth.isLoading,
-            value: <span className="text-xl font-semibold tabular-nums">{health?.zero_count ?? 0}</span>,
+            ...regionState(stockHealth),
+            value: health ? <span className="text-xl font-semibold tabular-nums">{health.zero_count}</span> : null,
           },
           ...(canReadTurnover
             ? [{
@@ -218,16 +229,16 @@ export function InventoryTab() {
                 label: "Stock Turnover",
                 icon: TrendingUp,
                 tone: "primary",
-                loading: turnoverQuery.isLoading || periodSales.isLoading,
-                value: (
+                ...regionState(turnoverQuery, periodSales),
+                value: turnoverQuery.data && periodSales.data ? (
                   <span className="text-xl font-semibold tabular-nums">
                     {(() => {
-                      const stockVal = turnoverQuery.data?.stock_value_paise ?? 0;
-                      const salesVal = periodSales.data?.grand_total ?? 0;
+                      const stockVal = turnoverQuery.data.stock_value_paise;
+                      const salesVal = periodSales.data.grand_total;
                       return stockVal > 0 ? (salesVal / stockVal).toFixed(1) : "—";
                     })()}
                   </span>
-                ),
+                ) : null,
               }]
             : []),
         ] as TopMetric[])}
@@ -247,15 +258,7 @@ export function InventoryTab() {
             <h3 className="text-sm font-semibold">Stock Health</h3>
           </Card.Header>
           <Card.Body>
-            {stockHealth.isLoading ? (
-              <Skeleton className="h-24 w-full rounded-lg" />
-            ) : !health ? (
-              <EmptyState
-                icon={<PackageOpen />}
-                title="Stock health unavailable"
-                description="Stock health will appear when inventory data is available."
-              />
-            ) : (
+            <QueryRegion queries={[stockHealth]} name="stock health" skeleton={<Skeleton className="h-24 w-full rounded-lg" />}>
               <DonutCard
                 segments={[
                   { name: "Healthy", value: health?.healthy_count ?? 0, colorClass: "bg-success", fill: "hsl(var(--success))" },
@@ -264,7 +267,7 @@ export function InventoryTab() {
                   { name: "Negative", value: health?.negative_count ?? 0, colorClass: "bg-info", fill: "hsl(var(--info))" },
                 ]}
               />
-            )}
+            </QueryRegion>
           </Card.Body>
         </Card>
 
@@ -274,7 +277,7 @@ export function InventoryTab() {
             id: item.id,
             name: formatItemName(item, brands.data ?? []),
           }))}
-          loading={lowStock.isLoading}
+          {...regionState(lowStock)}
           statusFn={(item) => ((lowStock.data ?? []).find((x) => x.id === item.id)?.current_qty ?? 0) <= 0 ? "destructive" : "warning"}
           renderStatus={(item) => {
             const raw = (lowStock.data ?? []).find((x) => x.id === item.id);
@@ -300,7 +303,7 @@ export function InventoryTab() {
             name: r.name,
             value: formatQtyValue(r.total_qty, r.total_value),
           }))}
-          loading={topSold.isLoading}
+          {...regionState(topSold)}
           badgeTone="primary"
           emptyState={{ icon: <ShoppingCart />, title: "No sales in this range", description: "Top sellers will appear here." }}
         />
@@ -332,43 +335,43 @@ export function InventoryTab() {
             )}
           </Card.Header>
           <Card.Body>
-            {stockGroupsQuery.isLoading ? (
-              <Skeleton className="h-24 w-full rounded-lg" />
-            ) : byGroup.length === 0 ? (
-              <EmptyState
-                icon={<Receipt />}
-                title="No category data"
-                description="Stock grouped by brand/category will appear here."
-              />
-            ) : (
-              <ul className="space-y-2">
-                {byGroup.map((g) => {
-                  const value = byCategoryMode === "value" ? g.total_retail_value : g.total_qty;
-                  const max = byCategoryMode === "value" ? maxGroupValue : maxGroupQty;
-                  const pct = (value / max) * 100;
-                  return (
-                    <li key={g.group} className="space-y-1">
-                      <div className="flex items-center justify-between text-sm">
-                        <span className="truncate font-medium">{g.group}</span>
-                        <span className="tabular-nums text-muted-foreground">
-                          {byCategoryMode === "value" ? (
-                            <Money paise={value} compact />
-                          ) : (
-                            `${value}`
-                          )}
-                        </span>
-                      </div>
-                      <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
-                        <div
-                          className="h-full rounded-full bg-primary"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
+            <QueryRegion queries={[stockGroupsQuery]} name="stock by category" skeleton={<Skeleton className="h-24 w-full rounded-lg" />}>
+              {byGroup.length === 0 ? (
+                <EmptyState
+                  icon={<Receipt />}
+                  title="No category data"
+                  description="Stock grouped by brand/category will appear here."
+                />
+              ) : (
+                <ul className="space-y-2">
+                  {byGroup.map((g) => {
+                    const value = byCategoryMode === "value" ? g.total_retail_value : g.total_qty;
+                    const max = byCategoryMode === "value" ? maxGroupValue : maxGroupQty;
+                    const pct = (value / max) * 100;
+                    return (
+                      <li key={g.group} className="space-y-1">
+                        <div className="flex items-center justify-between text-sm">
+                          <span className="truncate font-medium">{g.group}</span>
+                          <span className="tabular-nums text-muted-foreground">
+                            {byCategoryMode === "value" ? (
+                              <Money paise={value} compact />
+                            ) : (
+                              `${value}`
+                            )}
+                          </span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                          <div
+                            className="h-full rounded-full bg-primary"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </QueryRegion>
           </Card.Body>
         </Card>
       </section>
@@ -377,7 +380,7 @@ export function InventoryTab() {
         <ConcernCard
           title="Dead Stock (60+ days idle)"
           items={(deadStockQuery.data ?? []).slice(0, 8).map((r) => ({ id: r.item_id, name: r.name }))}
-          loading={deadStockQuery.isLoading}
+          {...regionState(deadStockQuery)}
           statusFn={() => "warning"}
           renderStatus={(item) => {
             const raw = (deadStockQuery.data ?? []).find((x) => x.item_id === item.id);
@@ -399,44 +402,42 @@ export function InventoryTab() {
             <h3 className="text-sm font-semibold">Inventory Aging</h3>
           </Card.Header>
           <Card.Body>
-            {agingQuery.isLoading ? (
-              <Skeleton className="h-24 w-full rounded-lg" />
-            ) : !aging ? (
-              <Skeleton className="h-24 w-full rounded-lg" />
-            ) : (
-              <ul className="space-y-2">
-                {[
-                  { label: "0–30 days", count: aging.bucket_0_30 },
-                  { label: "31–60 days", count: aging.bucket_31_60 },
-                  { label: "61–90 days", count: aging.bucket_61_90 },
-                  { label: "91+ days", count: aging.bucket_91_plus },
-                ].map((b) => {
-                  const pct = (b.count / agingTotal) * 100;
-                  return (
-                    <li key={b.label} className="space-y-1">
-                      <div className="flex items-center justify-between text-sm">
-                        <span className="font-medium">{b.label}</span>
-                        <span className="tabular-nums text-muted-foreground">
-                          {b.count} items · {pct.toFixed(0)}%
-                        </span>
-                      </div>
-                      <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
-                        <div
-                          className={
-                            b.label === "91+ days"
-                              ? "h-full rounded-full bg-destructive"
-                              : b.label === "61–90 days"
-                                ? "h-full rounded-full bg-warning"
-                                : "h-full rounded-full bg-primary"
-                          }
-                          style={{ width: `${pct > 0 ? Math.max(pct, 2) : 0}%` }}
-                        />
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
+            <QueryRegion queries={[agingQuery]} name="inventory aging" skeleton={<Skeleton className="h-24 w-full rounded-lg" />}>
+              {aging ? (
+                <ul className="space-y-2">
+                  {[
+                    { label: "0–30 days", count: aging.bucket_0_30 },
+                    { label: "31–60 days", count: aging.bucket_31_60 },
+                    { label: "61–90 days", count: aging.bucket_61_90 },
+                    { label: "91+ days", count: aging.bucket_91_plus },
+                  ].map((b) => {
+                    const pct = (b.count / agingTotal) * 100;
+                    return (
+                      <li key={b.label} className="space-y-1">
+                        <div className="flex items-center justify-between text-sm">
+                          <span className="font-medium">{b.label}</span>
+                          <span className="tabular-nums text-muted-foreground">
+                            {b.count} items · {pct.toFixed(0)}%
+                          </span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                          <div
+                            className={
+                              b.label === "91+ days"
+                                ? "h-full rounded-full bg-destructive"
+                                : b.label === "61–90 days"
+                                  ? "h-full rounded-full bg-warning"
+                                  : "h-full rounded-full bg-primary"
+                            }
+                            style={{ width: `${pct > 0 ? Math.max(pct, 2) : 0}%` }}
+                          />
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : null}
+            </QueryRegion>
           </Card.Body>
         </Card>
       </section>
@@ -449,7 +450,7 @@ export function InventoryTab() {
           name: r.name,
           value: formatQtyValue(r.total_qty, r.total_value),
         }))}
-        loading={topPurchased.isLoading}
+        {...regionState(topPurchased)}
         skeletonRows={3}
         headerAction={
           <a href="#/inward" className="text-xs text-muted-foreground hover:text-foreground">

@@ -12,7 +12,8 @@ import {
   Wallet,
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
-import { Badge, Button, Card, Money, PeriodDropdown, Skeleton, TopItemsCard, TrendChartCard, formatQtyValue } from "../../../components/ui";
+import { Badge, Button, Card, Money, PeriodDropdown, Skeleton, SkeletonRow, TopItemsCard, TrendChartCard, formatQtyValue } from "../../../components/ui";
+import { INLINE_ERROR_META } from "../../../lib/query";
 import {
   comparisonMetrics,
   dailySales,
@@ -27,7 +28,7 @@ import {
 } from "../../../pos/api";
 import { todayLocalYyyymmdd, shiftDaysLocal } from "../../../lib/date";
 import { useMediaQuery } from "../../../lib/hooks/useMediaQuery";
-import { Row } from "./shared";
+import { QueryRegion, Row, regionState } from "./shared";
 import { TopMetricsRow, type TopMetric } from "./TopMetricsRow";
 
 const STAGGER_BUSINESS = 32_000;
@@ -60,67 +61,79 @@ export function BusinessTab() {
     queryKey: ["dashboard", "purchaseSummary", "metric", overviewFrom, overviewTo],
     queryFn: () => purchaseSummary(oFrom, oTo),
     refetchInterval: STAGGER_BUSINESS,
+    meta: INLINE_ERROR_META,
   });
   const weekPurchase = useQuery({
     queryKey: ["dashboard", "purchaseSummary", "trend", trendFrom, trendTo],
     queryFn: () => purchaseSummary(tFrom, tTo),
     refetchInterval: STAGGER_BUSINESS,
+    meta: INLINE_ERROR_META,
   });
 
   const todayExpense = useQuery({
     queryKey: ["dashboard", "expenseSummary", overviewFrom, overviewTo],
     queryFn: () => expenseSummary(oFrom, oTo),
     refetchInterval: STAGGER_BUSINESS,
+    meta: INLINE_ERROR_META,
   });
 
   const todayPayments = useQuery({
     queryKey: ["dashboard", "paymentSummary", overviewFrom, overviewTo],
     queryFn: () => paymentSummary(oFrom, oTo),
     refetchInterval: STAGGER_BUSINESS,
+    meta: INLINE_ERROR_META,
   });
 
   const weekSales = useQuery({
     queryKey: ["dashboard", "sales", "daily", trendFrom, trendTo],
     queryFn: () => dailySales(tFrom, tTo),
     refetchInterval: STAGGER_BUSINESS,
+    meta: INLINE_ERROR_META,
   });
   const overviewSales = useQuery({
     queryKey: ["dashboard", "sales", "daily", "overview", overviewFrom, overviewTo],
     queryFn: () => dailySales(oFrom, oTo),
     refetchInterval: STAGGER_BUSINESS,
+    meta: INLINE_ERROR_META,
   });
 
   const topSold = useQuery({
     queryKey: ["dashboard", "topItemsSold", trendFrom, trendTo],
     queryFn: () => topItemsSold(tFrom, tTo, 5),
     refetchInterval: STAGGER_BUSINESS,
+    meta: INLINE_ERROR_META,
   });
   const topCustomersQuery = useQuery({
     queryKey: ["dashboard", "topCustomers", trendFrom, trendTo],
     queryFn: () => topCustomers(tFrom, tTo, 5),
     refetchInterval: STAGGER_BUSINESS,
+    meta: INLINE_ERROR_META,
   });
   const topPurchased = useQuery({
     queryKey: ["dashboard", "topItemsPurchased", trendFrom, trendTo],
     queryFn: () => topItemsPurchased(tFrom, tTo, 5),
     refetchInterval: STAGGER_BUSINESS,
+    meta: INLINE_ERROR_META,
   });
   const outstanding = useQuery({
     queryKey: ["dashboard", "outstanding"],
     queryFn: () => outstandingReport(),
     refetchInterval: STAGGER_BUSINESS,
+    meta: INLINE_ERROR_META,
   });
 
   const receivableAgingQuery = useQuery({
     queryKey: ["dashboard", "receivableAging"],
     queryFn: () => receivableAging(),
     refetchInterval: STAGGER_BUSINESS,
+    meta: INLINE_ERROR_META,
   });
 
   const compMetrics = useQuery({
     queryKey: ["dashboard", "comparisonMetrics", today],
     queryFn: () => comparisonMetrics(today),
     refetchInterval: STAGGER_BUSINESS,
+    meta: INLINE_ERROR_META,
   });
 
   const trendDayCount = useMemo(() => {
@@ -165,6 +178,9 @@ export function BusinessTab() {
   const grossProfit = totalSales - totalPurchase - totalExpense;
   const grossMargin = totalSales > 0 ? Math.round((grossProfit / totalSales) * 100) : 0;
 
+  const profitInputs = [overviewSales, todayPurchase, todayExpense];
+  const hasProfit = profitInputs.every((q) => q.data !== undefined);
+
   const receivedPaise = todayPayments.data?.received_paise ?? 0;
   const paidPaise = todayPayments.data?.paid_paise ?? 0;
   const netCashFlow = receivedPaise - paidPaise;
@@ -192,8 +208,8 @@ export function BusinessTab() {
               label: isOverviewToday ? "Total Sales (today)" : "Total Sales",
               icon: Banknote,
               tone: "primary",
-              loading: overviewSales.isLoading,
-              value: <Money paise={totalSales} className="text-xl font-semibold" />,
+              ...regionState(overviewSales),
+              value: overviewSales.data ? <Money paise={totalSales} className="text-xl font-semibold" /> : null,
               footer:
                 compMetrics.data?.sales && isOverviewToday ? (
                   <Badge variant={compMetrics.data.sales.change_pct >= 0 ? "success" : "danger"} size="sm">
@@ -206,61 +222,61 @@ export function BusinessTab() {
               label: isOverviewToday ? "Total Purchase (today)" : "Total Purchase",
               icon: ArrowDownToLine,
               tone: "info",
-              loading: todayPurchase.isLoading,
-              value: <Money paise={totalPurchase} className="text-xl font-semibold" />,
+              ...regionState(todayPurchase),
+              value: todayPurchase.data ? <Money paise={totalPurchase} className="text-xl font-semibold" /> : null,
             },
             {
               id: "business-expenses",
               label: isOverviewToday ? "Expenses (today)" : "Expenses",
               icon: Receipt,
               tone: "warning",
-              loading: todayExpense.isLoading,
-              value: <Money paise={totalExpense} className="text-xl font-semibold" />,
+              ...regionState(todayExpense),
+              value: todayExpense.data ? <Money paise={totalExpense} className="text-xl font-semibold" /> : null,
             },
             {
               id: "business-net-profit",
               label: "Net Operating Profit",
               icon: CircleDollarSign,
               tone: grossProfit >= 0 ? "success" : "destructive",
-              loading: overviewSales.isLoading || todayPurchase.isLoading || todayExpense.isLoading,
-              value: <Money paise={grossProfit} className="text-xl font-semibold" />,
-              footer: (
+              ...regionState(...profitInputs),
+              value: hasProfit ? <Money paise={grossProfit} className="text-xl font-semibold" /> : null,
+              footer: hasProfit ? (
                 <Badge variant={grossMargin >= 0 ? "success" : "danger"} size="sm">
                   {grossMargin}% margin
                 </Badge>
-              ),
+              ) : undefined,
             },
             {
               id: "business-payment-received",
               label: "Payment Received",
               icon: Banknote,
               tone: "success",
-              loading: todayPayments.isLoading,
-              value: <Money paise={receivedPaise} className="text-xl font-semibold" />,
+              ...regionState(todayPayments),
+              value: todayPayments.data ? <Money paise={receivedPaise} className="text-xl font-semibold" /> : null,
             },
             {
               id: "business-payment-paid",
               label: "Payment Paid",
               icon: ArrowUpRight,
               tone: "destructive",
-              loading: todayPayments.isLoading,
-              value: <Money paise={paidPaise} className="text-xl font-semibold" />,
+              ...regionState(todayPayments),
+              value: todayPayments.data ? <Money paise={paidPaise} className="text-xl font-semibold" /> : null,
             },
             {
               id: "business-net-cash-flow",
               label: "Net Cash Flow",
               icon: Wallet,
               tone: netCashFlow >= 0 ? "success" : "destructive",
-              loading: todayPayments.isLoading,
-              value: <Money paise={netCashFlow} className="text-xl font-semibold" />,
+              ...regionState(todayPayments),
+              value: todayPayments.data ? <Money paise={netCashFlow} className="text-xl font-semibold" /> : null,
             },
             {
               id: "business-avg-transaction",
               label: "Avg Transaction",
               icon: BarChart3,
               tone: "info",
-              loading: overviewSales.isLoading,
-              value: <Money paise={avgTxnValue} className="text-xl font-semibold" />,
+              ...regionState(overviewSales),
+              value: overviewSales.data ? <Money paise={avgTxnValue} className="text-xl font-semibold" /> : null,
               footer:
                 compMetrics.data?.avg_bill_value && isOverviewToday ? (
                   <Badge variant={compMetrics.data.avg_bill_value.change_pct >= 0 ? "success" : "danger"} size="sm">
@@ -293,15 +309,19 @@ export function BusinessTab() {
             />
           </Card.Header>
           <Card.Body>
-            {weekSales.isLoading || weekPurchase.isLoading ? (
-              <Skeleton className="h-24 w-full rounded-lg" />
-            ) : salesByDay.every((v) => v === 0) && purchasesByDay.every((v) => v === 0) ? (
-              <p className="py-6 text-center text-xs text-muted-foreground">
-                No sales or purchases in this range.
-              </p>
-            ) : (
-              <TrendChartCard sales={salesByDay} purchases={purchasesByDay} labels={rangeDates} />
-            )}
+            <QueryRegion
+              queries={[weekSales, weekPurchase]}
+              name="sales trend"
+              skeleton={<Skeleton className="h-24 w-full rounded-lg" />}
+            >
+              {salesByDay.every((v) => v === 0) && purchasesByDay.every((v) => v === 0) ? (
+                <p className="py-6 text-center text-xs text-muted-foreground">
+                  No sales or purchases in this range.
+                </p>
+              ) : (
+                <TrendChartCard sales={salesByDay} purchases={purchasesByDay} labels={rangeDates} />
+              )}
+            </QueryRegion>
           </Card.Body>
         </Card>
 
@@ -312,7 +332,7 @@ export function BusinessTab() {
             name: r.name,
             value: formatQtyValue(r.total_qty, r.total_value),
           }))}
-          loading={topSold.isLoading}
+          {...regionState(topSold)}
           badgeTone="primary"
           emptyState={{ icon: <Receipt />, title: "No sales in this range", description: "Top items by sales will appear here." }}
         />
@@ -324,7 +344,7 @@ export function BusinessTab() {
             name: c.name,
             value: formatQtyValue(c.bill_count, c.total_value),
           }))}
-          loading={topCustomersQuery.isLoading}
+          {...regionState(topCustomersQuery)}
           badgeTone="info"
           emptyState={{ icon: <Users />, title: "No customer sales", description: "Top customers by sales will appear here." }}
         />
@@ -338,7 +358,7 @@ export function BusinessTab() {
             name: r.name,
             value: formatQtyValue(r.total_qty, r.total_value),
           }))}
-          loading={topPurchased.isLoading}
+          {...regionState(topPurchased)}
           badgeTone="warning"
           emptyState={{ icon: <ArrowDownToLine />, title: "No purchases in this range", description: "Top items purchased will appear here." }}
         />
@@ -348,32 +368,34 @@ export function BusinessTab() {
             <h3 className="text-sm font-semibold">Business Overview</h3>
           </Card.Header>
           <Card.Body className="space-y-2 text-sm">
-            <Row icon={Banknote} label="Total Sales" value={<Money paise={totalSales} compact />} />
-            <Row
-              icon={ArrowDownToLine}
-              label="Total Purchase"
-              value={
-                <Money
-                  paise={todayPurchase.data?.grand_total ?? 0}
-                  compact
-                />
-              }
-            />
-            <Row
-              icon={Receipt}
-              label="Total Expense"
-              value={<Money paise={totalExpense} compact />}
-            />
-            <Row
-              icon={TrendingUp}
-              label="Payment Received"
-              value={<Money paise={todayPayments.data?.received_paise ?? 0} compact />}
-            />
-            <Row
-              icon={ArrowUpRight}
-              label="Payment Paid"
-              value={<Money paise={todayPayments.data?.paid_paise ?? 0} compact />}
-            />
+            <QueryRegion queries={[overviewSales, todayPurchase, todayExpense, todayPayments]} name="business overview" skeleton={<SkeletonRow count={5} />}>
+              <Row icon={Banknote} label="Total Sales" value={<Money paise={totalSales} compact />} />
+              <Row
+                icon={ArrowDownToLine}
+                label="Total Purchase"
+                value={
+                  <Money
+                    paise={todayPurchase.data?.grand_total ?? 0}
+                    compact
+                  />
+                }
+              />
+              <Row
+                icon={Receipt}
+                label="Total Expense"
+                value={<Money paise={totalExpense} compact />}
+              />
+              <Row
+                icon={TrendingUp}
+                label="Payment Received"
+                value={<Money paise={todayPayments.data?.received_paise ?? 0} compact />}
+              />
+              <Row
+                icon={ArrowUpRight}
+                label="Payment Paid"
+                value={<Money paise={todayPayments.data?.paid_paise ?? 0} compact />}
+              />
+            </QueryRegion>
           </Card.Body>
         </Card>
       </section>
@@ -384,39 +406,41 @@ export function BusinessTab() {
             <h3 className="text-sm font-semibold">Party Overview</h3>
           </Card.Header>
           <Card.Body className="space-y-2 text-sm">
-            <Row
-              icon={Banknote}
-              label="Total Receivable"
-              value={
-                <Money
-                  paise={outstanding.data?.customer_total ?? 0}
-                  compact
-                  className={receivableTone}
-                />
-              }
-            />
-            <Row
-              icon={ArrowUpRight}
-              label="Total Payable"
-              value={
-                <Money
-                  paise={outstanding.data?.vendor_total ?? 0}
-                  compact
-                  className={payableTone}
-                />
-              }
-            />
-            <Row
-              icon={ShoppingCart}
-              label="Net Position"
-              value={
-                <Money
-                  paise={netPosition}
-                  compact
-                  className={netTone}
-                />
-              }
-            />
+            <QueryRegion queries={[outstanding]} name="party balances">
+              <Row
+                icon={Banknote}
+                label="Total Receivable"
+                value={
+                  <Money
+                    paise={outstanding.data?.customer_total ?? 0}
+                    compact
+                    className={receivableTone}
+                  />
+                }
+              />
+              <Row
+                icon={ArrowUpRight}
+                label="Total Payable"
+                value={
+                  <Money
+                    paise={outstanding.data?.vendor_total ?? 0}
+                    compact
+                    className={payableTone}
+                  />
+                }
+              />
+              <Row
+                icon={ShoppingCart}
+                label="Net Position"
+                value={
+                  <Money
+                    paise={netPosition}
+                    compact
+                    className={netTone}
+                  />
+                }
+              />
+            </QueryRegion>
           </Card.Body>
         </Card>
 
@@ -425,32 +449,34 @@ export function BusinessTab() {
             <h3 className="text-sm font-semibold">Receivable Aging</h3>
           </Card.Header>
           <Card.Body className="space-y-2 text-sm">
-            <Row
-              icon={Banknote}
-              label="0–30 days"
-              value={<Money paise={receivableAgingQuery.data?.bucket_0_30 ?? 0} compact />}
-            />
-            <Row
-              icon={Banknote}
-              label="31–60 days"
-              value={<Money paise={receivableAgingQuery.data?.bucket_31_60 ?? 0} compact />}
-            />
-            <Row
-              icon={Banknote}
-              label="61–90 days"
-              value={<Money paise={receivableAgingQuery.data?.bucket_61_90 ?? 0} compact />}
-            />
-            <Row
-              icon={Banknote}
-              label="90+ days"
-              value={
-                <Money
-                  paise={receivableAgingQuery.data?.bucket_91_plus ?? 0}
-                  compact
-                  className={(receivableAgingQuery.data?.bucket_91_plus ?? 0) > 0 ? "text-destructive" : undefined}
-                />
-              }
-            />
+            <QueryRegion queries={[receivableAgingQuery]} name="receivable aging" skeleton={<SkeletonRow count={4} />}>
+              <Row
+                icon={Banknote}
+                label="0–30 days"
+                value={<Money paise={receivableAgingQuery.data?.bucket_0_30 ?? 0} compact />}
+              />
+              <Row
+                icon={Banknote}
+                label="31–60 days"
+                value={<Money paise={receivableAgingQuery.data?.bucket_31_60 ?? 0} compact />}
+              />
+              <Row
+                icon={Banknote}
+                label="61–90 days"
+                value={<Money paise={receivableAgingQuery.data?.bucket_61_90 ?? 0} compact />}
+              />
+              <Row
+                icon={Banknote}
+                label="90+ days"
+                value={
+                  <Money
+                    paise={receivableAgingQuery.data?.bucket_91_plus ?? 0}
+                    compact
+                    className={(receivableAgingQuery.data?.bucket_91_plus ?? 0) > 0 ? "text-destructive" : undefined}
+                  />
+                }
+              />
+            </QueryRegion>
           </Card.Body>
         </Card>
       </section>

@@ -27,7 +27,9 @@ import { VendorPaymentForm } from "./domain/vendors/VendorPaymentForm";
 import { VendorDetail } from "./domain/vendors/VendorDetail";
 import { listCustomerTypes } from "./domain/customerTypes/api";
 /* ── POS UI (Slice C) ────────────────────────────────────── */
-import { AppShell, type AppShellTab } from "./shell/AppShell";
+import { AppShell } from "./shell/AppShell";
+import { HASH_REDIRECTS, parseHash } from "./shell/routing";
+import { routes } from "./lib/routes";
 import { roleCanAccessShellTarget } from "./shell/access";
 import { InlineDialog } from "./components/ui/InlineDialog";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
@@ -132,76 +134,6 @@ function RouteFallback() {
   );
 }
 
-/* ── Hash routing ───────────────────────────────────────── */
-const HASH_REDIRECTS: Record<string, string> = {
-  "#/pos": "#/sales",
-  "#/pos/inward": "#/inward",
-
-  "#/pos/dayclose": "#/day-close",
-  "#/pos/day-close": "#/day-close",
-  "#/pos/reports": "#/reports/sales",
-  "#/sales-report": "#/reports/sales",
-  "#/items/barcodes": "#/barcodes",
-};
-
-function readTab(): AppShellTab {
-  const h = typeof window !== "undefined" ? window.location.hash : "";
-  if (h.startsWith("#/reports") || h.startsWith("#/sales-report")) return "sales-report";
-  if (h.startsWith("#/day-close")) return "day-close";
-  if (h.startsWith("#/inward")) return "inward";
-  if (h.startsWith("#/sales")) return "sales";
-  if (h.startsWith("#/formulas")) return "formulas";
-  if (h.startsWith("#/barcodes")) return "barcodes";
-  if (h.startsWith("#/items")) return "items";
-  if (h.startsWith("#/customers")) return "customers";
-  if (h.startsWith("#/vendors")) return "vendors";
-  if (h.startsWith("#/settings")) return "settings";
-  if (h.startsWith("#/health")) return "health";
-  if (h.startsWith("#/logs")) return "logs";
-  return "dashboard";
-}
-
-type SalesSubRoute =
-  | "list" | "new" | "return" | "return-list" | "return-detail" | "sale-detail" | "edit" | "not-found";
-
-function readSalesSubRoute(): SalesSubRoute {
-  const h = window.location.hash.split("?")[0];
-  if (h === "#/sales/new") return "new";
-  if (h === "#/sales/return/new") return "return";
-  if (h === "#/sales/return") return "return-list";
-  // Ids are numeric everywhere; anything else under #/sales is a broken deep
-  // link and must not silently fall through to the list with the bad URL left
-  // in the address bar.
-  if (/^#\/sales\/return\/\d+$/.test(h)) return "return-detail";
-  if (/^#\/sales\/edit\/\d+$/.test(h)) return "edit";
-  if (/^#\/sales\/\d+$/.test(h)) return "sale-detail";
-  return h === "#/sales" || h === "#/sales/" ? "list" : "not-found";
-}
-
-function readFormulasSubRoute(): "list" | "detail" {
-  const h = window.location.hash;
-  if (h && /^#\/formulas\/\d+/.test(h)) return "detail";
-  return "list";
-}
-
-function readInwardSubRoute(): "list" | "new" | "detail" {
-  const h = window.location.hash.split("?")[0];
-  if (h === "#/inward/new") return "new";
-  const detailMatch = h.match(/^#\/inward\/(\d+)$/);
-  if (detailMatch) return "detail";
-  return "list";
-}
-
-function applyHashRedirect(): boolean {
-  if (typeof window === "undefined") return false;
-  const target = HASH_REDIRECTS[window.location.hash];
-  if (target) {
-    window.location.replace(target);
-    return true;
-  }
-  return false;
-}
-
 export default function App() {
   const phase = useSecurity((s) => s.phase);
   const session = useSecurity((s) => s.session);
@@ -212,10 +144,8 @@ export default function App() {
   const lastTouchAt = useRef(0);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [keystoreErrorReason, setKeystoreErrorReason] = useState<string | null>(null);
-  const [tab, setTab] = useState<AppShellTab>(readTab);
-  const [salesRoute, setSalesRoute] = useState<SalesSubRoute>(readSalesSubRoute);
-  const [inwardRoute, setInwardRoute] = useState<"list" | "new" | "detail">(readInwardSubRoute);
-  const [formulasRoute, setFormulasRoute] = useState<"list" | "detail">(readFormulasSubRoute);
+  const [hash, setHashState] = useState(() => window.location.hash);
+  const route = parseHash(hash);
   /* ── Vendor modal state ───────────────────────────────── */
   const [vendorCreateOpen, setVendorCreateOpen] = useState(false);
   const [vendorEditTarget, setVendorEditTarget] = useState<Vendor | null>(null);
@@ -230,7 +160,7 @@ export default function App() {
   const [customerTypes, setCustomerTypes] = useState<CustomerType[]>([]);
   const [refreshKey, setRefreshKey] = useState(0);
   const [showNavGuard, setShowNavGuard] = useState(false);
-  const [pendingNav, setPendingNav] = useState<{ tab: AppShellTab; hash?: string } | null>(null);
+  const [pendingNav, setPendingNav] = useState<string | null>(null);
   const [pendingQuit, setPendingQuit] = useState(false);
   const [wipeConfirm, setWipeConfirm] = useState(false);
   const [wipeLoading, setWipeLoading] = useState(false);
@@ -265,7 +195,8 @@ export default function App() {
     let cancelled = false;
     // Rewrites the fragment in place (no document reload), so bootstrap must
     // still run — returning here left `phase` stuck on "loading" forever.
-    applyHashRedirect();
+    const redirect = HASH_REDIRECTS[window.location.hash];
+    if (redirect) window.location.replace(redirect);
     console.log("[BOOT] Calling app_bootstrap...");
 
     // Race the bootstrap against a timeout so the UI never hangs forever if
@@ -316,17 +247,6 @@ export default function App() {
 
   /* ── Hash routing ──────────────────────────────────────── */
   const prevHash = useRef(window.location.hash);
-  /* Every piece of route state is derived from the hash, so both writers —
-   * the hashchange handler and executeNav — must recompute all of it here.
-   * executeNav used to set only `tab`, which left the sub-route stale and
-   * trapped the user in the dirty-form guard. */
-  const syncRoutesFromHash = useCallback(() => {
-    setTab(readTab());
-    setSalesRoute(readSalesSubRoute());
-    setInwardRoute(readInwardSubRoute());
-    setFormulasRoute(readFormulasSubRoute());
-  }, []);
-
   useEffect(() => {
     let suppressing = false;
     const onHash = () => {
@@ -334,21 +254,20 @@ export default function App() {
       if (isAnyFormDirty()) {
         // Capture full target hash BEFORE restoring the old one
         const targetHash = window.location.hash;
-        const targetTab = readTab();
         suppressing = true;
         // replace(), not setHash(): this undoes a navigation, so it must not
         // push an entry and eat the user's Back history.
         window.location.replace(prevHash.current);
-        setPendingNav({ tab: targetTab, hash: targetHash });
+        setPendingNav(targetHash);
         setShowNavGuard(true);
         return;
       }
       prevHash.current = window.location.hash;
-      syncRoutesFromHash();
+      setHashState(window.location.hash);
     };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, [syncRoutesFromHash]);
+  }, []);
 
   /* ── Role downgrade: bounce off a tab this role cannot open ─ */
   // The locked phase is an early return inside App, so `tab` survives a
@@ -358,10 +277,10 @@ export default function App() {
   const activeRole = session.user?.role;
   useEffect(() => {
     if (phase !== "unlocked" || !activeRole) return;
-    if (roleCanAccessShellTarget(activeRole, tab)) return;
-    setHash("#/");
-    setTab("dashboard");
-  }, [phase, activeRole, tab]);
+    if (roleCanAccessShellTarget(activeRole, route.tab)) return;
+    setHash(routes.dashboard);
+    setHashState(routes.dashboard);
+  }, [phase, activeRole, route.tab]);
 
   /* ── Activity tracking + idle auto-lock ───────────────── */
   // Single combined effect: the previous split added 6 window listeners
@@ -373,7 +292,7 @@ export default function App() {
     const resetIdle = () => {
       clearTimeout(idleTimer);
       idleTimer = setTimeout(async () => {
-        try { await lock(); } finally {
+        try { await lock(); } catch { /* backend already dropped the session (idle expiry, e.g. after sleep) */ } finally {
           setSession(LOCKED_SESSION);
           setPhase("locked");
         }
@@ -409,7 +328,7 @@ export default function App() {
 
   /* ── Lock action ───────────────────────────────────────── */
   async function lockNow() {
-    try { await lock(); } finally {
+    try { await lock(); } catch { /* backend already dropped the session (idle expiry, e.g. after sleep) */ } finally {
       queryClient.clear();
       setSession(LOCKED_SESSION);
       setPhase("locked");
@@ -426,21 +345,23 @@ export default function App() {
     }
   }
 
-  function navigate(t: AppShellTab, hash?: string) {
+  function navigate(target: string) {
+    // Already there (e.g. Ctrl+N on New sale): nothing to guard.
+    if (target === window.location.hash) return;
     if (isAnyFormDirty()) {
-      setPendingNav({ tab: t, hash });
+      setPendingNav(target);
       setShowNavGuard(true);
       return;
     }
-    executeNav(t, hash);
+    executeNav(target);
   }
 
-  function executeNav(t: AppShellTab, hash?: string) {
-    setHash(hash ?? (t === "dashboard" ? "#/" : `#/${t}`));
+  function executeNav(target: string) {
+    setHash(target);
     // The hash is live immediately (only the event is async), and the queued
     // hashchange is still blocked by the dirty flag when this runs from the
-    // nav guard — so derive every route state here rather than waiting for it.
-    syncRoutesFromHash();
+    // nav guard — so derive the route here rather than waiting for it.
+    setHashState(window.location.hash);
   }
 
   const doWipe = useCallback(async () => {
@@ -539,7 +460,8 @@ export default function App() {
 
   return (
     <AppShell
-      activeTab={tab}
+      route={route}
+      hash={hash}
       user={user}
       bootstrapError={bootstrapError}
       onNavigate={navigate}
@@ -547,7 +469,7 @@ export default function App() {
       onLogout={logoutForSwitch}
       updater={updater}
     >
-      {tab === "dashboard" && (
+      {route.tab === "dashboard" && (
         <ErrorBoundary context="Dashboard">
           <Suspense fallback={<RouteFallback />}>
             <div>
@@ -556,194 +478,153 @@ export default function App() {
           </Suspense>
         </ErrorBoundary>
       )}
-      {tab === "sales" && (
+      {route.tab === "sales" && (
         <RoleGuard minRole="cashier">
-      {tab === "sales" && salesRoute === "new" ? (
-        <ErrorBoundary context="Sales — new">
-          <Suspense fallback={<RouteFallback />}>
-            <div>
-              <SalesPage
-                user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
-                onExit={() => (setHash("#/sales"))}
-              />
-            </div>
-          </Suspense>
-        </ErrorBoundary>
-      ) : null}
-      {tab === "sales" && salesRoute === "return" ? (
-        <ErrorBoundary context="Sales — return">
-          <Suspense fallback={<RouteFallback />}>
-            <div>
-              <ReturnPage
-                user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
-                onBack={() => (setHash("#/sales/return"))}
-              />
-            </div>
-          </Suspense>
-        </ErrorBoundary>
-      ) : null}
-      {tab === "sales" && salesRoute === "return-list" ? (
-        <ErrorBoundary context="Sales — return list">
-          <Suspense fallback={<RouteFallback />}>
-            <div className="flex h-full flex-col">
-              <ReturnListPage
-                onCreate={() => (setHash("#/sales/return/new"))}
-                onSelect={(id) => (setHash(`#/sales/return/${id}`))}
-              />
-            </div>
-          </Suspense>
-        </ErrorBoundary>
-      ) : null}
-      {tab === "sales" && salesRoute === "return-detail" ? (() => {
-        const match = window.location.hash.match(/^#\/sales\/return\/(\d+)$/);
-        const id = match ? Number(match[1]) : 0;
-        return (
-          <ErrorBoundary context="Sales — return detail">
-            <Suspense fallback={<RouteFallback />}>
-              <div>
-                <ReturnDetailPage
-                  id={id}
-                  onBack={() => (setHash("#/sales/return"))}
-                />
-              </div>
-            </Suspense>
-          </ErrorBoundary>
-        );
-      })() : null}
-      {tab === "sales" && salesRoute === "list" ? (
-        <ErrorBoundary context="Sales — list">
-          <Suspense fallback={<RouteFallback />}>
-            <div className="flex h-full flex-col">
-              <SalesListPage onCreate={() => (setHash("#/sales/new"))} />
-            </div>
-          </Suspense>
-        </ErrorBoundary>
-      ) : null}
-      {tab === "sales" && salesRoute === "sale-detail" ? (() => {
-        const match = window.location.hash.match(/^#\/sales\/(\d+)$/);
-        const id = match ? Number(match[1]) : 0;
-        return (
-          <ErrorBoundary context="Sales — detail">
-            <Suspense fallback={<RouteFallback />}>
-              <div>
-                <SaleDetailPage
-                  id={id}
-                  onBack={() => (setHash("#/sales"))}
-                  onEdit={(sale) => (setHash(`#/sales/edit/${sale.id}`))}
-                  onConvert={async (sale) => {
-                    try {
-                      const { convertToFbill } = await import("./pos/api");
-                      const newId = await convertToFbill(sale.id);
-                      toast.success("Converted to FBill");
-                      setHash(`#/sales/edit/${newId}`);
-                    } catch (e) {
-                      console.error(e);
-                      toast.error("Failed to convert");
-                    }
-                  }}
-                />
-              </div>
-            </Suspense>
-          </ErrorBoundary>
-        );
-      })() : null}
-      {tab === "sales" && salesRoute === "edit" ? (() => {
-        const match = window.location.hash.match(/^#\/sales\/edit\/(\d+)$/);
-        const id = match ? Number(match[1]) : 0;
-        return (
-          <ErrorBoundary context="Sales — edit">
-            <Suspense fallback={<RouteFallback />}>
-              <div>
-                <SalesPage
-                  user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
-                  onExit={() => (setHash("#/sales"))}
-                  editSaleId={id}
-                />
-              </div>
-            </Suspense>
-          </ErrorBoundary>
-        );
-      })() : null}
-      {tab === "sales" && salesRoute === "not-found" ? (
-        <EmptyState
-          title="Page not found"
-          description={`No sales page matches ${window.location.hash}.`}
-          primary={
-            <Button type="button" onClick={() => setHash("#/sales")}>
-              Back to sales
-            </Button>
-          }
-        />
-      ) : null}
+          {route.view === "new" ? (
+            <ErrorBoundary context="Sales — new">
+              <Suspense fallback={<RouteFallback />}>
+                <div>
+                  <SalesPage
+                    user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
+                    onExit={() => setHash(routes.sales)}
+                  />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          {route.view === "return-new" ? (
+            <ErrorBoundary context="Sales — return">
+              <Suspense fallback={<RouteFallback />}>
+                <div>
+                  <ReturnPage
+                    user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
+                    onBack={() => setHash(routes.returns)}
+                  />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          {route.view === "return-list" ? (
+            <ErrorBoundary context="Sales — return list">
+              <Suspense fallback={<RouteFallback />}>
+                <div className="flex h-full flex-col">
+                  <ReturnListPage
+                    onCreate={() => setHash(routes.newReturn)}
+                    onSelect={(id) => setHash(routes.saleReturn(id))}
+                  />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          {route.view === "return-detail" ? (
+            <ErrorBoundary context="Sales — return detail">
+              <Suspense fallback={<RouteFallback />}>
+                <div>
+                  <ReturnDetailPage id={route.id} onBack={() => setHash(routes.returns)} />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          {route.view === "list" ? (
+            <ErrorBoundary context="Sales — list">
+              <Suspense fallback={<RouteFallback />}>
+                <div className="flex h-full flex-col">
+                  <SalesListPage onCreate={() => setHash(routes.newSale)} />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          {route.view === "detail" ? (
+            <ErrorBoundary context="Sales — detail">
+              <Suspense fallback={<RouteFallback />}>
+                <div>
+                  <SaleDetailPage
+                    id={route.id}
+                    onBack={() => setHash(routes.sales)}
+                    onEdit={(sale) => setHash(routes.editSale(sale.id))}
+                    onConvert={async (sale) => {
+                      try {
+                        const { convertToFbill } = await import("./pos/api");
+                        const newId = await convertToFbill(sale.id);
+                        toast.success("Converted to FBill");
+                        setHash(routes.editSale(newId));
+                      } catch (e) {
+                        console.error(e);
+                        toast.error("Failed to convert");
+                      }
+                    }}
+                  />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          {route.view === "edit" ? (
+            <ErrorBoundary context="Sales — edit">
+              <Suspense fallback={<RouteFallback />}>
+                <div>
+                  <SalesPage
+                    user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
+                    onExit={() => setHash(routes.sales)}
+                    editSaleId={route.id}
+                  />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
         </RoleGuard>
       )}
-      {tab === "inward" && (
+      {route.tab === "inward" && (
         <RoleGuard minRole="cashier">
-      {tab === "inward" && inwardRoute === "new" ? (
-        <ErrorBoundary context="Inward — new">
-          <Suspense fallback={<RouteFallback />}>
-            <div>
-              <InwardPage
-                user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
-                onExit={() => (setHash("#/inward"))}
-              />
-            </div>
-          </Suspense>
-        </ErrorBoundary>
-      ) : null}
-      {tab === "inward" && inwardRoute === "list" ? (
-        <ErrorBoundary context="Inward — list">
-          <Suspense fallback={<RouteFallback />}>
-            <div className="flex h-full flex-col">
-              <InwardListPage
-                onCreate={() => (setHash("#/inward/new"))}
-                onSelect={(id) => (setHash(`#/inward/${id}`))}
-              />
-            </div>
-          </Suspense>
-        </ErrorBoundary>
-      ) : null}
-      {tab === "inward" && inwardRoute === "detail" ? (() => {
-        const match = window.location.hash.match(/^#\/inward\/(\d+)$/);
-        const id = match ? Number(match[1]) : 0;
-        return (
-          <ErrorBoundary context="Inward — detail">
-            <Suspense fallback={<RouteFallback />}>
-              <div>
-                <InwardDetailPage
-                  id={id}
-                  onBack={() => (setHash("#/inward"))}
-                />
-              </div>
-            </Suspense>
-          </ErrorBoundary>
-        );
-      })() : null}
+          {route.view === "new" ? (
+            <ErrorBoundary context="Inward — new">
+              <Suspense fallback={<RouteFallback />}>
+                <div>
+                  <InwardPage
+                    user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
+                    onExit={() => setHash(routes.inward)}
+                  />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          {route.view === "list" ? (
+            <ErrorBoundary context="Inward — list">
+              <Suspense fallback={<RouteFallback />}>
+                <div className="flex h-full flex-col">
+                  <InwardListPage
+                    onCreate={() => setHash(routes.newInward)}
+                    onSelect={(id) => setHash(routes.inwardEntry(id))}
+                  />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          {route.view === "detail" ? (
+            <ErrorBoundary context="Inward — detail">
+              <Suspense fallback={<RouteFallback />}>
+                <div>
+                  <InwardDetailPage id={route.id} onBack={() => setHash(routes.inward)} />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
         </RoleGuard>
       )}
-      {tab === "sales-report" && (
+      {route.tab === "sales-report" && (
         <RoleGuard minRole="owner">
           <ErrorBoundary context="Reports">
             <Suspense fallback={<RouteFallback />}>
               <div>
-                {(() => {
-                  const h = window.location.hash;
-                  let section: "sales" | "inventory" | "customers" = "sales";
-                  if (h.startsWith("#/reports/inventory")) section = "inventory";
-                  else if (h.startsWith("#/reports/customers")) section = "customers";
-                  return (
-                    <ReportsPage
-                      user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
-                      section={section}
-                    />
-                  );
-                })()}
+                <ReportsPage
+                  user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
+                  section={route.section}
+                />
               </div>
             </Suspense>
           </ErrorBoundary>
         </RoleGuard>
       )}
-      {tab === "day-close" && (
+      {route.tab === "day-close" && (
         <RoleGuard minRole="owner">
           <ErrorBoundary context="Close Day">
             <Suspense fallback={<RouteFallback />}>
@@ -754,7 +635,7 @@ export default function App() {
           </ErrorBoundary>
         </RoleGuard>
       )}
-      {tab === "items" && (
+      {route.tab === "items" && (
         <div className="flex h-full flex-col gap-3">
           <PageHeader title="Items" description="Manage products, stock levels, pricing, and locations." accent="slate" />
           <ErrorBoundary context="Items">
@@ -764,7 +645,7 @@ export default function App() {
           </ErrorBoundary>
         </div>
       )}
-      {tab === "formulas" && formulasRoute === "list" ? (
+      {route.tab === "formulas" && route.view === "list" ? (
         <div className="space-y-3">
           <PageHeader title="Shade formulas" description="Find and maintain repeatable paint mixing formulas." accent="slate" />
           <ErrorBoundary context="Formulas">
@@ -774,24 +655,16 @@ export default function App() {
           </ErrorBoundary>
         </div>
       ) : null}
-      {tab === "formulas" && formulasRoute === "detail" ? (() => {
-        const match = window.location.hash.match(/^#\/formulas\/(\d+)/);
-        const id = match ? Number(match[1]) : 0;
-        return (
-          <ErrorBoundary context="Formula details">
-            <Suspense fallback={<RouteFallback />}>
-              <FormulaDetailsPage
-                id={id}
-                role={role}
-                onBack={() => (setHash("#/formulas"))}
-              />
-            </Suspense>
-          </ErrorBoundary>
-        );
-      })() : null}
-      {tab === "barcodes" && (
+      {route.tab === "formulas" && route.view === "detail" ? (
+        <ErrorBoundary context="Formula details">
+          <Suspense fallback={<RouteFallback />}>
+            <FormulaDetailsPage id={route.id} role={role} onBack={() => setHash(routes.formulas)} />
+          </Suspense>
+        </ErrorBoundary>
+      ) : null}
+      {route.tab === "barcodes" && (
         <div className="space-y-3">
-          <PageHeader title="Barcode Labels" description="Prepare and print product labels for supported printers." accent="slate" />
+          <PageHeader title="Barcode labels" description="Prepare and print product labels for supported printers." accent="slate" />
           <ErrorBoundary context="Barcode Labels">
             <Suspense fallback={<RouteFallback />}>
               <BulkLabelsPage />
@@ -799,7 +672,7 @@ export default function App() {
           </ErrorBoundary>
         </div>
       )}
-      {tab === "vendors" && (
+      {route.tab === "vendors" && (
         <RoleGuard minRole="cashier">
           <ErrorBoundary context="Vendors">
             <Suspense fallback={<RouteFallback />}>
@@ -816,7 +689,7 @@ export default function App() {
           </ErrorBoundary>
         </RoleGuard>
       )}
-      {tab === "customers" && (
+      {route.tab === "customers" && (
         <RoleGuard minRole="cashier">
           <ErrorBoundary context="Customers">
             <Suspense fallback={<RouteFallback />}>
@@ -833,7 +706,7 @@ export default function App() {
           </ErrorBoundary>
         </RoleGuard>
       )}
-      {tab === "settings" && (
+      {route.tab === "settings" && (
         <RoleGuard minRole="owner">
           <ErrorBoundary context="Settings">
             <Suspense fallback={<RouteFallback />}>
@@ -844,7 +717,7 @@ export default function App() {
           </ErrorBoundary>
         </RoleGuard>
       )}
-      {tab === "health" && (
+      {route.tab === "health" && (
         <RoleGuard minRole="owner">
           <ErrorBoundary context="Health">
             <Suspense fallback={<RouteFallback />}>
@@ -855,7 +728,7 @@ export default function App() {
           </ErrorBoundary>
         </RoleGuard>
       )}
-      {tab === "logs" && (
+      {route.tab === "logs" && (
         <RoleGuard minRole="owner">
           <ErrorBoundary context="Logs">
             <Suspense fallback={<RouteFallback />}>
@@ -865,6 +738,17 @@ export default function App() {
             </Suspense>
           </ErrorBoundary>
         </RoleGuard>
+      )}
+      {route.tab === "not-found" && (
+        <EmptyState
+          title="Page not found"
+          description={`No page matches ${hash}.`}
+          primary={
+            <Button type="button" onClick={() => navigate(routes.dashboard)}>
+              Go to dashboard
+            </Button>
+          }
+        />
       )}
 
       {/* ── Vendor modals ──────────────────────────────── */}
@@ -992,7 +876,7 @@ export default function App() {
           setPendingNav(null);
           setPendingQuit(false);
           if (shouldQuit) void getCurrentWindow().close();
-          if (nav) executeNav(nav.tab, nav.hash);
+          if (nav) executeNav(nav);
         }}
         onCancel={() => {
           setShowNavGuard(false);

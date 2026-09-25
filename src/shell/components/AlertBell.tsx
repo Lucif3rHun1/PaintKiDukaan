@@ -11,10 +11,14 @@ import {
   type Severity,
   type Alert,
 } from "../../domain/alerts";
-import { Badge, cn, EmptyState } from "../../components/ui";
+import { Badge, cn, EmptyState, LoadError } from "../../components/ui";
 import { useSecurity, type Role } from "../../lib/security/state";
 import { SkeletonRow } from "../../components/ui/SkeletonRow";
-import { invalidateAlerts } from "../../lib/query";
+import { INLINE_ERROR_META, invalidateAlerts } from "../../lib/query";
+import { toast } from "../../lib/feedback/toast";
+import { extractError } from "../../lib/extractError";
+import { setHash } from "../../lib/navigate";
+import { routes } from "../../lib/routes";
 
 const severityClasses: Record<Severity, string> = {
   info: "bg-info/10",
@@ -38,6 +42,21 @@ function alertTitle(alert: Alert): string {
   return alert.title;
 }
 
+/** Where a row click lands. Low stock and flagged customers open the lists until item and ledger pages exist. */
+function alertHref(alert: Alert): string {
+  switch (alert.kind) {
+    case "sale_edited":
+    case "sale_voided": {
+      const id = Number(alert.entity_id);
+      return Number.isInteger(id) && id > 0 ? routes.sale(id) : routes.sales;
+    }
+    case "day_close_overdue": return routes.dayClose;
+    case "backup_overdue": return routes.settings("system/backup");
+    case "low_stock": return routes.items;
+    case "flagged_customer": return routes.customers;
+  }
+}
+
 interface AlertBellProps {
   currentRole?: Role;
 }
@@ -53,7 +72,7 @@ export function AlertBell({ currentRole }: AlertBellProps) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const queryClient = useQueryClient();
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: [...ALERTS_QUERY_KEY, "withCount"],
     queryFn: async () => {
       const [alerts, count] = await Promise.all([listAlerts(), unreadAlertCount()]);
@@ -64,6 +83,7 @@ export function AlertBell({ currentRole }: AlertBellProps) {
     refetchOnWindowFocus: false,
     staleTime: 15_000,
     enabled: useSecurity.getState().phase === "unlocked",
+    meta: INLINE_ERROR_META,
   });
 
   const alerts = data?.alerts ?? [];
@@ -102,13 +122,12 @@ export function AlertBell({ currentRole }: AlertBellProps) {
 
   const refresh = () => invalidateAlerts(queryClient);
 
-  const handleMarkRead = async (id: number) => {
-    await markAlertRead(id);
-    await refresh();
-  };
-
-  const handleMarkAll = async () => {
-    await markAllAlertsRead();
+  const markRead = async (action: Promise<unknown>) => {
+    try {
+      await action;
+    } catch (e) {
+      toast.error(`Couldn't mark as read: ${extractError(e)}`);
+    }
     await refresh();
   };
 
@@ -148,7 +167,7 @@ export function AlertBell({ currentRole }: AlertBellProps) {
             {count > 0 && (
               <button
                 type="button"
-                onClick={handleMarkAll}
+                onClick={() => markRead(markAllAlertsRead())}
                 className="min-h-10 rounded px-2 text-xs font-medium text-primary hover:bg-muted hover:text-primary/80"
               >
                 Mark all read
@@ -163,7 +182,18 @@ export function AlertBell({ currentRole }: AlertBellProps) {
               </div>
             )}
 
-            {!isLoading && alerts.length === 0 && (
+            {error ? (
+              <div className="px-4 py-3">
+                <LoadError
+                  error={error}
+                  title={data ? "Couldn't refresh alerts" : "Couldn't load alerts"}
+                  onRetry={() => void refetch()}
+                  compact={!!data}
+                />
+              </div>
+            ) : null}
+
+            {!isLoading && !error && alerts.length === 0 && (
               <div className="px-4 py-2">
                 <EmptyState
                   icon={Bell}
@@ -185,6 +215,15 @@ export function AlertBell({ currentRole }: AlertBellProps) {
                   )}
                 >
                   <div className="flex items-start gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!isRead) void markRead(markAlertRead(alert.id));
+                        setOpen(false);
+                        setHash(alertHref(alert));
+                      }}
+                      className="flex min-w-0 flex-1 items-start gap-3 rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                    >
                     <div
                       className={cn(
                         "mt-1 w-2 h-2 rounded-full flex-shrink-0",
@@ -202,10 +241,11 @@ export function AlertBell({ currentRole }: AlertBellProps) {
                         {new Date(alert.created_at).toLocaleString()}
                       </p>
                     </div>
+                    </button>
                     {!isRead && (
                       <button
                         type="button"
-                        onClick={() => handleMarkRead(alert.id)}
+                        onClick={() => markRead(markAlertRead(alert.id))}
                         className="inline-flex h-10 w-10 items-center justify-center rounded text-muted-foreground hover:bg-muted"
                         aria-label={`Mark ${alertTitle(alert)} as read`}
                       >

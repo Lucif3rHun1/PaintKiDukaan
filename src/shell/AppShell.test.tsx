@@ -1,5 +1,5 @@
-import { act, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 
 import { AppShell } from "./AppShell";
 
@@ -10,22 +10,19 @@ vi.mock("../lib/hooks/useMediaQuery", () => ({ useMediaQuery: () => true }));
 vi.mock("../pos/hooks", () => ({ usePageBadge: () => ({ draft: false }) }));
 vi.mock("../lib/shortcuts", () => ({ useShortcut: () => undefined }));
 vi.mock("../lib/shortcuts/useGlobalShortcuts", () => ({ useGlobalShortcuts: () => undefined }));
-vi.mock("../lib/security/state", () => ({
-  useSecurity: (selector: (state: { phase: string }) => unknown) => selector({ phase: "locked" }),
-}));
 vi.mock("./components/AlertBell", () => ({ AlertBell: () => null }));
 vi.mock("./lib/ipc", () => ({
   ipc: {
     getSetting: vi.fn(),
     backupStatus: vi.fn(),
-    listUsers: vi.fn(),
   },
 }));
 
-function renderShell() {
-  return render(
+function shell(hash: string) {
+  return (
     <AppShell
-      activeTab="settings"
+      route={{ tab: "settings" }}
+      hash={hash}
       user={{ name: "Owner", role: "owner" }}
       onNavigate={vi.fn()}
       onLock={vi.fn()}
@@ -37,7 +34,7 @@ function renderShell() {
       }}
     >
       <div>Settings content</div>
-    </AppShell>,
+    </AppShell>
   );
 }
 
@@ -46,20 +43,13 @@ function expectActive(label: string) {
 }
 
 describe("AppShell Settings navigation", () => {
-  beforeEach(() => {
-    window.location.hash = "#/settings/shop";
-  });
-
   it("updates the active category when the hash changes within Settings", () => {
     // Given: the Settings shell starts on Shop.
-    renderShell();
+    const { rerender } = render(shell("#/settings/shop"));
     expectActive("Shop");
 
     // When: navigation changes only the Settings category hash.
-    act(() => {
-      window.location.hash = "#/settings/system";
-      window.dispatchEvent(new HashChangeEvent("hashchange"));
-    });
+    rerender(shell("#/settings/system"));
 
     // Then: System is highlighted without changing the active top-level tab.
     expectActive("System");
@@ -67,11 +57,8 @@ describe("AppShell Settings navigation", () => {
   });
 
   it("highlights the category for a legacy bare item route", () => {
-    // Given: the app opens a legacy Shop item hash.
-    window.location.hash = "#/settings/shop-info";
-
-    // When: the Settings shell renders.
-    renderShell();
+    // Given/When: the shell renders on a legacy Shop item hash.
+    render(shell("#/settings/shop-info"));
 
     // Then: the owning Shop category is highlighted.
     expectActive("Shop");
