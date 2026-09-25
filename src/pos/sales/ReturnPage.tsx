@@ -1,692 +1,563 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, CheckCircle2, Save, Search, Trash2 } from "lucide-react";
-import { invalidateCustomerViews, invalidateList, invalidateListMetrics, invalidateSaleDetails, invalidateStockViews } from "@/lib/query/invalidateList";
-
-import { Alert, Button, Card, KbdHint, Money, MoneyInput, PageHeader, QtyInput } from "../../components/ui";
-import { UnsavedChangesModal } from "../../components/ui/UnsavedChangesModal";
-
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Check, Save } from "lucide-react";
+import {
+  Alert,
+  Button,
+  Card,
+  cn,
+  EmptyState,
+  Field,
+  KbdHint,
+  LoadError,
+  MoneyInput,
+  MoneyStatic,
+  PageHeader,
+  QtyInput,
+  Skeleton,
+  UnsavedChangesModal,
+} from "../../components/ui";
+import { ItemSearchInput, type ScopeItem } from "@/components/ui/ItemSearchInput";
+import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { createSalesReturn } from "../../domain/ipc";
-import { getSale } from "../../pos/api";
-import type { CreateSaleReturnPayload } from "../../domain/types";
-import { toast } from "../../lib/feedback/toast";
-import { useFormShortcuts } from "../../lib/shortcuts/useFormShortcuts";
-import { toTitleCase } from "../../lib/format/titleCase";
-import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
-import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
-import type { ItemSearchHit, PaymentSplit, ReturnCartLine, Sale } from "../types";
 import type { FormulaSearchHit } from "../../domain/types";
-import { formatHitName } from "../../domain/items/display";
-import { formatRupeesFromPaise } from "../../lib/money";
-import { deleteDraft } from "../api";
-import { PageBadgeCtx, useAutosave, useDirtyForm } from "../hooks";
-import { ItemSearchInput } from "@/components/ui/ItemSearchInput";
-import { InvoiceSearchInput } from "./InvoiceSearchInput";
-import { SplitPayment } from "./SplitPayment";
+import { getSale, saveDraft } from "../api";
+import { useAutosave, useDirtyForm } from "../hooks";
+import type { ItemSearchHit, PaymentMode, PaymentSplit, Sale, SaleItem } from "../types";
+import { computeLineValue } from "../../lib/cartMath";
+import { formatYyyymmdd } from "../../lib/date";
 import { extractError } from "../../lib/extractError";
-import { computeLineValue } from "@/lib/cartMath";
+import { toast } from "../../lib/feedback/toast";
+import { withLastQuery } from "../../lib/hooks/useHashQuery";
+import { formatRupeesFromPaise } from "../../lib/money";
+import { setHash } from "../../lib/navigate";
+import { INLINE_ERROR_META } from "../../lib/query";
+import {
+  invalidateCustomerViews,
+  invalidateList,
+  invalidateListMetrics,
+  invalidateStockViews,
+} from "../../lib/query/invalidateList";
+import { routes } from "../../lib/routes";
+import { useSecurity } from "../../lib/security/state";
+import { isModalOpen, useShortcut } from "../../lib/shortcuts";
+import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
+import { getPref } from "../../lib/storage";
+import { InvoiceSearchInput } from "./InvoiceSearchInput";
+import { autoRefundSplits, netUnitRate, returnableQty, returnBlockReason } from "./refundable";
+import { SplitPayment } from "./SplitPayment";
 import { clampQty, isDecimalUnit } from "./useSaleDraft";
-import { findSourceSaleItem, deriveSaleIdForReturn } from "./refundable";
-import { RETURN_DRAFT_KEY, type ReturnDraft } from "./ReturnBillSelectModal";
 
-interface Props {
-  user: { id: number; name: string; role: "owner" | "cashier" | "stocker" };
-  onBack: () => void;
+const DRAFT_KEY = "return";
+/** Returns remember their own refund mode, apart from the sale's payment mode. */
+const PREF_KEY = "return:lastPaymentMode";
+
+/** One bill line's return: `price` is the refund per unit, in paise. */
+type Line = { sale_item_id: number; qty: number; price: number };
+
+/** Older drafts carry `sale_id` on each line instead of at the top. */
+interface ReturnDraftData {
+  sale_id?: number;
+  lines?: Array<Line & { sale_id?: number | null }>;
+  paymentSplits?: PaymentSplit[] | null;
+  reason?: string;
 }
 
-export default function ReturnPage({ user, onBack }: Props) {
+/** Focuses (and selects) the first element matching `selector`; false when there is none. */
+function focusFirst(selector: string): boolean {
+  const el = document.querySelector<HTMLElement>(selector);
+  el?.focus();
+  if (el instanceof HTMLInputElement) el.select();
+  return el != null;
+}
+
+function upsertLine(prev: Line[], item: SaleItem, patch: Partial<Line>): Line[] {
+  const current = prev.find((l) => l.sale_item_id === item.id) ?? { sale_item_id: item.id, qty: 0, price: netUnitRate(item) };
+  return [...prev.filter((l) => l.sale_item_id !== item.id), { ...current, ...patch }];
+}
+
+function withUnit(qty: number, unit: string) {
+  return unit === "pcs" ? String(qty) : `${qty} ${unit}`;
+}
+
+export default function ReturnPage() {
   const queryClient = useQueryClient();
-
-  const [lines, setLines] = useState<ReturnCartLine[]>([]);
-
-  const [linkedInvoices, setLinkedInvoices] = useState<Sale[]>([]);
-  /**
-   * Index per item_id across all linked sales — first sale that mentions the
-   * item wins. Used by ItemSearchInput to render bought/refundable/retail
-   * columns and to disable fully-refunded rows.
-   */
-  const scopeItemsByItemId = useMemo(() => {
-    const map = new Map<number, {
-      bought: number;
-      refundable: number;
-      retail_price_paise: number;
-      display_name: string;
-    }>();
-    for (const sale of linkedInvoices) {
-      for (const item of sale.items) {
-        if (item.item_id == null) continue;
-        if (map.has(item.item_id)) continue;
-        const returned = item.returned_qty ?? 0;
-        map.set(item.item_id, {
-          bought: item.qty,
-          refundable: Math.max(0, item.qty - returned),
-          retail_price_paise: item.price,
-          display_name: item.display_name,
-        });
-      }
-    }
-    return map;
-  }, [linkedInvoices]);
-
-  /**
-   * sale_item_id → the unit_type it was sold under. Whole-unit SKUs ('pcs')
-   * must be returned in whole units; only 'mtr'/'kg' are measured
-   * continuously. Undefined when the bill isn't linked (restored draft) — the
-   * backend rejects a fractional whole-unit return either way, so the UI only
-   * rounds when it actually knows the unit.
-   */
-  const unitTypeBySaleItemId = useMemo(() => {
-    const map = new Map<number, string>();
-    for (const sale of linkedInvoices) {
-      for (const item of sale.items) map.set(item.id, item.unit_type);
-    }
-    return map;
-  }, [linkedInvoices]);
-
-  const [paymentSplits, setPaymentSplits] = useState<PaymentSplit[]>([]);
+  const canOwner = useSecurity((s) => s.session.user?.role === "owner");
+  const [entry] = useState(() => {
+    const p = new URLSearchParams(window.location.hash.split("?")[1] ?? "");
+    return { preLink: Number(p.get("preLink")) || null, restore: p.get("restore") === "1" };
+  });
+  const [saleId, setSaleId] = useState<number | null>(entry.preLink);
+  const [lines, setLines] = useState<Line[]>([]);
+  // null: the tenders follow the return total; set once the cashier edits them.
+  const [editedSplits, setEditedSplits] = useState<PaymentSplit[] | null>(null);
+  const [refundMode] = useState(() => {
+    const mode = getPref<PaymentMode>(PREF_KEY, "cash");
+    return mode === "balance" ? "cash" : mode;
+  });
   const [reason, setReason] = useState("");
   const [ownerPin, setOwnerPin] = useState("");
-  const [status, setStatus] = useState<string | null>(null);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [preLinkError, setPreLinkError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [showExitModal, setShowExitModal] = useState(false);
+  const [confirmChange, setConfirmChange] = useState(false);
+  const { markDirty, resetDirty } = useDirtyForm();
 
-  const draftData = useMemo(() => ({
-    lines,
-    paymentSplits,
-    reason,
-  }), [lines, paymentSplits, reason]);
-
-  const { isDirty, markDirty, resetDirty } = useDirtyForm();
-  const { draft, loading: draftLoading, status: draftStatus, resetDraft } = useAutosave("return", draftData);
-  const draftRestored = useRef(false);
-
+  // The entry query is read once; drop it so a reload doesn't apply it again.
   useEffect(() => {
-    if (!draftLoading && draftData.lines.length > 0) markDirty();
-  }, [draftData, draftLoading, markDirty]);
+    window.history.replaceState(null, "", window.location.pathname + window.location.hash.split("?")[0]);
+  }, []);
 
+  const saleQuery = useQuery({
+    queryKey: ["sale", saleId],
+    queryFn: () => getSale(saleId as number),
+    enabled: saleId != null,
+    meta: INLINE_ERROR_META,
+  });
+  const sale = saleId != null && saleQuery.data?.status === "final" ? saleQuery.data : null;
+
+  const rows = (sale?.items ?? []).map((item) => {
+    const avail = returnableQty(item);
+    const maxRate = netUnitRate(item);
+    const line = lines.find((l) => l.sale_item_id === item.id);
+    return { item, avail, maxRate, qty: Math.min(line?.qty ?? 0, avail), price: Math.min(line?.price ?? maxRate, maxRate) };
+  });
+  const picked = rows.filter((r) => r.qty > 0);
+  const total = picked.reduce((sum, r) => sum + computeLineValue(r.qty, r.price, 0), 0);
+  const units = Math.round(picked.reduce((sum, r) => sum + r.qty, 0) * 1000) / 1000;
+  const allReturned = rows.length > 0 && rows.every((r) => r.avail === 0) && rows.some((r) => r.item.returned_qty > 0);
+  const splits = editedSplits ?? (sale ? autoRefundSplits(total, sale, refundMode) : []);
+  const assigned = splits.reduce((sum, s) => sum + s.amount, 0);
+  const blockReason = sale
+    ? returnBlockReason({ total, splits, paid: sale.paid_amount, billTotal: sale.total, pinMissing: !canOwner && ownerPin.trim() === "" })
+    : "Pick a bill";
+
+  const draftData = useMemo(
+    () => (saleId == null ? null : { sale_id: saleId, lines: lines.filter((l) => l.qty > 0), paymentSplits: editedSplits, reason }),
+    [saleId, lines, editedSplits, reason],
+  );
+  const { draft, status: draftStatus, resetDraft } = useAutosave(DRAFT_KEY, draftData);
+
+  const restored = useRef(false);
   useEffect(() => {
-    if (draftRestored.current) return;
-
+    if (!entry.restore || restored.current || !draft) return;
+    restored.current = true;
     try {
-      const raw = localStorage.getItem(RETURN_DRAFT_KEY);
-      if (raw) {
-        localStorage.removeItem(RETURN_DRAFT_KEY);
-        const modalDraft: ReturnDraft = JSON.parse(raw);
-        draftRestored.current = true;
-        if (modalDraft.lines) setLines(modalDraft.lines);
-        if (modalDraft.payment_modes) setPaymentSplits(modalDraft.payment_modes);
-        if (modalDraft.reason) setReason(modalDraft.reason);
-        return;
-      }
-    } catch { void 0; }
-
-    const inHash = window.location.hash;
-    if (!inHash.includes("restore=1") || !draft || draftLoading || lines.length > 0) return;
-    draftRestored.current = true;
-    window.history.replaceState(null, "", window.location.pathname + "#" + inHash.split("?")[0]);
-    try {
-      const data = JSON.parse(draft.data_json);
-      if (data.lines) setLines(data.lines);
-      if (data.paymentSplits) setPaymentSplits(data.paymentSplits);
-      if (data.reason != null) setReason(data.reason);
+      const data = JSON.parse(draft.data_json) as ReturnDraftData;
+      setSaleId(data.sale_id ?? data.lines?.find((l) => l.sale_id)?.sale_id ?? null);
+      setLines((data.lines ?? []).map((l) => ({ sale_item_id: l.sale_item_id, qty: l.qty, price: l.price })));
+      setEditedSplits(data.paymentSplits?.length ? data.paymentSplits : null);
+      setReason(data.reason ?? "");
     } catch {
       void resetDraft();
     }
-  }, [draft, draftLoading, resetDraft]);
+  }, [draft, entry.restore, resetDraft]);
 
   useEffect(() => {
-    window.dispatchEvent(new CustomEvent("paintkiduakan:page-badge", {
-      detail: { status: draftStatus, draft },
-    }));
-    return () => {
-      window.dispatchEvent(new CustomEvent("paintkiduakan:page-badge", {
-        detail: { status: "idle", draft: null },
-      }));
-    };
+    window.dispatchEvent(new CustomEvent("paintkiduakan:page-badge", { detail: { status: draftStatus, draft } }));
   }, [draftStatus, draft]);
+  useEffect(
+    () => () => {
+      window.dispatchEvent(new CustomEvent("paintkiduakan:page-badge", { detail: { status: "idle", draft: null } }));
+    },
+    [],
+  );
 
+  const dirty = lines.some((l) => l.qty > 0) || reason.trim() !== "";
   useEffect(() => {
-    // Entry-point: ?preLink=<sale-id> in the hash pre-links one invoice.
-    // Only fires once on mount; strips the query so subsequent re-renders ignore it.
-    const hash = window.location.hash;
-    const query = hash.split("?")[1];
-    if (!query) return;
-    const params = new URLSearchParams(query);
-    const preLink = params.get("preLink");
-    const cleanedHash = hash.split("?")[0];
-    if (cleanedHash !== hash) window.history.replaceState(null, "", cleanedHash);
-    if (!preLink) return;
-    const id = Number(preLink);
-    if (!Number.isFinite(id) || id <= 0) return;
-    getSale(id)
-      .then((sale) => {
-        if (sale) {
-          setLinkedInvoices((prev) => (prev.some((s) => s.id === sale.id) ? prev : [...prev, sale]));
-          markDirty();
-          return;
-        }
-        setPreLinkError(
-          `Bill #${id} could not be found. This return is NOT linked to it — link the invoice before saving, or the refund will be recorded unscoped.`,
-        );
-      })
-      .catch((e: unknown) => {
-        // Never fail silently: an unlinked return skips sold-qty validation, so
-        // the cashier must know the deep link did not take.
-        setPreLinkError(
-          `Bill #${id} could not be loaded (${extractError(e)}). This return is NOT linked to it — link the invoice before saving, or the refund will be recorded unscoped.`,
-        );
-      });
-  }, [markDirty]);
+    if (dirty) markDirty();
+    else resetDirty();
+  }, [dirty, markDirty, resetDirty]);
 
-  const subtotal = useMemo(
-    () => lines.reduce((sum, line) => sum + computeLineValue(line.qty, line.price, 0), 0),
-    [lines],
-  );
-  const refundAmount = useMemo(
-    () => paymentSplits.reduce((sum, split) => sum + split.amount, 0),
-    [paymentSplits],
-  );
+  const loaded = sale != null;
+  useEffect(() => {
+    focusFirst(loaded ? '[data-shortcut="scan"]' : "#return-bill-search");
+  }, [saleId, loaded]);
 
-  const canSave =
-    lines.some((line) => line.qty > 0) &&
-    (user.role === "owner" || ownerPin.trim().length > 0) &&
-    refundAmount === subtotal;
-
-  function addLineFromItem(hit: ItemSearchHit | FormulaSearchHit) {
-    if ("kind" in hit && hit.kind === "formula") {
-      // Formulas are not returnable (ADR-013). Hit shouldn't appear because
-      // acceptFormula={false} is passed to ItemSearchInput, but guard anyway.
-      return;
-    }
-    const item = hit as ItemSearchHit;
-    const source = scopeItemsByItemId.has(item.id) ? findSourceSaleItem(linkedInvoices, item.id) : null;
-    // A return is scoped to exactly one bill (the backend rejects sale_id <= 0).
-    // Refuse the second invoice here rather than after the whole cart is built.
-    const activeSaleId = lines.find((l) => l.sale_id != null && l.sale_id > 0)?.sale_id ?? null;
-    if (activeSaleId != null && source != null && source.sale_id !== activeSaleId) {
-      setFormError(
-        `${formatHitName(item)} was sold on bill #${source.sale_id}, but this return is already for bill #${activeSaleId}. Process bill #${source.sale_id} as a separate return.`,
-      );
-      return;
-    }
-    // Refund at the price actually charged on this bill, not the item master's
-    // CURRENT retail — any price change between sale and return would
-    // otherwise short-refund the customer (or get the line rejected by the
-    // backend cap). `line_discount` is a whole-line amount, so divide the NET
-    // line value back out per unit and floor it, keeping the line refund at or
-    // under what actually reached the drawer.
-    const sourceLine = source
-      ? linkedInvoices
-          .find((s) => s.id === source.sale_id)
-          ?.items.find((it) => it.id === source.sale_item_id)
-      : undefined;
-    const unitPrice =
-      sourceLine && sourceLine.qty > 0
-        ? Math.floor(
-            computeLineValue(sourceLine.qty, sourceLine.price, sourceLine.line_discount) /
-              sourceLine.qty,
-          )
-        : item.retail_price_paise;
-    setLines((prev) => {
-      const existing = prev.find((line) => line.item_id === item.id);
-      if (existing) {
-        return prev.map((line) =>
-          line.item_id === item.id ? { ...line, qty: line.qty + 1 } : line,
-        );
-      }
-      return [
-        ...prev,
-        {
-          sale_item_id: source?.sale_item_id ?? 0,
-          item_id: item.id,
-          item_name: formatHitName(item),
-          qty: 1,
-          price: unitPrice,
-          unit_code: item.unit_code,
-          sale_id: source?.sale_id ?? null,
-          reason: null,
-          original_qty: source?.refundable_qty,
-        },
-      ];
+  // A bill can carry one item on several lines (two shades): the scan box sees their sum.
+  const scopeItems = new Map<number, ScopeItem>();
+  for (const r of rows) {
+    if (r.item.item_id == null) continue;
+    const seen = scopeItems.get(r.item.item_id);
+    scopeItems.set(r.item.item_id, {
+      bought: (seen?.bought ?? 0) + r.item.qty,
+      refundable: (seen?.refundable ?? 0) + r.avail - r.qty,
+      retail_price_paise: r.item.price,
+      display_name: r.item.display_name,
     });
-    setFormError(null);
   }
 
-  function toggleLineSelected(index: number) {
-    setLines((current) =>
-      current.map((line, i) => {
-        if (i !== index) return line;
-        if (line.qty > 0) return { ...line, qty: 0 };
-        return { ...line, qty: 1 };
-      }),
-    );
+  const exitHref = withLastQuery(routes.returns);
+  const leave = () => setHash(exitHref);
+  function requestExit() {
+    if (dirty) setShowExitModal(true);
+    else leave();
   }
 
-  function updateLineQty(index: number, nextQty: number) {
-    setLines((current) =>
-      current.map((line, i) => {
-        if (i !== index) return line;
-        // ponytail: 9999 cap for unscoped returns (no linked invoice). Upgrades to original_qty when scoped.
-        const maxQty = line.original_qty ?? 9999;
-        // A half tin cannot be restocked — round whole-unit SKUs the same way
-        // the sale cart does. 0 stays 0: that's the row's deselected state.
-        const unitType = unitTypeBySaleItemId.get(line.sale_item_id);
-        const stepped =
-          nextQty <= 0 ? 0 : unitType ? clampQty(unitType, nextQty) : nextQty;
-        return { ...line, qty: Math.min(Math.max(0, stepped), maxQty) };
-      }),
-    );
-    setFormError(null);
+  function setLine(item: SaleItem, patch: Partial<Line>) {
+    setLines((prev) => upsertLine(prev, item, patch));
   }
 
-  function updateLinePrice(index: number, nextPrice: number) {
-    setLines((current) => current.map((line, i) => (i === index ? { ...line, price: Math.max(0, nextPrice) } : line)));
-  }
-
-  function removeLine(index: number) {
-    setLines((current) => current.filter((_, i) => i !== index));
-  }
-
-  function clearAll() {
+  function pickBill(s: Sale) {
+    setSaleId(s.id);
     setLines([]);
-    setPaymentSplits([]);
+    setEditedSplits(null);
+  }
+
+  function changeBill() {
+    setConfirmChange(false);
+    setSaleId(null);
+    setLines([]);
+    setEditedSplits(null);
     setReason("");
-    setOwnerPin("");
-    setFormError(null);
-    setStatus("Return cleared");
+    setSaveError(null);
+    void resetDraft();
   }
 
-  function handleSaveDraftAndExit() {
-    resetDirty();
-    setShowExitModal(false);
-    onBack();
-  }
-
-  function handleDiscardAndExit() {
-    resetDirty();
-    setShowExitModal(false);
-    void deleteDraft("return");
-    onBack();
-  }
-
-  function handleCancelExit() {
-    setShowExitModal(false);
+  // A scan only ever adds 1 to a row; it never saves.
+  function handleScan(hit: ItemSearchHit | FormulaSearchHit) {
+    if (!sale || ("kind" in hit && hit.kind === "formula")) return;
+    const matches = rows.filter((r) => r.item.item_id === hit.id);
+    if (!matches.some((r) => r.qty < r.avail)) {
+      toast.warning(matches.length > 0 ? `No more ${hit.name} left to return on ${sale.no}` : `${hit.name} isn't on ${sale.no}`);
+      return;
+    }
+    // Counted from the latest lines: two barcode scans can land before a re-render.
+    setLines((prev) => {
+      const qtyOf = (item: SaleItem) => prev.find((l) => l.sale_item_id === item.id)?.qty ?? 0;
+      const row = matches.find((r) => qtyOf(r.item) < r.avail);
+      return row ? upsertLine(prev, row.item, { qty: Math.min(row.avail, clampQty(row.item.unit_type, qtyOf(row.item) + 1)) }) : prev;
+    });
   }
 
   async function submit() {
-    if (submitting) return;
-    if (lines.length === 0) return;
-    if (refundAmount !== subtotal) {
-      setFormError("Refund tenders must equal the return total.");
-      return;
-    }
-    if (subtotal > 0 && paymentSplits.length === 0) {
-      setFormError("Add at least one refund tender to record how the customer was paid back.");
-      return;
-    }
-    const returnLines = lines.filter((line) => line.qty > 0);
-    if (returnLines.length === 0) {
-      setFormError("Select at least one item to return.");
-      return;
-    }
-    for (const line of returnLines) {
-      if (line.original_qty != null && line.qty > line.original_qty) {
-        setFormError(`Return qty for ${line.item_name} exceeds sold qty (${line.original_qty}).`);
-        return;
-      }
-
-    }
-    const saleIds = returnLines.map((l) => l.sale_id);
-    const derivedSaleId = deriveSaleIdForReturn(saleIds);
-    if (derivedSaleId <= 0) {
-      setFormError(
-        "Link the bill this return belongs to — standalone returns are not supported. Search the invoice above, then re-pick the items.",
-      );
-      return;
-    }
-    setSubmitting(true);
-    const payload: CreateSaleReturnPayload = {
-      sale_id: derivedSaleId,
-      lines: returnLines.map((line) => ({
-        sale_item_id: line.sale_item_id,
-        qty: line.qty,
-        refund_paise: Math.round(line.price),
-        shade_note: undefined,
-      })),
-      payment_modes: paymentSplits.map((split) => ({
-        mode: split.mode,
-        amount: split.amount,
-      })),
-      reason: reason.trim() || undefined,
-      owner_pin: ownerPin,
-    };
+    if (busy || blockReason !== null || !sale) return;
+    setBusy(true);
+    setSaveError(null);
     try {
-      const saved = await toast.promise(createSalesReturn(payload), {
-        loading: "Saving return…",
-        success: (returnId) => `Return #${returnId} saved`,
-        error: (e) => extractError(e),
+      const id = await createSalesReturn({
+        sale_id: sale.id,
+        lines: picked.map((r) => ({ sale_item_id: r.item.id, qty: r.qty, refund_paise: r.price })),
+        payment_modes: splits.filter((s) => s.amount > 0),
+        reason: reason.trim() || undefined,
+        owner_pin: ownerPin,
       });
-      clearAll();
-      void resetDraft();
       resetDirty();
+      void resetDraft();
       void invalidateStockViews(queryClient);
       void invalidateList(queryClient, "cmd_list_sale_returns_paged");
       void invalidateListMetrics(queryClient, "cmd_sale_returns_period_summary");
-      void invalidateList(queryClient, "cmd_list_sales_paged");
-      // A return lowers its bill's total, which the sales summary adds up.
+      // A return lowers its bill's total, which the sales summary shows.
       void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
-      void invalidateSaleDetails(queryClient);
       void invalidateCustomerViews(queryClient);
-      setStatus(`Return #${saved} saved`);
-      window.location.hash = `#/sales/return/${saved}`;
+      toast.success(`Return saved · ${formatRupeesFromPaise(total)}`);
+      setHash(routes.saleReturn(id));
     } catch (e) {
-      setStatus(`Error: ${extractError(e)}`);
+      // Everything stays as it was, so the cashier can fix the cause and save again.
+      setSaveError(extractError(e));
     } finally {
-      setSubmitting(false);
+      setBusy(false);
     }
   }
 
-  useFormShortcuts({
-    onSubmit: () => void submit(),
-    // Esc wipes the whole draft — no-op on an empty one so a stray keypress
-    // can't silently discard nothing-in-particular (matches InwardPage).
-    onCancel: () => {
-      if (lines.length === 0) return;
-      clearAll();
-    },
-  });
-  useFocusShortcut({
+  useShortcut({
     key: "F2",
-    selector: '[data-shortcut="scan"]',
-    description: "Focus scan input",
+    allowInInputs: true,
+    description: "Scan or search item",
+    onMatch: () => focusFirst('[data-shortcut="scan"]'),
   });
-  useGlobalShortcuts({
-    onSave: () => void submit(),
+  useShortcut({
+    key: "F3",
+    allowInInputs: true,
+    description: "Bill",
+    // A picked bill is only cleared through Change, never by a stray F3.
+    onMatch: () => focusFirst(saleId == null ? "#return-bill-search" : "#return-bill-change"),
   });
-
-  useEffect(() => {
-    if (!status) return;
-    const timer = setTimeout(() => setStatus(null), 4000);
-    return () => clearTimeout(timer);
-  }, [status]);
+  useShortcut({
+    key: "F7",
+    allowInInputs: true,
+    description: "Refund tenders",
+    onMatch: () => focusFirst("[data-payment-amount] input") || focusFirst("[data-payment-modes] button"),
+  });
+  useShortcut({ key: "F9", allowInInputs: true, description: "Save return", onMatch: () => void submit() });
+  useGlobalShortcuts({ onSave: () => { if (!isModalOpen()) void submit(); } });
 
   return (
-    <PageBadgeCtx.Provider value={{ status: draftStatus, draft }}>
-    <div className="pb-32" data-pos-tab="sales-return">
-      <div className="space-y-4">
-        <PageHeader
-          title="New return"
-          description="Reverse sold items, record refund tenders, and keep stock movement traceable."
-          accent="red"
-          actions={
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              icon={ArrowLeft}
-              onClick={() => {
-                if (isDirty) {
-                  setShowExitModal(true);
-                } else {
-                  onBack();
-                }
-              }}
-            >
-              Returns
-            </Button>
-          }
-        >
-          <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1">
-              <KbdHint keys="F9" /> Save
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <KbdHint keys="Esc" /> Clear
-            </span>
-          </div>
-        </PageHeader>
+    <div>
+      <PageHeader back={{ label: "Returns", href: exitHref, onBack: requestExit }} title="New return" accent="red" />
 
-        {preLinkError ? (
-          <Alert variant="destructive" title="Bill not linked" onDismiss={() => setPreLinkError(null)}>
-            {preLinkError}
-          </Alert>
-        ) : null}
-
-        <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_24rem]">
-          <div className="space-y-4">
-            <Card as="section" depth="flat" className="space-y-3 p-4">
-              <h2 className="text-lg font-semibold text-foreground">Linked invoices</h2>
-              <p className="text-xs text-muted-foreground">
-                {linkedInvoices.length === 0
-                  ? "Link one or more invoices to scope the item search to what was actually sold. Leave empty to refund any item."
-                  : `${linkedInvoices.length} ${linkedInvoices.length === 1 ? "invoice" : "invoices"} linked — item search is scoped to ${scopeItemsByItemId.size} ${scopeItemsByItemId.size === 1 ? "item" : "items"} from these sales.`}
+      <div className="grid gap-4 p-4 xl:grid-cols-[minmax(0,2fr)_minmax(20rem,1fr)]">
+        <div className="min-w-0 space-y-4">
+          <Card as="section" depth="flat" className="space-y-3 p-4">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-foreground">Bill</h2>
+              <KbdHint keys="F3" />
+              {saleId != null ? (
+                <Button
+                  id="return-bill-change"
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="ml-auto"
+                  onClick={() => (picked.length > 0 ? setConfirmChange(true) : changeBill())}
+                >
+                  Change
+                </Button>
+              ) : null}
+            </div>
+            {saleId == null ? (
+              <InvoiceSearchInput id="return-bill-search" onPick={pickBill} />
+            ) : saleQuery.isPending ? (
+              <div className="space-y-2" aria-label="Loading bill">
+                {[0, 1, 2].map((i) => (
+                  <Skeleton key={i} className="h-10 w-full" />
+                ))}
+              </div>
+            ) : saleQuery.isError ? (
+              <LoadError error={saleQuery.error} title={`Couldn't load bill #${saleId}`} onRetry={() => void saleQuery.refetch()} compact />
+            ) : !saleQuery.data ? (
+              <p className="text-sm text-destructive">Bill #{saleId} doesn't exist.</p>
+            ) : !sale ? (
+              <p className="text-sm text-destructive">{saleQuery.data.no} isn't a final bill, so it can't take a return.</p>
+            ) : (
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+                <Check className="size-4 text-success" aria-hidden="true" />
+                <a className="font-mono font-medium text-primary hover:underline" href={routes.sale(sale.id)}>
+                  {sale.no}
+                </a>
+                <span className="text-muted-foreground">· {formatYyyymmdd(sale.date)} ·</span>
+                {sale.customer_id != null ? (
+                  <a className="text-primary hover:underline" href={routes.customer(sale.customer_id)}>
+                    {sale.customer_name}
+                  </a>
+                ) : (
+                  <span className="text-muted-foreground">Walk-in</span>
+                )}
+                <span className="text-muted-foreground">· Total</span>
+                <MoneyStatic paise={sale.total} />
+                <span className="text-muted-foreground">· Paid</span>
+                <MoneyStatic paise={sale.paid_amount} />
               </p>
-              <InvoiceSearchInput
-                linked={linkedInvoices}
-                onLink={(sales) => {
-                  const merged = [...linkedInvoices];
-                  for (const sale of sales) {
-                    if (!merged.some((existing) => existing.id === sale.id)) {
-                      merged.push(sale);
-                    }
+            )}
+          </Card>
+
+          {sale ? (
+            <Card as="section" depth="flat" className="space-y-3 p-4">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-foreground">Items on this bill</h2>
+                <KbdHint keys="F2" />
+                <span className="text-xs text-muted-foreground">scan to return 1 more</span>
+              </div>
+              {allReturned ? (
+                <EmptyState
+                  title="Everything on this bill has already been returned"
+                  primary={
+                    <Button type="button" variant="secondary" onClick={() => setHash(routes.sale(sale.id))}>
+                      Open bill
+                    </Button>
                   }
-                  setLinkedInvoices(merged);
-                  markDirty();
-                }}
-                onUnlink={(saleId) => {
-                  setLinkedInvoices((prev) => prev.filter((s) => s.id !== saleId));
-                  markDirty();
-                }}
-              />
+                />
+              ) : (
+                <>
+                  <ItemSearchInput
+                    onPick={handleScan}
+                    acceptFormula={false}
+                    allowOutOfStock
+                    scope={{ kind: "linked_invoices", itemsByItemId: scopeItems }}
+                  />
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead className="border-b border-border text-left text-xs text-muted-foreground">
+                        <tr>
+                          <th className="py-2 font-medium">Item</th>
+                          <th className="py-2 pl-3 text-right font-medium">Sold</th>
+                          <th className="py-2 pl-3 text-right font-medium">Ret'd</th>
+                          <th className="py-2 pl-3 text-right font-medium">Avail</th>
+                          <th className="py-2 pl-3 font-medium">Return</th>
+                          <th className="py-2 pl-3 font-medium">Rate</th>
+                          <th className="py-2 pl-3 text-right font-medium">Refund</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((r) => (
+                          <tr
+                            key={r.item.id}
+                            className={cn("border-b border-border align-middle", r.qty === 0 ? "text-muted-foreground" : "text-foreground")}
+                          >
+                            <td className="py-2">
+                              <div className="font-medium">{r.item.display_name}</div>
+                              {r.item.shade_note ? <div className="text-xs text-muted-foreground">shade {r.item.shade_note}</div> : null}
+                            </td>
+                            <td className="py-2 pl-3 text-right tabular-nums">{withUnit(r.item.qty, r.item.unit_type)}</td>
+                            <td className="py-2 pl-3 text-right tabular-nums">{r.item.returned_qty || "—"}</td>
+                            <td className="py-2 pl-3 text-right tabular-nums">{r.avail}</td>
+                            {r.item.kind === "formula" ? (
+                              <td colSpan={3} className="py-2 pl-3 text-xs" title="A tinted (formula) line can't go back to stock">
+                                not returnable (formula)
+                              </td>
+                            ) : (
+                              <>
+                                <td className="py-2 pl-3">
+                                  <QtyInput
+                                    value={r.qty}
+                                    min={0}
+                                    max={r.avail}
+                                    step={isDecimalUnit(r.item.unit_type) ? 0.001 : 1}
+                                    disabled={r.avail === 0}
+                                    ariaLabel={`Return qty for ${r.item.display_name}`}
+                                    onChange={(v) =>
+                                      setLine(r.item, { qty: v <= 0 ? 0 : Math.min(r.avail, clampQty(r.item.unit_type, v)) })
+                                    }
+                                  />
+                                </td>
+                                <td className="py-2 pl-3">
+                                  <MoneyInput
+                                    className="w-28"
+                                    value={r.price}
+                                    min={0}
+                                    disabled={!canOwner || r.avail === 0}
+                                    onChange={(v) => setLine(r.item, { price: Math.min(r.maxRate, Math.max(0, v)) })}
+                                  />
+                                </td>
+                                <td className="py-2 pl-3 text-right">
+                                  <MoneyStatic paise={computeLineValue(r.qty, r.price, 0)} />
+                                </td>
+                              </>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
             </Card>
+          ) : null}
+        </div>
 
-            <Card as="section" depth="flat" className="space-y-4 p-4">
-              <div className="flex items-center justify-between gap-3 border-b border-border pb-3">
-                <h2 className="text-lg font-semibold text-foreground">Cart</h2>
-                <span className="text-xs text-muted-foreground">
-                  {lines.length} {lines.length === 1 ? "item" : "items"}
-                </span>
+        {sale && !allReturned ? (
+          <div className="space-y-4 xl:sticky xl:top-4 xl:self-start">
+            <Card as="section" depth="raised" className="space-y-3 bg-surface-raised p-4 text-sm">
+              <div className="grid grid-cols-[1fr_8rem] items-center gap-3">
+                <h2 className="text-base font-semibold text-foreground">Refund</h2>
+                <MoneyStatic paise={total} className="text-base font-semibold" />
               </div>
-
-              <ItemSearchInput
-                onPick={addLineFromItem}
-                acceptFormula={false}
-                scope={
-                  linkedInvoices.length > 0
-                    ? { kind: "linked_invoices", itemsByItemId: scopeItemsByItemId }
-                    : undefined
-                }
+              <SplitPayment
+                total={total}
+                splits={splits}
+                onChange={setEditedSplits}
+                balanceTenderAvailable={sale.customer_id != null}
+                prefKey={PREF_KEY}
               />
-
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="border-b border-border text-left text-xs uppercase text-muted-foreground">
-                    <tr>
-                      <th className="py-2">Sel</th>
-                      <th>Item</th>
-                      <th>Qty</th>
-                      <th>Price</th>
-                      <th className="text-right">Total</th>
-                      <th className="text-right">×</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {lines.map((line, index) => (
-                      <tr key={`${line.item_id}-${index}`} className="border-b border-border align-middle transition-colors hover:bg-muted/40">
-                        <td className="py-2">
-                          <input
-                            type="checkbox"
-                            checked={line.qty > 0}
-                            onChange={() => toggleLineSelected(index)}
-                            aria-label={`Select ${line.item_name}`}
-                          />
-                        </td>
-                        <td className="py-2">
-                          <div className="text-sm font-medium text-foreground">{toTitleCase(line.item_name)}</div>
-                           <div className="font-mono text-xs text-muted-foreground">#{line.item_id}</div>
-                        </td>
-                        <td className="py-2">
-                          <div className="flex flex-col gap-1">
-                            <QtyInput
-                              value={line.qty}
-                              step={
-                                isDecimalUnit(unitTypeBySaleItemId.get(line.sale_item_id) ?? "")
-                                  ? 0.001
-                                  : 1
-                              }
-                              onChange={(v) => updateLineQty(index, v)}
-                            />
-                            {line.unit_code ? (
-                               <span className="text-xs text-muted-foreground">{line.unit_code}</span>
-                            ) : null}
-                          </div>
-                        </td>
-                        <td className="py-2">
-                          <MoneyInput
-                            min={0}
-                            value={line.price}
-                            onChange={(price) => updateLinePrice(index, price)}
-                            className="w-28"
-                            disabled={user.role !== "owner"}
-                          />
-                        </td>
-                        <td className="py-2 text-right font-medium">
-                          <Money paise={computeLineValue(line.qty, line.price, 0)} />
-                        </td>
-                        <td className="py-2 text-right">
-                           <Button
-                             type="button"
-                             aria-label="Remove line"
-                             onClick={() => removeLine(index)}
-                             variant="destructive"
-                             size="icon-sm"
-                             icon={Trash2}
-                           />
-                        </td>
-                      </tr>
-                    ))}
-                    {lines.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} className="py-10 text-center">
-                          <div className="mx-auto flex max-w-xs flex-col items-center gap-2 text-muted-foreground">
-                            <Search className="h-8 w-8 opacity-40" aria-hidden="true" />
-                            <p className="text-sm font-medium">Cart is empty</p>
-                            <p className="text-xs">Scan a barcode or search for an item to start a return.</p>
-                          </div>
-                        </td>
-                      </tr>
-                    ) : null}
-                  </tbody>
-                </table>
-              </div>
-
-            </Card>
-          </div>
-
-          <div className="space-y-4">
-            <Card as="section" depth="flat" className="space-y-4 p-4">
-              <h2 className="text-lg font-semibold text-foreground">Return summary</h2>
-
-              <label className="block space-y-1 text-sm">
-                <span className="font-medium text-foreground">
-                  Reason <span className="text-muted-foreground">(optional)</span>
-                </span>
+              <p className="text-xs text-muted-foreground">
+                Paid back at most {formatRupeesFromPaise(sale.paid_amount)} (paid on this bill) · refund at most{" "}
+                {formatRupeesFromPaise(sale.total)} (bill total)
+                {sale.customer_id != null ? ` · Dues adjusts ${sale.customer_name}'s balance` : null}
+              </p>
+              {total > 0 && assigned === total ? (
+                <p className="flex items-center gap-1 text-xs text-success">
+                  <Check className="size-3.5" aria-hidden="true" />
+                  Tenders match
+                </p>
+              ) : null}
+              <Field label="Reason (optional)" htmlFor="return-reason">
                 <textarea
-                  value={reason}
-                  onChange={(event) => setReason(event.target.value)}
+                  id="return-reason"
                   rows={2}
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
                   placeholder="Damaged tin, wrong shade, customer exchange…"
                   className="input min-h-16 w-full px-3 py-2"
                 />
-              </label>
-
-              {user.role !== "owner" ? (
-                <label className="block space-y-1 text-sm">
-                  <span className="font-medium text-foreground">Owner PIN</span>
+              </Field>
+              {!canOwner ? (
+                <Field label="Owner PIN" htmlFor="return-owner-pin">
                   <input
+                    id="return-owner-pin"
                     type="password"
+                    autoComplete="off"
                     value={ownerPin}
-                    onChange={(event) => setOwnerPin(event.target.value)}
+                    onChange={(e) => setOwnerPin(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void submit();
+                      }
+                    }}
+                    placeholder="Required to save a return"
                     className="input h-10 w-full px-3"
-                    placeholder="Required to save return"
                   />
-                </label>
+                </Field>
               ) : null}
             </Card>
-
-            <Card as="section" depth="raised" className="space-y-4 p-4">
-              <div>
-                <h2 className="text-lg font-semibold text-foreground">Refund tenders</h2>
-                <p className="text-xs text-muted-foreground">Splits represent money returned to the customer.</p>
-              </div>
-              <SplitPayment
-  total={subtotal}
-  splits={paymentSplits}
-  onChange={setPaymentSplits}
-  balanceTenderAvailable={linkedInvoices.some((s) => s.customer_id != null)}
-/>
-              {subtotal > 0 && (
-                <div className="space-y-2 border-t border-border pt-3 text-sm">
-                  <div className="flex items-center justify-between gap-4 font-medium">
-                    <span className="text-foreground">Return total</span>
-                    <Money paise={subtotal} className="text-foreground" />
-                  </div>
-                  <div className="flex items-center justify-between gap-4 text-xs">
-                    <span className="text-muted-foreground">Refund matched</span>
-                    {refundAmount === subtotal
-                      ? <span className="inline-flex items-center gap-1 text-success"><CheckCircle2 className="size-3.5" aria-hidden="true" /> Full refund</span>
-                      : <span className="text-muted-foreground">{formatRupeesFromPaise(refundAmount)} of {formatRupeesFromPaise(subtotal)}</span>
-                    }
-                  </div>
-                </div>
-              )}
-            </Card>
-
-            {formError ? (
-              <Alert title="Action needed" onDismiss={() => setFormError(null)}>
-                {formError}
-              </Alert>
-            ) : null}
           </div>
-        </div>
+        ) : null}
       </div>
 
-      <div className="surface-translucent sticky bottom-0 -mx-4 mt-4 border-t border-border px-4 py-3 sm:-mx-6">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="flex flex-col gap-1 text-sm">
-            <div className="flex items-center justify-between gap-6">
-              <span className="text-muted-foreground">Total</span>
-              <Money paise={subtotal} className="text-foreground" />
-            </div>
-            <div className="flex items-center justify-between gap-6 text-xs">
+      {!allReturned ? (
+        <div className="surface-translucent sticky bottom-0 z-10 space-y-2 border-t border-border px-4 py-3">
+          {saveError ? (
+            <Alert variant="destructive" title="Return not saved" onDismiss={() => setSaveError(null)}>
+              {saveError}
+            </Alert>
+          ) : null}
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+            <span className="text-muted-foreground">
+              {picked.length} item{picked.length === 1 ? "" : "s"} · {units} unit{units === 1 ? "" : "s"}
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="text-muted-foreground">Return</span>
+              <MoneyStatic paise={total} className="font-semibold" />
+            </span>
+            <span className="flex items-center gap-1.5">
               <span className="text-muted-foreground">Refund</span>
-              <Money paise={refundAmount} className={refundAmount <= subtotal ? "text-success" : "text-destructive"} />
-            </div>
-            {status ? <span className="text-xs text-muted-foreground">{status}</span> : null}
+              <MoneyStatic paise={assigned} className="font-semibold" />
+              {total > 0 && assigned === total ? <Check className="size-4 text-success" aria-label="Tenders match" /> : null}
+            </span>
+            <span className="ml-auto flex flex-wrap items-center gap-3">
+              {blockReason ? <span className="text-xs text-muted-foreground">{blockReason}</span> : null}
+              <Button
+                type="button"
+                size="lg"
+                icon={Save}
+                shortcut="F9"
+                loading={busy}
+                disabled={blockReason !== null}
+                onClick={() => void submit()}
+              >
+                Save return
+              </Button>
+            </span>
           </div>
-          <Button
-            type="button"
-            onClick={() => void submit()}
-            disabled={!canSave || submitting}
-            icon={Save}
-            size="lg"
-            shortcut="F9"
-          >
-            Save return
-          </Button>
         </div>
-      </div>
+      ) : null}
 
+      <ConfirmDialog
+        open={confirmChange}
+        title="Change the bill?"
+        body={`Clears the ${picked.length} line${picked.length === 1 ? "" : "s"} picked from this bill and the saved draft.`}
+        confirmLabel="Change bill"
+        destructive
+        onConfirm={changeBill}
+        onCancel={() => setConfirmChange(false)}
+      />
       <UnsavedChangesModal
         open={showExitModal}
-        onSaveDraft={handleSaveDraftAndExit}
-        onDiscard={handleDiscardAndExit}
-        onCancel={handleCancelExit}
+        onSaveDraft={() => {
+          resetDirty();
+          setShowExitModal(false);
+          void saveDraft(DRAFT_KEY, JSON.stringify(draftData))
+            .catch((e) => toast.error(extractError(e)))
+            .then(leave);
+        }}
+        onDiscard={() => {
+          resetDirty();
+          setShowExitModal(false);
+          void resetDraft();
+          leave();
+        }}
+        onCancel={() => setShowExitModal(false)}
       />
     </div>
-    </PageBadgeCtx.Provider>
   );
 }

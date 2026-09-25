@@ -211,3 +211,47 @@ fn sale_item_returned_qty_reflects_aggregate_across_returns() {
     let after = sales_mod::get(&db, 1).unwrap().unwrap();
     assert_eq!(after.items[0].returned_qty, 4.0);
 }
+
+#[test]
+fn sale_return_takes_back_the_rest_of_a_partly_returned_kg_line() {
+    // 0.1 + 0.2 is 0.30000000000000004 in f64: the last 0.2 kg of a 0.3 kg
+    // line must still come back, and nothing past it.
+    let db = Db::open_in_memory().unwrap();
+    seed_env(&db);
+    db.with_raw(|c| {
+        c.execute(
+            "INSERT INTO sales (no, status, date, subtotal, bill_discount, total, paid_amount, user_id) \
+             VALUES ('INV-KG', 'final', '2025-01-01', 3000, 0, 3000, 3000, 1)",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO sale_items (sale_id, item_id, qty, price, unit_type, line_discount, line_order) \
+             VALUES (1, 1, 0.3, 10000, 'kg', 0, 0)",
+            [],
+        ).unwrap();
+    });
+    let ret = |qty: f64| {
+        let refund = (qty * 10000.0).round() as i64;
+        sales_mod::create_sale_return(&db, 1, sales_mod::CreateSaleReturnPayload {
+            sale_id: 1,
+            customer_id: None,
+            date: None,
+            reason: None,
+            payment_modes: vec![sales_mod::PaymentSplit { mode: "cash".into(), amount: refund }],
+            owner_pin: String::new(),
+            lines: vec![sales_mod::CreateSaleReturnLine {
+                sale_item_id: 1,
+                item_id: Some(1),
+                qty,
+                refund_paise: 10000,
+                shade_note: None,
+            }],
+        })
+    };
+    ret(0.1).expect("first 0.1 kg");
+    ret(0.2).expect("the remaining 0.2 kg");
+    assert!(
+        matches!(ret(0.001), Err(sales_mod::ReturnError::QtyExceedsSold { .. })),
+        "nothing is left to return"
+    );
+}

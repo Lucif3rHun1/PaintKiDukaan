@@ -297,7 +297,9 @@ pub fn create_sale_return(
             // cannot send duplicates, but `cmd_create_sale_return` is a
             // cashier-level IPC command and takes the payload as given.
             let already = returned_before + claimed.get(&l.sale_item_id).copied().unwrap_or(0.0);
-            if l.qty + already > sold_qty {
+            // kg/mtr quantities are binary floats: 0.1 + 0.2 lands a hair
+            // above 0.3, which would refuse the last 0.2 of a 0.3 kg line.
+            if l.qty + already > sold_qty + QTY_EPSILON {
                 return Err(ReturnError::QtyExceedsSold {
                     line: i,
                     requested: l.qty,

@@ -75,18 +75,6 @@ export interface TopCustomerRow {
   bill_count: number;
 }
 
-export interface ReturnCartLine {
-  sale_item_id: number;
-  item_id: number;
-  item_name: string;
-  qty: number;
-  price: number;
-  unit_code: string;
-  sale_id: number | null;
-  reason: string | null;
-  original_qty?: number;
-}
-
 export interface CartLine {
   kind: "item" | "formula";
   item_id: number | null;

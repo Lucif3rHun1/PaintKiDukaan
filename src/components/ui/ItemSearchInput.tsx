@@ -63,7 +63,7 @@ interface Props {
   };
 }
 
-interface ScopeItem {
+export interface ScopeItem {
   bought: number;
   refundable: number;
   retail_price_paise: number;

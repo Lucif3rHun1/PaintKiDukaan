@@ -1,102 +1,65 @@
 import { describe, it, expect } from "vitest";
-import { findSourceSaleItem, deriveSaleIdForReturn } from "../../src/pos/sales/refundable";
-import type { Sale } from "../../src/pos/types";
+import { autoRefundSplits, netUnitRate, returnableQty, returnBlockReason } from "../../src/pos/sales/refundable";
+import type { SaleItem } from "../../src/pos/types";
 
-function makeSaleItem(id: number, itemId: number, qty: number, returnedQty: number) {
+function item(over: Partial<SaleItem> = {}): SaleItem {
   return {
-    id,
-    kind: "item" as const,
-    item_id: itemId,
-    formula_id: null,
-    display_name: `Item ${itemId}`,
-    sku_code: `SKU${itemId}`,
-    qty,
-    price: 1000,
-    unit_type: "pcs",
-    line_discount: 0,
-    line_order: 0,
-    returned_qty: returnedQty,
+    id: 1, kind: "item", item_id: 101, formula_id: null, display_name: "Tractor Emulsion", sku_code: null,
+    qty: 4, price: 50000, unit_type: "pcs", line_discount: 0, shade_note: null, line_order: 0, returned_qty: 0,
+    ...over,
   };
 }
 
-function makeSale(id: number, items: ReturnType<typeof makeSaleItem>[]): Sale {
-  return {
-    id,
-    no: `INV-X-${id}`,
-    customer_id: 1,
-    customer_name: "Acme",
-    date: "2025-01-01",
-    status: "final",
-    subtotal: 0,
-    bill_discount: 0,
-    total: 0,
-    paid_amount: 0,
-    payment_modes: [],
-    validity_days: null,
-    converted_from_id: null,
-    user_id: 1,
-    created_at: "2025-01-01T00:00:00Z",
-    items,
-  };
-}
-
-describe("findSourceSaleItem", () => {
-  it("returns null when item is not in any linked sale", () => {
-    const sales = [makeSale(1, [makeSaleItem(10, 1, 5, 0)])];
-    expect(findSourceSaleItem(sales, 99)).toBeNull();
+describe("returnableQty", () => {
+  it("is what was sold less what came back, without float dust", () => {
+    expect(returnableQty(item({ qty: 4, returned_qty: 1 }))).toBe(3);
+    expect(returnableQty(item({ qty: 0.3, returned_qty: 0.1, unit_type: "kg" }))).toBe(0.2);
+    expect(returnableQty(item({ qty: 2, returned_qty: 2 }))).toBe(0);
   });
 
-  it("returns the full qty when nothing has been returned yet", () => {
-    const sales = [makeSale(1, [makeSaleItem(10, 1, 5, 0)])];
-    const result = findSourceSaleItem(sales, 1);
-    expect(result).toEqual({ sale_item_id: 10, sale_id: 1, refundable_qty: 5 });
-  });
-
-  it("subtracts already-returned qty from the refundable headroom", () => {
-    const sales = [makeSale(1, [makeSaleItem(10, 1, 5, 3)])];
-    const result = findSourceSaleItem(sales, 1);
-    expect(result).toEqual({ sale_item_id: 10, sale_id: 1, refundable_qty: 2 });
-  });
-
-  it("clamps refundable at 0 when already-returned exceeds sold qty", () => {
-    const sales = [makeSale(1, [makeSaleItem(10, 1, 5, 100)])];
-    const result = findSourceSaleItem(sales, 1);
-    expect(result?.refundable_qty).toBe(0);
-  });
-
-  it("uses the first sale that mentions the item when multiple link the same id", () => {
-    const sales = [
-      makeSale(1, [makeSaleItem(10, 1, 5, 1)]),
-      makeSale(2, [makeSaleItem(20, 1, 4, 0)]),
-    ];
-    const result = findSourceSaleItem(sales, 1);
-    expect(result?.sale_id).toBe(1);
-    expect(result?.sale_item_id).toBe(10);
-    expect(result?.refundable_qty).toBe(4);
-  });
-
-  it("treats missing returned_qty as 0 (legacy backend payload without the field)", () => {
-    const sale = makeSale(1, [makeSaleItem(10, 1, 5, 0)]);
-    delete (sale.items[0] as { returned_qty?: number }).returned_qty;
-    const result = findSourceSaleItem([sale], 1);
-    expect(result?.refundable_qty).toBe(5);
+  it("is zero for a formula line", () => {
+    expect(returnableQty(item({ kind: "formula", item_id: null }))).toBe(0);
   });
 });
 
-describe("deriveSaleIdForReturn", () => {
-  it("returns 0 when no lines have linked FKs (standalone path)", () => {
-    expect(deriveSaleIdForReturn([null, null])).toBe(0);
+describe("netUnitRate", () => {
+  it("spreads the line discount over the units and rounds down", () => {
+    // 4 × ₹500 − ₹20 = ₹1980 → ₹495 a unit
+    expect(netUnitRate(item({ line_discount: 2000 }))).toBe(49500);
+    // 3 × ₹10 − ₹0.01 = 2999 paise → 999.67 → 999
+    expect(netUnitRate(item({ qty: 3, price: 1000, line_discount: 1 }))).toBe(999);
+  });
+});
+
+describe("autoRefundSplits", () => {
+  it("pays back up to what is paid on the bill and puts the rest on Dues", () => {
+    expect(autoRefundSplits(99000, { paid_amount: 50000, customer_id: 5 }, "upi")).toEqual([
+      { mode: "upi", amount: 50000 },
+      { mode: "balance", amount: 49000 },
+    ]);
+    expect(autoRefundSplits(30000, { paid_amount: 50000, customer_id: 5 }, "cash")).toEqual([{ mode: "cash", amount: 30000 }]);
   });
 
-  it("returns the single sale_id when all linked lines share one", () => {
-    expect(deriveSaleIdForReturn([5, 5, 5])).toBe(5);
+  it("has no Dues for a walk-in bill, and nothing for a zero total", () => {
+    expect(autoRefundSplits(99000, { paid_amount: 50000, customer_id: null }, "cash")).toEqual([{ mode: "cash", amount: 50000 }]);
+    expect(autoRefundSplits(0, { paid_amount: 50000, customer_id: 5 }, "cash")).toEqual([]);
+  });
+});
+
+describe("returnBlockReason", () => {
+  const ok = { total: 10000, splits: [{ mode: "cash", amount: 10000 }], paid: 10000, billTotal: 20000, pinMissing: false };
+
+  it("is null when the return can be saved", () => {
+    expect(returnBlockReason(ok)).toBeNull();
   });
 
-  it("returns 0 when linked lines span multiple sales (heterogeneous)", () => {
-    expect(deriveSaleIdForReturn([5, 6, 5])).toBe(0);
-  });
-
-  it("ignores null and 0 line FKs in the homogeneity check", () => {
-    expect(deriveSaleIdForReturn([5, null, 5, 0])).toBe(5);
+  it("names the first thing to fix", () => {
+    expect(returnBlockReason({ ...ok, total: 0 })).toBe("Enter a quantity to return");
+    expect(returnBlockReason({ ...ok, splits: [{ mode: "cash", amount: 7500 }] })).toBe("₹25.00 not assigned to a tender");
+    expect(returnBlockReason({ ...ok, splits: [{ mode: "cash", amount: 12000 }] })).toMatch(/more than the refund/);
+    expect(returnBlockReason({ ...ok, paid: 5000 })).toMatch(/Only ₹50.00 is paid on this bill/);
+    expect(returnBlockReason({ ...ok, paid: 5000, splits: [{ mode: "cash", amount: 5000 }, { mode: "balance", amount: 5000 }] })).toBeNull();
+    expect(returnBlockReason({ ...ok, billTotal: 9000 })).toMatch(/more than the bill total/);
+    expect(returnBlockReason({ ...ok, pinMissing: true })).toBe("Enter owner PIN");
   });
 });

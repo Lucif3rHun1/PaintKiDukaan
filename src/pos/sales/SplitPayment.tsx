@@ -15,6 +15,8 @@ interface Props {
    * (walk-in sales have no balance to settle against).
    */
   balanceTenderAvailable?: boolean;
+  /** Where the last-used mode is remembered; returns keep their own. */
+  prefKey?: string;
 }
 
 type QuickPaymentMode = Exclude<PaymentMode, "balance">;
@@ -50,7 +52,7 @@ export function paymentModeLabel(modes: string): string {
     .join(", ");
 }
 
-export function SplitPayment({ total, splits, onChange, balanceTenderAvailable }: Props) {
+export function SplitPayment({ total, splits, onChange, balanceTenderAvailable, prefKey = "sale:lastPaymentMode" }: Props) {
   const rootRef = useRef<HTMLDivElement>(null);
   const pendingFocusIndex = useRef<number | null>(null);
   const initializedDefaultSplit = useRef(false);
@@ -60,7 +62,7 @@ export function SplitPayment({ total, splits, onChange, balanceTenderAvailable }
     if (!initializedDefaultSplit.current) {
       initializedDefaultSplit.current = true;
       if (total > 0 && splits.length === 0) {
-        const savedMode = getPref<QuickPaymentMode>("sale:lastPaymentMode", "cash");
+        const savedMode = getPref<QuickPaymentMode>(prefKey, "cash");
         onChange([{ mode: savedMode, amount: total }]);
       }
     } else if (
@@ -73,7 +75,7 @@ export function SplitPayment({ total, splits, onChange, balanceTenderAvailable }
       onChange([{ ...splits[0], amount: total }]);
     }
     prevTotal.current = total;
-  }, [onChange, splits, total]);
+  }, [onChange, prefKey, splits, total]);
 
   useEffect(() => {
     const index = pendingFocusIndex.current;
@@ -91,7 +93,7 @@ export function SplitPayment({ total, splits, onChange, balanceTenderAvailable }
   }
 
   function addOrFocusSplit(mode: QuickPaymentMode | "balance") {
-    setPref("sale:lastPaymentMode", mode);
+    setPref(prefKey, mode);
     const existingIndex = splits.findIndex((split) => split.mode === mode);
     if (existingIndex >= 0) {
       focusAmountInput(existingIndex);

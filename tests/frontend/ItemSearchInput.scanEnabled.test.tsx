@@ -17,8 +17,6 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
 }));
 
-vi.mock("../../src/pos/api", () => ({ listSales: vi.fn() }));
-
 vi.mock("../../src/domain/items/api", () => ({
   listItems: vi.fn(),
   lookupItem: vi.fn(),

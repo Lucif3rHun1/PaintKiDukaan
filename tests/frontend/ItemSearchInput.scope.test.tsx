@@ -5,10 +5,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ItemSearchInput } from "../../src/components/ui/ItemSearchInput";
 import type { ItemSearchHit } from "../../src/pos/types";
 
-vi.mock("../../src/pos/api", () => ({
-  listSales: vi.fn(),
-}));
-
 vi.mock("../../src/domain/items/api", () => ({
   listItems: vi.fn(),
   lookupItem: vi.fn(),

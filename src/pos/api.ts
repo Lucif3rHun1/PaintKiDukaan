@@ -50,10 +50,6 @@ export const getSale = (id: number): Promise<Sale | null> =>
   isTauri() ? tauriInvoke<Sale | null>("cmd_get_sale", { id }) : Promise.resolve(null);
 export const listSalePayments = (saleId: number): Promise<SalePayment[]> =>
   isTauri() ? tauriInvoke<SalePayment[]>("cmd_list_sale_payments", { sale_id: saleId }) : Promise.resolve([]);
-export const listSales = (fromDate?: string, toDate?: string, limit = 100): Promise<Sale[]> =>
-  isTauri()
-    ? tauriInvoke<Sale[]>("cmd_list_sales", { from_date: fromDate, to_date: toDate, limit })
-    : Promise.resolve([]);
 // ----- Inward / purchases -----
 export const createInward = (req: NewPurchase): Promise<PurchaseCreated> =>
   isTauri() ? tauriInvoke<PurchaseCreated>("cmd_create_inward", { req }) : Promise.resolve({ id: 0 });

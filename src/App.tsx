@@ -478,10 +478,7 @@ export default function App() {
             <ErrorBoundary context="Sales — return">
               <Suspense fallback={<RouteFallback />}>
                 <div>
-                  <ReturnPage
-                    user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
-                    onBack={() => setHash(routes.returns)}
-                  />
+                  <ReturnPage />
                 </div>
               </Suspense>
             </ErrorBoundary>
