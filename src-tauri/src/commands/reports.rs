@@ -892,11 +892,11 @@ pub fn stock_health_summary(db: &Db) -> Result<StockHealthSummary, ReportsError>
         let row = c.query_row(
             "SELECT
                 COUNT(*) AS total_active_items,
-                SUM(CASE WHEN total_qty > 0 AND (min_stock = 0 OR total_qty > min_stock) THEN 1 ELSE 0 END) AS healthy_count,
-                SUM(CASE WHEN total_qty > 0 AND min_stock > 0 AND total_qty <= min_stock THEN 1 ELSE 0 END) AS low_count,
-                SUM(CASE WHEN total_qty = 0 THEN 1 ELSE 0 END) AS zero_count,
-                SUM(CASE WHEN total_qty < 0 THEN 1 ELSE 0 END) AS negative_count,
-                CAST(SUM(CASE WHEN total_qty > 0 THEN total_qty * retail_price_paise ELSE 0 END) AS INTEGER) AS retail_value_paise
+                COALESCE(SUM(CASE WHEN total_qty > 0 AND (min_stock = 0 OR total_qty > min_stock) THEN 1 ELSE 0 END), 0) AS healthy_count,
+                COALESCE(SUM(CASE WHEN total_qty > 0 AND min_stock > 0 AND total_qty <= min_stock THEN 1 ELSE 0 END), 0) AS low_count,
+                COALESCE(SUM(CASE WHEN total_qty = 0 THEN 1 ELSE 0 END), 0) AS zero_count,
+                COALESCE(SUM(CASE WHEN total_qty < 0 THEN 1 ELSE 0 END), 0) AS negative_count,
+                CAST(COALESCE(SUM(CASE WHEN total_qty > 0 THEN total_qty * retail_price_paise ELSE 0 END), 0) AS INTEGER) AS retail_value_paise
              FROM (
                 SELECT i.id, i.min_stock, i.retail_price_paise,
                        COALESCE(SUM(sb.qty), 0) AS total_qty
@@ -1004,10 +1004,10 @@ pub fn inventory_aging(db: &Db) -> Result<InventoryAgingReport, ReportsError> {
         let t90 = now_ms - 90 * 86_400_000;
         let row = c.query_row(
             "SELECT
-                SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END) AS b0,
-                SUM(CASE WHEN created_at >= ?2 AND created_at < ?1 THEN 1 ELSE 0 END) AS b30,
-                SUM(CASE WHEN created_at >= ?3 AND created_at < ?2 THEN 1 ELSE 0 END) AS b60,
-                SUM(CASE WHEN created_at < ?3 THEN 1 ELSE 0 END) AS b90
+                COALESCE(SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END), 0) AS b0,
+                COALESCE(SUM(CASE WHEN created_at >= ?2 AND created_at < ?1 THEN 1 ELSE 0 END), 0) AS b30,
+                COALESCE(SUM(CASE WHEN created_at >= ?3 AND created_at < ?2 THEN 1 ELSE 0 END), 0) AS b60,
+                COALESCE(SUM(CASE WHEN created_at < ?3 THEN 1 ELSE 0 END), 0) AS b90
              FROM items
              WHERE is_active = 1",
             params![t30, t60, t90],
@@ -1806,5 +1806,16 @@ mod tests {
         assert!(rep.low_stock.iter().any(|r| r.item_id == 1));
         // Group row exists with brand AsianPaints.
         assert!(rep.by_group.iter().any(|g| g.group == "AsianPaints"));
+    }
+
+    #[test]
+    fn stock_health_and_aging_are_zero_with_no_items() {
+        // SUM over zero rows is NULL; both reports failed with
+        // "Invalid column type Null" on a shop with no active items.
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        let h = stock_health_summary(&db).expect("health");
+        assert_eq!((h.total_active_items, h.healthy_count, h.retail_value_paise), (0, 0, 0));
+        let a = inventory_aging(&db).expect("aging");
+        assert_eq!((a.bucket_0_30, a.bucket_91_plus), (0, 0));
     }
 }
