@@ -579,6 +579,17 @@ describe("useInwardDraft — draft restore", () => {
     expect(result.current.restored).toBe(false);
   });
 
+  it("picks the vendor from a vendor page's New inward link over the remembered one", async () => {
+    localStorage.setItem("inward:lastVendor", "3");
+    window.location.hash = "#/inward/new?vendor=7";
+
+    const { result } = setup();
+    await act(async () => { await Promise.resolve(); });
+
+    expect(result.current.vendorId).toBe(7);
+    expect(window.location.hash).toBe("#/inward/new");
+  });
+
   it("restores a saved draft and flags the banner", async () => {
     vi.mocked(getDraft).mockResolvedValue({
       data_json: JSON.stringify({

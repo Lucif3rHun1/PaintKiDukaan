@@ -297,25 +297,13 @@ pub fn outstanding_report(db: &Db) -> Result<OutstandingReport, ReportsError> {
         let mut vendors: Vec<VendorOutstanding> = Vec::new();
         let mut ven_total: i64 = 0;
         {
-            let mut stmt = c.prepare(
+            let mut stmt = c.prepare(&format!(
                 "SELECT id, name, outstanding
-                 FROM (
-                     SELECT v.id, v.name,
-                            COALESCE(v.opening_balance_paise, 0)
-                            + COALESCE(billed.amount, 0)
-                            - COALESCE(paid.amount, 0)
-                            AS outstanding
-                     FROM vendors v
-                     LEFT JOIN (SELECT vendor_id, SUM(total_paise) AS amount
-                                FROM purchases
-                                GROUP BY vendor_id) billed ON billed.vendor_id = v.id
-                     LEFT JOIN (SELECT vendor_id, SUM(amount_paise) AS amount
-                                FROM vendor_payments
-                                GROUP BY vendor_id) paid ON paid.vendor_id = v.id
-                 )
+                 FROM (SELECT v.id, v.name, {} AS outstanding FROM vendors v)
                  WHERE outstanding > 0
                  ORDER BY outstanding DESC, name",
-            )?;
+                crate::commands::vendors::OUTSTANDING_SQL
+            ))?;
             let rows = stmt.query_map([], |r| {
                 Ok(VendorOutstanding {
                     vendor_id: r.get(0)?,

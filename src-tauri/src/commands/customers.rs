@@ -6,7 +6,7 @@
 //! - `customer_outstanding` = opening + Σ(sales.total - paid) - Σ(payments).
 //! - A duplicate phone is `AppError::ConflictWith` carrying the existing id.
 
-use crate::commands::_util::case_fold_lower;
+use crate::commands::_util::{case_fold_lower, nullable};
 use crate::commands::auth::AppState;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
 use crate::db::Db;
@@ -71,9 +71,11 @@ pub struct CreateCustomerInline {
 pub struct CustomerUpdate {
     pub name: Option<String>,
     pub phone: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
     pub customer_type_id: Option<Option<i64>>,
     pub is_flagged: Option<bool>,
     pub opening_balance_paise: Option<i64>,
+    #[serde(default, deserialize_with = "nullable")]
     pub notes: Option<Option<String>>,
     pub is_active: Option<bool>,
 }

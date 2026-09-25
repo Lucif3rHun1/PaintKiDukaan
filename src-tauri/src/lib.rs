@@ -504,7 +504,7 @@ pub fn run() {
             // Vendor ledger (Slice B)
             commands::vendor_ledger::record_vendor_payment,
             commands::vendor_ledger::vendor_outstanding,
-            commands::vendor_ledger::list_vendor_payments,
+            commands::vendor_ledger::cmd_vendor_ledger,
             // Sales (Slice C)
             commands::sales::cmd_create_sale,
             commands::sales::cmd_preview_cart_total,
@@ -531,7 +531,6 @@ pub fn run() {
             commands::purchases::cmd_purchase_period_summary,
             commands::purchases::cmd_get_purchase,
             commands::purchases::cmd_movements_for_item,
-            commands::purchases::cmd_list_purchases_by_vendor,
             commands::purchases::cmd_adjust_stock,
             // Day Close (Slice C)
             commands::day_close::cmd_cash_sales_for,

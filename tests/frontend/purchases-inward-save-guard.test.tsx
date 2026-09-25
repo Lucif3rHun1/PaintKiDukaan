@@ -168,7 +168,7 @@ describe("InwardPage save guard", () => {
 
   it("starts empty on plain New inward, and Enter on a typed vendor picks the match", async () => {
     window.location.hash = "#/inward/new";
-    vendorsApi.listVendors.mockResolvedValue([{ id: 7, name: "Asian Paints", phone: null, contact_person: null }]);
+    vendorsApi.listVendors.mockResolvedValue([{ id: 7, name: "Asian Paints", phone: null }]);
     renderPage();
 
     const input = await screen.findByRole("combobox", { name: "Vendor" });

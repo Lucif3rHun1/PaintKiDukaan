@@ -37,11 +37,17 @@ export function invalidateCustomerViews(qc: QueryClient): Promise<unknown> {
   ]);
 }
 
-/** Everything that shows what the shop owes a vendor. Call after an inward or
- *  a vendor payment. */
+/** Everything that shows a vendor or what the shop owes them: detail and
+ *  ledger pages, the list and its totals, the inward picker. Call after an
+ *  inward, a vendor payment or an edit to a vendor. */
 export function invalidateVendorViews(qc: QueryClient): Promise<unknown> {
   return Promise.all([
+    qc.invalidateQueries({ queryKey: ["vendor"] }),
+    qc.invalidateQueries({ queryKey: ["vendors"] }),
     qc.invalidateQueries({ queryKey: ["vendor-outstanding"] }),
+    qc.invalidateQueries({ queryKey: ["vendor-ledger"] }),
+    invalidateList(qc, "cmd_list_vendors_paged"),
+    invalidateListMetrics(qc, "cmd_vendor_metrics"),
     invalidateListMetrics(qc, "vendor_outstanding_report"),
   ]);
 }

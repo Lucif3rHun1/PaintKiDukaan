@@ -70,7 +70,7 @@ export default function InwardPage() {
   const vendorsQ = useQuery({ queryKey: ["vendors"], queryFn: () => listVendors(), meta: INLINE_ERROR_META });
   const locationsQ = useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false), meta: INLINE_ERROR_META });
   const unitsQ = useQuery({ queryKey: ["purchase-units"], queryFn: () => listPurchaseUnits(false), meta: INLINE_ERROR_META });
-  // Same key as the vendor list's payables, so an inward refreshes both.
+  // Per-vendor dues for the picker; invalidateVendorViews refreshes it after an inward or payment.
   const duesQ = useQuery({
     queryKey: ["list-metrics", "vendor_outstanding_report"],
     queryFn: outstandingReport,
@@ -104,7 +104,7 @@ export default function InwardPage() {
     if (vendorsQ.isPending) return [];
     const q = vendorQuery.trim().toLowerCase();
     const matches = (vendorsQ.data ?? [])
-      .filter((v) => !q || [v.name, v.phone, v.contact_person].some((f) => f?.toLowerCase().includes(q)))
+      .filter((v) => !q || [v.name, v.phone].some((f) => f?.toLowerCase().includes(q)))
       .slice(0, 8);
     return [
       ...(q ? [] : [{ kind: "none" } as const]),
@@ -649,13 +649,12 @@ export default function InwardPage() {
   );
 }
 
-/** " · contact · phone · ₹due" after a vendor's name; the due is left out when
+/** " · phone · ₹due" after a vendor's name; the due is left out when
  *  it is zero or couldn't be loaded. */
 function VendorDetail({ vendor, due }: { vendor: Vendor; due: number | undefined }) {
-  const parts = [vendor.contact_person, vendor.phone].filter(Boolean);
   return (
     <span className="text-muted-foreground">
-      {parts.map((p) => ` · ${p}`).join("")}
+      {vendor.phone ? ` · ${vendor.phone}` : ""}
       {due != null && due > 0 ? ` · ${formatRupeesFromPaise(due)} due` : ""}
     </span>
   );

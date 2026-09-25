@@ -18,21 +18,15 @@ import { type Bootstrap, type User, useSecurity } from "./lib/security/state";
 import { RoleGuard } from "./lib/security/roleGuard";
 import { queryClient } from "./lib/query/queryClient";
 
-/* ── Domain UI (Slice B) ─────────────────────────────────── */
-import { VendorForm } from "./domain/vendors/VendorForm";
-import { VendorPaymentForm } from "./domain/vendors/VendorPaymentForm";
-import { VendorDetail } from "./domain/vendors/VendorDetail";
 /* ── POS UI (Slice C) ────────────────────────────────────── */
 import { AppShell } from "./shell/AppShell";
 import { HASH_REDIRECTS, parseHash } from "./shell/routing";
 import { routes } from "./lib/routes";
 import { roleCanAccessShellTarget } from "./shell/access";
-import { InlineDialog } from "./components/ui/InlineDialog";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { UnsavedChangesModal } from "./components/ui/UnsavedChangesModal";
 import { isAnyFormDirty } from "./pos/hooks";
 import { setHash } from "./lib/navigate";
-import type { Vendor } from "./domain/types";
 import { useUpdater } from "./shell/hooks/useUpdater";
 
 export function requestGracefulQuit(requestConfirmation: () => void): void {
@@ -66,6 +60,9 @@ const CustomerDetailPage = lazy(() =>
 );
 const VendorList = lazy(() =>
   import("./domain/vendors/VendorList").then((m) => ({ default: m.VendorList })),
+);
+const VendorDetailPage = lazy(() =>
+  import("./domain/vendors/VendorDetailPage").then((m) => ({ default: m.VendorDetailPage })),
 );
 const SalesPage = lazy(() => import("./pos/sales/SalesPage"));
 const SalesListPage = lazy(() =>
@@ -145,13 +142,6 @@ export default function App() {
   const [keystoreErrorReason, setKeystoreErrorReason] = useState<string | null>(null);
   const [hash, setHashState] = useState(() => window.location.hash);
   const route = parseHash(hash);
-  /* ── Vendor modal state ───────────────────────────────── */
-  const [vendorCreateOpen, setVendorCreateOpen] = useState(false);
-  const [vendorEditTarget, setVendorEditTarget] = useState<Vendor | null>(null);
-  const [vendorDetailTarget, setVendorDetailTarget] = useState<Vendor | null>(null);
-  const [vendorPaymentTarget, setVendorPaymentTarget] = useState<Vendor | null>(null);
-
-  const [refreshKey, setRefreshKey] = useState(0);
   const [showNavGuard, setShowNavGuard] = useState(false);
   const [pendingNav, setPendingNav] = useState<string | null>(null);
   const [pendingQuit, setPendingQuit] = useState(false);
@@ -631,13 +621,11 @@ export default function App() {
           <ErrorBoundary context="Vendors">
             <Suspense fallback={<RouteFallback />}>
               <div className="flex h-full flex-col">
-                <VendorList
-                  role={role}
-                  refreshKey={refreshKey}
-                  onCreate={() => setVendorCreateOpen(true)}
-                  onSelect={(v) => setVendorDetailTarget(v)}
-                  onRecordPayment={(v) => setVendorPaymentTarget(v)}
-                />
+                {route.view === "detail" ? (
+                  <VendorDetailPage key={route.id} id={route.id} role={role} />
+                ) : (
+                  <VendorList role={role} />
+                )}
               </div>
             </Suspense>
           </ErrorBoundary>
@@ -702,63 +690,6 @@ export default function App() {
           }
         />
       )}
-
-      {/* ── Vendor modals ──────────────────────────────── */}
-      <InlineDialog
-        open={vendorCreateOpen}
-        onClose={() => setVendorCreateOpen(false)}
-        title="Add vendor"
-      >
-        <VendorForm
-          mode="create"
-          onSaved={(v) => { setVendorCreateOpen(false); setRefreshKey((k) => k + 1); setVendorDetailTarget(v); }}
-          onCancel={() => setVendorCreateOpen(false)}
-        />
-      </InlineDialog>
-
-      <InlineDialog
-        open={!!vendorEditTarget}
-        onClose={() => setVendorEditTarget(null)}
-        title="Edit vendor"
-      >
-        {vendorEditTarget && (
-          <VendorForm
-            mode="edit"
-            initial={vendorEditTarget}
-            onSaved={(v) => { setVendorEditTarget(null); setRefreshKey((k) => k + 1); setVendorDetailTarget(v); }}
-            onCancel={() => setVendorEditTarget(null)}
-          />
-        )}
-      </InlineDialog>
-
-      <InlineDialog
-        open={!!vendorPaymentTarget}
-        onClose={() => setVendorPaymentTarget(null)}
-        title="Record vendor payment"
-      >
-        {vendorPaymentTarget && (
-          <VendorPaymentForm
-            vendor={vendorPaymentTarget}
-            onSaved={() => { setVendorPaymentTarget(null); setRefreshKey((k) => k + 1); }}
-            onCancel={() => setVendorPaymentTarget(null)}
-          />
-        )}
-      </InlineDialog>
-
-      <InlineDialog
-        open={!!vendorDetailTarget}
-        onClose={() => setVendorDetailTarget(null)}
-        title="Vendor details"
-        size="lg"
-      >
-        {vendorDetailTarget && (
-          <VendorDetail
-            vendor={vendorDetailTarget}
-            onEdit={(v) => { setVendorDetailTarget(null); setVendorEditTarget(v); }}
-            onRecordPayment={(v) => { setVendorDetailTarget(null); setVendorPaymentTarget(v); }}
-          />
-        )}
-      </InlineDialog>
 
       <UnsavedChangesModal
         open={showNavGuard}

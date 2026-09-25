@@ -10,5 +10,6 @@ export {
   invalidateListMetrics,
   invalidateSaleDetails,
   invalidateStockViews,
+  invalidateVendorViews,
 } from "./invalidateList";
 export { createServerSource, buildListArgs, useServerListArgs } from "./createServerSource";

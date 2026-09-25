@@ -42,7 +42,6 @@ export function InwardDialogs({ open, onClose, vendorName, onVendorCreated, onIt
         {/* Mounted only while open, so each opening starts from the typed name. */}
         {open === "vendor" ? (
           <VendorForm
-            mode="create"
             defaultName={vendorName}
             onSaved={(v: Vendor) => {
               onClose();

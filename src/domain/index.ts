@@ -13,5 +13,4 @@ export { CustomerForm } from "./customers/CustomerForm";
 export { CustomerList } from "./customers/CustomerList";
 export { VendorForm } from "./vendors/VendorForm";
 export { VendorList } from "./vendors/VendorList";
-export { VendorPaymentForm } from "./vendors/VendorPaymentForm";
 export { ManageTypes } from "./customerTypes/ManageTypes";

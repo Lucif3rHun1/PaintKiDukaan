@@ -18,10 +18,11 @@ use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
 use crate::session::{current_user, require_auth, require_role, Role};
 
-/// One ledger line. `kind` is `sale` | `return` | `payment`; `source_id` is the
-/// id of the sale, sale return or customer payment behind it.
+/// One party-ledger line. `kind` is `sale` | `return` | `payment` for a
+/// customer and `purchase` | `payment` for a vendor; `source_id` is the id of
+/// the record behind it.
 #[derive(Debug, Clone, Serialize)]
-pub struct CustomerLedgerRow {
+pub struct LedgerRow {
     pub kind: &'static str,
     pub source_id: i64,
     /// Local YYYY-MM-DD.
@@ -36,7 +37,7 @@ pub struct CustomerLedgerRow {
     /// Who recorded a payment row; `None` for bills and returns.
     pub recorded_by: Option<String>,
     #[serde(skip)]
-    created_at: i64,
+    pub(crate) created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,7 +47,7 @@ pub struct CustomerLedger {
     /// balance when the period is unbounded).
     pub opening_balance_paise: i64,
     pub closing_balance_paise: i64,
-    pub rows: Vec<CustomerLedgerRow>,
+    pub rows: Vec<LedgerRow>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -64,16 +65,57 @@ pub struct RecordCustomerPayment {
 
 // ---- Reads -----------------------------------------------------------------
 
+/// Same day and time: the bill or inward first, then a return, then a payment.
 fn kind_rank(kind: &str) -> u8 {
     match kind {
-        "sale" => 0,
         "return" => 1,
-        _ => 2,
+        "payment" => 2,
+        _ => 0,
     }
 }
 
-/// `from` / `to` are inclusive local YYYY-MM-DD bounds; `None` or empty is
-/// unbounded. Rows before `from` fold into the brought-forward balance.
+/// " · "-joined non-blank parts, or `None`.
+pub(crate) fn particulars(parts: [Option<String>; 3]) -> Option<String> {
+    let parts: Vec<String> = parts.into_iter().flatten().filter(|s| !s.trim().is_empty()).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// Sorts `rows` by date, then entry time, and runs the balance on from
+/// `opening`. `from` / `to` are inclusive local YYYY-MM-DD bounds; `None` or
+/// empty is unbounded. Rows before `from` fold into the brought-forward
+/// balance. Returns (brought forward, closing, the rows in the period).
+pub(crate) fn fold_period(
+    opening: i64,
+    mut rows: Vec<LedgerRow>,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> (i64, i64, Vec<LedgerRow>) {
+    rows.sort_by(|a, b| {
+        (&a.date, a.created_at, kind_rank(a.kind), a.source_id)
+            .cmp(&(&b.date, b.created_at, kind_rank(b.kind), b.source_id))
+    });
+
+    let from = from.filter(|d| !d.is_empty());
+    let to = to.filter(|d| !d.is_empty());
+    let mut balance = opening;
+    let mut brought_forward = opening;
+    let mut kept = Vec::new();
+    for mut row in rows {
+        if to.is_some_and(|t| row.date.as_str() > t) {
+            break;
+        }
+        balance += row.debit_paise - row.credit_paise;
+        row.balance_paise = balance;
+        if from.is_some_and(|f| row.date.as_str() < f) {
+            brought_forward = balance;
+        } else {
+            kept.push(row);
+        }
+    }
+    (brought_forward, balance, kept)
+}
+
+/// `from` / `to` as for [`fold_period`].
 pub fn customer_ledger_impl(
     db: &Db,
     customer_id: i64,
@@ -86,7 +128,7 @@ pub fn customer_ledger_impl(
             params![customer_id],
             |r| r.get(0),
         )?;
-        let mut rows: Vec<CustomerLedgerRow> = Vec::new();
+        let mut rows: Vec<LedgerRow> = Vec::new();
 
         let mut stmt = c.prepare(
             "SELECT s.id, s.no, NULLIF(s.date, ''), s.created_at,
@@ -102,7 +144,7 @@ pub fn customer_ledger_impl(
         let sales = stmt.query_map(params![customer_id], |r| {
             let created_at: i64 = r.get(3)?;
             let items: i64 = r.get(7)?;
-            Ok(CustomerLedgerRow {
+            Ok(LedgerRow {
                 kind: "sale",
                 source_id: r.get(0)?,
                 date: r.get::<_, Option<String>>(2)?.unwrap_or_else(|| ms_to_date(created_at)),
@@ -131,7 +173,7 @@ pub fn customer_ledger_impl(
         let returns = stmt.query_map(params![customer_id], |r| {
             let created_at: i64 = r.get(4)?;
             let sale_no: String = r.get(2)?;
-            Ok(CustomerLedgerRow {
+            Ok(LedgerRow {
                 kind: "return",
                 source_id: r.get(0)?,
                 date: r.get::<_, Option<String>>(3)?.unwrap_or_else(|| ms_to_date(created_at)),
@@ -155,21 +197,16 @@ pub fn customer_ledger_impl(
         )?;
         let payments = stmt.query_map(params![customer_id], |r| {
             let created_at: i64 = r.get(1)?;
-            let parts: Vec<String> = [
-                r.get::<_, Option<String>>(6)?.map(|no| format!("against {no}")),
-                r.get(4)?,
-                r.get(5)?,
-            ]
-            .into_iter()
-            .flatten()
-            .filter(|s| !s.trim().is_empty())
-            .collect();
-            Ok(CustomerLedgerRow {
+            Ok(LedgerRow {
                 kind: "payment",
                 source_id: r.get(0)?,
                 date: ms_to_date(created_at),
                 ref_no: None,
-                particulars: (!parts.is_empty()).then(|| parts.join(" · ")),
+                particulars: particulars([
+                    r.get::<_, Option<String>>(6)?.map(|no| format!("against {no}")),
+                    r.get(4)?,
+                    r.get(5)?,
+                ]),
                 mode: r.get(3)?,
                 debit_paise: 0,
                 credit_paise: r.get(2)?,
@@ -180,34 +217,12 @@ pub fn customer_ledger_impl(
         })?;
         rows.extend(payments.collect::<Result<Vec<_>, _>>()?);
 
-        rows.sort_by(|a, b| {
-            (&a.date, a.created_at, kind_rank(a.kind), a.source_id)
-                .cmp(&(&b.date, b.created_at, kind_rank(b.kind), b.source_id))
-        });
-
-        let from = from.filter(|d| !d.is_empty());
-        let to = to.filter(|d| !d.is_empty());
-        let mut balance = opening;
-        let mut brought_forward = opening;
-        let mut kept = Vec::new();
-        for mut row in rows {
-            if to.is_some_and(|t| row.date.as_str() > t) {
-                break;
-            }
-            balance += row.debit_paise - row.credit_paise;
-            row.balance_paise = balance;
-            if from.is_some_and(|f| row.date.as_str() < f) {
-                brought_forward = balance;
-            } else {
-                kept.push(row);
-            }
-        }
-
+        let (brought_forward, closing, rows) = fold_period(opening, rows, from, to);
         Ok(CustomerLedger {
             customer_id,
             opening_balance_paise: brought_forward,
-            closing_balance_paise: balance,
-            rows: kept,
+            closing_balance_paise: closing,
+            rows,
         })
     })
 }

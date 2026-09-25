@@ -1,8 +1,9 @@
 //! Vendors CRUD + payments + outstanding balance.
 
-use crate::commands::_util::case_fold_lower;
+use crate::commands::_util::{case_fold_lower, nullable};
 use crate::commands::auth::AppState;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
+use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::session::{require_auth, require_role, Role};
 use rusqlite::params;
@@ -51,6 +52,14 @@ impl Vendor {
     }
 }
 
+/// What the shop owes a vendor, over alias `v`: opening + every inward −
+/// every payment. The one vendor-balance rule: the list, its metrics, the
+/// outstanding report and `vendor_ledger::compute_outstanding_tx` use it; the
+/// ledger's closing balance adds up the same records.
+pub(crate) const OUTSTANDING_SQL: &str = "(v.opening_balance_paise \
+    + COALESCE((SELECT SUM(p.total_paise) FROM purchases p WHERE p.vendor_id = v.id), 0) \
+    - COALESCE((SELECT SUM(vp.amount_paise) FROM vendor_payments vp WHERE vp.vendor_id = v.id), 0))";
+
 #[derive(Debug, Serialize, Clone)]
 pub struct VendorOutstanding {
     pub vendor_id: i64,
@@ -72,8 +81,10 @@ pub struct NewVendor {
 #[derive(Debug, Deserialize)]
 pub struct VendorUpdate {
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
     pub phone: Option<Option<String>>,
     pub opening_balance: Option<i64>,
+    #[serde(default, deserialize_with = "nullable")]
     pub notes: Option<Option<String>>,
     pub is_active: Option<bool>,
 }
@@ -83,8 +94,11 @@ pub struct VendorPayment {
     pub vendor_id: i64,
     pub amount: i64,
     pub mode: String,
+    /// Local YYYY-MM-DD; today or earlier.
     pub date: String,
     pub notes: Option<String>,
+    /// Cheque no. or UTR.
+    pub reference: Option<String>,
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -178,7 +192,7 @@ pub fn list_vendors(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn get_vendor(state: State<'_, AppState>, id: i64) -> AppResult<Vendor> {
+pub fn get_vendor(state: State<'_, AppState>, id: i64) -> AppResult<Option<Vendor>> {
     let guard = state
         .db
         .lock()
@@ -202,9 +216,7 @@ pub fn get_vendor(state: State<'_, AppState>, id: i64) -> AppResult<Vendor> {
                 notes: r.get(7)?,
             })
         })?;
-        rows.next()
-            .ok_or_else(|| AppError::NotFound(format!("vendor {id}")))?
-            .map_err(Into::into)
+        rows.next().transpose().map_err(Into::into)
     })
 }
 
@@ -347,6 +359,16 @@ mod tests {
     }
 
     #[test]
+    fn update_null_clears_and_absent_keeps() {
+        let clear: VendorUpdate = serde_json::from_str(r#"{"phone":null,"notes":null}"#).unwrap();
+        assert_eq!((clear.phone, clear.notes), (Some(None), Some(None)));
+        let keep: VendorUpdate = serde_json::from_str(r#"{"name":"V"}"#).unwrap();
+        assert_eq!((keep.phone, keep.notes), (None, None));
+        let set: VendorUpdate = serde_json::from_str(r#"{"phone":"9876543210"}"#).unwrap();
+        assert_eq!(set.phone, Some(Some("9876543210".into())));
+    }
+
+    #[test]
     fn validate_phone_rejects_invalid_numbers() {
         assert!(validate_phone("12345").is_err());
         assert!(validate_phone("1234567890").is_err());
@@ -359,11 +381,19 @@ mod tests {
 
 const VENDORS_SORT_WHITELIST: &[&str] = &["name", "phone", "opening_balance_paise", "created_at"];
 
+/// A vendor-list row: the vendor plus what the shop owes them now.
+#[derive(Debug, Serialize)]
+pub struct VendorListRow {
+    #[serde(flatten)]
+    pub vendor: Vendor,
+    pub outstanding_paise: i64,
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_list_vendors_paged(
     state: State<'_, AppState>,
     query: ListQuery,
-) -> AppResult<ListPage<Vendor>> {
+) -> AppResult<ListPage<VendorListRow>> {
     let user = require_auth("cmd_list_vendors_paged", state.inner())?;
     require_role(&user, &[Role::Owner, Role::Cashier])?;
     let guard = state
@@ -371,10 +401,19 @@ pub fn cmd_list_vendors_paged(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    list_vendors_paged(db, query)
+}
+
+pub(crate) fn list_vendors_paged(db: &Db, query: ListQuery) -> AppResult<ListPage<VendorListRow>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
-    let sort_field = sanitize_sort(query.sort_field.as_deref(), VENDORS_SORT_WHITELIST, "name");
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
+    let order_expr = if query.sort_field.as_deref() == Some("outstanding_paise") {
+        format!("{OUTSTANDING_SQL} {sort_dir}, v.name COLLATE NOCASE ASC")
+    } else {
+        let field = sanitize_sort(query.sort_field.as_deref(), VENDORS_SORT_WHITELIST, "name");
+        format!("v.{field} COLLATE NOCASE {sort_dir}")
+    };
 
     db.with_raw(|c| {
         let mut wheres: Vec<String> = Vec::new();
@@ -386,44 +425,49 @@ pub fn cmd_list_vendors_paged(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if !include_inactive {
-            wheres.push("is_active = 1".to_string());
+            wheres.push("v.is_active = 1".to_string());
         }
         if let Some(q) = query.search.as_ref().filter(|s| !s.is_empty()) {
             let like = format!("%{}%", q);
-            wheres.push("(name LIKE ? OR phone LIKE ?)".to_string());
+            wheres.push("(v.name LIKE ? OR v.phone LIKE ?)".to_string());
             params.push(Box::new(like.clone()));
             params.push(Box::new(like));
         }
+        if query.filters.get("has_balance").and_then(|v| v.as_bool()) == Some(true) {
+            wheres.push(format!("{OUTSTANDING_SQL} > 0"));
+        }
 
         let where_refs: Vec<&str> = wheres.iter().map(|s| s.as_str()).collect();
-        let order_by = format!(
-            " ORDER BY {} COLLATE NOCASE {} LIMIT ? OFFSET ?",
-            sort_field, sort_dir
-        );
+        let order_by = format!(" ORDER BY {order_expr} LIMIT ? OFFSET ?");
         params.push(Box::new(limit));
         params.push(Box::new(offset));
 
-        let base_select =
-            "SELECT id, name, phone, opening_balance_paise, notes, is_active, created_at, updated_at FROM vendors";
-        let count_select = "SELECT COUNT(*) FROM vendors";
+        let base_select = format!(
+            "SELECT v.id, v.name, v.phone, v.opening_balance_paise, v.notes, v.is_active, \
+             v.created_at, v.updated_at, {OUTSTANDING_SQL} FROM vendors v"
+        );
+        let count_select = "SELECT COUNT(*) FROM vendors v";
 
         let (rows, total) = paged_query(
             c,
-            base_select,
+            &base_select,
             count_select,
             &where_refs,
             &order_by,
             &params,
             |r| {
-                Ok(Vendor {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    phone: r.get(2)?,
-                    opening_balance: r.get::<_, i64>(3)?,
-                    notes: r.get(4)?,
-                    is_active: r.get::<_, i64>(5)? != 0,
-                    created_at: r.get::<_, i64>(6)?,
-                    updated_at: r.get::<_, i64>(7)?,
+                Ok(VendorListRow {
+                    vendor: Vendor {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        phone: r.get(2)?,
+                        opening_balance: r.get::<_, i64>(3)?,
+                        notes: r.get(4)?,
+                        is_active: r.get::<_, i64>(5)? != 0,
+                        created_at: r.get::<_, i64>(6)?,
+                        updated_at: r.get::<_, i64>(7)?,
+                    },
+                    outstanding_paise: r.get(8)?,
                 })
             },
         )?;
@@ -436,6 +480,9 @@ pub struct VendorMetrics {
     pub total: i64,
     pub active: i64,
     pub inactive: i64,
+    /// Owed to active vendors.
+    pub payable_total: i64,
+    pub with_dues_count: i64,
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -447,22 +494,21 @@ pub fn cmd_vendor_metrics(state: State<'_, AppState>) -> AppResult<VendorMetrics
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    vendor_metrics(db)
+}
+
+pub(crate) fn vendor_metrics(db: &Db) -> AppResult<VendorMetrics> {
     db.with_raw(|c| {
-        let total: i64 = c.query_row("SELECT COUNT(*) FROM vendors", [], |r| r.get(0))?;
-        let active: i64 = c.query_row(
-            "SELECT COUNT(*) FROM vendors WHERE is_active = 1",
+        let (total, active, payable_total, with_dues_count): (i64, i64, i64, i64) = c.query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM(is_active), 0),
+                        COALESCE(SUM(CASE WHEN is_active = 1 AND o > 0 THEN o END), 0),
+                        COUNT(CASE WHEN is_active = 1 AND o > 0 THEN 1 END)
+                 FROM (SELECT v.is_active, {OUTSTANDING_SQL} AS o FROM vendors v)"
+            ),
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        let inactive: i64 = c.query_row(
-            "SELECT COUNT(*) FROM vendors WHERE is_active = 0",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(VendorMetrics {
-            total,
-            active,
-            inactive,
-        })
+        Ok(VendorMetrics { total, active, inactive: total - active, payable_total, with_dues_count })
     })
 }

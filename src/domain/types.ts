@@ -159,8 +159,6 @@ export interface VendorOutstanding {
 export interface NewVendor {
   name: string;
   phone?: string | null;
-  contact_person?: string | null;
-  credit_limit?: number | null;
   opening_balance?: number;
   notes?: string | null;
 }
@@ -168,8 +166,6 @@ export interface NewVendor {
 export interface VendorUpdate {
   name?: string;
   phone?: string | null;
-  contact_person?: string | null;
-  credit_limit?: number | null;
   opening_balance?: number;
   notes?: string | null;
   is_active?: boolean;
@@ -179,19 +175,10 @@ export interface VendorPayment {
   vendor_id: number;
   amount: number;
   mode: string;
+  /** Local YYYY-MM-DD, today or earlier. */
   date: string;
   notes?: string | null;
-}
-
-export interface VendorPaymentRecord {
-  id: number;
-  vendor_id: number;
-  amount: number;
-  mode: string;
-  date: string;
-  notes: string | null;
-  user_id: number;
-  created_at: number;
+  reference?: string | null;
 }
 
 export interface Location {
@@ -347,6 +334,14 @@ export interface CustomerLedger {
   opening_balance_paise: number;
   closing_balance_paise: number;
   rows: CustomerLedgerRow[];
+}
+
+/** A vendor's ledger: inward bills (debit) and payments (credit), balance = payable. */
+export interface VendorLedger {
+  vendor_id: number;
+  opening_balance_paise: number;
+  closing_balance_paise: number;
+  rows: (Omit<CustomerLedgerRow, "kind"> & { kind: "purchase" | "payment" })[];
 }
 
 export interface RecordCustomerPaymentArgs {

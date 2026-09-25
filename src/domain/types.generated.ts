@@ -74,25 +74,9 @@ export type Customer = {
   created_at: number; updated_at: number;
 };
 export type Vendor = {
-  id: number; name: string; phone: string | null; contact_person: string | null;
-  credit_limit: number | null; opening_balance: number; notes: string | null;
+  id: number; name: string; phone: string | null;
+  opening_balance: number; notes: string | null;
   is_active: boolean; created_at: number; updated_at: number;
-};
-export type NewVendor = {
-  name: string; phone?: string | null; contact_person?: string | null;
-  credit_limit?: number | null; opening_balance?: number; notes?: string | null;
-};
-export type VendorUpdate = {
-  name?: string; phone?: string | null; contact_person?: string | null;
-  credit_limit?: number | null; opening_balance?: number;
-  notes?: string | null; is_active?: boolean;
-};
-export type VendorPayment = {
-  vendor_id: number; amount: number; mode: string; date: string; notes?: string | null;
-};
-export type VendorPaymentRecord = {
-  id: number; vendor_id: number; amount: number; mode: string; date: string;
-  notes: string | null; user_id: number; created_at: number;
 };
 export type Brand = { id: number; name: string; prefix: string; next_seq: number };
 export type DayClose = {

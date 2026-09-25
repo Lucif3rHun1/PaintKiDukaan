@@ -5,34 +5,64 @@ import { Alert, Button, DatePicker, Field, Money, MoneyInput, Radio, Skeleton } 
 import { extractError } from "../../lib/extractError";
 import { toast } from "../../lib/feedback/toast";
 import { formatRupeesFromPaise } from "../../lib/money";
-import { INLINE_ERROR_META, invalidateCustomerViews } from "../../lib/query";
+import { INLINE_ERROR_META, invalidateCustomerViews, invalidateVendorViews } from "../../lib/query";
 import { useShortcut } from "../../lib/shortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { getPref, setPref } from "../../lib/storage";
 import { todayLocalYyyymmdd } from "../../lib/date";
 import { PAYMENT_MODE_LABELS } from "../../pos/sales/SplitPayment";
 import { toTitleCase } from "../../lib/format/titleCase";
+import { recordVendorPayment, vendorOutstanding } from "../vendors/api";
 import { customerOutstanding, recordCustomerPayment } from "./api";
 
 const MODES = ["cash", "upi", "card", "bank", "cheque"] as const;
-const LAST_MODE_KEY = "customerPayment:lastMode";
 
-interface Props {
-  customer: { id: number; name: string };
-  /** Settle against this final bill of the customer. */
-  saleId?: number;
-  defaultAmount?: number;
-  onSaved: () => void;
-  onCancel: () => void;
+const PARTY = {
+  customer: {
+    key: "customer-outstanding",
+    lastModeKey: "customerPayment:lastMode",
+    balance: "receivable",
+    full: "Full balance",
+    over: "More than the customer's outstanding. The extra stays on the account as credit.",
+    submit: "Record payment",
+  },
+  vendor: {
+    key: "vendor-outstanding",
+    lastModeKey: "vendorPayment:lastMode",
+    balance: "payable",
+    full: "Full payable",
+    over: "More than the payable. The extra stays with the vendor as an advance.",
+    submit: "Pay vendor",
+  },
+} as const;
+
+interface Party {
+  id: number;
+  name: string;
 }
 
-/** Money received from a customer: on account, or against one bill. */
-export function PaymentForm({ customer, saleId, defaultAmount = 0, onSaved, onCancel }: Props) {
+type Props = { onSaved: () => void; onCancel: () => void } & (
+  | {
+      customer: Party;
+      /** Settle against this final bill of the customer. */
+      saleId?: number;
+      defaultAmount?: number;
+    }
+  | { vendor: Party }
+);
+
+/** Money received from a customer (on account, or against one bill), or paid to a vendor. */
+export function PaymentForm(props: Props) {
+  const { onSaved, onCancel } = props;
+  const isVendor = "vendor" in props;
+  const party = isVendor ? props.vendor : props.customer;
+  const saleId = isVendor ? undefined : props.saleId;
+  const copy = PARTY[isVendor ? "vendor" : "customer"];
   const queryClient = useQueryClient();
   const formRef = useRef<HTMLFormElement>(null);
-  const [amount, setAmount] = useState(defaultAmount);
+  const [amount, setAmount] = useState((isVendor ? undefined : props.defaultAmount) ?? 0);
   const [mode, setMode] = useState<string>(() => {
-    const last = getPref(LAST_MODE_KEY, "upi");
+    const last = getPref(copy.lastModeKey, "upi");
     return (MODES as readonly string[]).includes(last) ? last : "upi";
   });
   const [reference, setReference] = useState("");
@@ -41,9 +71,9 @@ export function PaymentForm({ customer, saleId, defaultAmount = 0, onSaved, onCa
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const balance = useQuery({
-    queryKey: ["customer-outstanding", customer.id],
-    queryFn: () => customerOutstanding(customer.id),
+  const balance = useQuery<{ outstanding: number }>({
+    queryKey: [copy.key, party.id],
+    queryFn: () => (isVendor ? vendorOutstanding(party.id) : customerOutstanding(party.id)),
     meta: INLINE_ERROR_META,
   });
   const due = balance.data?.outstanding ?? 0;
@@ -53,7 +83,7 @@ export function PaymentForm({ customer, saleId, defaultAmount = 0, onSaved, onCa
     alt: true,
     scope: "global",
     allowInInputs: true,
-    description: "Full balance",
+    description: copy.full,
     onMatch: () => {
       if (due > 0) setAmount(due);
     },
@@ -73,20 +103,20 @@ export function PaymentForm({ customer, saleId, defaultAmount = 0, onSaved, onCa
     }
     setBusy(true);
     try {
-      const out = await recordCustomerPayment({
-        customer_id: customer.id,
-        amount,
-        mode,
-        date,
-        note: notes.trim() || null,
-        reference: mode === "cash" ? null : reference.trim() || null,
-        sale_id: saleId ?? null,
-      });
-      queryClient.setQueryData(["customer-outstanding", customer.id], out);
-      void invalidateCustomerViews(queryClient);
-      setPref(LAST_MODE_KEY, mode);
+      const note = notes.trim() || null;
+      const ref = mode === "cash" ? null : reference.trim() || null;
+      const out = isVendor
+        ? await recordVendorPayment({ vendor_id: party.id, amount, mode, date, notes: note, reference: ref })
+        : await recordCustomerPayment({ customer_id: party.id, amount, mode, date, note, reference: ref, sale_id: saleId ?? null });
+      queryClient.setQueryData([copy.key, party.id], out);
+      void (isVendor ? invalidateVendorViews : invalidateCustomerViews)(queryClient);
+      setPref(copy.lastModeKey, mode);
+      const paid = formatRupeesFromPaise(amount);
+      const now = formatRupeesFromPaise(out.outstanding);
       toast.success(
-        `${formatRupeesFromPaise(amount)} received from ${toTitleCase(customer.name)} · balance now ${formatRupeesFromPaise(out.outstanding)}`,
+        isVendor
+          ? `${paid} paid to ${toTitleCase(party.name)} · payable now ${now}`
+          : `${paid} received from ${toTitleCase(party.name)} · balance now ${now}`,
       );
       onSaved();
     } catch (err) {
@@ -99,14 +129,14 @@ export function PaymentForm({ customer, saleId, defaultAmount = 0, onSaved, onCa
   return (
     <form ref={formRef} onSubmit={submit} className="grid gap-4">
       <div className="flex items-end justify-between border-b border-border pb-3">
-        <p className="text-sm text-muted-foreground">{saleId ? "Outstanding (all bills)" : "Balance due now"}</p>
+        <p className="text-sm text-muted-foreground">{isVendor ? "Payable now" : saleId ? "Outstanding (all bills)" : "Balance due now"}</p>
         <div aria-live="polite" className="text-xl font-semibold">
           {balance.isPending ? (
             <Skeleton className="h-7 w-28" />
           ) : balance.isError ? (
             <span className="text-sm font-normal text-muted-foreground">Unavailable</span>
           ) : (
-            <Money paise={due} balance="receivable" />
+            <Money paise={due} balance={copy.balance} />
           )}
         </div>
       </div>
@@ -115,7 +145,7 @@ export function PaymentForm({ customer, saleId, defaultAmount = 0, onSaved, onCa
         <div className="flex items-center gap-2">
           <MoneyInput value={amount} onChange={setAmount} min={0} required autoFocus className="flex-1 [&_input]:text-lg [&_input]:font-semibold" />
           <Button type="button" variant="outline" size="sm" shortcut="Alt+F" disabled={!(due > 0)} onClick={() => setAmount(due)}>
-            Full balance
+            {copy.full}
           </Button>
         </div>
       </Field>
@@ -156,9 +186,7 @@ export function PaymentForm({ customer, saleId, defaultAmount = 0, onSaved, onCa
         />
       </Field>
 
-      {balance.data && amount > due ? (
-        <Alert variant="warning">More than the customer's outstanding. The extra stays on the account as credit.</Alert>
-      ) : null}
+      {balance.data && amount > due ? <Alert variant="warning">{copy.over}</Alert> : null}
       {error ? <Alert variant="destructive">{error}</Alert> : null}
 
       <div className="flex justify-end gap-2 border-t border-border pt-4">
@@ -166,7 +194,7 @@ export function PaymentForm({ customer, saleId, defaultAmount = 0, onSaved, onCa
           Cancel
         </Button>
         <Button type="submit" loading={busy} disabled={busy} shortcut="F9">
-          Record payment
+          {copy.submit}
         </Button>
       </div>
     </form>

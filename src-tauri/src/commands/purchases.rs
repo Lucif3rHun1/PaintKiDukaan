@@ -30,7 +30,6 @@ use crate::commands::sales::date_to_ms;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::security::ipc_auth;
 use crate::session::{require_auth, require_role, Role};
 
 // -----------------------------------------------------------------------------
@@ -218,6 +217,8 @@ pub enum PurchaseError {
     BadRetail(usize),
     #[error("bill {bill_number} from this vendor is already on {purchase_number}")]
     DuplicateBill { purchase_id: i64, purchase_number: String, bill_number: String },
+    #[error("bill date cannot be in the future")]
+    FutureBillDate,
     #[error("db error: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("{0}")]
@@ -407,6 +408,10 @@ pub fn create_inward(
         .filter(|b| !b.is_empty())
         .map(str::to_owned);
     let date_str = req.date.unwrap_or_else(today);
+    // A later bill would count in the payable but fall outside a ledger ending today.
+    if date_str > today() {
+        return Err(PurchaseError::FutureBillDate);
+    }
     let bill_date = date_to_ms(&date_str);
     let vendor_id = req.vendor_id;
     let location_id = req.lines[0].location_id;
@@ -628,6 +633,7 @@ impl From<PurchaseError> for AppError {
                 message: format!("Bill {bill_number} from this vendor is already on {purchase_number}"),
                 existing_id: purchase_id,
             },
+            PurchaseError::FutureBillDate => AppError::Validation("bill date cannot be in the future".into()),
             PurchaseError::Db(err) => AppError::Db(err),
             PurchaseError::Other(err) => AppError::Internal(err.to_string()),
         }
@@ -882,6 +888,25 @@ mod tests {
             },
         );
         assert!(matches!(res, Err(PurchaseError::EmptyLines)));
+    }
+
+    #[test]
+    fn create_inward_rejects_a_future_bill_date() {
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        let tomorrow = (chrono::Local::now() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let res = create_inward(
+            &db,
+            1,
+            NewPurchase {
+                vendor_id: None,
+                date: Some(tomorrow),
+                notes: None,
+                bill_number: None,
+                allow_duplicate_bill: false,
+                lines: vec![line(1.0, "pcs", 100)],
+            },
+        );
+        assert!(matches!(res, Err(PurchaseError::FutureBillDate)));
     }
 
     #[test]
@@ -1338,14 +1363,4 @@ mod tests {
         assert_eq!(p.vendor_name, None);
         assert_eq!(p.total, 5 * 18000);
     }
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn cmd_list_purchases_by_vendor(
-    state: tauri::State<'_, AppState>,
-    _vendor_id: i64,
-    _limit: Option<i64>,
-) -> AppResult<Vec<Purchase>> {
-    ipc_auth::authorize_err("cmd_list_purchases_by_vendor", state.inner())?;
-    Ok(Vec::new())
 }

@@ -1,18 +1,21 @@
-//! Vendor ledger: outstanding, payments, and credit-invoice stubs.
-//!
-//! Mirrors `customer_ledger.rs` but for vendor-side accounts:
-//! `opening_balance + Σ(purchases) - Σ(payments) = outstanding`.
+//! Vendor ledger: what the shop owes each supplier, payments to them, and the
+//! period ledger (inward bills and payments with a running balance).
+//! Outstanding is `vendors::OUTSTANDING_SQL`:
+//! `opening_balance + Σ(purchases) - Σ(payments)`.
 
 use rusqlite::params;
+use serde::Serialize;
 use tauri::State;
 
 use crate::commands::auth::AppState;
-use crate::commands::sales::date_to_ms;
+use crate::commands::customer_ledger::{fold_period, particulars, LedgerRow};
+use crate::commands::purchases::ms_to_date;
+use crate::commands::sales::{date_to_ms, now_epoch_ms, today};
 use crate::commands::vendors;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
-use crate::session::{require_auth, require_role, Role};
+use crate::session::{require_auth, require_role, Role, User};
 
 // -----------------------------------------------------------------------------
 // Outstanding balance (impl + Tauri command).
@@ -22,60 +25,31 @@ pub fn vendor_outstanding_impl(
     db: &Db,
     id: i64,
 ) -> AppResult<vendors::VendorOutstanding> {
-    db.with_raw(|c| {
-        let opening_balance: i64 = c.query_row(
-            "SELECT COALESCE(opening_balance_paise, 0) FROM vendors WHERE id = ?1",
-            params![id],
-            |r| r.get(0),
-        )?;
-        let total_purchases: i64 = c.query_row(
-            "SELECT COALESCE(SUM(total_paise), 0) FROM purchases WHERE vendor_id = ?1",
-            params![id],
-            |r| r.get(0),
-        )?;
-        let total_payments: i64 = c.query_row(
-            "SELECT COALESCE(SUM(amount_paise), 0) FROM vendor_payments WHERE vendor_id = ?1",
-            params![id],
-            |r| r.get(0),
-        )?;
-        let outstanding = opening_balance + total_purchases - total_payments;
-        Ok(vendors::VendorOutstanding {
-            vendor_id: id,
-            opening_balance,
-            total_purchases,
-            total_payments,
-            outstanding,
-        })
-    })
+    db.with_raw(|c| compute_outstanding_tx(c, id))
 }
 
 pub fn compute_outstanding_tx(
     tx: &rusqlite::Connection,
     id: i64,
 ) -> AppResult<vendors::VendorOutstanding> {
-    let opening_balance: i64 = tx.query_row(
-        "SELECT COALESCE(opening_balance_paise, 0) FROM vendors WHERE id = ?1",
-        params![id],
-        |r| r.get(0),
-    )?;
-    let total_purchases: i64 = tx.query_row(
-        "SELECT COALESCE(SUM(total_paise), 0) FROM purchases WHERE vendor_id = ?1",
-        params![id],
-        |r| r.get(0),
-    )?;
-    let total_payments: i64 = tx.query_row(
-        "SELECT COALESCE(SUM(amount_paise), 0) FROM vendor_payments WHERE vendor_id = ?1",
-        params![id],
-        |r| r.get(0),
-    )?;
-    let outstanding = opening_balance + total_purchases - total_payments;
-    Ok(vendors::VendorOutstanding {
-        vendor_id: id,
-        opening_balance,
-        total_purchases,
-        total_payments,
-        outstanding,
+    let sql = format!(
+        "SELECT v.opening_balance_paise,
+                COALESCE((SELECT SUM(total_paise) FROM purchases WHERE vendor_id = v.id), 0),
+                COALESCE((SELECT SUM(amount_paise) FROM vendor_payments WHERE vendor_id = v.id), 0),
+                {}
+         FROM vendors v WHERE v.id = ?1",
+        vendors::OUTSTANDING_SQL
+    );
+    tx.query_row(&sql, params![id], |r| {
+        Ok(vendors::VendorOutstanding {
+            vendor_id: id,
+            opening_balance: r.get(0)?,
+            total_purchases: r.get(1)?,
+            total_payments: r.get(2)?,
+            outstanding: r.get(3)?,
+        })
     })
+    .map_err(Into::into)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -94,8 +68,162 @@ pub fn vendor_outstanding(
 }
 
 // -----------------------------------------------------------------------------
-// Tauri command wrappers.
+// Ledger.
 // -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VendorLedger {
+    pub vendor_id: i64,
+    /// Balance brought forward into the period (the vendor's opening balance
+    /// when the period is unbounded).
+    pub opening_balance_paise: i64,
+    pub closing_balance_paise: i64,
+    pub rows: Vec<LedgerRow>,
+}
+
+/// Each inward (debit, dated by the vendor's bill date) and each payment
+/// (credit). `from` / `to` as for `customer_ledger::fold_period`.
+pub fn vendor_ledger_impl(
+    db: &Db,
+    vendor_id: i64,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> AppResult<VendorLedger> {
+    db.with_raw(|c| {
+        let opening: i64 = c.query_row(
+            "SELECT opening_balance_paise FROM vendors WHERE id = ?1",
+            params![vendor_id],
+            |r| r.get(0),
+        )?;
+        let mut rows: Vec<LedgerRow> = Vec::new();
+
+        let mut stmt = c.prepare(
+            "SELECT id, purchase_number, bill_date, created_at, total_paise, bill_number, notes
+             FROM purchases WHERE vendor_id = ?1",
+        )?;
+        let purchases = stmt.query_map(params![vendor_id], |r| {
+            let created_at: i64 = r.get(3)?;
+            Ok(LedgerRow {
+                kind: "purchase",
+                source_id: r.get(0)?,
+                date: ms_to_date(r.get::<_, Option<i64>>(2)?.unwrap_or(created_at)),
+                ref_no: r.get(1)?,
+                particulars: particulars([
+                    r.get::<_, Option<String>>(5)?.map(|no| format!("Bill {no}")),
+                    r.get(6)?,
+                    None,
+                ]),
+                mode: None,
+                debit_paise: r.get(4)?,
+                credit_paise: 0,
+                balance_paise: 0,
+                recorded_by: None,
+                created_at,
+            })
+        })?;
+        rows.extend(purchases.collect::<Result<Vec<_>, _>>()?);
+
+        let mut stmt = c.prepare(
+            "SELECT vp.id, vp.created_at, vp.amount_paise, vp.mode, vp.reference, vp.note, pu.purchase_number, u.name
+             FROM vendor_payments vp LEFT JOIN purchases pu ON pu.id = vp.purchase_id
+             LEFT JOIN users u ON u.id = vp.created_by
+             WHERE vp.vendor_id = ?1",
+        )?;
+        let payments = stmt.query_map(params![vendor_id], |r| {
+            let created_at: i64 = r.get(1)?;
+            Ok(LedgerRow {
+                kind: "payment",
+                source_id: r.get(0)?,
+                date: ms_to_date(created_at),
+                ref_no: None,
+                particulars: particulars([
+                    r.get::<_, Option<String>>(6)?.map(|no| format!("against {no}")),
+                    r.get(4)?,
+                    r.get(5)?,
+                ]),
+                mode: r.get(3)?,
+                debit_paise: 0,
+                credit_paise: r.get(2)?,
+                balance_paise: 0,
+                recorded_by: r.get(7)?,
+                created_at,
+            })
+        })?;
+        rows.extend(payments.collect::<Result<Vec<_>, _>>()?);
+
+        let (brought_forward, closing, rows) = fold_period(opening, rows, from, to);
+        Ok(VendorLedger {
+            vendor_id,
+            opening_balance_paise: brought_forward,
+            closing_balance_paise: closing,
+            rows,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn cmd_vendor_ledger(
+    state: State<'_, AppState>,
+    vendor_id: i64,
+    from_date: Option<String>,
+    to_date: Option<String>,
+) -> AppResult<VendorLedger> {
+    ipc_auth::authorize_err("cmd_vendor_ledger", state.inner())?;
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
+    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    vendor_ledger_impl(db, vendor_id, from_date.as_deref(), to_date.as_deref())
+}
+
+// -----------------------------------------------------------------------------
+// Payments.
+// -----------------------------------------------------------------------------
+
+pub fn record_vendor_payment_impl(
+    db: &Db,
+    user: &User,
+    payload: vendors::VendorPayment,
+) -> AppResult<vendors::VendorOutstanding> {
+    if payload.amount <= 0 {
+        return Err(AppError::Validation("amount must be > 0".into()));
+    }
+    if payload.mode.trim().is_empty() {
+        return Err(AppError::Validation("mode is required".into()));
+    }
+    // As for customer payments: today keeps the real time so the payment
+    // sorts after today's inward; a backdated one sits at local midnight.
+    let today = today();
+    if payload.date > today {
+        return Err(AppError::Validation("payment date cannot be in the future".into()));
+    }
+    let created_at = if payload.date == today { now_epoch_ms() } else { date_to_ms(&payload.date) };
+    let reference = payload.reference.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    db.with_tx(|tx| {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM vendors WHERE id = ?1)",
+            params![payload.vendor_id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(AppError::NotFound(format!("vendor {}", payload.vendor_id)));
+        }
+        tx.execute(
+            "INSERT INTO vendor_payments (vendor_id, purchase_id, mode, amount_paise, reference, note, created_at, created_by) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                payload.vendor_id,
+                payload.mode,
+                payload.amount,
+                reference,
+                payload.notes,
+                created_at,
+                user.id,
+            ],
+        )?;
+        compute_outstanding_tx(tx, payload.vendor_id)
+    })
+}
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn record_vendor_payment(
@@ -109,66 +237,7 @@ pub fn record_vendor_payment(
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     let user = require_auth("record_vendor_payment", state.inner())?;
     require_role(&user, &[Role::Owner])?;
-    if payload.amount <= 0 {
-        return Err(AppError::Validation("amount must be > 0".into()));
-    }
-    if payload.mode.trim().is_empty() {
-        return Err(AppError::Validation("mode is required".into()));
-    }
-    let date_ms = date_to_ms(&payload.date);
-    db.with_tx(|tx| {
-        // Ensure vendor exists.
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM vendors WHERE id = ?1)",
-            params![payload.vendor_id],
-            |r| r.get(0),
-        ).unwrap_or(false);
-        if !exists {
-            return Err(AppError::NotFound(format!("vendor {}", payload.vendor_id)));
-        }
-        tx.execute(
-            "INSERT INTO vendor_payments (vendor_id, purchase_id, mode, amount_paise, reference, note, created_at, created_by) VALUES (?1, NULL, ?2, ?3, NULL, ?4, ?5, ?6)",
-            params![
-                payload.vendor_id,
-                payload.mode,
-                payload.amount,
-                payload.notes,
-                date_ms,
-                user.id,
-            ],
-        )?;
-        compute_outstanding_tx(tx, payload.vendor_id)
-    })
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn list_vendor_payments(
-    state: State<'_, AppState>,
-    _vendor_id: i64,
-    _limit: Option<i64>,
-) -> AppResult<Vec<serde_json::Value>> {
-    ipc_auth::authorize_err("list_vendor_payments", state.inner())?;
-    Ok(Vec::new())
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn vendor_credit_sales(
-    state: State<'_, AppState>,
-    _vendor_id: i64,
-) -> AppResult<Vec<serde_json::Value>> {
-    ipc_auth::authorize_err("vendor_credit_sales", state.inner())?;
-    Ok(Vec::new())
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn create_vendor_credit_invoice(
-    state: State<'_, AppState>,
-    _vendor_id: i64,
-    _payload: serde_json::Value,
-) -> AppResult<()> {
-    ipc_auth::authorize_err("create_vendor_credit_invoice", state.inner())?;
-    // Stub: not yet implemented.
-    Ok(())
+    record_vendor_payment_impl(db, &user, payload)
 }
 
 // -----------------------------------------------------------------------------
@@ -211,5 +280,140 @@ mod tests {
             compute_outstanding_tx(tx, 1)
         }).unwrap();
         assert_eq!(out.outstanding, -100);
+    }
+
+    fn owner() -> User {
+        User { id: 1, name: "O".into(), role: Role::Owner }
+    }
+
+    fn pay(vendor_id: i64, amount: i64, date: &str) -> vendors::VendorPayment {
+        vendors::VendorPayment {
+            vendor_id,
+            amount,
+            mode: "upi".into(),
+            date: date.into(),
+            notes: Some("part".into()),
+            reference: Some(" UTR9 ".into()),
+        }
+    }
+
+    /// Vendor 1 (opening 1000): PINV-1 5000 billed 2 Apr, a 2000 payment on
+    /// 5 Apr, PINV-2 3000 entered 10 Apr with no bill date. Vendor 2 owes
+    /// nothing; vendor 3 is archived and owes 500.
+    fn seeded() -> Db {
+        let db = Db::open_in_memory().unwrap();
+        db.with_raw(|c| {
+            c.execute_batch(&format!(
+                "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, is_active, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 1, 0, 0);
+                 INSERT INTO locations (id, name, zone, is_default, is_active, created_at, updated_at) VALUES (1, 'Main', NULL, 1, 1, 0, 0);
+                 INSERT INTO vendors (name, opening_balance_paise, is_active, created_at, updated_at) VALUES ('Asian', 1000, 1, 0, 0);
+                 INSERT INTO vendors (name, opening_balance_paise, is_active, created_at, updated_at) VALUES ('Berger', 0, 1, 0, 0);
+                 INSERT INTO vendors (name, opening_balance_paise, is_active, created_at, updated_at) VALUES ('Old', 500, 0, 0, 0);
+                 INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, bill_number, bill_date, created_by, created_at, updated_at)
+                   VALUES ('PINV-1', 1, 1, 5000, 'B-7', {apr2}, 1, {apr2}, {apr2});
+                 INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, created_at, updated_at)
+                   VALUES ('PINV-2', 1, 1, 3000, 1, {apr10}, {apr10});
+                 INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, created_at, updated_at)
+                   VALUES ('PINV-3', NULL, 1, 9999, 1, {apr2}, {apr2});",
+                apr2 = date_to_ms("2026-04-02"),
+                apr10 = date_to_ms("2026-04-10") + 3_600_000,
+            ))
+            .unwrap();
+        });
+        record_vendor_payment_impl(&db, &owner(), pay(1, 2000, "2026-04-05")).unwrap();
+        db
+    }
+
+    #[test]
+    fn ledger_runs_inward_and_payments_and_closes_on_payable() {
+        let db = seeded();
+        let ledger = vendor_ledger_impl(&db, 1, None, None).unwrap();
+        let summary: Vec<_> = ledger
+            .rows
+            .iter()
+            .map(|r| (r.kind, r.date.as_str(), r.ref_no.as_deref(), r.debit_paise, r.credit_paise, r.balance_paise))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("purchase", "2026-04-02", Some("PINV-1"), 5000, 0, 6000),
+                ("payment", "2026-04-05", None, 0, 2000, 4000),
+                ("purchase", "2026-04-10", Some("PINV-2"), 3000, 0, 7000),
+            ]
+        );
+        assert_eq!(ledger.opening_balance_paise, 1000);
+        assert_eq!(ledger.closing_balance_paise, 7000);
+        assert_eq!(ledger.rows[0].particulars.as_deref(), Some("Bill B-7"));
+        let payment = &ledger.rows[1];
+        assert_eq!(payment.mode.as_deref(), Some("upi"));
+        assert_eq!(payment.particulars.as_deref(), Some("UTR9 · part"));
+        assert_eq!(payment.recorded_by.as_deref(), Some("O"));
+
+        // The one payable: ledger closing = outstanding = the list's column.
+        assert_eq!(vendor_outstanding_impl(&db, 1).unwrap().outstanding, 7000);
+        let list = vendors::list_vendors_paged(&db, Default::default()).unwrap();
+        let asian = list.rows.iter().find(|r| r.vendor.id == 1).unwrap();
+        assert_eq!(asian.outstanding_paise, 7000);
+    }
+
+    #[test]
+    fn ledger_period_brings_payable_forward_and_stops_at_to() {
+        let db = seeded();
+        let ledger = vendor_ledger_impl(&db, 1, Some("2026-04-03"), Some("2026-04-06")).unwrap();
+        assert_eq!(ledger.opening_balance_paise, 6000);
+        assert_eq!(ledger.rows.len(), 1);
+        assert_eq!(ledger.rows[0].kind, "payment");
+        assert_eq!(ledger.closing_balance_paise, 4000);
+    }
+
+    #[test]
+    fn payment_rejects_a_future_date_and_keeps_todays_time() {
+        let db = seeded();
+        let tomorrow = (chrono::Local::now() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let err = record_vendor_payment_impl(&db, &owner(), pay(1, 100, &tomorrow)).unwrap_err();
+        assert!(err.to_string().contains("future"), "{err}");
+
+        let out = record_vendor_payment_impl(&db, &owner(), pay(1, 100, &today())).unwrap();
+        assert_eq!(out.outstanding, 6900);
+        let (created_at, reference): (i64, String) = db.with_raw(|c| {
+            c.query_row(
+                "SELECT created_at, reference FROM vendor_payments ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        });
+        assert!(created_at > date_to_ms(&today()), "today's payment keeps the time of day");
+        assert_eq!(reference, "UTR9");
+        let ledger = vendor_ledger_impl(&db, 1, Some(&today()), None).unwrap();
+        assert_eq!(ledger.rows.last().unwrap().balance_paise, 6900);
+    }
+
+    #[test]
+    fn list_filters_and_sorts_by_payable_and_metrics_add_it_up() {
+        let db = seeded();
+        let mut q = crate::db::list::ListQuery {
+            sort_field: Some("outstanding_paise".into()),
+            sort_dir: Some("desc".into()),
+            ..Default::default()
+        };
+        q.filters.insert("include_inactive".into(), true.into());
+        let names: Vec<_> = vendors::list_vendors_paged(&db, q.clone())
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| (r.vendor.name, r.outstanding_paise))
+            .collect();
+        assert_eq!(names, vec![("Asian".into(), 7000), ("Old".into(), 500), ("Berger".into(), 0)]);
+
+        q.filters.remove("include_inactive");
+        q.filters.insert("has_balance".into(), true.into());
+        let page = vendors::list_vendors_paged(&db, q).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.rows[0].vendor.name, "Asian");
+
+        let m = vendors::vendor_metrics(&db).unwrap();
+        assert_eq!((m.total, m.active, m.inactive), (3, 2, 1));
+        assert_eq!((m.payable_total, m.with_dues_count), (7000, 1));
     }
 }

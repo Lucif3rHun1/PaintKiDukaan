@@ -25,8 +25,6 @@ describe("canDo", () => {
   it("keeps the frontend-only keys the generator cannot produce", () => {
     expect(canDo("owner", "archive_item")).toBe(true);
     expect(canDo("stocker", "archive_item")).toBe(false);
-    expect(canDo("owner", "create_vendor_payment")).toBe(true);
-    expect(canDo("cashier", "create_vendor_payment")).toBe(false);
     expect(canDo("owner", "import_items")).toBe(true);
   });
 

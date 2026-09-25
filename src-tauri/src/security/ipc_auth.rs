@@ -457,7 +457,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Cashier,
     },
     CommandAcl {
-        name: "list_vendor_payments",
+        name: "cmd_vendor_ledger",
         min_role: Role::Cashier,
     },
     // Sales
@@ -544,10 +544,6 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_movements_for_item",
-        min_role: Role::Cashier,
-    },
-    CommandAcl {
-        name: "cmd_list_purchases_by_vendor",
         min_role: Role::Cashier,
     },
     CommandAcl {
@@ -1031,8 +1027,8 @@ mod tests {
     fn acl_covers_all_commands() {
         assert_eq!(
             COMMAND_ACL.len(),
-            199,
-            "ACL has {} entries, expected 199",
+            198,
+            "ACL has {} entries, expected 198",
             COMMAND_ACL.len()
         );
     }

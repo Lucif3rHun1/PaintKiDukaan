@@ -25,12 +25,10 @@ export const RANK: Record<AclRole, number> = {
  * Operation keys that gate a UI affordance needing more privilege than the
  * command behind it:
  *   - `archive_item`: the `is_active` patch inside `update_item` (Stocker)
- *   - `create_vendor_payment`: `record_vendor_payment`
  *   - `import_items`: `cmd_import_items_csv`
  */
 const FRONTEND_OPS: Record<string, AclRole | undefined> = {
   archive_item: "owner",
-  create_vendor_payment: "owner",
   import_items: "owner",
 };
 

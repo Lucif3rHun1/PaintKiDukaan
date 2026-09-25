@@ -1,202 +1,120 @@
-/**
- * VendorList — searchable list with outstanding + role-gated Pay action.
- * Renders via <DataList> server source (cmd_list_vendors_paged).
- */
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Archive, Banknote, CircleCheck, Phone, Truck } from "lucide-react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+// Vendor list — template A: header with count, one summary line, then the
+// table with search and filters kept in the hash query. A row opens the
+// vendor's ledger page. Paying and archiving are the owner's.
 
-import { ActionMenu, Button, DataList, EmptyState, MetricCard, Money } from '../../components/ui';
+import { useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Archive, Banknote, Truck } from "lucide-react";
+
+import { ActionMenu, Badge, Button, DataList, EmptyState, InlineDialog, Money, PageHeader, SummaryLine } from "../../components/ui";
 import type { ColumnDef } from "../../components/ui";
 import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { toast } from "../../lib/feedback/toast";
-import { invalidateList, invalidateListMetrics } from "../../lib/query/invalidateList";
-import { listVendorsPaged, listVendorMetrics, updateVendor } from "./api";
-import { outstandingReport } from "../../pos/api";
-import { type Vendor } from "../types";
 import { extractError } from "../../lib/extractError";
+import { INLINE_ERROR_META, invalidateVendorViews, useServerListQuery } from "../../lib/query";
+import { useHashQuery } from "../../lib/hooks/useHashQuery";
+import { setHash } from "../../lib/navigate";
+import { routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
 import { toTitleCase } from "../../lib/format/titleCase";
-import { canDo } from "../../lib/security/acl";
-import { Skeleton } from "boneyard-js/react";
+import { listVendorMetrics, listVendorsPaged, updateVendor, type VendorListRow } from "./api";
+import { VendorForm } from "./VendorForm";
+import { PaymentForm } from "../customers/PaymentForm";
 
 interface Props {
-  onSelect?: (v: Vendor) => void;
-  onCreate?: () => void;
-  onRecordPayment?: (v: Vendor) => void;
-  refreshKey?: number;
   role: "owner" | "cashier" | "stocker";
 }
 
 const PAGE_SIZE = 25;
 
-export function VendorList({
-  onSelect,
-  onCreate,
-  onRecordPayment,
-  refreshKey,
-  role,
-}: Props) {
-  const canEdit = role === "owner";
+export function VendorList({ role }: Props) {
+  const isOwner = role === "owner";
   const queryClient = useQueryClient();
-  const [archiveConfirmVendor, setArchiveConfirmVendor] = useState<Vendor | null>(null);
+  const [query, setQuery] = useHashQuery({ q: "", dues: "", archived: "" });
+  const [creating, setCreating] = useState(false);
+  const [payTarget, setPayTarget] = useState<VendorListRow | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<VendorListRow | null>(null);
 
-  const vendorMetrics = useQuery({
+  const metrics = useQuery({
     queryKey: ["list-metrics", "cmd_vendor_metrics"],
     queryFn: listVendorMetrics,
+    meta: INLINE_ERROR_META,
   });
 
-  const handleArchive = useCallback(async (vendor: Vendor) => {
+  const filters = useMemo(() => ({
+    ...(query.dues ? { has_balance: true } : {}),
+    ...(query.archived ? { include_inactive: true } : {}),
+  }), [query.dues, query.archived]);
+
+  const list = useServerListQuery<VendorListRow>({
+    endpoint: "cmd_list_vendors_paged",
+    pageSize: PAGE_SIZE,
+    initialSort: { field: "name", dir: "asc" },
+    initialSearch: query.q,
+    filters,
+    clientFn: listVendorsPaged,
+  });
+
+  useEffect(() => {
+    setQuery({ q: list.debouncedSearch });
+  }, [list.debouncedSearch, setQuery]);
+
+  async function toggleArchive(v: VendorListRow) {
     try {
-      await updateVendor(vendor.id, { is_active: !vendor.is_active });
-      toast.success(vendor.is_active ? "Archived" : "Restored");
-      void invalidateList(queryClient, "cmd_list_vendors_paged");
-      void vendorMetrics.refetch();
+      await updateVendor(v.id, { is_active: !v.is_active });
+      toast.success(v.is_active ? `${toTitleCase(v.name)} archived` : `${toTitleCase(v.name)} restored`);
+      void invalidateVendorViews(queryClient);
     } catch (e) {
       toast.error(extractError(e));
     }
-  }, [queryClient, vendorMetrics]);
-
-  const serverSource = useMemo(() => ({
-    endpoint: "cmd_list_vendors_paged",
-    pageSize: PAGE_SIZE,
-    initialSort: { field: "name", dir: "asc" as const },
-    clientFn: listVendorsPaged,
-  }), []);
-
-  // Payables live in the query cache, not component state, so a vendor payment
-  // can invalidate them. Held outside, they only ever refreshed on a count change.
-  const outstandingQuery = useQuery({
-    queryKey: ["list-metrics", "vendor_outstanding_report"],
-    queryFn: outstandingReport,
-  });
-  const outstandings = useMemo(() => {
-    const map: Record<number, number> = {};
-    for (const v of outstandingQuery.data?.vendors ?? []) {
-      map[v.vendor_id] = v.outstanding;
-    }
-    return map;
-  }, [outstandingQuery.data]);
-
-  // App.tsx bumps refreshKey after create/edit/payment. useServerListQuery does
-  // not put it in the query key, so the bump has to invalidate the cache itself.
-  useEffect(() => {
-    if (!refreshKey) return;
-    void invalidateList(queryClient, "cmd_list_vendors_paged");
-    void invalidateListMetrics(queryClient, "cmd_vendor_metrics");
-    void invalidateListMetrics(queryClient, "vendor_outstanding_report");
-  }, [refreshKey, queryClient]);
-
-  function handlePay(v: Vendor) {
-    if (onRecordPayment) {
-      onRecordPayment(v);
-      return;
-    }
-    toast.info(`No payment handler available for ${v.name}`);
   }
 
-  const canCreate = onCreate && (role === "owner" || role === "stocker");
-  const canPay = canDo(role, "create_vendor_payment") && onRecordPayment;
-
-  const columns = useMemo<ColumnDef<Vendor>[]>(() => {
-    const cols: ColumnDef<Vendor>[] = [
-      {
-        id: "name",
-        header: "Name",
-        flex: true,
-        minWidth: "12rem",
-        maxWidth: "16rem",
-        cell: (v) => (
+  const columns = useMemo<ColumnDef<VendorListRow>[]>(() => [
+    {
+      id: "name",
+      header: "Name",
+      flex: true,
+      minWidth: "12rem",
+      sortField: "name",
+      sortable: true,
+      cell: (v) => (
+        <div className="flex min-w-0 items-center gap-2">
           <span className="truncate font-medium text-foreground" title={toTitleCase(v.name)}>{toTitleCase(v.name)}</span>
-        ),
-        sortField: "name",
-        sortable: true,
-        searchable: true,
-      },
-      {
-        id: "phone",
-        header: "Phone",
-        width: "8rem",
-        cell: (v) =>
-          v.phone ? (
-            <span className="inline-flex items-center gap-1 truncate font-mono text-xs text-muted-foreground" title={v.phone}>
-              <Phone className="h-3 w-3 shrink-0" />
-              <span className="truncate">{v.phone}</span>
-            </span>
-          ) : (
-            <span className="text-muted-foreground">—</span>
-          ),
-        sortField: "phone",
-        sortable: true,
-      },
-      {
-        id: "opening",
-        header: "Opening",
-        width: "8rem",
-        align: "right",
-        cell: (v) => <Money paise={v.opening_balance ?? 0} muted />,
-        sortField: "opening_balance_paise",
-        sortable: true,
-      },
-      {
-        id: "outstanding",
-        header: "Outstanding",
-        width: "8rem",
-        align: "right",
-        cell: (v) =>
-          v.id in outstandings ? (
-            <Money
-              paise={outstandings[v.id]}
-              negative={outstandings[v.id] < 0}
-            />
-          ) : (
-            <span className="text-xs text-muted-foreground">…</span>
-          ),
-      },
-    ];
+          {!v.is_active ? <Badge variant="muted" size="sm">Archived</Badge> : null}
+        </div>
+      ),
+    },
+    {
+      id: "phone",
+      header: "Phone",
+      width: "8rem",
+      sortField: "phone",
+      sortable: true,
+      cell: (v) => <span className="font-mono text-xs text-muted-foreground">{v.phone ?? "—"}</span>,
+    },
+    {
+      id: "payable",
+      header: "Payable",
+      width: "8.5rem",
+      align: "right",
+      sortField: "outstanding_paise",
+      sortable: true,
+      cell: (v) => <Money paise={v.outstanding_paise} balance="payable" />,
+    },
+  ], []);
 
-    if (canEdit) {
-      cols.push({
-        id: "actions",
-        header: "",
-        width: "3.5rem",
-        align: "right",
-        cell: (v) => (
-          <ActionMenu
-            label={`Actions for ${v.name}`}
-            items={[
-              { label: v.is_active ? "Archive" : "Restore", icon: Archive, danger: v.is_active, onSelect: () => setArchiveConfirmVendor(v) },
-            ]}
-          />
-        ),
-      });
-    }
-
-    if (canPay) {
-      cols.push({
-        id: "action",
-        header: "",
-        width: "5rem",
-        align: "right",
-        cell: (v) => (
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            icon={Banknote}
-            onClick={() => handlePay(v)}
-          >
-            Pay
-          </Button>
-        ),
-      });
-    }
-
-    return cols;
-  }, [canPay, canEdit, outstandings]);
-
-  const rowClassName = (v: Vendor) => (v.is_active ? "" : "opacity-60");
+  const rowActions = (v: VendorListRow) => (
+    <div className="flex items-center gap-1">
+      <Button type="button" size="xs" variant="outline" icon={Banknote} onClick={() => setPayTarget(v)}>
+        Pay
+      </Button>
+      <ActionMenu
+        label={`Actions for ${v.name}`}
+        items={[{ label: v.is_active ? "Archive" : "Restore", icon: Archive, danger: v.is_active, onSelect: () => setArchiveTarget(v) }]}
+      />
+    </div>
+  );
 
   useFocusShortcut({ key: "F2", selector: '[data-shortcut="search"]', description: "Focus search" });
   useShortcut({
@@ -204,79 +122,114 @@ export function VendorList({
     scope: "page",
     description: "Refresh list",
     onMatch: () => {
-      void vendorMetrics.refetch();
+      void list.refetch();
+      void metrics.refetch();
     },
   });
-  useShortcut({
-    key: "F6",
-    scope: "page",
-    description: "New vendor",
-    onMatch: () => {
-      if (canCreate && onCreate) onCreate();
-    },
-  });
+  useShortcut({ key: "F6", scope: "page", description: "New vendor", onMatch: () => { if (isOwner) setCreating(true); } });
+
+  const m = metrics.data;
+  const narrowed = query.dues !== "" || query.archived !== "";
+  const clearFilters = () => {
+    list.setSearch("");
+    setQuery({ q: "", dues: "", archived: "" });
+  };
+  const toggle = (key: "dues" | "archived") => setQuery({ [key]: query[key] ? "" : "1" });
 
   return (
-  <Skeleton name="vendors-list" loading={vendorMetrics.isLoading} select="viewport" className="min-h-0 flex-1 [&>[data-boneyard-content]]:h-full">
-    <div className="flex h-full min-h-0 flex-col gap-3">
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-        <MetricCard icon={Truck} label="Total">
-          {vendorMetrics.data?.total ?? "—"}
-        </MetricCard>
-        <MetricCard icon={CircleCheck} label="Active" tone="success">
-          {vendorMetrics.data?.active ?? "—"}
-        </MetricCard>
-        <MetricCard icon={Archive} label="Inactive">
-          {vendorMetrics.data?.inactive ?? "—"}
-        </MetricCard>
-      </div>
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
+      <PageHeader
+        title="Vendors"
+        titleAddon={list.isLoading || list.error ? null : <Badge variant="muted" size="sm">{list.total}</Badge>}
+        actions={isOwner ? (
+          <Button type="button" size="sm" icon={Truck} onClick={() => setCreating(true)} shortcut="F6">
+            New vendor
+          </Button>
+        ) : null}
+      />
+
+      <SummaryLine
+        loading={metrics.isLoading}
+        error={metrics.error}
+        onRetry={() => void metrics.refetch()}
+        segments={m ? [
+          { label: "Vendors", value: m.active },
+          { label: "Payable", value: <Money paise={m.payable_total} /> },
+          { label: "With dues", value: m.with_dues_count },
+        ] : []}
+      />
 
       <DataList
-        source={serverSource}
+        source={list}
         columns={columns}
         keyExtractor={(v) => v.id}
-        searchPlaceholder="Search by name or phone…"
-        emptyState={({ hasActiveFilter }) => (
-          <EmptyState
-            icon={Truck}
-            title={hasActiveFilter ? "No matches" : "No vendors yet"}
-            description={
-              hasActiveFilter
-                ? "Nothing matches your search. Try a different query."
-                : "Add the first vendor to start receiving stock and tracking payables."
-            }
-            primary={
-              canCreate ? (
-                <Button type="button" onClick={onCreate} icon={Truck}>
-                  Add Vendor
-                </Button>
-              ) : undefined
-            }
-          />
-        )}
-        onRowClick={onSelect ? (v) => onSelect(v) : undefined}
-        rowClassName={rowClassName}
-        actions={
-          canCreate ? (
-            <Button type="button" variant="primary" size="sm" icon={Truck} onClick={onCreate} shortcut="F6">
-              New Vendor
-            </Button>
-          ) : null
-        }
+        searchPlaceholder="Search name or phone…"
         fill
-        className="surface-sunken shadow-none"
+        onRowClick={(v) => setHash(routes.vendor(v.id))}
+        rowClassName={(v) => (v.is_active ? "" : "opacity-60")}
+        rowActions={isOwner ? rowActions : undefined}
+        emptyState={({ hasActiveFilter }) =>
+          hasActiveFilter || narrowed ? (
+            <EmptyState
+              title="No vendors match"
+              description="Try clearing your search or filters."
+              primary={<Button type="button" variant="outline" onClick={clearFilters}>Clear filters</Button>}
+            />
+          ) : isOwner ? (
+            <EmptyState
+              icon={Truck}
+              title="No vendors yet"
+              description="Add the suppliers you buy from to track what the shop owes them."
+              primary={<Button type="button" variant="outline" icon={Truck} onClick={() => setCreating(true)}>New vendor</Button>}
+            />
+          ) : (
+            <EmptyState icon={Truck} title="No vendors yet" description="Ask the owner to add suppliers." />
+          )
+        }
+        toolbar={
+          <>
+            <Button type="button" size="sm" variant={query.dues ? "secondary" : "outline"} aria-pressed={query.dues === "1"} onClick={() => toggle("dues")}>
+              Has balance
+            </Button>
+            <Button type="button" size="sm" variant={query.archived ? "secondary" : "outline"} aria-pressed={query.archived === "1"} onClick={() => toggle("archived")}>
+              Show archived{m ? ` (${m.inactive})` : ""}
+            </Button>
+          </>
+        }
       />
 
+      <InlineDialog open={creating} onClose={() => setCreating(false)} title="New vendor" size="md">
+        {creating ? (
+          <VendorForm
+            onSaved={(v) => {
+              setCreating(false);
+              void invalidateVendorViews(queryClient);
+              toast.success(`${toTitleCase(v.name)} added`);
+              setHash(routes.vendor(v.id));
+            }}
+            onCancel={() => setCreating(false)}
+          />
+        ) : null}
+      </InlineDialog>
+
+      <InlineDialog open={payTarget !== null} onClose={() => setPayTarget(null)} title={`Pay vendor · ${payTarget ? toTitleCase(payTarget.name) : ""}`} size="md">
+        {payTarget ? <PaymentForm vendor={payTarget} onSaved={() => setPayTarget(null)} onCancel={() => setPayTarget(null)} /> : null}
+      </InlineDialog>
+
       <ConfirmDialog
-        open={archiveConfirmVendor !== null}
-        title={archiveConfirmVendor?.is_active ? "Archive this vendor?" : "Restore this vendor?"}
-        body={archiveConfirmVendor?.is_active ? `${archiveConfirmVendor.name} will be hidden from search. Existing records are kept.` : `${archiveConfirmVendor?.name} will be visible again.`}
-        confirmLabel={archiveConfirmVendor?.is_active ? "Archive" : "Restore"}
-        destructive={archiveConfirmVendor?.is_active ?? false}
-        onConfirm={() => { if (archiveConfirmVendor) { void handleArchive(archiveConfirmVendor); setArchiveConfirmVendor(null); } }}
-        onCancel={() => setArchiveConfirmVendor(null)}
+        open={archiveTarget !== null}
+        title={archiveTarget?.is_active ? "Archive this vendor?" : "Restore this vendor?"}
+        body={archiveTarget?.is_active
+          ? `${archiveTarget.name} will be hidden from the inward picker. Inward bills and payments are kept.`
+          : `${archiveTarget?.name ?? ""} will show in the inward picker again.`}
+        confirmLabel={archiveTarget?.is_active ? "Archive" : "Restore"}
+        destructive={archiveTarget?.is_active ?? false}
+        onConfirm={() => {
+          if (archiveTarget) void toggleArchive(archiveTarget);
+          setArchiveTarget(null);
+        }}
+        onCancel={() => setArchiveTarget(null)}
       />
     </div>
-  </Skeleton>
   );
 }

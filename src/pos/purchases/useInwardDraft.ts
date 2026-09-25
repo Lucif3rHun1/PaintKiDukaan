@@ -172,9 +172,11 @@ export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [highlightedRowId, setHighlightedRowId] = useState<string | null>(null);
   const [zeroCostWarned, setZeroCostWarned] = useState(false);
-  const [vendorId, setVendorId] = useState<InwardVendor>(
-    () => getPref<number | null>("inward:lastVendor", null) ?? undefined,
-  );
+  // "New inward" from a vendor's page opens `#/inward/new?vendor=<id>`.
+  const [vendorId, setVendorId] = useState<InwardVendor>(() => {
+    const fromLink = Number(new URLSearchParams(window.location.hash.split("?")[1]).get("vendor"));
+    return fromLink > 0 ? fromLink : (getPref<number | null>("inward:lastVendor", null) ?? undefined);
+  });
   const [billNumber, setBillNumber] = useState("");
   const [billDate, setBillDate] = useState(todayLocalYyyymmdd);
   const [notes, setNotes] = useState("");

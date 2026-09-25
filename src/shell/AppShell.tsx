@@ -78,6 +78,7 @@ function hasPageHeader(route: Route): boolean {
     case "settings":
     case "day-close":
     case "customers":
+    case "vendors":
     case "sales":
     case "inward":
       return true;

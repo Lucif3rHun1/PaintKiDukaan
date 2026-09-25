@@ -7,6 +7,7 @@ import type {
   ListQuery,
   NewVendor,
   Vendor,
+  VendorLedger,
   VendorOutstanding,
   VendorPayment,
   VendorUpdate,
@@ -16,7 +17,13 @@ export interface VendorMetrics {
   total: number;
   active: number;
   inactive: number;
+  /** Sum owed to active vendors with dues (advances excluded). */
+  payable_total: number;
+  with_dues_count: number;
 }
+
+/** A list row: the vendor plus what the shop owes them now. */
+export type VendorListRow = Vendor & { outstanding_paise: number };
 
 export async function createVendor(payload: NewVendor): Promise<Vendor> {
   return invoke<Vendor>("create_vendor", { payload });
@@ -32,8 +39,18 @@ export async function listVendors(
   });
 }
 
-export async function listVendorsPaged(query: ListQuery): Promise<ListPage<Vendor>> {
-  return invoke<ListPage<Vendor>>("cmd_list_vendors_paged", { query });
+export async function listVendorsPaged(query: ListQuery): Promise<ListPage<VendorListRow>> {
+  return invoke<ListPage<VendorListRow>>("cmd_list_vendors_paged", { query });
+}
+
+/** `null` when no vendor has this id. */
+export async function getVendor(id: number): Promise<Vendor | null> {
+  return invoke<Vendor | null>("get_vendor", { id });
+}
+
+/** Empty from/to mean unbounded. */
+export async function fetchVendorLedger(id: number, from: string, to: string): Promise<VendorLedger> {
+  return invoke<VendorLedger>("cmd_vendor_ledger", { vendor_id: id, from_date: from || null, to_date: to || null });
 }
 
 export async function listVendorMetrics(): Promise<VendorMetrics> {

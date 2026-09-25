@@ -121,3 +121,14 @@ export function LedgerTable({ ledger, loading, error, onRetry, debitLabel, credi
     />
   );
 }
+
+const rupees = (paise: number) => (paise / 100).toFixed(2);
+
+/** The rows on screen (Opening b/f, entries, Closing) in rupees for Export. */
+export function ledgerExportRows(l: LedgerData): string[][] {
+  return [
+    ["", "", "", "Opening balance b/f", "", "", "", rupees(l.opening)],
+    ...l.entries.map((e) => [e.date, e.type, e.ref ?? "", e.particulars ?? "", e.mode ?? "", rupees(e.debit), rupees(e.credit), rupees(e.balance)]),
+    ["", "", "", "Closing balance", "", "", "", rupees(l.closing)],
+  ];
+}

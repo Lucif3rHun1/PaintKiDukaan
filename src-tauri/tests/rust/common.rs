@@ -313,6 +313,7 @@ pub fn vendor_payment(vendor_id: i64, amount: i64, mode: &str, date: &str) -> Ve
         mode: mode.into(),
         date: date.into(),
         notes: None,
+        reference: None,
     }
 }
 
@@ -468,71 +469,16 @@ pub fn assert_app_error_msg<T: std::fmt::Debug>(result: AppResult<T>, expected_m
     })
 }
 
-// ---- Vendor payment replication ------------------------------------------
-//
-// The production `record_vendor_payment` Tauri command is inline (no
-// `_impl(db, &user, payload)` export), so the validation and the INSERT are
-// mirrored here. The outstanding it returns is NOT mirrored — it comes from
-// production `compute_outstanding_tx`, the same call the command makes.
+// ---- Vendor payments ------------------------------------------------------
 
-/// Validate and persist a vendor payment, returning the new outstanding.
-/// Mirrors `record_vendor_payment` (commands/vendor_ledger.rs:101) without the
-/// `tauri::State` lookup.
+/// Record a vendor payment, returning the new outstanding.
 pub fn record_vendor_payment_impl(
     db: &Db,
     user: &User,
     payload: VendorPayment,
 ) -> AppResult<i64> {
-    if payload.amount <= 0 {
-        return Err(AppError::Validation("amount must be > 0".into()));
-    }
-    if payload.mode.trim().is_empty() {
-        return Err(AppError::Validation("mode is required".into()));
-    }
-    let now = chrono::Utc::now().timestamp_millis();
-    let date_ms = chrono::NaiveDate::parse_from_str(&payload.date, "%Y-%m-%d")
-        .ok()
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|t| t.and_utc().timestamp_millis())
-        .unwrap_or(now);
-    // Compute outstanding inside the same transaction (not after commit).
-    // Calling `vendor_outstanding_in_db(db, ...)` from inside the closure
-    // would re-acquire `db.conn` and deadlock (the closure already holds
-    // the lock).
-    db.with_tx(|tx| {
-        let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM vendors WHERE id = ?1)",
-                rusqlite::params![payload.vendor_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if !exists {
-            return Err(AppError::NotFound(format!(
-                "vendor {}",
-                payload.vendor_id
-            )));
-        }
-        tx.execute(
-            "INSERT INTO vendor_payments (vendor_id, purchase_id, mode, amount_paise, reference, note, created_at, created_by) \
-             VALUES (?1, NULL, ?2, ?3, NULL, ?4, ?5, ?6)",
-            rusqlite::params![
-                payload.vendor_id,
-                payload.mode,
-                payload.amount,
-                payload.notes,
-                date_ms,
-                user.id,
-            ],
-        )?;
-        Ok(
-            paintkiduakan_lib::commands::vendor_ledger::compute_outstanding_tx(
-                tx,
-                payload.vendor_id,
-            )?
-            .outstanding,
-        )
-    })
+    paintkiduakan_lib::commands::vendor_ledger::record_vendor_payment_impl(db, user, payload)
+        .map(|o| o.outstanding)
 }
 
 /// Guard for the above: the fixture vendor and both inline tests of

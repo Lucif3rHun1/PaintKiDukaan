@@ -42,7 +42,7 @@ export { ConcernCard, type ConcernCardProps, type ConcernCardItem, type ConcernS
 export { DonutCard, type DonutCardProps, type DonutSegment } from "./DonutCard";
 export { TrendChartCard, type TrendChartCardProps } from "./TrendChartCard";
 export { MetricCard, type MetricCardProps } from "./MetricCard";
-export { LedgerTable, type LedgerTableProps, type LedgerEntry, type LedgerData } from "./LedgerTable";
+export { LedgerTable, ledgerExportRows, type LedgerTableProps, type LedgerEntry, type LedgerData } from "./LedgerTable";
 export { StockStatusBadge } from "./StockStatusBadge";
 export { DownloadMenu } from "./DownloadMenu";
 export { Field } from "./Field";
