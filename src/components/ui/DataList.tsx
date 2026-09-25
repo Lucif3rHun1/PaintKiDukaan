@@ -171,7 +171,26 @@ function flattenRows<T>(
   return items;
 }
 
-function alignClass(align?: "left" | "right" | "center"): string {
+// ponytail: cellStyle = { width, minWidth, flex } computed from ColumnDef.
+// Flex columns (1fr equivalent) need `flex: 1 1 0` with minWidth to fill space.
+// Fixed columns need `width` + `minWidth` (same value) so they don't shrink.
+// Exported with alignClass so a footer row can line up with the columns.
+export function cellStyle<T>(col: ColumnDef<T>): React.CSSProperties | undefined {
+  if (col.flex) {
+    return {
+      flex: "1 1 0",
+      minWidth: col.minWidth ?? "0",
+      width: col.minWidth ?? "0",
+      ...(col.maxWidth ? { maxWidth: col.maxWidth } : {}),
+    };
+  }
+  if (col.width) {
+    return { width: col.width, minWidth: col.width, flex: "0 0 auto" };
+  }
+  return { flex: "0 1 auto", minWidth: 0 };
+}
+
+export function alignClass(align?: "left" | "right" | "center"): string {
   if (align === "right") return "text-right tabular-nums";
   if (align === "center") return "text-center";
   return "text-left";
@@ -301,24 +320,6 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
 
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
-
-  // ponytail: cellStyle = { width, minWidth, flex } computed from ColumnDef.
-  // Flex columns (1fr equivalent) need `flex: 1 1 0` with minWidth to fill space.
-  // Fixed columns need `width` + `minWidth` (same value) so they don't shrink.
-  function cellStyle(col: ColumnDef<T>): React.CSSProperties | undefined {
-    if (col.flex) {
-      return {
-        flex: "1 1 0",
-        minWidth: col.minWidth ?? "0",
-        width: col.minWidth ?? "0",
-        ...(col.maxWidth ? { maxWidth: col.maxWidth } : {}),
-      };
-    }
-    if (col.width) {
-      return { width: col.width, minWidth: col.width, flex: "0 0 auto" };
-    }
-    return { flex: "0 1 auto", minWidth: 0 };
-  }
 
   const flatItems = useMemo(() => flattenRows(rows, groupBy), [rows, groupBy]);
   const dataRowIndices = useMemo(

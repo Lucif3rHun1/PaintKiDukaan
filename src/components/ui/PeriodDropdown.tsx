@@ -52,6 +52,7 @@ function matchPreset(value: PeriodRange): string {
 export function periodLabel(value: PeriodRange): string {
   const label = matchPreset(value);
   if (label !== CUSTOM_KEY) return label.charAt(0).toLowerCase() + label.slice(1);
+  if (value.from === value.to) return formatYyyymmdd(value.from);
   return `${formatYyyymmdd(value.from)} – ${formatYyyymmdd(value.to)}`;
 }
 

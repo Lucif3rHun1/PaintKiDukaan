@@ -13,6 +13,8 @@ const SHELL_TARGET_MIN_ROLE: Readonly<Record<string, Role>> = {
   customers: "cashier",
   vendors: "cashier",
   "sales-report": "owner",
+  "reports-stock": "owner",
+  "reports-outstanding": "owner",
   "day-close": "owner",
   settings: "owner",
   "settings-shop": "owner",

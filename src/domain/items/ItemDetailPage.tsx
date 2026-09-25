@@ -31,7 +31,7 @@ import { formatDateTime, formatDateTimeFull } from "../../lib/date";
 import { useHashQuery, withLastQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { INLINE_ERROR_META } from "../../lib/query";
-import { recordHref, routes } from "../../lib/routes";
+import { recordHref, reportBack, routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 import type { Role } from "../../lib/security/state";
 import { seedLabels } from "../../barcodes/seed";
@@ -52,7 +52,7 @@ const KIND_LABEL: Record<string, string> = { sale: "Sale", return: "Return", pur
 export function ItemDetailPage({ id, role }: Props) {
   const isOwner = role === "owner";
   const canEdit = role !== "cashier";
-  const [query, setQuery] = useHashQuery({ loc: "", opening: "" });
+  const [query, setQuery] = useHashQuery({ loc: "", opening: "", ref: "" });
   const locationId = query.loc ? Number(query.loc) : null;
   const [page, setPage] = useState(0);
   const [adjusting, setAdjusting] = useState(false);
@@ -78,7 +78,7 @@ export function ItemDetailPage({ id, role }: Props) {
   }).data ?? [];
 
   const unit = item?.sell_unit || "pcs";
-  const back = { label: "Items", href: withLastQuery(routes.items) };
+  const back = reportBack(query.ref, { label: "Items", href: withLastQuery(routes.items) });
   const printLabels = (line: { qty: number; line1?: string | null; line2?: string | null } = { qty: 1 }) => {
     if (item) void seedLabels([{ item_id: id, ...line }], `Item ${item.sku_code ?? item.name}`);
   };

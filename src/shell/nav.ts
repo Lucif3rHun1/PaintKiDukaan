@@ -3,12 +3,14 @@ import type { LucideIcon } from "lucide-react";
 import {
   BarChart3,
   Barcode,
+  Boxes,
   ClipboardCheck,
   HeartPulse,
   LayoutDashboard,
   Package,
   Paintbrush,
   RotateCcw,
+  Scale,
   ScrollText,
   ShoppingCart,
   Truck,
@@ -43,7 +45,9 @@ export const NAV: readonly NavEntry[] = [
   { id: "items", label: "Items", icon: Package, href: routes.items, group: "Stock", alt: "7" },
   { id: "formulas", label: "Shade formulas", icon: Paintbrush, href: routes.formulas, group: "Stock" },
   { id: "barcode-labels", label: "Barcode labels", icon: Barcode, href: routes.labels, group: "Stock", alt: "0" },
-  { id: "sales-report", label: "Sales report", icon: BarChart3, href: routes.reports("sales"), group: "Reports", alt: "5" },
+  { id: "sales-report", label: "Reports", icon: BarChart3, href: routes.reports("sales"), group: "Reports", alt: "5" },
+  { id: "reports-stock", label: "Stock", icon: Boxes, href: routes.reports("inventory"), group: "Reports" },
+  { id: "reports-outstanding", label: "Outstanding", icon: Scale, href: routes.reports("customers"), group: "Reports" },
   // ponytail: one entry per settings category until the two-pane settings hub replaces them with a single "Settings".
   ...SETTINGS_CATEGORIES.map((category) => ({
     id: `settings-${category.id}`,

@@ -22,6 +22,8 @@ const SHELL_TARGETS = [
   "customers",
   "vendors",
   "sales-report",
+  "reports-stock",
+  "reports-outstanding",
   "day-close",
   "settings",
   "settings-shop",
@@ -97,6 +99,8 @@ describe("dashboard role access", () => {
       "customers",
       "vendors",
       "sales-report",
+      "reports-stock",
+      "reports-outstanding",
       "day-close",
       "settings",
       "settings-shop",
@@ -129,6 +133,8 @@ describe("dashboard role access", () => {
     }
     const adminOnly: typeof SHELL_TARGETS[number][] = [
       "sales-report",
+      "reports-stock",
+      "reports-outstanding",
       "day-close",
       "settings",
       "settings-shop",

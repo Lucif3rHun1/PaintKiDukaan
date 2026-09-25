@@ -41,7 +41,7 @@
  *     hardware/scanning, security policy, master health, autostart, bitlocker.
  *
  * Domain→POS cycle-breaking: lib/ipc.ts also exposes a few pos commands
- * (`createInward`, `outstandingReport`) that the domain slice needs but
+ * (`createInward`) that the domain slice needs but
  * can't import from src/pos/api.ts without creating a B→C cycle. Those
  * wrappers live here, not in domain/, precisely so domain callers can use
  * them.
@@ -153,8 +153,4 @@ export type { AppError, UnlockResult };
 // POS API functions used by domain slice (breaks Domain→POS cycle)
 export async function createInward(req: { vendor_id: number | null; date?: string | null; notes?: string | null; lines: Array<{ item_id: number; qty: number; unit_type: string; unit_price_paise: number; location_id: number; purchase_unit_id?: number | null; qty_per_purchase_unit?: number | null }> }): Promise<{ id: number }> {
   return invoke<{ id: number }>("cmd_create_inward", { req });
-}
-
-export async function outstandingReport(): Promise<{ customers: Array<{ customer_id: number; name: string; phone: string | null; outstanding: number; credit_limit: number | null }>; customer_total: number; vendors: Array<{ vendor_id: number; name: string; outstanding: number }>; vendor_total: number }> {
-  return invoke<{ customers: Array<{ customer_id: number; name: string; phone: string | null; outstanding: number; credit_limit: number | null }>; customer_total: number; vendors: Array<{ vendor_id: number; name: string; outstanding: number }>; vendor_total: number }>("cmd_outstanding_report");
 }

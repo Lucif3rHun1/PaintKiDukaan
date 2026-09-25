@@ -24,6 +24,8 @@ export { SearchInput } from "./SearchInput";
 export { DataTable, type ColumnDef as LegacyColumnDef } from "./DataTable";
 export {
   DataList,
+  alignClass,
+  cellStyle,
   type ColumnDef,
   type DataListProps,
   type DataListSource,

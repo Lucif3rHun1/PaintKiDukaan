@@ -16,7 +16,7 @@ import type { ComparisonMetric } from "../../../pos/types";
 import { todayLocalYyyymmdd } from "../../../lib/date";
 import { useMediaQuery } from "../../../lib/hooks/useMediaQuery";
 import { routes } from "../../../lib/routes";
-import { DASH_QUERY_OPTS, HEADER_LINK_CLASS, QueryRegion, Row, chartRange, counterCollected, datesBetween, lineValue, regionState } from "./shared";
+import { DASH_QUERY_OPTS, HEADER_LINK_CLASS, QueryRegion, Row, chartRange, datesBetween, lineValue, regionState } from "./shared";
 import { TopMetricsRow, type TopMetric } from "./TopMetricsRow";
 
 function valuesByDate<T>(rows: readonly T[], dates: readonly string[], dateOf: (row: T) => string, valueOf: (row: T) => number) {
@@ -107,12 +107,12 @@ export function BusinessTab() {
     },
     {
       id: "business-collections",
-      // "Balance" goes on the customer's khata, so it isn't money in hand.
+      // Net sales less what went on credit: the money taken at the counter.
       label: `Counter collected · ${label}`,
       icon: Wallet,
       tone: "success",
       ...regionState(sales),
-      value: s ? <Money paise={counterCollected(s.rows)} className="text-xl font-semibold" /> : null,
+      value: s ? <Money paise={s.grand_total - s.credit_total} className="text-xl font-semibold" /> : null,
       footer: (
         <div className="space-y-1 text-xs">
           <Row label="Khata collected" value={lineValue([payments], () => <Money paise={pay?.received_paise ?? 0} />)} />

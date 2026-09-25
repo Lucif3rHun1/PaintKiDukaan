@@ -4,7 +4,7 @@ import type { Alert } from "../../../domain/alerts";
 import { shiftDaysLocal, todayLocalYyyymmdd } from "../../../lib/date";
 import { alertHref } from "../../components/AlertBell";
 import { dashboardAlerts, dayCloseStatus } from "../Dashboard";
-import { chartRange, counterCollected, datesBetween, sortReorder } from "./shared";
+import { chartRange, datesBetween, sortReorder } from "./shared";
 
 const alert = (id: number, patch: Partial<Alert> = {}): Alert => ({
   id,
@@ -71,11 +71,6 @@ describe("dashboard figures", () => {
       { id: 4, current_qty: -2, min_stock: 5 },
     ];
     expect(sortReorder(rows).map((r) => r.id)).toEqual([4, 2, 3, 1]);
-  });
-
-  it("counts counter takings without the khata (balance) mode", () => {
-    const row = (by_mode: { mode: string; amount: number }[]) => ({ date: "", bill_count: 0, grand_total: 0, total_discount: 0, by_mode });
-    expect(counterCollected([row([{ mode: "cash", amount: 500 }, { mode: "balance", amount: 300 }]), row([{ mode: "upi", amount: 200 }])])).toBe(700);
   });
 
   it("widens Today to 7 days and All time to 30 for the chart", () => {

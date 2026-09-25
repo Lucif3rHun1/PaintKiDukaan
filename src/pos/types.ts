@@ -230,6 +230,8 @@ export interface DailySalesRow {
   bill_count: number;
   grand_total: number;
   total_discount: number;
+  /** Unpaid part of the day's net total: by_mode + credit_total = grand_total. */
+  credit_total: number;
   by_mode: ModeTotal[];
 }
 
@@ -239,6 +241,7 @@ export interface DailySalesReport {
   rows: DailySalesRow[];
   grand_total: number;
   total_discount: number;
+  credit_total: number;
   bill_count: number;
 }
 
@@ -249,6 +252,7 @@ export interface StockRow {
   location_id: number;
   location_name: string;
   qty: number;
+  unit: string;
   reorder_level: number;
 }
 
@@ -260,7 +264,6 @@ export interface StockGroupRow {
 
 export interface StockReport {
   by_location: StockRow[];
-  low_stock: StockRow[];
   by_group: StockGroupRow[];
 }
 
@@ -290,12 +293,12 @@ export interface OutstandingReportCustomer {
   name: string;
   phone: string | null;
   outstanding: number;
-  credit_limit: number | null;
 }
 
 export interface VendorOutstanding {
   vendor_id: number;
   name: string;
+  phone: string | null;
   outstanding: number;
 }
 

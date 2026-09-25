@@ -30,7 +30,7 @@ import { fyStartLocal, todayLocalYyyymmdd } from "../../lib/date";
 import { useHashQuery, withLastQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { INLINE_ERROR_META, invalidateCustomerViews } from "../../lib/query";
-import { recordHref, routes } from "../../lib/routes";
+import { recordHref, reportBack, routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 import { paymentModeLabel } from "../../pos/sales/SplitPayment";
 import { getCustomer } from "../ipc";
@@ -48,7 +48,7 @@ const KIND_LABEL: Record<CustomerLedgerRow["kind"], string> = { sale: "Bill", re
 
 export function CustomerDetailPage({ id, role }: Props) {
   const queryClient = useQueryClient();
-  const [period, setPeriod] = useHashQuery({ from: fyStartLocal(), to: todayLocalYyyymmdd() });
+  const [period, setPeriod] = useHashQuery({ from: fyStartLocal(), to: todayLocalYyyymmdd(), ref: "" });
   const [dialog, setDialog] = useState<"edit" | "pay" | null>(null);
 
   const customerQ = useQuery({ queryKey: ["customer", id], queryFn: () => getCustomer(id), meta: INLINE_ERROR_META });
@@ -87,7 +87,7 @@ export function CustomerDetailPage({ id, role }: Props) {
 
   const customer = customerQ.data;
   const billed = ledgerQ.data?.rows.reduce((sum, r) => sum + (r.kind === "sale" ? r.debit_paise : 0), 0);
-  const back = { label: "Customers", href: withLastQuery(routes.customers) };
+  const back = reportBack(period.ref, { label: "Customers", href: withLastQuery(routes.customers) });
   const newSale = () => setHash(`${routes.newSale}?customer=${id}`);
 
   useShortcut({ key: "F4", scope: "page", description: "Edit customer", onMatch: () => { if (customer) setDialog("edit"); } });

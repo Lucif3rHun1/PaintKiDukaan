@@ -85,11 +85,11 @@ export const listDayClose = (limit = 60): Promise<DayClose[]> =>
 export const dailySales = (fromDate: string, toDate: string): Promise<DailySalesReport> =>
   isTauri()
     ? tauriInvoke<DailySalesReport>("cmd_daily_sales", { from_date: fromDate, to_date: toDate })
-    : Promise.resolve({ from_date: fromDate, to_date: toDate, rows: [], grand_total: 0, total_discount: 0, bill_count: 0 });
+    : Promise.resolve({ from_date: fromDate, to_date: toDate, rows: [], grand_total: 0, total_discount: 0, credit_total: 0, bill_count: 0 });
 export const stockReport = (): Promise<StockReport> =>
   isTauri()
     ? tauriInvoke<StockReport>("cmd_stock_report")
-    : Promise.resolve({ by_location: [], low_stock: [], by_group: [] });
+    : Promise.resolve({ by_location: [], by_group: [] });
 export const stockGroupSummary = (): Promise<StockGroupRow[]> =>
   isTauri() ? tauriInvoke<StockGroupRow[]>("cmd_stock_group_summary") : Promise.resolve([]);
 export const salesBreakdown = (fromDate: string, toDate: string): Promise<SalesBreakdown> =>

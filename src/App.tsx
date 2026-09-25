@@ -571,10 +571,7 @@ export default function App() {
           <ErrorBoundary context="Reports">
             <Suspense fallback={<RouteFallback />}>
               <div>
-                <ReportsPage
-                  user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
-                  section={route.section}
-                />
+                <ReportsPage section={route.section} />
               </div>
             </Suspense>
           </ErrorBoundary>

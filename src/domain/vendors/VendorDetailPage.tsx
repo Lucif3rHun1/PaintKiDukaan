@@ -30,7 +30,7 @@ import { fyStartLocal, todayLocalYyyymmdd } from "../../lib/date";
 import { useHashQuery, withLastQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { INLINE_ERROR_META, invalidateVendorViews } from "../../lib/query";
-import { recordHref, routes } from "../../lib/routes";
+import { recordHref, reportBack, routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 import { paymentModeLabel } from "../../pos/sales/SplitPayment";
 import type { VendorLedger } from "../types";
@@ -48,7 +48,7 @@ const KIND_LABEL: Record<VendorLedger["rows"][number]["kind"], string> = { purch
 export function VendorDetailPage({ id, role }: Props) {
   const isOwner = role === "owner";
   const queryClient = useQueryClient();
-  const [period, setPeriod] = useHashQuery({ from: fyStartLocal(), to: todayLocalYyyymmdd() });
+  const [period, setPeriod] = useHashQuery({ from: fyStartLocal(), to: todayLocalYyyymmdd(), ref: "" });
   const [dialog, setDialog] = useState<"edit" | "pay" | null>(null);
 
   const vendorQ = useQuery({ queryKey: ["vendor", id], queryFn: () => getVendor(id), meta: INLINE_ERROR_META });
@@ -86,7 +86,7 @@ export function VendorDetailPage({ id, role }: Props) {
   }, [ledgerQ.data]);
 
   const vendor = vendorQ.data;
-  const back = { label: "Vendors", href: withLastQuery(routes.vendors) };
+  const back = reportBack(period.ref, { label: "Vendors", href: withLastQuery(routes.vendors) });
   const newInward = () => setHash(`${routes.newInward}?vendor=${id}`);
 
   useShortcut({ key: "F4", scope: "page", description: "Edit vendor", onMatch: () => { if (vendor && isOwner) setDialog("edit"); } });

@@ -1,6 +1,7 @@
 /** Typed builders for every page's hash. Parse them back with `parseHash` (src/shell/routing.ts). */
 
 import type { ReportSection } from "../shell/routing";
+import { withLastQuery } from "./hooks/useHashQuery";
 
 export const routes = {
   dashboard: "#/",
@@ -32,6 +33,16 @@ export const routes = {
   health: "#/health",
   logs: "#/logs",
 } as const;
+
+/**
+ * Back link for a page opened from a report row (`?ref=<section>`): it returns to
+ * that report with the period it was showing. Any other page gets `fallback`.
+ */
+export function reportBack<T>(ref: string, fallback: T): { label: string; href: string } | T {
+  return ref === "sales" || ref === "inventory" || ref === "customers"
+    ? { label: "Reports", href: withLastQuery(routes.reports(ref)) }
+    : fallback;
+}
 
 /** The page a ledger row opens, or null when its record has no page (payments, adjustments). */
 export function recordHref(kind: string, id: number): string | null {

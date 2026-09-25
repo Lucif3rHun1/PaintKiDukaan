@@ -29,7 +29,7 @@ import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { formatDateTime, shiftDaysLocal, todayLocalYyyymmdd } from "../../lib/date";
 import type { Sale } from "../types";
 import { setHash } from "../../lib/navigate";
-import { routes } from "../../lib/routes";
+import { reportBack, routes } from "../../lib/routes";
 import {
   safeDownloadSalePdfById,
   safePrintSaleById,
@@ -143,6 +143,7 @@ export function SalesListPage({ onCreate }: Props) {
     kind: "",
     unpaid: "",
     q: "",
+    ref: "",
   });
   const draftItems = useDraftItemCount("sale");
   const [convertTarget, setConvertTarget] = useState<Sale | null>(null);
@@ -230,6 +231,7 @@ export function SalesListPage({ onCreate }: Props) {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
       <PageHeader
+        back={reportBack(query.ref, undefined)}
         title="Sales"
         titleAddon={list.isLoading || list.error ? null : <Badge variant="muted" size="sm">{list.total}</Badge>}
         actions={

@@ -27,6 +27,8 @@ pub struct DailySalesRow {
     pub bill_count: i64,
     pub grand_total: i64,
     pub total_discount: i64,
+    /// Left unpaid at the counter. `by_mode` + `credit_total` = `grand_total`.
+    pub credit_total: i64,
     pub by_mode: Vec<ModeTotal>,
 }
 
@@ -43,9 +45,15 @@ pub struct DailySalesReport {
     pub rows: Vec<DailySalesRow>,
     pub grand_total: i64,
     pub total_discount: i64,
+    pub credit_total: i64,
     pub bill_count: i64,
 }
 
+/// Bills count on their bill date at their original value; a return counts
+/// on the return date, as Close Day does (`day_close.rs`). `create_sale_return`
+/// shrinks `sales.total` by the refund and `paid_amount` by its non-`balance`
+/// share, so the original bill is the current one plus its refunds. A
+/// `balance` refund pays nothing out: it lowers the credit, not a mode.
 pub fn daily_sales(
     db: &Db,
     from_date: &str,
@@ -53,86 +61,80 @@ pub fn daily_sales(
 ) -> Result<DailySalesReport, ReportsError> {
     db.with_conn(|c| -> Result<DailySalesReport, ReportsError> {
         let mut stmt = c.prepare(
-            "SELECT s.date AS day,
-                    COUNT(*) AS bills,
-                    SUM(total) AS grand_total,
-                    SUM(bill_discount) AS total_discount
-             FROM sales s
-             WHERE status = 'final' AND s.date BETWEEN ?1 AND ?2
+            "WITH r AS (
+                 SELECT sr.sale_id, sr.date, sr.refund_total_paise AS refund,
+                        COALESCE((SELECT SUM(srp.amount_paise) FROM sale_return_payments srp
+                                  WHERE srp.sale_return_id = sr.id AND srp.mode = 'balance'), 0) AS to_dues
+                 FROM sale_returns sr JOIN sales s ON s.id = sr.sale_id
+                 WHERE s.status = 'final'
+             ),
+             per_sale AS (SELECT sale_id, SUM(refund) AS refund, SUM(to_dues) AS to_dues FROM r GROUP BY sale_id)
+             SELECT day, SUM(bills), SUM(gross), SUM(discount), SUM(credit) FROM (
+                 SELECT s.date AS day, 1 AS bills,
+                        s.total + COALESCE(ps.refund, 0) AS gross,
+                        s.bill_discount AS discount,
+                        s.total - s.paid_amount + COALESCE(ps.to_dues, 0) AS credit
+                 FROM sales s LEFT JOIN per_sale ps ON ps.sale_id = s.id
+                 WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
+                 UNION ALL
+                 SELECT date, 0, -refund, 0, -to_dues FROM r WHERE date BETWEEN ?1 AND ?2
+             )
              GROUP BY day ORDER BY day ASC",
         )?;
         let agg_rows = stmt.query_map(params![from_date, to_date], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
+            Ok(DailySalesRow {
+                date: r.get(0)?,
+                bill_count: r.get(1)?,
+                grand_total: r.get(2)?,
+                total_discount: r.get(3)?,
+                credit_total: r.get(4)?,
+                by_mode: Vec::new(),
+            })
         })?;
-        let mut by_date: std::collections::BTreeMap<String, (i64, i64, i64, Vec<ModeTotal>)> =
+        let mut by_date: std::collections::BTreeMap<String, DailySalesRow> =
             std::collections::BTreeMap::new();
         for r in agg_rows {
-            let (d, bills, gt, disc) = r?;
-            by_date.insert(d, (bills, gt, disc, Vec::new()));
+            let row = r?;
+            by_date.insert(row.date.clone(), row);
         }
 
         let mut stmt2 = c.prepare(
-            // `create_sale_return` decrements the original `sales.total`, so
-            // `grand_total` above is already net of refunds. The mode split has
-            // to follow the same rule — refunds are charged back to the day of
-            // the bill they reverse — or the two halves of one report disagree.
-            "SELECT s.date AS day, sp.mode AS mode, sp.amount_paise AS amt
-             FROM sales s
-             JOIN sale_payments sp ON sp.sale_id = s.id
-             WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
-             UNION ALL
-             SELECT s.date AS day, srp.mode AS mode, -srp.amount_paise AS amt
-             FROM sale_returns sr
-             JOIN sales s ON s.id = sr.sale_id
-             JOIN sale_return_payments srp ON srp.sale_return_id = sr.id
-             WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2",
+            "SELECT day, mode, SUM(amt) FROM (
+                 SELECT s.date AS day, sp.mode AS mode, sp.amount_paise AS amt
+                 FROM sales s
+                 JOIN sale_payments sp ON sp.sale_id = s.id
+                 WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
+                 UNION ALL
+                 SELECT sr.date, srp.mode, -srp.amount_paise
+                 FROM sale_returns sr
+                 JOIN sales s ON s.id = sr.sale_id
+                 JOIN sale_return_payments srp ON srp.sale_return_id = sr.id
+                 WHERE s.status = 'final' AND srp.mode <> 'balance' AND sr.date BETWEEN ?1 AND ?2
+             )
+             GROUP BY day, mode ORDER BY day, mode",
         )?;
         let mode_rows = stmt2.query_map(params![from_date, to_date], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
+                ModeTotal { mode: r.get(1)?, amount: r.get(2)? },
             ))
         })?;
         for r in mode_rows {
-            let (d, mode, amt) = r?;
-            if let Some(entry) = by_date.get_mut(&d) {
-                if let Some(existing) = entry.3.iter_mut().find(|x| x.mode == mode) {
-                    existing.amount += amt;
-                } else {
-                    entry.3.push(ModeTotal { mode, amount: amt });
-                }
+            let (d, mode) = r?;
+            if let Some(row) = by_date.get_mut(&d) {
+                row.by_mode.push(mode);
             }
         }
 
-        let mut rows: Vec<DailySalesRow> = Vec::new();
-        let mut grand_total: i64 = 0;
-        let mut total_discount: i64 = 0;
-        let mut bill_count: i64 = 0;
-        for (d, (bills, gt, disc, modes)) in by_date.into_iter() {
-            grand_total += gt;
-            total_discount += disc;
-            bill_count += bills;
-            rows.push(DailySalesRow {
-                date: d,
-                bill_count: bills,
-                grand_total: gt,
-                total_discount: disc,
-                by_mode: modes,
-            });
-        }
+        let rows: Vec<DailySalesRow> = by_date.into_values().collect();
         Ok(DailySalesReport {
             from_date: from_date.into(),
             to_date: to_date.into(),
+            grand_total: rows.iter().map(|r| r.grand_total).sum(),
+            total_discount: rows.iter().map(|r| r.total_discount).sum(),
+            credit_total: rows.iter().map(|r| r.credit_total).sum(),
+            bill_count: rows.iter().map(|r| r.bill_count).sum(),
             rows,
-            grand_total,
-            total_discount,
-            bill_count,
         })
     })
 }
@@ -149,6 +151,8 @@ pub struct StockRow {
     pub location_id: i64,
     pub location_name: String,
     pub qty: f64,
+    /// The sell unit's code (`pcs` when unset), as stock movements resolve it.
+    pub unit: String,
     pub reorder_level: f64,
 }
 
@@ -162,7 +166,6 @@ pub struct StockGroupRow {
 #[derive(Debug, Clone, Serialize)]
 pub struct StockReport {
     pub by_location: Vec<StockRow>,
-    pub low_stock: Vec<StockRow>,
     pub by_group: Vec<StockGroupRow>,
 }
 
@@ -199,11 +202,12 @@ pub fn stock_report(db: &Db) -> Result<StockReport, ReportsError> {
         {
             let mut stmt = c.prepare(
                 "SELECT sb.item_id, i.sku_code, COALESCE(b.name || ' · ' || i.name, i.name), sb.location_id, l.name, sb.qty,
-                        i.min_stock
+                        i.min_stock, COALESCE(su.code, 'pcs')
                  FROM stock_balances sb
                  JOIN items i ON i.id = sb.item_id
                  LEFT JOIN brands b ON b.id = i.brand_id
                  JOIN locations l ON l.id = sb.location_id
+                 LEFT JOIN sale_units su ON su.id = i.sell_unit_id
                  ORDER BY COALESCE(b.name || ' · ' || i.name, i.name), l.name",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -215,6 +219,7 @@ pub fn stock_report(db: &Db) -> Result<StockReport, ReportsError> {
                     location_name: r.get(4)?,
                     qty: r.get(5)?,
                     reorder_level: r.get(6)?,
+                    unit: r.get(7)?,
                 })
             })?;
             for r in rows {
@@ -224,16 +229,9 @@ pub fn stock_report(db: &Db) -> Result<StockReport, ReportsError> {
                 }
             }
         }
-        let low_stock: Vec<StockRow> = by_location
-            .iter()
-            .filter(|r| r.reorder_level > 0.0 && r.qty <= r.reorder_level)
-            .cloned()
-            .collect();
-
         let by_group = stock_groups_query(c)?;
         Ok(StockReport {
             by_location,
-            low_stock,
             by_group,
         })
     })
@@ -255,6 +253,7 @@ pub struct CustomerOutstanding {
 pub struct VendorOutstanding {
     pub vendor_id: i64,
     pub name: String,
+    pub phone: Option<String>,
     pub outstanding: i64,
 }
 
@@ -296,8 +295,8 @@ pub fn outstanding_report(db: &Db) -> Result<OutstandingReport, ReportsError> {
         let mut ven_total: i64 = 0;
         {
             let mut stmt = c.prepare(&format!(
-                "SELECT id, name, outstanding
-                 FROM (SELECT v.id, v.name, {} AS outstanding FROM vendors v)
+                "SELECT id, name, phone, outstanding
+                 FROM (SELECT v.id, v.name, v.phone, {} AS outstanding FROM vendors v)
                  WHERE outstanding > 0
                  ORDER BY outstanding DESC, name",
                 crate::commands::vendors::OUTSTANDING_SQL
@@ -306,7 +305,8 @@ pub fn outstanding_report(db: &Db) -> Result<OutstandingReport, ReportsError> {
                 Ok(VendorOutstanding {
                     vendor_id: r.get(0)?,
                     name: r.get(1)?,
-                    outstanding: r.get(2)?,
+                    phone: r.get(2)?,
+                    outstanding: r.get(3)?,
                 })
             })?;
             for r in rows {
@@ -433,15 +433,27 @@ pub fn sales_breakdown(
             // alias: SQLite resolves a GROUP BY name against input columns
             // first, and `items.brand` (the denormalized, usually-NULL name
             // column) shadows the alias — collapsing every brand into one row.
+            // A returned line comes off on the return date, as in `daily_sales`.
             let mut stmt = c.prepare(
                 "SELECT COALESCE(NULLIF(b.name, ''), 'Unbranded') AS brand,
-                        COALESCE(SUM(si.qty), 0) AS total_qty,
-                        CAST(COALESCE(SUM(MAX(0, CAST(ROUND(si.qty * si.price) AS INTEGER) - si.line_discount)), 0) AS INTEGER) AS total_value
-                 FROM sale_items si
-                 JOIN sales s ON s.id = si.sale_id
-                 LEFT JOIN items i ON i.id = si.item_id
+                        COALESCE(SUM(x.qty), 0) AS total_qty,
+                        CAST(COALESCE(SUM(x.value), 0) AS INTEGER) AS total_value
+                 FROM (
+                     SELECT si.item_id, si.qty,
+                            MAX(0, CAST(ROUND(si.qty * si.price) AS INTEGER) - si.line_discount) AS value
+                     FROM sale_items si
+                     JOIN sales s ON s.id = si.sale_id
+                     WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
+                     UNION ALL
+                     SELECT si.item_id, -rl.qty, -rl.refund_paise
+                     FROM sale_return_lines rl
+                     JOIN sale_returns sr ON sr.id = rl.sale_return_id
+                     JOIN sales s ON s.id = sr.sale_id
+                     JOIN sale_items si ON si.id = rl.sale_item_id
+                     WHERE s.status = 'final' AND sr.date BETWEEN ?1 AND ?2
+                 ) x
+                 LEFT JOIN items i ON i.id = x.item_id
                  LEFT JOIN brands b ON b.id = i.brand_id
-                 WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
                  GROUP BY COALESCE(NULLIF(b.name, ''), 'Unbranded')
                  ORDER BY total_value DESC, brand",
             )?;
@@ -456,17 +468,27 @@ pub fn sales_breakdown(
         };
 
         let by_customer_type = {
-            // SUM(s.total) is net of refunds — `create_sale_return` decrements
-            // the bill in place — so this agrees with `daily_sales.grand_total`
-            // rendered beside it.
+            // The `daily_sales` rule, so the types add up to its net sales: a
+            // bill at its original value (`create_sale_return` shrinks
+            // `s.total` in place) on its date, a return on the return date.
             let mut stmt = c.prepare(
                 "SELECT COALESCE(NULLIF(t.name, ''), 'Walk-in') AS type_name,
-                        COUNT(*) AS bill_count,
-                        CAST(COALESCE(SUM(s.total), 0) AS INTEGER) AS total_value
-                 FROM sales s
-                 LEFT JOIN customers cu ON cu.id = s.customer_id
+                        SUM(x.bills) AS bill_count,
+                        CAST(COALESCE(SUM(x.value), 0) AS INTEGER) AS total_value
+                 FROM (
+                     SELECT s.customer_id, 1 AS bills,
+                            s.total + COALESCE((SELECT SUM(sr.refund_total_paise) FROM sale_returns sr
+                                                WHERE sr.sale_id = s.id), 0) AS value
+                     FROM sales s
+                     WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
+                     UNION ALL
+                     SELECT s.customer_id, 0, -sr.refund_total_paise
+                     FROM sale_returns sr
+                     JOIN sales s ON s.id = sr.sale_id
+                     WHERE s.status = 'final' AND sr.date BETWEEN ?1 AND ?2
+                 ) x
+                 LEFT JOIN customers cu ON cu.id = x.customer_id
                  LEFT JOIN customer_types t ON t.id = cu.customer_type_id
-                 WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
                  GROUP BY type_name
                  ORDER BY total_value DESC, type_name",
             )?;
@@ -1080,20 +1102,16 @@ pub struct ComparisonMetricsReport {
     pub avg_bill_value: ComparisonMetric,
 }
 
-fn sum_sales(db: &Db, from_date: &str, to_date: &str) -> Result<(i64, i64), ReportsError> {
-    db.with_conn(|c| -> Result<(i64, i64), ReportsError> {
-        let row = c.query_row(
-            "SELECT COALESCE(SUM(total), 0), COUNT(*) FROM sales
-             WHERE status = 'final' AND date(date) BETWEEN ?1 AND ?2",
-            params![from_date, to_date],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-        )?;
-        Ok(row)
-    })
+/// One day's net sales and bill count, by the `daily_sales` rule (a return
+/// counts on its own date), so the dashboard's badge compares the figure it
+/// sits beside.
+fn sum_sales(db: &Db, date: &str) -> Result<(i64, i64), ReportsError> {
+    let day = daily_sales(db, date, date)?;
+    Ok((day.grand_total, day.bill_count))
 }
 
 pub fn comparison_metrics(db: &Db, ref_date: &str) -> Result<ComparisonMetricsReport, ReportsError> {
-    let (cur_total, cur_bills) = sum_sales(db, ref_date, ref_date)?;
+    let (cur_total, cur_bills) = sum_sales(db, ref_date)?;
     let prev_date: String = db.with_conn(|c| -> Result<String, ReportsError> {
         c.query_row(
             "SELECT date(?1, '-1 day')",
@@ -1102,7 +1120,7 @@ pub fn comparison_metrics(db: &Db, ref_date: &str) -> Result<ComparisonMetricsRe
         )
         .map_err(ReportsError::from)
     })?;
-    let (prev_total, prev_bills) = sum_sales(db, &prev_date, &prev_date)?;
+    let (prev_total, prev_bills) = sum_sales(db, &prev_date)?;
 
     fn delta(current: i64, previous: i64) -> ComparisonMetric {
         let change_pct = if previous == 0 {
@@ -1404,19 +1422,28 @@ mod tests {
     }
 
     fn sell(db: &Db, date: &str, amt: i64, mode: &str) -> i64 {
+        bill(db, date, None, amt, &[(mode, amt)])
+    }
+
+    fn splits(modes: &[(&str, i64)]) -> Vec<PaymentSplit> {
+        modes
+            .iter()
+            .map(|(mode, amount)| PaymentSplit { mode: (*mode).into(), amount: *amount })
+            .collect()
+    }
+
+    /// A one-line bill of `amt`, paid by `modes` (the rest on credit).
+    fn bill(db: &Db, date: &str, customer_id: Option<i64>, amt: i64, modes: &[(&str, i64)]) -> i64 {
         sales::create_final_bill(
             db,
             1,
             NewSale {
-                customer_id: None,
+                customer_id,
                 kind: "final".into(),
                 date: Some(date.into()),
                 bill_discount: 0,
-                paid_amount: amt,
-                payment_modes: vec![PaymentSplit {
-                    mode: mode.into(),
-                    amount: amt,
-                }],
+                paid_amount: modes.iter().map(|m| m.1).sum(),
+                payment_modes: splits(modes),
                 validity_days: None,
                 acknowledge_flag: false,
                 lines: vec![CartLine {
@@ -1468,55 +1495,80 @@ mod tests {
         assert_eq!(d1_upi, 200);
     }
 
+    /// Returns `refund` of the bill's only line on `date`, refunded by `modes`.
+    fn return_on(db: &Db, sale_id: i64, date: &str, refund: i64, modes: &[(&str, i64)]) {
+        let sale_item_id: i64 = db
+            .with_conn(|c| {
+                c.query_row("SELECT id FROM sale_items WHERE sale_id = ?1", params![sale_id], |r| r.get(0))
+            })
+            .expect("sale item");
+        let customer_id: Option<i64> = db
+            .with_conn(|c| {
+                c.query_row("SELECT customer_id FROM sales WHERE id = ?1", params![sale_id], |r| r.get(0))
+            })
+            .expect("sale");
+        sales::create_sale_return(
+            db,
+            1,
+            sales::CreateSaleReturnPayload {
+                sale_id,
+                customer_id,
+                date: Some(date.into()),
+                reason: None,
+                payment_modes: splits(modes),
+                owner_pin: String::new(),
+                lines: vec![sales::CreateSaleReturnLine {
+                    sale_item_id,
+                    item_id: Some(1),
+                    qty: 1.0,
+                    refund_paise: refund,
+                    shade_note: None,
+                }],
+            },
+        )
+        .expect("return");
+    }
+
     #[test]
-    fn daily_sales_mode_split_nets_out_returns() {
-        // A refund decrements the original `sales.total` in place, so that
-        // day's `grand_total` drops. The mode split has to drop with it, or the
-        // two halves of one report disagree by the refund amount.
+    fn daily_sales_modes_plus_credit_equal_the_day_total() {
+        // B19 and Q4: a return counts on the return date, as Close Day does,
+        // and every day reconciles: Σ by_mode + credit_total = grand_total.
         let db = crate::db::Db::open_in_memory().expect("mem db");
         seed(&db);
-        db.with_conn(|c| -> anyhow::Result<()> {
+        db.with_conn(|c| {
             c.execute(
                 "INSERT INTO stock_balances (item_id, location_id, qty, last_movement_id, updated_at)
                  VALUES (1, 1, 10, NULL, 0)",
                 [],
-            )?;
-            Ok(())
+            )
         })
         .unwrap();
-        let sale_id = sell(&db, "2026-06-19", 1000, "cash");
+        let cash_bill = bill(&db, "2026-06-19", None, 1000, &[("cash", 1000)]);
+        let credit_bill = bill(&db, "2026-06-19", Some(2), 2000, &[("upi", 500)]);
+        // Same-day cash refund.
+        return_on(&db, cash_bill, "2026-06-19", 300, &[("cash", 300)]);
+        // Later return on the part-credit bill: 200 paid out, 600 off the dues.
+        return_on(&db, credit_bill, "2026-06-21", 800, &[("cash", 200), ("balance", 600)]);
 
-        // Exactly what `create_sale_return` writes: refund rows dated later,
-        // plus an in-place decrement of the original bill.
-        db.with_conn(|c| -> anyhow::Result<()> {
-            c.execute(
-                "INSERT INTO sale_returns (sale_id, refund_total_paise, no, date, created_at, created_by)
-                 VALUES (?1, 300, 'RET-0001', '2026-06-24', 0, 1)",
-                params![sale_id],
-            )?;
-            let return_id = c.last_insert_rowid();
-            c.execute(
-                "INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at, created_by)
-                 VALUES (?1, 'cash', 300, 0, 1)",
-                params![return_id],
-            )?;
-            c.execute(
-                "UPDATE sales SET total = total - 300, paid_amount = paid_amount - 300 WHERE id = ?1",
-                params![sale_id],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+        let report = daily_sales(&db, "2026-06-19", "2026-06-21").expect("report");
+        for row in &report.rows {
+            let modes: i64 = row.by_mode.iter().map(|m| m.amount).sum();
+            assert_eq!(modes + row.credit_total, row.grand_total, "day {}", row.date);
+            assert!(row.by_mode.iter().all(|m| m.mode != "balance"), "a dues refund is not a payment mode");
+        }
+        let day = |d: &str| report.rows.iter().find(|r| r.date == d).expect("row");
+        let d1 = day("2026-06-19");
+        assert_eq!((d1.bill_count, d1.grand_total, d1.credit_total), (2, 2700, 1500));
+        let d3 = day("2026-06-21");
+        assert_eq!((d3.bill_count, d3.grand_total, d3.credit_total), (0, -800, -600));
+        assert_eq!(report.rows.len(), 2, "no row for a day with neither bills nor returns");
+        // Over the whole range the report equals the bills as they stand now.
+        assert_eq!(report.grand_total, 700 + 1200);
+        assert_eq!(report.credit_total, 900);
 
-        let report = daily_sales(&db, "2026-06-19", "2026-06-19").expect("report");
-        assert_eq!(report.grand_total, 700);
-        let cash = report.rows[0]
-            .by_mode
-            .iter()
-            .find(|m| m.mode == "cash")
-            .expect("cash mode")
-            .amount;
-        assert_eq!(cash, 700, "mode split must be net of the refund");
+        // The bill's own day alone keeps its original value.
+        let first = daily_sales(&db, "2026-06-19", "2026-06-19").expect("report");
+        assert_eq!(first.grand_total, 2700);
     }
 
     #[test]
@@ -1545,6 +1597,7 @@ mod tests {
                  VALUES ('PINV-0001',1,1,5000,1,0,0)",
                 [],
             )?;
+            c.execute("UPDATE vendors SET phone = '9845012345' WHERE id = 1", [])?;
             Ok(())
         })
         .unwrap();
@@ -1559,6 +1612,7 @@ mod tests {
         // Vendors.
         assert_eq!(rep.vendors.len(), 1);
         assert_eq!(rep.vendor_total, 5000);
+        assert_eq!(rep.vendors[0].phone.as_deref(), Some("9845012345"));
     }
 
     #[test]
@@ -1622,6 +1676,48 @@ mod tests {
 
         let rep = expense_summary(&db, "2026-06-19", "2026-06-20").expect("summary");
         assert_eq!(rep.grand_total, 300_000, "must sum cash_out_paise, not the always-zero expenses_paise");
+    }
+
+    #[test]
+    fn a_return_counts_on_its_own_date_across_the_sales_report() {
+        // Q4: the customer-type and brand cards and the dashboard's
+        // today-vs-yesterday badge follow `daily_sales`.
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        seed(&db);
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO stock_balances (item_id, location_id, qty, last_movement_id, updated_at)
+                 VALUES (1, 1, 10, NULL, 0)",
+                [],
+            )
+        })
+        .unwrap();
+        let credit_bill = bill(&db, "2026-06-19", Some(2), 2000, &[("upi", 500)]);
+        let _ = sell(&db, "2026-06-20", 500, "cash");
+        return_on(&db, credit_bill, "2026-06-20", 800, &[("cash", 200), ("balance", 600)]);
+
+        for (from, to) in [("2026-06-19", "2026-06-19"), ("2026-06-20", "2026-06-20"), ("2026-06-19", "2026-06-20")] {
+            let net = daily_sales(&db, from, to).expect("daily").grand_total;
+            let by_type: i64 = sales_breakdown(&db, from, to)
+                .expect("breakdown")
+                .by_customer_type
+                .iter()
+                .map(|t| t.total_value)
+                .sum();
+            assert_eq!(by_type, net, "{from}..{to}");
+        }
+        let brand = |from, to| {
+            let rep = sales_breakdown(&db, from, to).expect("breakdown");
+            let row = rep.by_brand.into_iter().find(|b| b.brand == "AsianPaints").expect("brand");
+            (row.total_qty, row.total_value)
+        };
+        assert_eq!(brand("2026-06-19", "2026-06-19"), (1.0, 2000));
+        assert_eq!(brand("2026-06-20", "2026-06-20"), (0.0, -300));
+
+        // Today 500 sold − 800 returned; yesterday the bill's original 2000.
+        let cmp = comparison_metrics(&db, "2026-06-20").expect("comparison");
+        assert_eq!((cmp.sales.current, cmp.sales.previous), (-300, 2000));
+        assert_eq!((cmp.bills.current, cmp.bills.previous), (1, 1));
     }
 
     #[test]
@@ -1773,7 +1869,7 @@ mod tests {
             .find(|r| r.item_id == 1)
             .expect("item1 row");
         assert_eq!(item1.qty, 1.0);
-        assert!(rep.low_stock.iter().any(|r| r.item_id == 1));
+        assert_eq!(item1.unit, "pcs", "no sell unit set falls back to pcs");
         // Group row exists with brand AsianPaints.
         assert!(rep.by_group.iter().any(|g| g.group == "AsianPaints"));
     }

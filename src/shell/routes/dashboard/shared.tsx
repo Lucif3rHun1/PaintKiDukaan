@@ -3,7 +3,6 @@ import { type ReactNode } from "react";
 import { LoadError, Skeleton, SkeletonRow, periodLabel, type PeriodRange } from "../../../components/ui";
 import { localYyyymmdd, shiftDaysLocal } from "../../../lib/date";
 import { INLINE_ERROR_META } from "../../../lib/query";
-import type { DailySalesRow } from "../../../pos/types";
 
 /** A card header's "All" / "View all" link. */
 export const HEADER_LINK_CLASS = "text-xs font-medium text-primary hover:underline";
@@ -96,11 +95,6 @@ export function datesBetween(from: string, to: string): string[] {
     if (ymd > to) return dates;
     dates.push(ymd);
   }
-}
-
-/** Money taken at the counter: every bill payment mode except "balance", which goes on the customer's khata. */
-export function counterCollected(rows: readonly DailySalesRow[]): number {
-  return rows.reduce((sum, row) => sum + row.by_mode.reduce((s, m) => (m.mode === "balance" ? s : s + m.amount), 0), 0);
 }
 
 /** Reorder order: negative stock, then out of stock, then the lowest quantity against its minimum. */

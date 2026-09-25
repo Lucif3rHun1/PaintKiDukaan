@@ -56,6 +56,7 @@ describe("PeriodDropdown", () => {
     expect(periodLabel({ from: "2026-02-04", to: "2026-02-10" })).toBe("last 7 days");
     expect(periodLabel({ from: "2025-04-01", to: "2026-02-10" })).toBe("this FY");
     expect(periodLabel({ from: "2025-12-30", to: "2026-01-02" })).toBe("30 Dec 2025 – 2 Jan");
+    expect(periodLabel({ from: "2026-01-02", to: "2026-01-02" })).toBe("2 Jan");
   });
 
   it("resolves All time to a range commands accept", () => {
