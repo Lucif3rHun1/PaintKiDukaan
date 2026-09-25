@@ -206,7 +206,6 @@ export const ACL = {
   "cmd_read_session_logs": "owner" as Role,
   "cmd_update_check": "stocker" as Role,
   "cmd_update_apply": "stocker" as Role,
-  "cmd_update_pending": "stocker" as Role,
   "cmd_current_target": "owner" as Role,
   "cmd_quit_app": "stocker" as Role,
   "cmd_request_data_wipe": "owner" as Role,

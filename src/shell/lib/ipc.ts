@@ -127,7 +127,6 @@ export interface BackupStatus {
 
 export const cmdUpdateCheck = () => invoke<UpdatePromptKind>("cmd_update_check");
 export const cmdUpdateApply = () => invoke<void>("cmd_update_apply");
-export const cmdUpdatePending = () => invoke<UpdatePromptKind>("cmd_update_pending");
 export const cmdCurrentTarget = () => invoke<string>("cmd_current_target");
 export const cmdQuitApp = () => invoke<void>("cmd_quit_app");
 

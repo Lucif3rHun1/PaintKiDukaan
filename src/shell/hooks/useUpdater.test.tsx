@@ -9,7 +9,6 @@ vi.mock("@tauri-apps/api/app", () => ({
   getVersion: vi.fn().mockResolvedValue("0.3.2"),
 }));
 vi.mock("@/shell/lib/ipc", () => ({
-  cmdQuitApp: vi.fn(),
   cmdUpdateApply: vi.fn(),
   cmdUpdateCheck: vi.fn(),
 }));
@@ -23,7 +22,6 @@ describe("useUpdater", () => {
     vi.mocked(getVersion).mockResolvedValue("0.3.2");
     vi.mocked(updaterIpc.cmdUpdateCheck).mockResolvedValue({ kind: "upToDate" });
     vi.mocked(updaterIpc.cmdUpdateApply).mockResolvedValue(undefined);
-    vi.mocked(updaterIpc.cmdQuitApp).mockResolvedValue(undefined);
   });
 
   it("checks once when the unlocked flow becomes enabled", async () => {
@@ -42,7 +40,7 @@ describe("useUpdater", () => {
     await waitFor(() => expect(result.current.currentVersion).toBe("0.3.2"));
   });
 
-  it("applies the pending update before requesting graceful shutdown", async () => {
+  it("applies the pending update without a separate quit call", async () => {
     // Given: an available update is loaded into the hook.
     vi.mocked(updaterIpc.cmdUpdateCheck).mockResolvedValue({
       kind: "updateAvailable",
@@ -55,12 +53,8 @@ describe("useUpdater", () => {
     // When: the required restart action is used.
     await act(() => result.current.apply());
 
-    // Then: the update is prepared before the app follows its shutdown choke-point.
+    // Then: Rust owns exit/relaunch; the hook only asks it to apply.
     expect(updaterIpc.cmdUpdateApply).toHaveBeenCalledTimes(1);
-    expect(updaterIpc.cmdQuitApp).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(updaterIpc.cmdUpdateApply).mock.invocationCallOrder[0]).toBeLessThan(
-      vi.mocked(updaterIpc.cmdQuitApp).mock.invocationCallOrder[0],
-    );
   });
 
   it("does not overwrite updateAvailable with checkFailed when a manual recheck fails", async () => {
@@ -78,7 +72,7 @@ describe("useUpdater", () => {
     expect(result.current.pending).toEqual({ kind: "updateAvailable", version: "0.3.3", notes: null });
   });
 
-  it("does not overwrite checkFailed with upToDate", async () => {
+  it("clears checkFailed when a later check succeeds", async () => {
     // Given: the automatic check failed.
     const checkSpy = vi.mocked(updaterIpc.cmdUpdateCheck)
       .mockRejectedValueOnce(new Error("network unavailable"))
@@ -89,7 +83,7 @@ describe("useUpdater", () => {
     // When: a later check reports no available update.
     await act(() => result.current.check());
 
-    // Then: the unresolved failure remains visible.
-    expect(result.current.pending).toEqual({ kind: "checkFailed", reason: "network unavailable" });
+    // Then: the stale failure is replaced.
+    expect(result.current.pending).toEqual({ kind: "upToDate" });
   });
 });

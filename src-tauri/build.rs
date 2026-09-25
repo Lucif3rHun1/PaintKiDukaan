@@ -1,7 +1,13 @@
 fn main() {
     tauri_build::build();
-    let pubkey = std::env::var("TAURI_UPDATER_PUBKEY")
-        .expect("Set TAURI_UPDATER_PUBKEY before building");
+    // Release builds must embed the real key. Dev/test builds get an empty key:
+    // the app runs, and any update install fails signature verification.
+    println!("cargo:rerun-if-env-changed=TAURI_UPDATER_PUBKEY");
+    let pubkey = match std::env::var("TAURI_UPDATER_PUBKEY") {
+        Ok(k) => k,
+        Err(_) if std::env::var("PROFILE").as_deref() != Ok("release") => String::new(),
+        Err(e) => panic!("Set TAURI_UPDATER_PUBKEY before building: {e}"),
+    };
     println!("cargo:rustc-env=TAURI_UPDATER_PUBKEY={pubkey}");
 
     // RU-1 RBAC codegen: commands.toml -> Rust drift-check + TS ACL.

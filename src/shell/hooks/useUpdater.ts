@@ -4,27 +4,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { UpdatePromptKind } from "@/domain/types";
 import { extractError } from "@/lib/extractError";
 import { toast } from "@/lib/feedback/toast";
-import {
-  cmdQuitApp,
-  cmdUpdateApply,
-  cmdUpdateCheck,
-} from "@/shell/lib/ipc";
+import { cmdUpdateApply, cmdUpdateCheck } from "@/shell/lib/ipc";
 
 export interface UpdaterController {
   readonly pending: UpdatePromptKind;
   readonly currentVersion: string;
   readonly check: () => Promise<UpdatePromptKind>;
   readonly apply: () => Promise<void>;
-}
-
-function mergePending(previous: UpdatePromptKind, incoming: UpdatePromptKind): UpdatePromptKind {
-  if (previous.kind === "updateAvailable") {
-    return incoming.kind === "updateAvailable" ? incoming : previous;
-  }
-  if (previous.kind === "checkFailed" && incoming.kind === "upToDate") {
-    return previous;
-  }
-  return incoming;
 }
 
 export function useUpdater(enabled = true): UpdaterController {
@@ -35,11 +21,13 @@ export function useUpdater(enabled = true): UpdaterController {
   const check = useCallback(async (): Promise<UpdatePromptKind> => {
     try {
       const result = await cmdUpdateCheck();
-      setPending((previous) => mergePending(previous, result));
+      // Rust already keeps a known updateAvailable across failed/stale checks.
+      setPending(result);
       return result;
     } catch (error) {
       const failed: UpdatePromptKind = { kind: "checkFailed", reason: extractError(error) };
-      setPending((previous) => mergePending(previous, failed));
+      // IPC itself failed: don't drop a known mandatory update.
+      setPending((previous) => (previous.kind === "updateAvailable" ? previous : failed));
       toast.error(`Update check failed: ${failed.reason}`);
       return failed;
     }
@@ -47,8 +35,8 @@ export function useUpdater(enabled = true): UpdaterController {
 
   const apply = useCallback(async (): Promise<void> => {
     try {
+      // Only returns on failure: success exits into the installer (Windows) or relaunches (macOS).
       await cmdUpdateApply();
-      await cmdQuitApp();
     } catch (error) {
       toast.error(`Update could not be applied: ${extractError(error)}`);
     }

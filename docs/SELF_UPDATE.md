@@ -17,7 +17,7 @@ plugin owns:
 - Minisign signature verification (Ed25519 under the hood; Minisign box
   format on the wire)
 - Download progress events
-- Install (NSIS `/S` on Windows, `tauri_current_app` swap on macOS, in-process
+- Install (NSIS passive `/P /UPDATE` on Windows, `tauri_current_app` swap on macOS, in-process
   rename on Linux AppImage)
 - Cross-platform atomic-swap-or-rollback policy
 
@@ -226,14 +226,18 @@ there is no skip branch).
    plugin surfaces an error and aborts.
 4. **Install.** On the next plugin `install()` call (called from
    `cmd_update_apply` after the user confirms), the plugin:
-   - **Windows:** extracts the zip and runs the NSIS installer with `/S`
-     flags; rollback is delegated to NSIS.
+   - **Windows:** launches the NSIS installer in passive mode (`/P /UPDATE`,
+     progress window, no prompts) and exits the app; the installer relaunches
+     it. Before exiting, `release_job_kill_on_close` (lib.rs) clears
+     KILL_ON_JOB_CLOSE on the app's Job Object, otherwise the app's exit kills
+     the installer. Windows clients on <= 0.4.0 lack this and need one manual
+     install of the fixed release.
    - **macOS:** moves the current `.app` to a temp backup
      (`tauri_current_app`), then moves the new `.app` into place.
    - **Linux AppImage:** in-process `std::fs::rename` to a `tmp_app_image`
      path; restores on extract error.
-5. **Process exit + relaunch.** After install, the plugin calls
-   `app.exit(0)`. The OS or installer relaunches the new binary.
+5. **Process exit + relaunch.** Windows: the installer relaunches the new
+   binary. macOS: `cmd_update_apply` calls `app.restart()` after install.
 
 There is **no custom splash, no "Restart to apply?" prompt, no atomic
 `.bak` swap**. The plugin's auto-install path is the only update path.

@@ -23,6 +23,31 @@ pub mod obs;
 #[cfg(target_os = "windows")]
 pub static JOB_OBJECT: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
+/// Drop KILL_ON_JOB_CLOSE from our job. The updater calls this right before it
+/// ShellExecutes the NSIS installer and exits: the installer inherits the job,
+/// and with the flag set our exit closes the last handle and Windows kills it.
+#[cfg(target_os = "windows")]
+pub fn release_job_kill_on_close() {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        JobObjectBasicLimitInformation, SetInformationJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    };
+    let Some(&job) = JOB_OBJECT.get() else { return };
+    let info = JOBOBJECT_BASIC_LIMIT_INFORMATION::default();
+    // SAFETY: `job` is the live handle created in `run()` and never closed.
+    let res = unsafe {
+        SetInformationJobObject(
+            HANDLE(job as *mut _),
+            JobObjectBasicLimitInformation,
+            &info as *const JOBOBJECT_BASIC_LIMIT_INFORMATION as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if let Err(e) = res {
+        log::error!("release_job_kill_on_close: {e}");
+    }
+}
+
 const ALLOWED_LOG_LEVELS: &[&str] = &["error", "warn", "info", "debug", "trace"];
 const MAX_LOG_MSG_LEN: usize = 4096;
 
@@ -78,13 +103,6 @@ fn log_frontend(
 }
 
 pub fn run() {
-    // Ponytail: if this process was launched purely to carry --graceful-quit (because the
-    // running instance that should have received it via single_instance is absent), just exit
-    // fast. NSIS's ExecWait sees an immediate code-0 return.
-    if std::env::args().any(|a| a == "--graceful-quit") {
-        std::process::exit(0);
-    }
-
     // audit(F1): `--pkb-start-minimized` — autostart path on Windows. The
     // process starts, lands in the tray, never shows the window. Frontend
     // remains in its previous phase (typically Locked); the user clicks the
@@ -210,6 +228,12 @@ pub fn run() {
         )
         .manage(commands::auth::AppState::default())
         .setup(move |app| {
+            // NSIS hooks launch us with --graceful-quit. If a primary instance was running,
+            // single_instance already forwarded argv to it and exited this process during
+            // plugin init. Reaching setup means nothing is running, so there is nothing to quit.
+            if std::env::args().any(|a| a == "--graceful-quit") {
+                std::process::exit(0);
+            }
             log::info!("=== PKB session started ===");
             if let Ok(app_data) = app.path().app_data_dir() {
                 let db_n = security::app_paths::db_name();
@@ -363,10 +387,6 @@ pub fn run() {
             }
 
             log::info!("Setup complete");
-
-            let app_state = handle.state::<commands::auth::AppState>();
-            let updater = app_state.inner().updater.clone();
-            updater.start_auto_check(handle.clone());
 
             // Scheduled local backups. Spawns and returns immediately; the
             // first evaluation is one tick away, so startup is untouched.
@@ -607,7 +627,6 @@ pub fn run() {
             scan::scan_target,
             commands::updater::cmd_update_check,
             commands::updater::cmd_update_apply,
-            commands::updater::cmd_update_pending,
             // Tauri plugin updater shims
             commands::updater::cmd_current_target,
             commands::updater::cmd_quit_app,

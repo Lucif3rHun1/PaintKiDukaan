@@ -1,9 +1,8 @@
 //! Tauri 2 updater — auto-update flow (audit 2026-07-21).
 //!
-//! Architecture: the `UpdateCoordinator` owns the long-lived per-app
-//! state for the boot-time auto-check and the apply/pending surface.
-//! One source of truth — boot hook, retry loop, and IPC commands all
-//! read/write the same `UpdatePromptKind`.
+//! Architecture: the `UpdateCoordinator` owns the per-app update state.
+//! The frontend runs one check after unlock (`cmd_update_check`) and
+//! "Restart now" calls `cmd_update_apply`.
 //!
 //! **Auto-update is mandatory.** There is no "skip / remind me later"
 //! branch. When `UpdateAvailable` is the current state, the frontend
@@ -11,8 +10,7 @@
 //!
 //! New surface:
 //! - [`cmd_update_check`]   → [`UpdatePromptKind`]
-//! - [`cmd_update_apply`]   → `()`
-//! - [`cmd_update_pending`] → [`UpdatePromptKind`] (read-only, no fresh check)
+//! - [`cmd_update_apply`]   → never returns on success (installer / relaunch)
 //!
 //! [`cmd_update_check`] routes through the same coordinator and so
 //! inherits retry + state preservation.
@@ -26,8 +24,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tauri::async_runtime::spawn;
-use tauri::{AppHandle, Listener, Manager};
+use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::UpdaterExt;
 
 use crate::commands::auth::AppState;
@@ -46,8 +43,7 @@ pub enum UpdatePromptKind {
 }
 
 /// Per-app coordinator. Stored as `Arc<UpdateCoordinator>` in Tauri-
-/// managed state; `Clone` is a cheap `Arc` clone so the boot hook can
-/// hand a reference to its spawned task.
+/// managed state.
 #[derive(Debug, Clone)]
 pub struct UpdateCoordinator {
     state: Arc<Mutex<UpdatePromptKind>>,
@@ -119,8 +115,17 @@ impl UpdateCoordinator {
         }
         let _g = ApplyGuard(&self.applying);
 
+        // Windows: the plugin ShellExecutes the NSIS installer then exit(0)s.
+        // Setting on_before_exit replaces the plugin default, so keep its cleanup.
+        let handle = app.clone();
         let updater = app
-            .updater()
+            .updater_builder()
+            .on_before_exit(move || {
+                #[cfg(target_os = "windows")]
+                crate::release_job_kill_on_close();
+                handle.cleanup_before_exit();
+            })
+            .build()
             .map_err(|e| AppError::Internal(format!("updater handle: {e}")))?;
         let update = updater
             .check()
@@ -134,20 +139,11 @@ impl UpdateCoordinator {
         update
             .install(&bytes)
             .map_err(|e| AppError::Internal(format!("updater install: {e}")))?;
-        Ok(())
+        // Windows never gets here (the installer relaunches us). macOS swapped
+        // the .app in place; relaunch into it.
+        app.restart()
     }
 
-    /// Spawn the boot-time check. Non-blocking; updates `state` in place
-    /// as retries progress. Also registers Tauri event listeners for the
-    /// updater-plugin channel (v1 event names kept for parity; v2 plugin
-    /// emits them only on the JS side, so the Rust listeners are best-
-    /// effort — see `subscribe_plugin_events`).
-    pub fn start_auto_check(self: Arc<Self>, app: AppHandle) {
-        subscribe_plugin_events(&app);
-        spawn(async move {
-            let _ = self.run_check(&app).await;
-        });
-    }
 }
 
 impl Default for UpdateCoordinator {
@@ -193,32 +189,6 @@ async fn do_check_with_retry(app: &AppHandle) -> Result<UpdatePromptKind, String
     Err(last_err.unwrap_or_else(|| "updater check failed".into()))
 }
 
-// ponytail: tauri-plugin-updater v2 only emits these events on the JS
-// side; the Rust listener wiring is structural so a future plugin upgrade
-// that exposes them gets picked up without a coordinator change. EventIds
-// are kept alive by storing them in a process-lifetime OnceLock.
-const UPDATER_PLUGIN_EVENTS: &[&str] = &[
-    "tauri://update-available",
-    "tauri://update-downloaded",
-    "tauri://update-install",
-    "tauri://update-error",
-];
-
-fn subscribe_plugin_events(app: &AppHandle) {
-    use std::sync::OnceLock;
-    static IDS: OnceLock<parking_lot::Mutex<Vec<tauri::EventId>>> = OnceLock::new();
-    let ids = IDS.get_or_init(|| parking_lot::Mutex::new(Vec::new()));
-    let mut guard = ids.lock();
-    for name in UPDATER_PLUGIN_EVENTS {
-        guard.push(app.listen(*name, move |event| {
-            log::info!(
-                "updater plugin event: id={} payload={:?}",
-                event.id(),
-                event.payload()
-            );
-        }));
-    }
-}
 
 #[tauri::command]
 pub async fn cmd_update_check(
@@ -238,13 +208,6 @@ pub async fn cmd_update_apply(
     state.inner().updater.apply(&app).await
 }
 
-#[tauri::command]
-pub fn cmd_update_pending(
-    state: tauri::State<'_, AppState>,
-) -> Result<UpdatePromptKind, AppError> {
-    ipc_auth::authorize("cmd_update_pending", state.inner())?;
-    Ok(state.inner().updater.current())
-}
 
 /// ACL note: commands.toml lists this as `owner` but the return type is a
 /// bare `&'static str`, so there is no channel to report a denial without a

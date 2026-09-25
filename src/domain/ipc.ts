@@ -26,7 +26,6 @@ import type {
   UpdateFormula,
   FormulaSaleRow,
 } from "./types";
-import { check, Update, type DownloadEvent } from "@tauri-apps/plugin-updater";
 
 // Sequence / billing helpers
 
@@ -140,20 +139,3 @@ export async function listFormulaSales(
   return invoke<FormulaSaleRow[]>("cmd_list_formula_sales", { formula_id: id, ...opts });
 }
 
-export async function checkUpdate(): Promise<Update | null> {
-  return check();
-}
-
-export async function downloadUpdate(
-  update: Update,
-  onEvent?: (progress: DownloadEvent) => void,
-): Promise<void> {
-  await update.download(onEvent);
-}
-
-export async function installUpdate(update: Update): Promise<void> {
-  await update.install();
-}
-
-export type { DownloadEvent };
-export { Update };

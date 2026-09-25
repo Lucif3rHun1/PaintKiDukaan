@@ -61,8 +61,8 @@ Function pkbPreInstall
     ; running — ask it to gracefully quit. The new invocation forwards
     ; `--graceful-quit` via tauri_plugin_single_instance; the existing
     ; instance (if any) handles the ack loop. If there's no instance, the
-    ; argv short-circuit in lib.rs (before Builder.build) exits(0) the
-    ; new process instantly, and ExecWait returns 0.
+    ; new process becomes primary and exits(0) at the top of setup() in
+    ; lib.rs, and ExecWait returns 0.
     ExecWait '"$INSTDIR\paintkiduakan-master.exe" --graceful-quit' $R1
 
     ; poll up to ~10s (20 × 500ms). Bail as soon as it's gone.

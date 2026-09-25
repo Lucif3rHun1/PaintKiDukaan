@@ -893,10 +893,6 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Stocker,
     },
     CommandAcl {
-        name: "cmd_update_pending",
-        min_role: Role::Stocker,
-    },
-    CommandAcl {
         name: "cmd_current_target",
         min_role: Role::Owner,
     },
@@ -1063,8 +1059,8 @@ mod tests {
     fn acl_covers_all_commands() {
         assert_eq!(
             COMMAND_ACL.len(),
-            207,
-            "ACL has {} entries, expected 207",
+            206,
+            "ACL has {} entries, expected 206",
             COMMAND_ACL.len()
         );
     }

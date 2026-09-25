@@ -171,10 +171,8 @@ pub struct AppState {
     /// can show "Tray: unavailable" instead of a silent drop on platforms
     /// where the tray subsystem fails to register.
     pub tray_status: Mutex<&'static str>,
-    /// Mandatory auto-update coordinator (audit 2026-07-21). Boot hook
-    /// spawns the first check via `start_auto_check`; IPC surface reads
-    /// `current()` from `cmd_update_pending` and drives `apply()` from
-    /// `cmd_update_apply`.
+    /// Mandatory auto-update coordinator (audit 2026-07-21). Driven by
+    /// `cmd_update_check` and `cmd_update_apply`.
     pub updater: Arc<UpdateCoordinator>,
 }
 
