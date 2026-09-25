@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, CheckCircle2, Save, Search, Trash2 } from "lucide-react";
-import { invalidateCustomerViews, invalidateList, invalidateSaleDetails, invalidateStockViews } from "@/lib/query/invalidateList";
+import { invalidateCustomerViews, invalidateList, invalidateListMetrics, invalidateSaleDetails, invalidateStockViews } from "@/lib/query/invalidateList";
 
 import { Alert, Button, Card, KbdHint, Money, MoneyInput, PageHeader, QtyInput } from "../../components/ui";
 import { UnsavedChangesModal } from "../../components/ui/UnsavedChangesModal";
@@ -374,7 +374,10 @@ export default function ReturnPage({ user, onBack }: Props) {
       resetDirty();
       void invalidateStockViews(queryClient);
       void invalidateList(queryClient, "cmd_list_sale_returns_paged");
+      void invalidateListMetrics(queryClient, "cmd_sale_returns_period_summary");
       void invalidateList(queryClient, "cmd_list_sales_paged");
+      // A return lowers its bill's total, which the sales summary adds up.
+      void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
       void invalidateSaleDetails(queryClient);
       void invalidateCustomerViews(queryClient);
       setStatus(`Return #${saved} saved`);

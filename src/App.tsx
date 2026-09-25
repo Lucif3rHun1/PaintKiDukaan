@@ -490,10 +490,7 @@ export default function App() {
             <ErrorBoundary context="Sales — return list">
               <Suspense fallback={<RouteFallback />}>
                 <div className="flex h-full flex-col">
-                  <ReturnListPage
-                    onCreate={() => setHash(routes.newReturn)}
-                    onSelect={(id) => setHash(routes.saleReturn(id))}
-                  />
+                  <ReturnListPage onCreate={() => setHash(routes.newReturn)} />
                 </div>
               </Suspense>
             </ErrorBoundary>
@@ -502,7 +499,7 @@ export default function App() {
             <ErrorBoundary context="Sales — return detail">
               <Suspense fallback={<RouteFallback />}>
                 <div>
-                  <ReturnDetailPage id={route.id} onBack={() => setHash(routes.returns)} />
+                  <ReturnDetailPage id={route.id} />
                 </div>
               </Suspense>
             </ErrorBoundary>

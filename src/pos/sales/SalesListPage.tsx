@@ -21,13 +21,13 @@ import {
 import type { ColumnDef } from "../../components/ui";
 import { ConvertToFbillDialog } from "./ConvertDialogs";
 import { INLINE_ERROR_META, useServerListQuery } from "../../lib/query";
-import { getDraft, listSalesPaged, salesPeriodSummary } from "../api";
+import { listSalesPaged, salesPeriodSummary } from "../api";
+import { useDraftItemCount } from "../hooks/useDraftItemCount";
 import { useShortcut } from "../../lib/shortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { formatDateTime, shiftDaysLocal, todayLocalYyyymmdd } from "../../lib/date";
 import type { Sale } from "../types";
-import type { Draft } from "../../domain/types";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
 import {
@@ -45,16 +45,6 @@ const PAGE_SIZE = 25;
 
 const KINDS = [["", "All"], ...Object.entries(KIND_LABEL)] as const;
 
-function draftItemCount(draft: Draft): number {
-  try {
-    const data: unknown = JSON.parse(draft.data_json);
-    if (typeof data !== "object" || data === null || !("lines" in data)) return 0;
-    return Array.isArray(data.lines) ? data.lines.length : 0;
-  } catch {
-    return 0;
-  }
-}
-
 export function SalesListPage({ onCreate }: Props) {
   const [query, setQuery] = useHashQuery({
     from: shiftDaysLocal(6),
@@ -63,16 +53,8 @@ export function SalesListPage({ onCreate }: Props) {
     unpaid: "",
     q: "",
   });
-  const [draftItems, setDraftItems] = useState(0);
+  const draftItems = useDraftItemCount("sale");
   const [convertTarget, setConvertTarget] = useState<Sale | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    void getDraft("sale").then((draft) => {
-      if (!cancelled) setDraftItems(draft ? draftItemCount(draft) : 0);
-    });
-    return () => { cancelled = true; };
-  }, []);
 
   // Bills only: FBills and quotations stay out of the totals.
   const summary = useQuery({

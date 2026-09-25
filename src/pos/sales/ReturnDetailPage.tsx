@@ -1,153 +1,149 @@
-// Return detail page — read-only view of a past return.
+// Return detail — template B: read-only view of a past return, with links to
+// its bill and customer.
 
-import { useEffect, useState } from "react";
-import { ArrowLeft, ExternalLink, Printer, RotateCcw } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Printer, Receipt } from "lucide-react";
 
-import { Badge, Button, Card, EmptyState, Money } from "../../components/ui";
+import { Button, Card, EmptyState, LoadError, Money, PageHeader, Skeleton } from "../../components/ui";
 import { getSaleReturn } from "../../domain/ipc";
 import type { SaleReturn } from "../../domain/types";
-import { formatDateForDisplay } from "../../lib/date";
-import { extractError } from "../../lib/extractError";
-import { safePrintReturnById } from "./printOrDownload";
+import { CustomerChip } from "../../domain/customers/CustomerChip";
+import { computeLineValue } from "@/lib/cartMath";
+import { formatDateTimeFull, formatYyyymmdd } from "../../lib/date";
+import { INLINE_ERROR_META } from "../../lib/query";
+import { useShortcut } from "../../lib/shortcuts";
 import { setHash } from "../../lib/navigate";
-import { Skeleton } from "boneyard-js/react";
+import { routes } from "../../lib/routes";
+import { withLastQuery } from "../../lib/hooks/useHashQuery";
+import { safePrintReturnById } from "./printOrDownload";
+import { paymentModeLabel } from "./SplitPayment";
 
-interface Props {
-  id: number;
-  onBack: () => void;
+export function ReturnDetailPage({ id }: { id: number }) {
+  const back = { label: "Returns", href: withLastQuery(routes.returns) };
+  // Returns never change after they are saved, so nothing invalidates this key.
+  const query = useQuery({ queryKey: ["sale-return", id], queryFn: () => getSaleReturn(id), meta: INLINE_ERROR_META });
+
+  if (query.data) {
+    const refreshError = query.isError ? (
+      <LoadError compact error={query.error} title="Couldn't refresh" onRetry={() => void query.refetch()} className="px-4 pt-3" />
+    ) : null;
+    return <ReturnDetail ret={query.data} back={back} refreshError={refreshError} />;
+  }
+
+  const backButton = (
+    <Button type="button" variant="outline" onClick={() => setHash(back.href)}>
+      Back to returns
+    </Button>
+  );
+  return (
+    <div>
+      <PageHeader back={back} title="Return" />
+      {query.isPending ? (
+        <div className="grid gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_24rem]" role="status" aria-label="Loading return">
+          <Skeleton variant="card" className="h-64" />
+          <Skeleton variant="card" className="h-64" />
+        </div>
+      ) : query.isError ? (
+        <div className="space-y-3 p-4">
+          <LoadError error={query.error} title="Couldn't load this return" onRetry={() => void query.refetch()} />
+          {backButton}
+        </div>
+      ) : (
+        <EmptyState
+          title={`Return #${id} doesn't exist`}
+          description="It may have been typed or linked wrong."
+          primary={backButton}
+        />
+      )}
+    </div>
+  );
 }
 
-export function ReturnDetailPage({ id, onBack }: Props) {
-  const [ret, setRet] = useState<SaleReturn | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+function ReturnDetail({
+  ret,
+  back,
+  refreshError,
+}: {
+  ret: SaleReturn;
+  back: { label: string; href: string };
+  refreshError: ReactNode;
+}) {
+  const [busy, setBusy] = useState(false);
+  const print = () => {
+    if (busy) return;
+    setBusy(true);
+    void safePrintReturnById(ret.id).finally(() => setBusy(false));
+  };
+  useShortcut({ key: "p", ctrl: true, description: "Print", onMatch: print });
 
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    setRet(null);
-    getSaleReturn(id)
-      .then((match) => {
-        if (cancelled) return;
-        if (!match) {
-          setError(`Return #${id} not found.`);
-        }
-        setRet(match);
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        setError(extractError(e));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [id]);
-
-  if (loading) {
-    return (
-      <div className="flex h-64 items-center justify-center text-sm text-muted-foreground">
-        Loading return…
-      </div>
-    );
-  }
-
-  if (error || !ret) {
-    return (
-      <div className="space-y-4">
-        <header className="flex items-center gap-2">
-          <Button type="button" variant="ghost" size="sm" icon={ArrowLeft} onClick={onBack}>
-            Returns
-          </Button>
-        </header>
-        <EmptyState
-          icon={RotateCcw}
-          title="Return not found"
-          description={error ?? `Return #${id} could not be loaded.`}
-          primary={
-            <Button type="button" onClick={onBack}>
-              Back to returns
-            </Button>
-          }
-        />
-      </div>
-    );
-  }
-
-  const refunded = ret.payment_modes.reduce((sum, m) => sum + m.amount, 0);
+  const meta = [
+    formatDateTimeFull(ret.created_at),
+    ret.created_by_name ? `by ${ret.created_by_name}` : null,
+    ret.reason ? `Reason: ${ret.reason}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
-  <Skeleton name="return-detail" loading={loading} select="viewport">
-    <div className="space-y-4">
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <Button type="button" variant="ghost" size="sm" icon={ArrowLeft} onClick={onBack}>
-            Returns
-          </Button>
-          <h1 className="text-base font-semibold text-foreground">
-            Return <span className="font-mono tabular-nums">{ret.no}</span>
-          </h1>
-          <Badge variant="info" size="sm">return</Badge>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            variant="secondary"
-            size="md"
-            icon={Printer}
-            onClick={() => void safePrintReturnById(ret.id)}
-          >
-            Print
-          </Button>
-          {ret.sale_id > 0 ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="md"
-              icon={ExternalLink}
-              onClick={() => (setHash(`#/sales/${ret.sale_id}`))}
-            >
-              View original sale
+    <div>
+      <PageHeader
+        back={back}
+        title={ret.no}
+        description={meta}
+        actions={
+          <>
+            <Button type="button" size="sm" icon={Printer} shortcut="Ctrl+P" disabled={busy} onClick={print}>
+              Print
             </Button>
-          ) : null}
-        </div>
-      </header>
+            <Button type="button" size="sm" variant="outline" icon={Receipt} onClick={() => setHash(routes.sale(ret.sale_id))}>
+              Open bill
+            </Button>
+          </>
+        }
+      />
+      {refreshError}
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_24rem]">
-        <Card as="section" depth="flat" className="space-y-3 p-4">
-          <h2 className="text-sm font-semibold text-foreground">Items</h2>
+      <div className="grid gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_24rem]">
+        <Card as="section" depth="flat" className="min-w-0 space-y-3 p-4">
+          <h2 className="text-sm font-semibold text-foreground">Items ({ret.lines.length})</h2>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
-              <thead className="border-b border-border text-left text-xs uppercase text-muted-foreground">
+              <thead className="border-b border-border text-left text-xs text-muted-foreground">
                 <tr>
-                  <th className="py-2">Item</th>
-                  <th>Qty</th>
-                  <th>Refund</th>
-                  <th>Note</th>
+                  <th className="w-8 py-2 text-center font-medium">#</th>
+                  <th className="py-2 font-medium">Item</th>
+                  <th className="py-2 text-right font-medium">Qty</th>
+                  <th className="py-2 text-right font-medium">Rate</th>
+                  <th className="py-2 text-right font-medium">Refund</th>
                 </tr>
               </thead>
               <tbody>
                 {ret.lines.length === 0 ? (
                   <tr>
-                    <td colSpan={4} className="py-8 text-center text-sm text-muted-foreground">
+                    <td colSpan={5} className="py-8 text-center text-sm text-muted-foreground">
                       No items in this return.
                     </td>
                   </tr>
-                ) : ret.lines.map((line, index) => (
-                  <tr key={`${line.sale_item_id}-${index}`} className="border-b border-border align-middle">
+                ) : null}
+                {ret.lines.map((line, idx) => (
+                  <tr key={`${line.sale_item_id}-${idx}`} className="border-b border-border align-middle">
+                    <td className="py-2 text-center text-xs text-muted-foreground tabular-nums">{idx + 1}</td>
                     <td className="py-2">
-                      <div className="text-sm font-medium text-foreground">{line.item_name}</div>
-                      <div className="font-mono text-xs text-muted-foreground">#{line.sale_item_id}</div>
+                      <div className="font-medium text-foreground">{line.item_name}</div>
+                      {line.shade_note ? (
+                        <div className="text-xs text-muted-foreground">shade {line.shade_note}</div>
+                      ) : null}
                     </td>
-                    <td className="py-2 tabular-nums">{line.qty}</td>
-                    <td className="py-2">
+                    <td className="py-2 text-right tabular-nums">
+                      {line.qty}
+                      {line.unit_type !== "pcs" ? ` ${line.unit_type}` : ""}
+                    </td>
+                    <td className="py-2 text-right">
                       <Money paise={line.refund_paise} />
                     </td>
-                    <td className="py-2 text-muted-foreground">
-                      {line.shade_note ?? "—"}
+                    <td className="py-2 text-right">
+                      <Money paise={computeLineValue(line.qty, line.refund_paise, 0)} />
                     </td>
                   </tr>
                 ))}
@@ -157,54 +153,32 @@ export function ReturnDetailPage({ id, onBack }: Props) {
         </Card>
 
         <div className="space-y-4">
-          <Card as="section" depth="flat" className="space-y-3 p-4">
-            <h2 className="text-sm font-semibold text-foreground">Details</h2>
-            <dl className="space-y-2 text-sm">
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-muted-foreground">Date</dt>
-                <dd className="text-foreground">{formatDateForDisplay(ret.date)}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-muted-foreground">Created</dt>
-                <dd className="text-foreground">{formatDateForDisplay(ret.created_at)}</dd>
-              </div>
-              <div className="flex items-start justify-between gap-3">
-                <dt className="text-muted-foreground">Reason</dt>
-                <dd className="text-right text-foreground">
-                  {ret.reason ?? <span className="text-muted-foreground">—</span>}
-                </dd>
-              </div>
-              {ret.sale_id > 0 ? (
-                <div className="flex items-center justify-between gap-3">
-                  <dt className="text-muted-foreground">Original sale</dt>
-                  <dd className="font-mono text-foreground">#{ret.sale_id}</dd>
-                </div>
-              ) : null}
-            </dl>
+          <Card as="section" depth="flat" className="space-y-2 p-4">
+            <h2 className="text-sm font-semibold text-foreground">Bill &amp; customer</h2>
+            <p className="text-sm">
+              <a className="font-mono text-primary hover:underline" href={routes.sale(ret.sale_id)}>
+                {ret.sale_no}
+              </a>
+              {ret.sale_date ? <span className="text-muted-foreground"> · billed {formatYyyymmdd(ret.sale_date)}</span> : null}
+            </p>
+            <CustomerChip customerId={ret.customer_id} name={ret.customer_name} />
           </Card>
 
-          <Card as="section" depth="raised" className="space-y-3 p-4">
-            <h2 className="text-sm font-semibold text-foreground">Refund breakdown</h2>
-            <div className="space-y-2 text-sm">
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-muted-foreground">Total</span>
-                <Money paise={ret.refund_total} className="text-foreground" />
+          <Card as="section" depth="raised" className="space-y-2 bg-surface-raised p-4 text-sm">
+            <h2 className="font-semibold text-foreground">Refund</h2>
+            {ret.payment_modes.map((m, i) => (
+              <div key={`${m.mode}-${i}`} className="flex items-center justify-between gap-3">
+                <span className="text-muted-foreground">{paymentModeLabel(m.mode)}</span>
+                <Money paise={m.amount} className="text-foreground" />
               </div>
-              {ret.payment_modes.map((m, index) => (
-                <div key={`${m.mode}-${index}`} className="flex items-center justify-between gap-3 text-xs">
-                  <span className="text-muted-foreground capitalize">{m.mode}</span>
-                  <Money paise={m.amount} />
-                </div>
-              ))}
-              <div className="flex items-center justify-between gap-3 border-t border-border pt-2 text-sm font-medium">
-                <span className="text-foreground">Refunded</span>
-                <Money paise={refunded} className="text-success" />
-              </div>
+            ))}
+            <div className="flex items-center justify-between gap-3 border-t border-border pt-2 font-medium">
+              <span className="text-foreground">Total refunded</span>
+              <Money paise={ret.refund_total} className="text-foreground" />
             </div>
           </Card>
         </div>
       </div>
     </div>
-  </Skeleton>
   );
 }

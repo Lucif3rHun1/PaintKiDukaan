@@ -111,7 +111,6 @@ pub const CHECK_ACL: &[(&str, &str)] = &[
     ("cmd_get_sale_return", "cashier"),
     ("cmd_list_sales", "cashier"),
     ("cmd_list_sales_paged", "cashier"),
-    ("cmd_list_sale_returns", "cashier"),
     ("cmd_list_sale_returns_paged", "cashier"),
     ("cmd_sales_period_summary", "cashier"),
     ("cmd_sale_returns_period_summary", "cashier"),

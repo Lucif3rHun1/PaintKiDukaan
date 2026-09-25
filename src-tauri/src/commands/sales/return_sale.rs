@@ -46,6 +46,12 @@ pub struct SaleReturn {
     pub lines: Vec<SaleReturnLine>,
     pub created_at: i64,
     pub created_by: i64,
+    pub created_by_name: Option<String>,
+    pub sale_no: String,
+    pub sale_date: String,
+    pub customer_id: Option<i64>,
+    pub customer_name: Option<String>,
+    pub customer_phone: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,6 +59,8 @@ pub struct SaleReturnLine {
     pub sale_item_id: i64,
     pub item_name: String,
     pub qty: f64,
+    pub unit_type: String,
+    /// Per unit; the line's refund is round(qty * refund_paise).
     pub refund_paise: i64,
     pub shade_note: Option<String>,
 }
@@ -574,168 +582,98 @@ fn sale_item_id_to_item_id(
     )?)
 }
 
-pub(crate) fn row_to_sale_return(
-    c: &rusqlite::Connection,
-    header: &SaleReturnHeader,
-) -> AppResult<SaleReturn> {
+/// One header row per return, with its bill, customer and who recorded it.
+/// Shared by the detail and the list; map rows with `return_header`.
+pub(crate) const RETURN_SELECT: &str = "SELECT sr.id, COALESCE(sr.no, ''), sr.sale_id,
+        COALESCE(sr.date, CAST(sr.created_at AS TEXT)), sr.reason, sr.refund_total_paise,
+        sr.created_at, sr.created_by, u.name, s.no, s.date, s.customer_id, c.name, c.phone
+     FROM sale_returns sr
+     JOIN sales s ON s.id = sr.sale_id
+     LEFT JOIN customers c ON c.id = s.customer_id
+     LEFT JOIN users u ON u.id = sr.created_by";
+
+/// Maps a `RETURN_SELECT` row; lines and tenders are left empty.
+pub(crate) fn return_header(r: &rusqlite::Row) -> rusqlite::Result<SaleReturn> {
+    Ok(SaleReturn {
+        id: r.get(0)?,
+        no: r.get(1)?,
+        sale_id: r.get(2)?,
+        date: r.get(3)?,
+        reason: r.get(4)?,
+        refund_total: r.get(5)?,
+        payment_modes: Vec::new(),
+        lines: Vec::new(),
+        created_at: r.get(6)?,
+        created_by: r.get(7)?,
+        created_by_name: r.get(8)?,
+        sale_no: r.get(9)?,
+        sale_date: r.get(10)?,
+        customer_id: r.get(11)?,
+        customer_name: r.get(12)?,
+        customer_phone: r.get(13)?,
+    })
+}
+
+/// Fills each return's refund tenders with one query.
+pub(crate) fn load_payment_modes(c: &rusqlite::Connection, returns: &mut [SaleReturn]) -> AppResult<()> {
+    if returns.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = returns.iter().map(|r| r.id).collect();
+    let mut stmt = c.prepare(&format!(
+        "SELECT sale_return_id, mode, amount_paise FROM sale_return_payments
+         WHERE sale_return_id IN ({}) ORDER BY id",
+        vec!["?"; ids.len()].join(",")
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(&ids), |r| {
+        Ok((r.get::<_, i64>(0)?, PaymentSplit { mode: r.get(1)?, amount: r.get(2)? }))
+    })?;
+    for row in rows {
+        let (id, split) = row?;
+        if let Some(ret) = returns.iter_mut().find(|r| r.id == id) {
+            ret.payment_modes.push(split);
+        }
+    }
+    Ok(())
+}
+
+fn load_lines(c: &rusqlite::Connection, ret: &mut SaleReturn) -> AppResult<()> {
     let mut stmt = c.prepare(
-        "SELECT sil.sale_item_id, COALESCE(b.name || ' · ' || COALESCE(i.name, ''), COALESCE(i.name, '')), sil.qty, sil.refund_paise, sil.shade_note
+        "SELECT sil.sale_item_id, COALESCE(b.name || ' · ' || COALESCE(i.name, ''), COALESCE(i.name, '')),
+                sil.qty, COALESCE(si.unit_type, 'pcs'), sil.refund_paise, sil.shade_note
          FROM sale_return_lines sil
-         LEFT JOIN items i ON i.id = (
-             SELECT si.item_id FROM sale_items si WHERE si.id = sil.sale_item_id
-         )
+         LEFT JOIN sale_items si ON si.id = sil.sale_item_id
+         LEFT JOIN items i ON i.id = si.item_id
          LEFT JOIN brands b ON b.id = i.brand_id
          WHERE sil.sale_return_id = ?1
          ORDER BY sil.id",
     )?;
-    let lines: Vec<SaleReturnLine> = stmt
-        .query_map(params![header.id], |r| {
+    ret.lines = stmt
+        .query_map(params![ret.id], |r| {
             Ok(SaleReturnLine {
                 sale_item_id: r.get(0)?,
                 item_name: r.get(1)?,
                 qty: r.get(2)?,
-                refund_paise: r.get(3)?,
-                shade_note: r.get(4)?,
+                unit_type: r.get(3)?,
+                refund_paise: r.get(4)?,
+                shade_note: r.get(5)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-
-    let mut stmt = c.prepare(
-        "SELECT mode, amount_paise, COALESCE(reference, '') FROM sale_return_payments
-         WHERE sale_return_id = ?1 ORDER BY id",
-    )?;
-    let payment_modes: Vec<PaymentSplit> = stmt
-        .query_map(params![header.id], |r| {
-            Ok(PaymentSplit {
-                mode: r.get(0)?,
-                amount: r.get(1)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(SaleReturn {
-        id: header.id,
-        no: header.no.clone(),
-        sale_id: header.sale_id,
-        date: header.date.clone(),
-        reason: header.reason.clone(),
-        refund_total: header.refund_total,
-        payment_modes,
-        lines,
-        created_at: header.created_at,
-        created_by: header.created_by,
-    })
-}
-
-pub(crate) struct SaleReturnHeader {
-    pub(crate) id: i64,
-    pub(crate) no: String,
-    pub(crate) sale_id: i64,
-    pub(crate) date: String,
-    pub(crate) reason: Option<String>,
-    pub(crate) refund_total: i64,
-    pub(crate) created_at: i64,
-    pub(crate) created_by: i64,
-}
-
-fn fetch_return_header(c: &rusqlite::Connection, id: i64) -> AppResult<Option<SaleReturnHeader>> {
-    let row = c
-        .query_row(
-            "SELECT id, COALESCE(no, ''), sale_id,
-                    COALESCE(date, CAST(created_at AS TEXT)) AS date,
-                    reason, refund_total_paise,
-                    created_at, created_by
-             FROM sale_returns WHERE id = ?1",
-            params![id],
-            |r| {
-                Ok(SaleReturnHeader {
-                    id: r.get(0)?,
-                    no: r.get(1)?,
-                    sale_id: r.get(2)?,
-                    date: r.get(3)?,
-                    reason: r.get(4)?,
-                    refund_total: r.get(5)?,
-                    created_at: r.get::<_, i64>(6)?,
-                    created_by: r.get(7)?,
-                })
-            },
-        )
-        .optional()?;
-    Ok(row)
+    Ok(())
 }
 
 pub fn get_return(db: &Db, id: i64) -> AppResult<Option<SaleReturn>> {
     db.with_raw(|c| {
-        let header = match fetch_return_header(c, id)? {
-            Some(h) => h,
-            None => return Ok(None),
+        let Some(mut ret) = c
+            .query_row(&format!("{RETURN_SELECT} WHERE sr.id = ?1"), params![id], return_header)
+            .optional()?
+        else {
+            return Ok(None);
         };
-        Ok(Some(row_to_sale_return(c, &header)?))
-    })
-}
-
-pub fn list_returns(
-    db: &Db,
-    customer_id: Option<i64>,
-    from_date: Option<&str>,
-    to_date: Option<&str>,
-    limit: i64,
-) -> AppResult<Vec<SaleReturn>> {
-    db.with_raw(|c| {
-        let mut sql = String::from(
-            "SELECT sr.id, COALESCE(sr.no, ''), sr.sale_id,
-                    COALESCE(sr.date, CAST(sr.created_at AS TEXT)) AS date,
-                    sr.reason, sr.refund_total_paise,
-                    sr.created_at AS created_at, sr.created_by
-             FROM sale_returns sr
-             JOIN sales s ON s.id = sr.sale_id
-             WHERE 1=1",
-        );
-        let mut bound: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        if let Some(cid) = customer_id {
-            sql.push_str(&format!(" AND s.customer_id = ?{}", bound.len() + 1));
-            bound.push(Box::new(cid));
-        }
-        if let Some(d) = from_date {
-            if !d.is_empty() {
-                sql.push_str(&format!(" AND sr.created_at >= ?{}", bound.len() + 1));
-                bound.push(Box::new(date_to_ms(d)));
-            }
-        }
-        if let Some(d) = to_date {
-            if !d.is_empty() {
-                sql.push_str(&format!(
-                    " AND sr.created_at < ?{}",
-                    bound.len() + 1
-                ));
-                bound.push(Box::new(date_to_ms(d) + 86_400_000));
-            }
-        }
-        sql.push_str(&format!(" ORDER BY sr.id DESC LIMIT ?{}", bound.len() + 1));
-        bound.push(Box::new(limit));
-        let dyn_args: Vec<&dyn rusqlite::ToSql> =
-            bound.iter().map(|b| &**b as &dyn rusqlite::ToSql).collect();
-        let mut stmt = c.prepare(&sql)?;
-        let rows = stmt.query_map(dyn_args.as_slice(), |r| {
-            Ok(SaleReturnHeader {
-                id: r.get(0)?,
-                no: r.get(1)?,
-                sale_id: r.get(2)?,
-                date: r.get(3)?,
-                reason: r.get(4)?,
-                refund_total: r.get(5)?,
-                created_at: r.get::<_, i64>(6)?,
-                created_by: r.get(7)?,
-            })
-        })?;
-        let headers: Vec<SaleReturnHeader> = rows
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(AppError::from)?;
-        let mut out = Vec::with_capacity(headers.len());
-        for h in headers {
-            out.push(row_to_sale_return(c, &h)?);
-        }
-        Ok(out)
+        load_lines(c, &mut ret)?;
+        load_payment_modes(c, std::slice::from_mut(&mut ret))?;
+        Ok(Some(ret))
     })
 }
 
@@ -778,26 +716,4 @@ pub fn cmd_get_sale_return(
     get_return(db, id)
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn cmd_list_sale_returns(
-    state: tauri::State<'_, AppState>,
-    customer_id: Option<i64>,
-    from_date: Option<String>,
-    to_date: Option<String>,
-    limit: Option<i64>,
-) -> AppResult<Vec<SaleReturn>> {
-    ipc_auth::authorize_err("cmd_list_sale_returns", state.inner())?;
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    list_returns(
-        db,
-        customer_id,
-        from_date.as_deref(),
-        to_date.as_deref(),
-        limit.unwrap_or(100).clamp(1, 500),
-    )
-}
 

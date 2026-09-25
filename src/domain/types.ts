@@ -416,13 +416,20 @@ export interface SaleReturn {
   lines: SaleReturnLine[];
   created_at: number;
   created_by: number;
+  created_by_name: string | null;
+  sale_no: string;
+  sale_date: string;            // the bill's YYYY-MM-DD
+  customer_id: number | null;   // null = walk-in
+  customer_name: string | null;
+  customer_phone: string | null;
 }
 
 export interface SaleReturnLine {
   sale_item_id: number;
   item_name: string;
   qty: number;
-  refund_paise: number;
+  unit_type: string;
+  refund_paise: number;         // per unit; the line refunds round(qty × refund_paise)
   shade_note: string | null;
 }
 

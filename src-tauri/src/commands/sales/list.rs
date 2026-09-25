@@ -7,7 +7,7 @@ use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQu
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
 use super::helpers::*;
-use super::return_sale::{SaleReturn, SaleReturnHeader};
+use super::return_sale::{load_payment_modes, return_header, SaleReturn, RETURN_SELECT};
 
 const SALES_SORT_WHITELIST: &[&str] =
     &["date", "no", "total", "subtotal", "paid_amount", "customer_name", "created_at"];
@@ -105,7 +105,7 @@ pub(crate) fn list_sales_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage
 }
 
 const SALE_RETURNS_SORT_WHITELIST: &[&str] =
-    &["id", "no", "refund_total", "date", "created_at"];
+    &["id", "no", "refund_total", "created_at"];
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_list_sale_returns_paged(
@@ -131,7 +131,6 @@ pub(crate) fn list_sale_returns_paged(db: &Db, query: &ListQuery) -> AppResult<L
     let sort_col = match sort_field.as_str() {
         "no" => "sr.no",
         "refund_total" => "sr.refund_total_paise",
-        "date" => "COALESCE(sr.date, sr.created_at)",
         "created_at" => "sr.created_at",
         _ => "sr.id",
     };
@@ -149,16 +148,27 @@ pub(crate) fn list_sale_returns_paged(db: &Db, query: &ListQuery) -> AppResult<L
             wheres.push("sr.sale_id = ?".to_string());
             params.push(Box::new(sid));
         }
+        // Filter on the logical day, the same one day close counts a return under.
         if let Some(d) = query.filters.get("from_date").and_then(|v| v.as_str()) {
             if !d.is_empty() {
-                wheres.push("sr.created_at >= ?".to_string());
-                params.push(Box::new(date_to_ms(d)));
+                wheres.push("sr.date >= ?".to_string());
+                params.push(Box::new(d.to_string()));
             }
         }
         if let Some(d) = query.filters.get("to_date").and_then(|v| v.as_str()) {
             if !d.is_empty() {
-                wheres.push("sr.created_at < ?".to_string());
-                params.push(Box::new(date_to_ms(d) + 86_400_000));
+                wheres.push("sr.date <= ?".to_string());
+                params.push(Box::new(d.to_string()));
+            }
+        }
+        if let Some(q) = query.search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            wheres.push(
+                "(sr.no LIKE ? OR s.no LIKE ? OR c.name LIKE ? OR c.phone LIKE ? OR sr.reason LIKE ?)"
+                    .to_string(),
+            );
+            let like = format!("%{q}%");
+            for _ in 0..5 {
+                params.push(Box::new(like.clone()));
             }
         }
 
@@ -167,58 +177,14 @@ pub(crate) fn list_sale_returns_paged(db: &Db, query: &ListQuery) -> AppResult<L
         params.push(Box::new(limit));
         params.push(Box::new(offset));
 
-        let base_select =
-            "SELECT sr.id, COALESCE(sr.no, ''), sr.sale_id, \
-                    COALESCE(sr.date, CAST(sr.created_at AS TEXT)) AS date, sr.reason, \
-                    sr.refund_total_paise, \
-                    sr.created_at AS created_at, sr.created_by \
-             FROM sale_returns sr \
-             JOIN sales s ON s.id = sr.sale_id";
-        let count_select =
-            "SELECT COUNT(*) FROM sale_returns sr \
-             JOIN sales s ON s.id = sr.sale_id";
+        let count_select = "SELECT COUNT(*) FROM sale_returns sr \
+             JOIN sales s ON s.id = sr.sale_id \
+             LEFT JOIN customers c ON c.id = s.customer_id";
 
-        let (headers, total) = paged_query(
-            c,
-            base_select,
-            count_select,
-            &where_refs,
-            &order_by,
-            &params,
-            |r| {
-                Ok(SaleReturnHeader {
-                    id: r.get(0)?,
-                    no: r.get(1)?,
-                    sale_id: r.get(2)?,
-                    date: r.get(3)?,
-                    reason: r.get(4)?,
-                    refund_total: r.get(5)?,
-                    created_at: r.get::<_, i64>(6)?,
-                    created_by: r.get(7)?,
-                })
-            },
-        )?;
-
-        // The list view renders date / no / reason / refund_total only (see
-        // ReturnListPage's column defs), but hydrating each row cost two extra
-        // prepares + executions — 201 statements for a 100-row page. Return
-        // bare headers, exactly like cmd_list_purchases_paged; the detail page
-        // still calls cmd_get_sale_return for the lines.
-        let rows: Vec<SaleReturn> = headers
-            .into_iter()
-            .map(|h| SaleReturn {
-                id: h.id,
-                no: h.no,
-                sale_id: h.sale_id,
-                date: h.date,
-                reason: h.reason,
-                refund_total: h.refund_total,
-                payment_modes: Vec::new(),
-                lines: Vec::new(),
-                created_at: h.created_at,
-                created_by: h.created_by,
-            })
-            .collect();
+        let (mut rows, total) =
+            paged_query(c, RETURN_SELECT, count_select, &where_refs, &order_by, &params, return_header)?;
+        // Tenders only; the detail page loads the lines.
+        load_payment_modes(c, &mut rows)?;
         Ok(ListPage { rows, total })
     })
 }
@@ -308,39 +274,25 @@ pub fn cmd_sale_returns_period_summary(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    sale_returns_period_summary(db, from_date.as_deref(), to_date.as_deref())
+}
+
+/// Count and refund total of returns whose logical day falls in the period.
+pub(crate) fn sale_returns_period_summary(
+    db: &Db,
+    from_date: Option<&str>,
+    to_date: Option<&str>,
+) -> AppResult<SaleReturnsPeriodSummary> {
+    let from = from_date.filter(|d| !d.is_empty());
+    let to = to_date.filter(|d| !d.is_empty());
     db.with_raw(|c| {
-        let mut wheres: Vec<String> = Vec::new();
-        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        if let Some(d) = from_date.as_deref() {
-            if !d.is_empty() {
-                wheres.push("created_at >= ?".to_string());
-                params.push(Box::new(date_to_ms(d)));
-            }
-        }
-        if let Some(d) = to_date.as_deref() {
-            if !d.is_empty() {
-                wheres.push("created_at < ?".to_string());
-                params.push(Box::new(date_to_ms(d) + 86_400_000));
-            }
-        }
-        let where_suffix = if wheres.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", wheres.join(" AND "))
-        };
-        let sql = format!(
-            "SELECT COUNT(*), COALESCE(SUM(refund_total_paise), 0) FROM sale_returns{}",
-            where_suffix
-        );
-        let arg_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
-        let (count, total_refund): (i64, i64) =
-            c.query_row(&sql, arg_refs.as_slice(), |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-        Ok(SaleReturnsPeriodSummary {
-            count,
-            total_refund_paise: total_refund,
-        })
+        let (count, total_refund_paise) = c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(refund_total_paise), 0) FROM sale_returns
+             WHERE (?1 IS NULL OR date >= ?1) AND (?2 IS NULL OR date <= ?2)",
+            rusqlite::params![from, to],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(SaleReturnsPeriodSummary { count, total_refund_paise })
     })
 }
 
@@ -525,6 +477,77 @@ mod tests {
         let mut nos: Vec<&str> = page.rows.iter().map(|r| r.no.as_str()).collect();
         nos.sort_unstable();
         assert_eq!((nos, page.total), (vec!["RET-1", "RET-3"], 2));
+    }
+
+    #[test]
+    fn returns_carry_bill_customer_and_tenders_and_filter_on_the_logical_day() {
+        let db = seeded();
+        db.with_raw(|c| {
+            // created_at 0 (1970) on every row: only sr.date can place them in September.
+            c.execute_batch(
+                "INSERT INTO sale_returns (sale_id, refund_total_paise, no, date, reason, created_at, created_by) VALUES (1, 100, 'RET-1', '2026-09-24', 'wrong shade', 0, 1);
+                 INSERT INTO sale_returns (sale_id, refund_total_paise, no, date, created_at, created_by) VALUES (4, 200, 'RET-2', '2026-09-24', 0, 1);
+                 INSERT INTO sale_returns (sale_id, refund_total_paise, no, date, created_at, created_by) VALUES (2, 50, 'RET-3', '2026-09-25', 0, 1);
+                 INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at) VALUES (1, 'cash', 60, 0), (2, 'upi', 200, 0), (1, 'balance', 40, 0);",
+            )
+            .unwrap();
+        });
+        let ret_nos = |q: ListQuery| {
+            let page = list_sale_returns_paged(&db, &q).unwrap();
+            let mut v: Vec<String> = page.rows.into_iter().map(|r| r.no).collect();
+            v.sort_unstable();
+            (v, page.total)
+        };
+        let one = |no: &str| (vec![no.to_string()], 1);
+        assert_eq!(ret_nos(search("sharma")), one("RET-1"));
+        assert_eq!(ret_nos(search("91234")), one("RET-2"));
+        assert_eq!(ret_nos(search(" inv-2 ")), one("RET-3"));
+        assert_eq!(ret_nos(search("shade")), one("RET-1"));
+        assert_eq!(ret_nos(search("ret-2")), one("RET-2"));
+
+        let page = list_sale_returns_paged(&db, &search("RET-1")).unwrap();
+        let r = &page.rows[0];
+        assert_eq!(
+            (r.sale_no.as_str(), r.customer_id, r.customer_name.as_deref(), r.customer_phone.as_deref(), r.created_by_name.as_deref()),
+            ("INV-1", Some(1), Some("Sharma Hardware"), Some("9876500001"), Some("O"))
+        );
+        let modes: Vec<(&str, i64)> = r.payment_modes.iter().map(|p| (p.mode.as_str(), p.amount)).collect();
+        assert_eq!(modes, vec![("cash", 60), ("balance", 40)]);
+        let walk_in = list_sale_returns_paged(&db, &search("RET-3")).unwrap();
+        assert_eq!((walk_in.rows[0].customer_id, walk_in.rows[0].payment_modes.len()), (None, 0));
+
+        let mut day = ListQuery::default();
+        day.filters.insert("from_date".into(), "2026-09-25".into());
+        day.filters.insert("to_date".into(), "2026-09-25".into());
+        assert_eq!(ret_nos(day), one("RET-3"));
+
+        let summary = sale_returns_period_summary(&db, Some("2026-09-24"), Some("2026-09-24")).unwrap();
+        assert_eq!((summary.count, summary.total_refund_paise), (2, 300));
+        let all = sale_returns_period_summary(&db, Some(""), None).unwrap();
+        assert_eq!((all.count, all.total_refund_paise), (3, 350));
+    }
+
+    #[test]
+    fn return_detail_has_bill_customer_recorder_and_line_units() {
+        let db = seeded();
+        db.with_raw(|c| {
+            c.execute_batch(
+                "UPDATE sales SET date = '2026-09-20' WHERE id = 1;
+                 INSERT INTO sale_items (sale_id, kind, item_id, qty, price, unit_type) VALUES (1, 'item', NULL, 5, 40, 'kg');
+                 INSERT INTO sale_returns (sale_id, refund_total_paise, no, date, created_at, created_by) VALUES (1, 100, 'RET-1', '2026-09-24', 0, 1);
+                 INSERT INTO sale_return_lines (sale_return_id, sale_item_id, qty, refund_paise, created_at) VALUES (1, 1, 2.5, 40, 0);
+                 INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at) VALUES (1, 'cash', 100, 0);",
+            )
+            .unwrap();
+        });
+        let ret = crate::commands::sales::get_return(&db, 1).unwrap().unwrap();
+        assert_eq!(
+            (ret.sale_no.as_str(), ret.sale_date.as_str(), ret.customer_name.as_deref(), ret.created_by_name.as_deref()),
+            ("INV-1", "2026-09-20", Some("Sharma Hardware"), Some("O"))
+        );
+        assert_eq!((ret.lines[0].unit_type.as_str(), ret.lines[0].qty, ret.lines[0].refund_paise), ("kg", 2.5, 40));
+        assert_eq!(ret.payment_modes[0].amount, 100);
+        assert!(crate::commands::sales::get_return(&db, 9).unwrap().is_none());
     }
 
     #[test]

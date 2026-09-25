@@ -1,70 +1,96 @@
-// Return list page — recent returns with search, date filter, and pagination.
+// Returns list — template A: header with count, one line of period totals, then
+// the returns table with search and period. Filters live in the hash query so
+// Back from a return keeps them.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Plus, RotateCcw } from "lucide-react";
-import { PeriodDropdown } from "../../components/ui";
 
-import { Badge, Button, Card, DataList, EmptyState, Money } from '../../components/ui';
+import {
+  Badge,
+  Button,
+  DataList,
+  EmptyState,
+  Money,
+  PageHeader,
+  PeriodDropdown,
+  SummaryLine,
+  periodLabel,
+} from "../../components/ui";
 import type { ColumnDef } from "../../components/ui";
-import { invalidateList } from "../../lib/query";
-import { getDraft, listReturnsPaged, returnsPeriodSummary } from "../api";
-import type { SaleReturn, Draft } from "../../domain/types";
+import { INLINE_ERROR_META, useServerListQuery } from "../../lib/query";
+import { listReturnsPaged, returnsPeriodSummary } from "../api";
+import { useDraftItemCount } from "../hooks/useDraftItemCount";
+import type { SaleReturn } from "../../domain/types";
 import { useShortcut } from "../../lib/shortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
-import { formatDateForDisplay, shiftDaysLocal, todayLocalYyyymmdd } from "../../lib/date";
+import { useHashQuery } from "../../lib/hooks/useHashQuery";
+import { formatDateTime, shiftDaysLocal, todayLocalYyyymmdd } from "../../lib/date";
 import { setHash } from "../../lib/navigate";
-import { Skeleton } from "boneyard-js/react";
+import { routes } from "../../lib/routes";
+import { paymentModeLabel } from "./SplitPayment";
 
 interface Props {
   onCreate: () => void;
-  onSelect?: (id: number) => void;
 }
 
 const PAGE_SIZE = 25;
 
-export function ReturnListPage({ onCreate, onSelect }: Props) {
-  const [from, setFrom] = useState(() => shiftDaysLocal(6));
-  const [to, setTo] = useState(() => todayLocalYyyymmdd());
-  const [draft, setDraft] = useState<Draft | null>(null);
-  useEffect(() => { void getDraft("return").then(setDraft); }, []);
+const LINK =
+  "block max-w-full truncate text-foreground underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card rounded";
+
+export function ReturnListPage({ onCreate }: Props) {
+  const [query, setQuery] = useHashQuery({
+    from: shiftDaysLocal(6),
+    to: todayLocalYyyymmdd(),
+    q: "",
+  });
+  const draftItems = useDraftItemCount("return");
 
   const summary = useQuery({
-    queryKey: ["list-metrics", "cmd_sale_returns_period_summary", from, to],
-    queryFn: () => returnsPeriodSummary(from, to),
+    queryKey: ["list-metrics", "cmd_sale_returns_period_summary", query.from, query.to],
+    queryFn: () => returnsPeriodSummary(query.from, query.to),
+    meta: INLINE_ERROR_META,
   });
 
-  const serverSource = useMemo(() => ({
+  const filters = useMemo(() => ({ from_date: query.from, to_date: query.to }), [query.from, query.to]);
+
+  const list = useServerListQuery<SaleReturn>({
     endpoint: "cmd_list_sale_returns_paged",
     pageSize: PAGE_SIZE,
-    initialSort: { field: "created_at", dir: "desc" as const },
-    filters: { from_date: from, to_date: to },
+    initialSort: { field: "created_at", dir: "desc" },
+    initialSearch: query.q,
+    filters,
     clientFn: listReturnsPaged,
-  }), [from, to]);
+  });
+
+  useEffect(() => {
+    setQuery({ q: list.debouncedSearch });
+  }, [list.debouncedSearch, setQuery]);
 
   const columns = useMemo<ColumnDef<SaleReturn>[]>(
     () => [
       {
         id: "date",
         header: "Date",
-        width: "7rem",
+        width: "9rem",
         sortable: true,
-        sortField: "date",
+        sortField: "created_at",
         cell: (r) => (
-          <span className="text-foreground tabular-nums whitespace-nowrap">{formatDateForDisplay(r.date)}</span>
+          <span className="text-foreground tabular-nums whitespace-nowrap">{formatDateTime(r.created_at)}</span>
         ),
       },
       {
         id: "no",
-        header: "Ret No",
-        width: "13rem",
+        header: "Return",
+        width: "11rem",
         sortable: true,
         sortField: "no",
         cell: (r) => (
           <a
-            href={`#/sales/return/${r.id}`}
+            href={routes.saleReturn(r.id)}
             onClick={(e) => e.stopPropagation()}
-            className="block max-w-full font-mono tabular-nums text-foreground underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card rounded whitespace-nowrap"
+            className={`${LINK} font-mono tabular-nums whitespace-nowrap`}
             aria-label={`Open return ${r.no}`}
             title={r.no}
           >
@@ -73,21 +99,68 @@ export function ReturnListPage({ onCreate, onSelect }: Props) {
         ),
       },
       {
-        id: "reason",
-        header: "Reason",
+        id: "bill",
+        header: "Bill",
+        width: "9rem",
+        cell: (r) => (
+          <a
+            href={routes.sale(r.sale_id)}
+            onClick={(e) => e.stopPropagation()}
+            className={`${LINK} font-mono tabular-nums whitespace-nowrap`}
+            aria-label={`Open bill ${r.sale_no}`}
+            title={r.sale_no}
+          >
+            {r.sale_no}
+          </a>
+        ),
+      },
+      {
+        id: "customer",
+        header: "Customer",
         flex: true,
         minWidth: "8rem",
-        maxWidth: "18rem",
+        cell: (r) =>
+          r.customer_id !== null && r.customer_name ? (
+            <span className="min-w-0">
+              <a
+                href={routes.customer(r.customer_id)}
+                onClick={(e) => e.stopPropagation()}
+                className={LINK}
+                title={r.customer_name}
+              >
+                {r.customer_name}
+              </a>
+              {r.customer_phone ? (
+                <span className="block text-xs text-muted-foreground tabular-nums">{r.customer_phone}</span>
+              ) : null}
+            </span>
+          ) : (
+            <span className="text-muted-foreground">Walk-in</span>
+          ),
+      },
+      {
+        id: "mode",
+        header: "Refunded via",
+        width: "9rem",
         cell: (r) => (
-          <span className="truncate text-foreground" title={r.reason ?? ""}>
-            {r.reason ?? <span className="text-muted-foreground">—</span>}
+          <span className="truncate text-foreground">
+            {paymentModeLabel(r.payment_modes.map((p) => p.mode).join(",")) || "—"}
           </span>
         ),
       },
       {
-        id: "total",
+        id: "reason",
+        header: "Reason",
+        width: "12rem",
+        cell: (r) =>
+          r.reason ? (
+            <span className="truncate text-muted-foreground" title={r.reason}>{r.reason}</span>
+          ) : null,
+      },
+      {
+        id: "refund",
         header: "Refund",
-        width: "8rem",
+        width: "7rem",
         align: "right",
         sortable: true,
         sortField: "refund_total",
@@ -107,6 +180,7 @@ export function ReturnListPage({ onCreate, onSelect }: Props) {
     scope: "page",
     description: "Refresh list",
     onMatch: () => {
+      void list.refetch();
       void summary.refetch();
     },
   });
@@ -117,78 +191,72 @@ export function ReturnListPage({ onCreate, onSelect }: Props) {
     onMatch: onCreate,
   });
 
-  const handleRowClick = (r: SaleReturn) => {
-    if (onSelect) onSelect(r.id);
-    else setHash(`#/sales/return/${r.id}`);
-  };
-
   const sm = summary.data;
 
   return (
-  <Skeleton name="return-list" loading={summary.isLoading} select="viewport">
-    <div className="space-y-3">
-      <div className="grid grid-cols-2 gap-3 sm:max-w-2xl">
-        <Card as="section" depth="raised" className="space-y-1 p-4">
-          <p className="text-xs uppercase tracking-wide text-muted-foreground">Returns</p>
-          <p className="text-2xl font-semibold tabular-nums text-foreground">{sm?.count ?? "—"}</p>
-        </Card>
-        <Card as="section" depth="raised" className="space-y-1 p-4">
-          <p className="text-xs uppercase tracking-wide text-muted-foreground">Total refund</p>
-          {sm ? (
-            <Money paise={sm.total_refund_paise} className="text-2xl font-semibold tabular-nums" />
-          ) : (
-            <span className="text-2xl text-muted-foreground">—</span>
-          )}
-        </Card>
-      </div>
-
-      <DataList
-        source={serverSource}
-        columns={columns}
-        keyExtractor={(r) => r.id}
-        searchPlaceholder="Search by return no, reason…"
-        onRowClick={handleRowClick}
-        emptyMessage="No returns found"
-        emptyCta={
-          <EmptyState
-            icon={RotateCcw}
-            title="No returns yet"
-            description="No returns found for the selected range. Create the first return to get started."
-            primary={
-              <Button type="button" onClick={onCreate} icon={Plus}>
-                New Return
-              </Button>
-            }
-          />
-        }
-        toolbar={
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
+      <PageHeader
+        title="Returns"
+        titleAddon={list.isLoading || list.error ? null : <Badge variant="muted" size="sm">{list.total}</Badge>}
+        actions={
           <>
-            <PeriodDropdown value={{ from, to }} onChange={(f, t) => { setFrom(f); setTo(t); }} allowCustom />
-            {draft && (() => {
-              let label = "Untitled draft";
-              let itemCount = 0;
-              try {
-                const data = JSON.parse(draft.data_json) as Record<string, unknown>;
-                const lines = data.lines as { item_id?: number }[] | undefined;
-                itemCount = lines?.length ?? 0;
-                if (data.reason) label = String(data.reason);
-              } catch { /* corrupt draft */ }
-              return (
-                <Button type="button" variant="outline" size="sm" onClick={() => { setHash("#/sales/return/new?restore=1"); }}>
-                  <Badge variant="warning" size="sm">Draft</Badge>
-                  Open ({itemCount} item{itemCount !== 1 ? "s" : ""})
-                </Button>
-              );
-            })()}
+            {draftItems > 0 && (
+              <Button type="button" variant="outline" size="sm" onClick={() => setHash(`${routes.newReturn}?restore=1`)}>
+                <Badge variant="warning" size="sm">Draft</Badge>
+                Open ({draftItems} item{draftItems !== 1 ? "s" : ""})
+              </Button>
+            )}
+            <Button type="button" size="sm" icon={Plus} onClick={onCreate} shortcut="F6">
+              New return
+            </Button>
           </>
         }
-        actions={
-          <Button type="button" size="sm" icon={Plus} onClick={onCreate} shortcut="F6">
-            New Return
-          </Button>
+      />
+
+      <SummaryLine
+        loading={summary.isLoading}
+        error={summary.error}
+        onRetry={() => void summary.refetch()}
+        segments={sm ? [
+          { label: `Returns, ${periodLabel({ from: query.from, to: query.to })}:`, value: sm.count },
+          { label: "refunded", value: <Money paise={sm.total_refund_paise} /> },
+        ] : []}
+      />
+
+      <DataList
+        source={list}
+        columns={columns}
+        keyExtractor={(r) => r.id}
+        searchPlaceholder="Search return or bill no, customer, phone, reason…"
+        fill
+        onRowClick={(r) => setHash(routes.saleReturn(r.id))}
+        emptyState={({ hasActiveFilter }) =>
+          hasActiveFilter ? (
+            <EmptyState
+              title="No returns match"
+              description="Try clearing your search."
+              primary={
+                <Button type="button" variant="outline" onClick={() => list.setSearch("")}>
+                  Clear search
+                </Button>
+              }
+            />
+          ) : (
+            <EmptyState
+              icon={RotateCcw}
+              title="No returns in this period"
+              primary={
+                <Button type="button" variant="outline" onClick={onCreate} icon={Plus}>
+                  New return
+                </Button>
+              }
+            />
+          )
+        }
+        toolbar={
+          <PeriodDropdown value={{ from: query.from, to: query.to }} onChange={(from, to) => setQuery({ from, to })} allowCustom />
         }
       />
     </div>
-  </Skeleton>
   );
 }

@@ -67,17 +67,6 @@ export async function getSaleReturn(id: number): Promise<SaleReturn | null> {
   return invoke<SaleReturn | null>("cmd_get_sale_return", { id });
 }
 
-export async function listSaleReturns(
-  opts: {
-    customer_id?: number;
-    from_date?: string;
-    to_date?: string;
-    limit?: number;
-  } = {},
-): Promise<SaleReturn[]> {
-  return invoke<SaleReturn[]>("cmd_list_sale_returns", opts);
-}
-
 export async function getNextReturnNumber(): Promise<string> {
   return invoke<string>("get_next_return_number");
 }

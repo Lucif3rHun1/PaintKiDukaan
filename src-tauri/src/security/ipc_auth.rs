@@ -506,10 +506,6 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Cashier,
     },
     CommandAcl {
-        name: "cmd_list_sale_returns",
-        min_role: Role::Cashier,
-    },
-    CommandAcl {
         name: "cmd_list_sale_returns_paged",
         min_role: Role::Cashier,
     },
@@ -1043,8 +1039,8 @@ mod tests {
     fn acl_covers_all_commands() {
         assert_eq!(
             COMMAND_ACL.len(),
-            202,
-            "ACL has {} entries, expected 202",
+            201,
+            "ACL has {} entries, expected 201",
             COMMAND_ACL.len()
         );
     }

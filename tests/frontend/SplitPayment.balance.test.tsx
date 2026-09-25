@@ -12,7 +12,7 @@ describe("SplitPayment balance tender button", () => {
     const { rerender } = render(
       <SplitPayment total={1000} splits={[]} onChange={() => {}} />,
     );
-    expect(screen.queryByRole("button", { name: /balance/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /dues/i })).not.toBeInTheDocument();
 
     rerender(
       <SplitPayment
@@ -22,7 +22,7 @@ describe("SplitPayment balance tender button", () => {
         balanceTenderAvailable={false}
       />,
     );
-    expect(screen.queryByRole("button", { name: /balance/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /dues/i })).not.toBeInTheDocument();
   });
 
   it("renders when balanceTenderAvailable is true", () => {
@@ -34,7 +34,7 @@ describe("SplitPayment balance tender button", () => {
         balanceTenderAvailable
       />,
     );
-    const btn = screen.getByRole("button", { name: /balance/i });
+    const btn = screen.getByRole("button", { name: /dues/i });
     expect(btn).toBeInTheDocument();
     expect(btn.title).toMatch(/outstanding/i);
   });

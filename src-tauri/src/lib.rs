@@ -517,7 +517,6 @@ pub fn run() {
             commands::sales::cmd_get_sale_return,
             commands::sales::cmd_list_sales,
             commands::sales::cmd_list_sales_paged,
-            commands::sales::cmd_list_sale_returns,
             commands::sales::cmd_list_sale_returns_paged,
             commands::sales::cmd_sales_period_summary,
             commands::sales::cmd_sale_returns_period_summary,

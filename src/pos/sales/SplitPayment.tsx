@@ -36,7 +36,7 @@ export const PAYMENT_MODE_LABELS: Record<PaymentMode, string> = {
   card: "Card",
   bank: "Bank",
   cheque: "Cheque",
-  balance: "Balance",
+  balance: "Dues",
 };
 
 /** Older payments were saved with these modes. */
@@ -168,7 +168,7 @@ export function SplitPayment({ total, splits, onChange, balanceTenderAvailable }
             onClick={() => addOrFocusSplit("balance")}
             title="Settles against the customer's outstanding ledger instead of paying out cash"
           >
-            Balance
+            {PAYMENT_MODE_LABELS.balance}
           </Button>
         )}
       </div>
