@@ -1,0 +1,72 @@
+import { describe, it, expect, vi } from "vitest";
+import type { ReactNode } from "react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+
+const state = vi.hoisted(() => ({
+  row: {
+    id: 7, day: "2020-01-15", location_id: 1, user_id: null,
+    opening_cash_paise: 200000, cash_sales_paise: 100000, card_sales_paise: 0, upi_sales_paise: 0,
+    expenses_paise: 0, cash_in_paise: 0, cash_out_paise: 0, closing_cash_paise: 300000,
+    actual_cash_paise: 300000, variance_paise: 0, note: "Counted twice", created_at: 0, updated_at: 0,
+  },
+}));
+
+vi.mock("../../src/pos/api", () => ({
+  backupGateCheck: vi.fn(() => Promise.resolve(null)),
+  listDayClose: vi.fn(() => Promise.resolve([])),
+  listDayClosePaged: vi.fn(() => Promise.resolve({ rows: [state.row], total: 1 })),
+  cashSalesFor: vi.fn(() =>
+    Promise.resolve({
+      cash_sales_paise: 100000, cash_from_sales_paise: 100000, khata_cash_paise: 0, cash_refunds_paise: 0,
+      card_sales_paise: 0, upi_sales_paise: 0, total_sales_paise: 100000,
+    }),
+  ),
+  listSalesPaged: vi.fn(() => Promise.resolve({ rows: [], total: 0 })),
+  listReturnsPaged: vi.fn(() => Promise.resolve({ rows: [], total: 0 })),
+  reopenDay: vi.fn(() => Promise.resolve(true)),
+}));
+vi.mock("../../src/lib/feedback/toast", () => ({
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
+}));
+vi.mock("@tanstack/react-virtual", () => ({
+  useVirtualizer: ({ count, estimateSize }: { count: number; estimateSize: () => number }) => ({
+    getTotalSize: () => count * estimateSize(),
+    getVirtualItems: () =>
+      Array.from({ length: count }, (_, index) => ({ index, key: index, start: index * estimateSize(), size: estimateSize() })),
+    scrollToIndex: vi.fn(),
+  }),
+}));
+
+import { DayCloseDetailPage } from "../../src/pos/dayClose/DayCloseDetailPage";
+import { DayCloseListPage } from "../../src/pos/dayClose/DayCloseListPage";
+import { reopenDay } from "../../src/pos/api";
+
+function renderPage(page: ReactNode) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(<QueryClientProvider client={qc}>{page}</QueryClientProvider>);
+}
+
+describe("Day close pages", () => {
+  it("a history row opens that day's detail", async () => {
+    window.location.hash = "#/day-close";
+    renderPage(<DayCloseListPage />);
+    fireEvent.click(await screen.findByText("Counted twice"));
+    await waitFor(() => expect(window.location.hash).toBe("#/day-close/2020-01-15"));
+  });
+
+  it("reopening a day needs a reason, reopens its rows, then goes to Close Day for that date", async () => {
+    window.location.hash = "#/day-close/2020-01-15";
+    renderPage(<DayCloseDetailPage day="2020-01-15" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Reopen day" }));
+
+    const submit = () =>
+      screen.getAllByRole("button", { name: "Reopen day" }).find((b) => b.getAttribute("type") === "submit")!;
+    expect(submit()).toBeDisabled();
+    fireEvent.change(screen.getByPlaceholderText(/why is this day being reopened/i), { target: { value: " Miscounted " } });
+    fireEvent.click(submit());
+
+    await waitFor(() => expect(window.location.hash).toBe("#/day-close/new?date=2020-01-15"));
+    expect(reopenDay).toHaveBeenCalledWith(7, "Miscounted");
+  });
+});

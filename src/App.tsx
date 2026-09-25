@@ -94,8 +94,14 @@ const InwardDetailPage = lazy(() =>
 const ReportsPage = lazy(() =>
   import("./pos/salesReport/ReportsPage").then((m) => ({ default: m.default })),
 );
-const DayClosePage = lazy(() =>
-  import("./pos/dayClose/DayClosePage").then((m) => ({ default: m.default })),
+const DayCloseListPage = lazy(() =>
+  import("./pos/dayClose/DayCloseListPage").then((m) => ({ default: m.DayCloseListPage })),
+);
+const CloseDayPage = lazy(() =>
+  import("./pos/dayClose/CloseDayPage").then((m) => ({ default: m.CloseDayPage })),
+);
+const DayCloseDetailPage = lazy(() =>
+  import("./pos/dayClose/DayCloseDetailPage").then((m) => ({ default: m.DayCloseDetailPage })),
 );
 const Dashboard = lazy(() =>
   import("./shell/routes/Dashboard").then((m) => ({ default: m.Dashboard })),
@@ -576,13 +582,33 @@ export default function App() {
       )}
       {route.tab === "day-close" && (
         <RoleGuard minRole="owner">
-          <ErrorBoundary context="Close Day">
-            <Suspense fallback={<RouteFallback />}>
-              <div>
-                <DayClosePage user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }} />
-              </div>
-            </Suspense>
-          </ErrorBoundary>
+          {route.view === "list" ? (
+            <ErrorBoundary context="Day Close — list">
+              <Suspense fallback={<RouteFallback />}>
+                <div className="flex h-full flex-col">
+                  <DayCloseListPage />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          {route.view === "new" ? (
+            <ErrorBoundary context="Close Day">
+              <Suspense fallback={<RouteFallback />}>
+                <div>
+                  <CloseDayPage />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          {route.view === "detail" ? (
+            <ErrorBoundary context="Day Close — detail">
+              <Suspense fallback={<RouteFallback />}>
+                <div className="flex h-full flex-col">
+                  <DayCloseDetailPage key={route.day} day={route.day} />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
         </RoleGuard>
       )}
       {route.tab === "items" && (

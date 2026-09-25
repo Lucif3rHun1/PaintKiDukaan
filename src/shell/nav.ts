@@ -37,7 +37,7 @@ export const NAV: readonly NavEntry[] = [
   { id: "sales", label: "Sales", icon: ShoppingCart, href: routes.sales, group: "Counter", alt: "2" },
   { id: "sales-return", label: "Returns", icon: RotateCcw, href: routes.returns, group: "Counter", alt: "9" },
   { id: "inward", label: "Inward", icon: Truck, href: routes.inward, group: "Counter", alt: "3" },
-  { id: "day-close", label: "Day close", icon: ClipboardCheck, href: routes.dayClose, group: "Counter" },
+  { id: "day-close", label: "Day Close", icon: ClipboardCheck, href: routes.dayClose, group: "Counter" },
   { id: "customers", label: "Customers", icon: Users, href: routes.customers, group: "Parties", alt: "4" },
   { id: "vendors", label: "Vendors", icon: UserCheck, href: routes.vendors, group: "Parties", alt: "8" },
   { id: "items", label: "Items", icon: Package, href: routes.items, group: "Stock", alt: "7" },

@@ -45,7 +45,7 @@ function QuickAction({ icon: Icon, title, subtitle, href, badge }: QuickActionIt
 const QUICK_ACTIONS: Readonly<Record<QuickActionId, Omit<QuickActionItem, "badge">>> = {
   "new-sale": { id: "new-sale", icon: PlusCircle, title: "New Sale", subtitle: "Create a bill", href: "#/sales/new" },
   "new-inward": { id: "new-inward", icon: ArrowDownToLine, title: "New Inward", subtitle: "Record purchase", href: "#/inward/new" },
-  "day-close": { id: "day-close", icon: CalendarCheck, title: "Day Close", subtitle: "Close today’s books", href: "#/day-close" },
+  "day-close": { id: "day-close", icon: CalendarCheck, title: "Day Close", subtitle: "Close today’s books", href: "#/day-close/new" },
   "add-customer": { id: "add-customer", icon: UserPlus, title: "Add Customer", subtitle: "Register new party", href: "#/customers" },
   "scan-barcode": { id: "scan-barcode", icon: ScanLine, title: "Scan Barcode", subtitle: "Open inward scanner", href: "#/inward/new" },
   reports: { id: "reports", icon: BarChart3, title: "View Reports", subtitle: "Sales & inventory", href: "#/reports/sales" },

@@ -39,6 +39,106 @@ const PAGE_SIZE = 25;
 const LINK =
   "block max-w-full truncate text-foreground underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card rounded";
 
+/** The list's columns, shared with the day-close detail page. */
+export const RETURN_COLUMNS: ColumnDef<SaleReturn>[] = [
+  {
+    id: "date",
+    header: "Date",
+    width: "9rem",
+    sortable: true,
+    sortField: "created_at",
+    cell: (r) => (
+      <span className="text-foreground tabular-nums whitespace-nowrap">{formatDateTime(r.created_at)}</span>
+    ),
+  },
+  {
+    id: "no",
+    header: "Return",
+    width: "11rem",
+    sortable: true,
+    sortField: "no",
+    cell: (r) => (
+      <a
+        href={routes.saleReturn(r.id)}
+        onClick={(e) => e.stopPropagation()}
+        className={`${LINK} font-mono tabular-nums whitespace-nowrap`}
+        aria-label={`Open return ${r.no}`}
+        title={r.no}
+      >
+        {r.no}
+      </a>
+    ),
+  },
+  {
+    id: "bill",
+    header: "Bill",
+    width: "9rem",
+    cell: (r) => (
+      <a
+        href={routes.sale(r.sale_id)}
+        onClick={(e) => e.stopPropagation()}
+        className={`${LINK} font-mono tabular-nums whitespace-nowrap`}
+        aria-label={`Open bill ${r.sale_no}`}
+        title={r.sale_no}
+      >
+        {r.sale_no}
+      </a>
+    ),
+  },
+  {
+    id: "customer",
+    header: "Customer",
+    flex: true,
+    minWidth: "8rem",
+    cell: (r) =>
+      r.customer_id !== null && r.customer_name ? (
+        <span className="min-w-0">
+          <a
+            href={routes.customer(r.customer_id)}
+            onClick={(e) => e.stopPropagation()}
+            className={LINK}
+            title={r.customer_name}
+          >
+            {r.customer_name}
+          </a>
+          {r.customer_phone ? (
+            <span className="block text-xs text-muted-foreground tabular-nums">{r.customer_phone}</span>
+          ) : null}
+        </span>
+      ) : (
+        <span className="text-muted-foreground">Walk-in</span>
+      ),
+  },
+  {
+    id: "mode",
+    header: "Refunded via",
+    width: "9rem",
+    cell: (r) => (
+      <span className="truncate text-foreground">
+        {paymentModeLabel(r.payment_modes.map((p) => p.mode).join(",")) || "—"}
+      </span>
+    ),
+  },
+  {
+    id: "reason",
+    header: "Reason",
+    width: "12rem",
+    cell: (r) =>
+      r.reason ? (
+        <span className="truncate text-muted-foreground" title={r.reason}>{r.reason}</span>
+      ) : null,
+  },
+  {
+    id: "refund",
+    header: "Refund",
+    width: "7rem",
+    align: "right",
+    sortable: true,
+    sortField: "refund_total",
+    cell: (r) => <Money paise={r.refund_total} />,
+  },
+];
+
 export function ReturnListPage({ onCreate }: Props) {
   const [query, setQuery] = useHashQuery({
     from: shiftDaysLocal(6),
@@ -67,108 +167,6 @@ export function ReturnListPage({ onCreate }: Props) {
   useEffect(() => {
     setQuery({ q: list.debouncedSearch });
   }, [list.debouncedSearch, setQuery]);
-
-  const columns = useMemo<ColumnDef<SaleReturn>[]>(
-    () => [
-      {
-        id: "date",
-        header: "Date",
-        width: "9rem",
-        sortable: true,
-        sortField: "created_at",
-        cell: (r) => (
-          <span className="text-foreground tabular-nums whitespace-nowrap">{formatDateTime(r.created_at)}</span>
-        ),
-      },
-      {
-        id: "no",
-        header: "Return",
-        width: "11rem",
-        sortable: true,
-        sortField: "no",
-        cell: (r) => (
-          <a
-            href={routes.saleReturn(r.id)}
-            onClick={(e) => e.stopPropagation()}
-            className={`${LINK} font-mono tabular-nums whitespace-nowrap`}
-            aria-label={`Open return ${r.no}`}
-            title={r.no}
-          >
-            {r.no}
-          </a>
-        ),
-      },
-      {
-        id: "bill",
-        header: "Bill",
-        width: "9rem",
-        cell: (r) => (
-          <a
-            href={routes.sale(r.sale_id)}
-            onClick={(e) => e.stopPropagation()}
-            className={`${LINK} font-mono tabular-nums whitespace-nowrap`}
-            aria-label={`Open bill ${r.sale_no}`}
-            title={r.sale_no}
-          >
-            {r.sale_no}
-          </a>
-        ),
-      },
-      {
-        id: "customer",
-        header: "Customer",
-        flex: true,
-        minWidth: "8rem",
-        cell: (r) =>
-          r.customer_id !== null && r.customer_name ? (
-            <span className="min-w-0">
-              <a
-                href={routes.customer(r.customer_id)}
-                onClick={(e) => e.stopPropagation()}
-                className={LINK}
-                title={r.customer_name}
-              >
-                {r.customer_name}
-              </a>
-              {r.customer_phone ? (
-                <span className="block text-xs text-muted-foreground tabular-nums">{r.customer_phone}</span>
-              ) : null}
-            </span>
-          ) : (
-            <span className="text-muted-foreground">Walk-in</span>
-          ),
-      },
-      {
-        id: "mode",
-        header: "Refunded via",
-        width: "9rem",
-        cell: (r) => (
-          <span className="truncate text-foreground">
-            {paymentModeLabel(r.payment_modes.map((p) => p.mode).join(",")) || "—"}
-          </span>
-        ),
-      },
-      {
-        id: "reason",
-        header: "Reason",
-        width: "12rem",
-        cell: (r) =>
-          r.reason ? (
-            <span className="truncate text-muted-foreground" title={r.reason}>{r.reason}</span>
-          ) : null,
-      },
-      {
-        id: "refund",
-        header: "Refund",
-        width: "7rem",
-        align: "right",
-        sortable: true,
-        sortField: "refund_total",
-        cell: (r) => <Money paise={r.refund_total} />,
-      },
-    ],
-    [],
-  );
 
   useFocusShortcut({
     key: "F2",
@@ -225,7 +223,7 @@ export function ReturnListPage({ onCreate }: Props) {
 
       <DataList
         source={list}
-        columns={columns}
+        columns={RETURN_COLUMNS}
         keyExtractor={(r) => r.id}
         searchPlaceholder="Search return or bill no, customer, phone, reason…"
         fill

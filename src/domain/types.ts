@@ -1,4 +1,4 @@
-export type { Brand, Customer, DayClose, DayCloseMode, DayClosePreview, DayCloseTotals, Item, ItemLookup, NewItem, PaymentSplit, Sale, SaleItem, Vendor } from "./types.generated";
+export type { Brand, Customer, DayClose, Item, ItemLookup, NewItem, PaymentSplit, Sale, SaleItem, Vendor } from "./types.generated";
 
 export { formatRupeesFromPaise } from "../lib/money";
 import type { PaymentMode } from "../pos/types";

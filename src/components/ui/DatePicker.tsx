@@ -2,12 +2,15 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import { Calendar, ChevronLeft, ChevronRight } from "lucide-react";
 import { cn } from "./cn";
 import { SHORT_MONTHS } from "../../lib/date";
+import { popModalScope, pushModalScope } from "../../lib/shortcuts";
 
 export interface DatePickerProps {
   value?: string; // ISO date string YYYY-MM-DD
   onChange?: (date: string) => void;
   placeholder?: string;
   className?: string;
+  /** Last pickable day (YYYY-MM-DD); later days and months are disabled. */
+  maxDate?: string;
 }
 
 const DAYS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
@@ -35,7 +38,7 @@ function parseValue(value?: string) {
   return { year: y, month: m - 1, day: d };
 }
 
-export function DatePicker({ value, onChange, placeholder = "Pick date", className }: DatePickerProps) {
+export function DatePicker({ value, onChange, placeholder = "Pick date", className, maxDate }: DatePickerProps) {
   const { year, month, day: selectedDay } = parseValue(value);
   const [open, setOpen] = useState(false);
   const [isClosing, setIsClosing] = useState(false);
@@ -95,13 +98,19 @@ export function DatePicker({ value, onChange, placeholder = "Pick date", classNa
 
   useEffect(() => {
     if (!open) return;
+    // Esc closes the calendar only: the modal scope and stopPropagation keep PageHeader's Esc = back quiet.
+    pushModalScope();
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape") return;
+      event.stopPropagation();
       closePicker();
       triggerRef.current?.focus();
     }
     document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      popModalScope();
+    };
   }, [open, closePicker]);
 
   // Sync view when value changes
@@ -119,6 +128,8 @@ export function DatePicker({ value, onChange, placeholder = "Pick date", classNa
   const firstDay = getFirstDayOfMonth(viewYear, viewMonth);
   const today = new Date();
   const isCurrentMonth = viewYear === today.getFullYear() && viewMonth === today.getMonth();
+  const afterMax = (y: number, m: number, d: number) => maxDate !== undefined && formatDate(y, m, d) > maxDate;
+  const todayAfterMax = afterMax(today.getFullYear(), today.getMonth(), today.getDate());
 
   const cells: (number | null)[] = [];
   for (let i = 0; i < firstDay; i++) cells.push(null);
@@ -193,7 +204,8 @@ export function DatePicker({ value, onChange, placeholder = "Pick date", classNa
                 else setViewMonth(viewMonth + 1);
               }}
               aria-label="Next month"
-              className="inline-flex h-10 w-10 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+              disabled={viewMonth === 11 ? afterMax(viewYear + 1, 0, 1) : afterMax(viewYear, viewMonth + 1, 1)}
+              className="inline-flex h-10 w-10 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
             >
               <ChevronRight className="h-4 w-4" />
             </button>
@@ -219,11 +231,12 @@ export function DatePicker({ value, onChange, placeholder = "Pick date", classNa
                   key={d}
                   type="button"
                   onClick={() => select(viewYear, viewMonth, d)}
+                  disabled={afterMax(viewYear, viewMonth, d)}
                   aria-label={`${d} ${SHORT_MONTHS[viewMonth]} ${viewYear}`}
                   aria-current={isToday ? "date" : undefined}
                   aria-pressed={isSelected}
                   className={cn(
-                    "h-10 w-10 rounded text-sm transition-colors",
+                    "h-10 w-10 rounded text-sm transition-colors disabled:pointer-events-none disabled:opacity-40",
                     isSelected
                       ? "bg-primary text-primary-foreground font-medium"
                       : isToday
@@ -242,11 +255,12 @@ export function DatePicker({ value, onChange, placeholder = "Pick date", classNa
           {/* Today button */}
           <button
             type="button"
+            disabled={todayAfterMax}
             onClick={() => {
               const t = new Date();
               select(t.getFullYear(), t.getMonth(), t.getDate());
             }}
-            className="mt-2 min-h-10 w-full rounded border border-border px-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="mt-2 min-h-10 w-full rounded border border-border px-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
           >
             Today
           </button>

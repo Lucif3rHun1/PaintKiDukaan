@@ -128,7 +128,6 @@ export const ACL = {
   "cmd_last_opening_for": "owner" as Role,
   "cmd_backup_gate_check": "owner" as Role,
   "cmd_trigger_day_close": "owner" as Role,
-  "cmd_count_active_cashiers": "cashier" as Role,
   "cmd_lock_state": "owner" as Role,
   "cmd_list_day_close": "owner" as Role,
   "cmd_list_day_close_paged": "owner" as Role,

@@ -1,6 +1,6 @@
 // Findings 42/170: `acl.ts` used to carry a hand-copied mirror of the command
-// ACL that had already drifted — `cmd_count_active_cashiers` was missing, so
-// `canDo` denied it for every role including owner, silently. It now reads the
+// ACL that had already drifted — a cashier command was missing, so `canDo`
+// denied it for every role including owner, silently. It now reads the
 // build.rs-generated map, and these assertions fail if the mirror comes back.
 
 import { describe, it, expect } from "vitest";
@@ -9,9 +9,9 @@ import { ACL } from "../../src/lib/security/acl.generated";
 
 describe("canDo", () => {
   it("resolves commands the old hand-copied mirror had dropped", () => {
-    expect(canDo("cashier", "cmd_count_active_cashiers")).toBe(true);
-    expect(canDo("owner", "cmd_count_active_cashiers")).toBe(true);
-    expect(canDo("stocker", "cmd_count_active_cashiers")).toBe(false);
+    expect(canDo("cashier", "create_customer_inline")).toBe(true);
+    expect(canDo("owner", "create_customer_inline")).toBe(true);
+    expect(canDo("stocker", "create_customer_inline")).toBe(false);
   });
 
   it("agrees with the generated role for every command", () => {

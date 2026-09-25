@@ -28,6 +28,14 @@ export function todayLocalYyyymmdd(): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+/** True for a real calendar date (YYYY-MM-DD) that is today or earlier, local. */
+export function isPastOrToday(ymd: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return false;
+  const [y, m, d] = ymd.split("-").map(Number);
+  const date = new Date(y, m - 1, d);
+  return date.getMonth() === m - 1 && date.getDate() === d && ymd <= todayLocalYyyymmdd();
+}
+
 /** 1 April of the current Indian financial year, local. */
 export function fyStartLocal(): string {
   const d = new Date();

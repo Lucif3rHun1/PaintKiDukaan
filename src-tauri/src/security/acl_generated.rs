@@ -126,7 +126,6 @@ pub const CHECK_ACL: &[(&str, &str)] = &[
     ("cmd_last_opening_for", "owner"),
     ("cmd_backup_gate_check", "owner"),
     ("cmd_trigger_day_close", "owner"),
-    ("cmd_count_active_cashiers", "cashier"),
     ("cmd_lock_state", "owner"),
     ("cmd_list_day_close", "owner"),
     ("cmd_list_day_close_paged", "owner"),

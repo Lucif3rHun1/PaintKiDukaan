@@ -65,7 +65,7 @@ pnpm vitest run -t "<test name>"       # by test name pattern
 7. `src/shell/components/AlertBell.tsx` — polling, mark-read, role guard
 8. `src/pos/sales/SalesPage.tsx` — cart add/remove, qty change, total calc
 9. `src/pos/purchases/InwardPage.tsx` — line item add, cost calc, submit
-10. `src/pos/dayClose/DayClosePage.tsx` — gate, summary, close action
+10. `src/pos/dayClose/CloseDayPage.tsx` — opening carry-forward, sales-load gate
 
 ## Rust (Cargo)
 

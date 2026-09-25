@@ -56,7 +56,7 @@ const PAGE_TITLES: Record<Route["tab"], string> = {
   customers: "Customers",
   vendors: "Vendors",
   "sales-report": "Reports",
-  "day-close": "Day close",
+  "day-close": "Day Close",
   settings: "Settings",
   health: "Health",
   logs: "Logs",

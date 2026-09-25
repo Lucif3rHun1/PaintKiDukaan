@@ -1,10 +1,9 @@
-//! Day-close commands (per-user end-of-day reconciliation).
+//! Day-close commands (end-of-day cash reconciliation).
 //!
-//! Mode is determined at runtime by active cashier count. Single cashier →
-//! shop-level close per (day, location_id) with `user_id IS NULL`. Multiple
-//! cashiers → per-cashier close per (day, location_id, user_id). Both modes
-//! coexist via partial unique indexes (see `schema_final.sql` §I1 and
-//! `db/mod.rs` M-INLINE-027).
+//! One shop drawer (Q18): every close is a shop-level row per (day,
+//! location_id) with `user_id IS NULL`. Per-cashier rows are history from
+//! older builds; both kinds stay unique via partial unique indexes (see
+//! `schema_final.sql` §I1 and `db/mod.rs` M-INLINE-027).
 //!
 //! The `closing_cash_paise` formula is:
 //!
@@ -61,52 +60,14 @@ pub struct DayClose {
     pub updated_at: i64,
 }
 
-/// Mode chosen at runtime by `count_active_cashiers` at the time of close.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-pub enum DayCloseMode {
-    /// Single active cashier → one close per `(day, location_id)` with
-    /// `user_id = NULL`.
-    Shop,
-    /// Two or more active cashiers → one close per cashier
-    /// `(day, location_id, user_id)`.
-    Cashier,
-}
-
-/// Totals for a single close row, normalized for the UI preview.
-/// `user_id` is `None` for the shop-level row, `Some(id)` for a per-cashier row.
-#[derive(Debug, Clone, Serialize)]
-pub struct DayCloseTotals {
-    pub user_id: Option<i64>,
-    pub user_name: String,
-    pub opening_cash_paise: i64,
-    pub cash_sales_paise: i64,
-    pub card_sales_paise: i64,
-    pub upi_sales_paise: i64,
-    pub cash_in_paise: i64,
-    pub cash_out_paise: i64,
-    pub closing_cash_paise: i64,
-    pub actual_cash_paise: i64,
-    pub variance_paise: i64,
-}
-
-/// Returned to the UI after a successful `cmd_trigger_day_close`.
-/// In `Shop` mode, `per_cashier` is empty and `shop_total` is the close row.
-/// In `Cashier` mode, `per_cashier` lists every cashier's row and
-/// `shop_total` is the element-wise sum of `per_cashier`.
-#[derive(Debug, Clone, Serialize)]
-pub struct DayClosePreview {
-    pub mode: DayCloseMode,
-    pub day: String,
-    pub location_id: i64,
-    pub shop_total: DayCloseTotals,
-    pub per_cashier: Vec<DayCloseTotals>,
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct CashSalesSummary {
     pub date: String,
-    pub user_id: i64,
+    /// Net cash into the drawer: the three parts below.
     pub cash_sales_paise: i64,
+    pub cash_from_sales_paise: i64,
+    pub khata_cash_paise: i64,
+    pub cash_refunds_paise: i64,
     pub card_sales_paise: i64,
     pub upi_sales_paise: i64,
     pub non_cash_sales_paise: i64,
@@ -150,6 +111,8 @@ pub enum DayCloseError {
     AlreadyClosed { date: String },
     #[error("cannot close {date}: the day is in the future")]
     FutureDate { date: String },
+    #[error("a reason is required to reopen a day")]
+    MissingReason,
     #[error("db error: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("{0}")]
@@ -170,6 +133,9 @@ impl From<DayCloseError> for AppError {
             }
             DayCloseError::FutureDate { date } => {
                 AppError::Validation(format!("Cannot close {date} — the day is in the future"))
+            }
+            DayCloseError::MissingReason => {
+                AppError::Validation("Give a reason for reopening the day".into())
             }
             DayCloseError::Db(error) => AppError::Db(error),
             DayCloseError::Other(error) => AppError::Internal(error.to_string()),
@@ -209,37 +175,19 @@ fn resolve_day(date: Option<String>) -> Result<String, DayCloseError> {
 // Reads / gate / save.
 // -----------------------------------------------------------------------------
 
-/// Sum today's sales for a single user from the normalized `sale_payments` table.
-/// Only cash, card and upi modes are tracked in the day-close columns.
-pub fn cash_sales_for(
-    db: &Db,
-    user_id: i64,
-    date: &str,
-) -> Result<CashSalesSummary, DayCloseError> {
-    cash_sales_impl(db, Some(user_id), date)
-}
-
-/// B7: same as `cash_sales_for` but across EVERY user. Shop-mode close counts
-/// one drawer, so it must cover the owner's and every cashier's takings.
+/// Sum the day's takings across every user from the normalized `sale_payments`
+/// table. One drawer (Q18): the shop close counts the owner's and every
+/// cashier's takings. Only cash, card and upi modes have day-close columns.
 pub fn cash_sales_all_users_for(db: &Db, date: &str) -> Result<CashSalesSummary, DayCloseError> {
-    cash_sales_impl(db, None, date)
-}
-
-fn cash_sales_impl(
-    db: &Db,
-    user_id: Option<i64>,
-    date: &str,
-) -> Result<CashSalesSummary, DayCloseError> {
     db.with_conn(|c| -> Result<CashSalesSummary, DayCloseError> {
         let mut stmt = c.prepare(
             "SELECT sp.mode, sp.amount_paise
              FROM sale_payments sp
              JOIN sales s ON s.id = sp.sale_id
-             WHERE (?1 IS NULL OR s.user_id = ?1)
-               AND s.date = ?2
+             WHERE s.date = ?1
                AND s.status = 'final'",
         )?;
-        let rows = stmt.query_map(params![user_id, date], |r| {
+        let rows = stmt.query_map(params![date], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
         let mut cash: i64 = 0;
@@ -264,13 +212,13 @@ fn cash_sales_impl(
         let credit_settlements: i64 = c.query_row(
             "SELECT COALESCE(SUM(amount_paise), 0)
              FROM customer_payments
-             WHERE (?1 IS NULL OR created_by = ?1)
-               AND mode = 'cash'
-               AND created_at >= ?2
-               AND created_at < ?3",
-            params![user_id, day_start, day_start + 86_400_000],
+             WHERE mode = 'cash'
+               AND created_at >= ?1
+               AND created_at < ?2",
+            params![day_start, day_start + 86_400_000],
             |r| r.get(0),
         )?;
+        let cash_from_sales = cash;
         let cash = cash.saturating_add(credit_settlements);
         // B6: cash handed back over the counter leaves the same drawer. Without
         // this every day with a cash return reports a false cashier shortage.
@@ -278,10 +226,9 @@ fn cash_sales_impl(
             "SELECT COALESCE(SUM(srp.amount_paise), 0)
              FROM sale_return_payments srp
              JOIN sale_returns sr ON sr.id = srp.sale_return_id
-             WHERE (?1 IS NULL OR sr.created_by = ?1)
-               AND sr.date = ?2
+             WHERE sr.date = ?1
                AND srp.mode = 'cash'",
-            params![user_id, date],
+            params![date],
             |r| r.get(0),
         )?;
         let cash = cash.saturating_sub(cash_refunds);
@@ -291,8 +238,10 @@ fn cash_sales_impl(
             .saturating_add(other);
         Ok(CashSalesSummary {
             date: date.into(),
-            user_id: user_id.unwrap_or(0),
             cash_sales_paise: cash,
+            cash_from_sales_paise: cash_from_sales,
+            khata_cash_paise: credit_settlements,
+            cash_refunds_paise: cash_refunds,
             card_sales_paise: card,
             upi_sales_paise: upi,
             non_cash_sales_paise: total.saturating_sub(cash),
@@ -301,9 +250,8 @@ fn cash_sales_impl(
     })
 }
 
-/// Carry-forward for a shop-level (`user_id IS NULL`) close. The per-cashier
-/// `last_opening_for` never matches a shop row, so shop mode needs its own.
-fn last_opening_shop(db: &Db, day: &str) -> Result<i64, DayCloseError> {
+/// Carry-forward for the shop drawer: the counted cash of the latest prior close.
+pub fn last_opening_shop(db: &Db, day: &str) -> Result<i64, DayCloseError> {
     db.with_conn(|c| -> Result<i64, DayCloseError> {
         let v: Option<i64> = c
             .query_row(
@@ -320,23 +268,6 @@ fn last_opening_shop(db: &Db, day: &str) -> Result<i64, DayCloseError> {
                    AND day = (SELECT MAX(day) FROM day_close
                                WHERE day < ?1 AND reopened_at IS NULL)",
                 params![day],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(v.unwrap_or(0))
-    })
-}
-
-/// Returns the previous closing opening_cash for this user (most recent
-/// day_close before `day`). Defaults to 0.
-pub fn last_opening_for(db: &Db, user_id: i64, day: &str) -> Result<i64, DayCloseError> {
-    db.with_conn(|c| -> Result<i64, DayCloseError> {
-        let v: Option<i64> = c
-            .query_row(
-                "SELECT actual_cash_paise FROM day_close
-                 WHERE user_id = ?1 AND day < ?2 AND reopened_at IS NULL
-                 ORDER BY day DESC LIMIT 1",
-                params![user_id, day],
                 |r| r.get(0),
             )
             .optional()?;
@@ -414,23 +345,6 @@ pub fn lock_state(db: &Db, user_id: i64, date: &str) -> Result<DayLockState, Day
     })
 }
 
-/// True when `day` already has a close row at `location_id`, whatever its
-/// `user_id` — a shop-mode row closes the day for everyone. Takes a raw
-/// connection so the sale/return write paths can check inside their own
-/// transaction instead of re-entering `with_conn`.
-pub fn is_day_locked(
-    c: &rusqlite::Connection,
-    day: &str,
-    location_id: i64,
-) -> rusqlite::Result<bool> {
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM day_close
-                        WHERE day = ?1 AND location_id = ?2 AND reopened_at IS NULL)",
-        params![day, location_id],
-        |r| r.get(0),
-    )
-}
-
 pub fn list(db: &Db, limit: i64) -> Result<Vec<DayClose>, DayCloseError> {
     db.with_conn(|c| -> Result<Vec<DayClose>, DayCloseError> {
         let limit = limit.clamp(1, 365);
@@ -479,7 +393,16 @@ pub fn get(db: &Db, id: i64) -> Result<Option<DayClose>, DayCloseError> {
 ///
 /// Already-reopened rows are not re-stamped (`reopened_at IS NULL` guard), so a
 /// double call returns `false` instead of overwriting the first actor.
-pub fn admin_reopen(db: &Db, id: i64, actor_user_id: i64) -> Result<bool, DayCloseError> {
+pub fn admin_reopen(
+    db: &Db,
+    id: i64,
+    actor_user_id: i64,
+    reason: &str,
+) -> Result<bool, DayCloseError> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(DayCloseError::MissingReason);
+    }
     let before = get(db, id)?;
     let now = now_ms();
     let n = db.with_conn(|c| -> Result<usize, DayCloseError> {
@@ -496,7 +419,7 @@ pub fn admin_reopen(db: &Db, id: i64, actor_user_id: i64) -> Result<bool, DayClo
                 &format!(
                     "[day_close] reopen id={id} actor={actor_user_id} day={} user_id={:?} \
                      opening={} cash_sales={} cash_in={} cash_out={} closing={} counted={} \
-                     variance={}",
+                     variance={} reason={reason:?}",
                     r.day,
                     r.user_id,
                     r.opening_cash_paise,
@@ -513,101 +436,9 @@ pub fn admin_reopen(db: &Db, id: i64, actor_user_id: i64) -> Result<bool, DayClo
     Ok(n > 0)
 }
 
-pub fn trigger_day_close(db: &Db, user_id: i64, req: NewDayClose) -> Result<i64, DayCloseError> {
-    if req.opening_cash < 0 {
-        return Err(DayCloseError::BadOpening);
-    }
-    if req.cash_in < 0 || req.cash_out < 0 {
-        return Err(DayCloseError::BadDelta);
-    }
-    if req.counted_cash < 0 {
-        return Err(DayCloseError::BadCounted);
-    }
-    if !matches!(req.backup_decision.as_str(), "back_up" | "skip" | "fresh") {
-        return Err(DayCloseError::BadBackupDecision(req.backup_decision));
-    }
-    let day = resolve_day(req.date)?;
-    // `opening_cash` is taken literally. It used to treat 0 as "not supplied"
-    // and substitute the carry-forward, which fabricated a shortage for every
-    // shop that banks the drawer nightly and genuinely opens at ₹0. The
-    // carry-forward default now lives where the operator can see it, in
-    // `cmd_last_opening_for`, which prefills the form field.
-    let opening = req.opening_cash;
-
-    let summary = cash_sales_for(db, user_id, &day)?;
-    let closing = closing_cash(opening, summary.cash_sales_paise, req.cash_in, req.cash_out);
-    let var = variance(req.counted_cash, closing);
-    let location_id = default_location(db)?;
-    let now = now_ms();
-
-    let id = db.with_conn_immediate(|c| -> Result<i64, DayCloseError> {
-        let existing: Option<i64> = c
-            .query_row(
-                "SELECT id FROM day_close
-                 WHERE day = ?1 AND location_id = ?2 AND user_id = ?3
-                   AND reopened_at IS NULL",
-                params![day, location_id, user_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if existing.is_some() {
-            return Err(DayCloseError::AlreadyClosed { date: day });
-        }
-        let id: i64 = c.query_row(
-            "INSERT INTO day_close
-                (day, location_id, user_id, opening_cash_paise, cash_sales_paise, card_sales_paise,
-                 upi_sales_paise, expenses_paise, closing_cash_paise, actual_cash_paise,
-                 variance_paise, note, created_at, updated_at,
-                 cash_in_paise, cash_out_paise)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15)
-             RETURNING id",
-            params![
-                day,
-                location_id,
-                user_id,
-                opening,
-                summary.cash_sales_paise,
-                summary.card_sales_paise,
-                summary.upi_sales_paise,
-                // expenses_paise is a dead column: always 0. The real drawer
-                // cash-out is `cash_out_paise` below, and that is what the
-                // expense report sums. (Phase B's cash_movement_categories was
-                // abandoned and dropped by migration M-INLINE-043.) Kept bound
-                // because the column is still NOT NULL in the schema.
-                0i64,
-                closing,
-                req.counted_cash,
-                var,
-                req.notes,
-                now,
-                req.cash_in,  // B3 fix: was previously dropped
-                req.cash_out, // B2 fix: was incorrectly bound to expenses_paise
-            ],
-            |r| r.get(0),
-        )?;
-        Ok(id)
-    })?;
-    Ok(id)
-}
-
-/// Count of currently active cashiers — drives the runtime mode dispatch in
-/// `trigger_day_close_auto_mode`. Single active cashier → shop-level close;
-/// two or more → per-cashier close.
-pub fn count_active_cashiers(db: &Db) -> Result<i64, DayCloseError> {
-    db.with_conn(|c| -> Result<i64, DayCloseError> {
-        let n: i64 = c.query_row(
-            "SELECT COUNT(*) FROM users WHERE role = 'cashier' AND is_active = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(n)
-    })
-}
-
 /// Shop-level close: inserts a row with `user_id = NULL`, enforcing
 /// uniqueness on `(day, location_id)` via the partial unique index
-/// `day_close_shop_uniq`. The caller (cmd path) is responsible for choosing
-/// this path — it is the right choice when `count_active_cashiers <= 1`.
+/// `day_close_shop_uniq`.
 pub fn trigger_day_close_shop(db: &Db, req: NewDayClose) -> Result<i64, DayCloseError> {
     if req.opening_cash < 0 {
         return Err(DayCloseError::BadOpening);
@@ -628,7 +459,8 @@ pub fn trigger_day_close_shop(db: &Db, req: NewDayClose) -> Result<i64, DayClose
     // an owner-only shop hard-failed with "no active cashier" and could never
     // close a day. Both go away by not naming a user at all.
 
-    // Taken literally, same as the per-cashier path — see `trigger_day_close`.
+    // Taken literally: ₹0 is a real opening. The carry-forward is only the
+    // form's prefill (`last_opening_shop`), never substituted here.
     let opening = req.opening_cash;
     let summary = cash_sales_all_users_for(db, &day)?;
     let closing = closing_cash(opening, summary.cash_sales_paise, req.cash_in, req.cash_out);
@@ -665,7 +497,7 @@ pub fn trigger_day_close_shop(db: &Db, req: NewDayClose) -> Result<i64, DayClose
                 summary.cash_sales_paise,
                 summary.card_sales_paise,
                 summary.upi_sales_paise,
-                0i64, // expenses_paise: dead column, see the shop-level insert above
+                0i64, // expenses_paise: dead, bound only because the column is NOT NULL
                 closing,
                 req.counted_cash,
                 var,
@@ -679,133 +511,6 @@ pub fn trigger_day_close_shop(db: &Db, req: NewDayClose) -> Result<i64, DayClose
         Ok(id)
     })?;
     Ok(id)
-}
-
-/// Dispatch on active cashier count and run the matching insert. The
-/// returned `DayClosePreview` is what the UI needs to render both the
-/// shop-level section and (when 2+ cashiers) the per-cashier breakdown.
-pub fn trigger_day_close_auto_mode(
-    db: &Db,
-    user_id: i64,
-    req: NewDayClose,
-) -> Result<DayClosePreview, DayCloseError> {
-    let day = req.date.clone().unwrap_or_else(today);
-    let location_id = default_location(db)?;
-    let cashier_count = count_active_cashiers(db)?;
-    if cashier_count <= 1 {
-        let id = trigger_day_close_shop(db, req)?;
-        let row = get(db, id)?
-            .ok_or_else(|| DayCloseError::Other(anyhow::anyhow!("inserted row missing")))?;
-        let totals = row_to_totals(&row, "Shop");
-        return Ok(DayClosePreview {
-            mode: DayCloseMode::Shop,
-            day,
-            location_id,
-            shop_total: totals,
-            per_cashier: vec![],
-        });
-    }
-    // Per-cashier mode.
-    let _id = trigger_day_close(db, user_id, req)?;
-    let rows = list_cashier_closes(db, &day, location_id)?;
-    let per_cashier: Vec<DayCloseTotals> = rows
-        .iter()
-        .map(|r| row_to_totals(r, &user_name_for(db, r.user_id)))
-        .collect();
-    let shop_total = sum_totals(&per_cashier);
-    Ok(DayClosePreview {
-        mode: DayCloseMode::Cashier,
-        day,
-        location_id,
-        shop_total,
-        per_cashier,
-    })
-}
-
-fn list_cashier_closes(
-    db: &Db,
-    day: &str,
-    location_id: i64,
-) -> Result<Vec<DayClose>, DayCloseError> {
-    db.with_conn(|c| -> Result<Vec<DayClose>, DayCloseError> {
-        let mut stmt = c.prepare(
-            "SELECT id, day, location_id, user_id, opening_cash_paise, cash_sales_paise,
-                    card_sales_paise, upi_sales_paise, expenses_paise, closing_cash_paise,
-                    actual_cash_paise, variance_paise, note, created_at, updated_at,
-                    cash_in_paise, cash_out_paise
-             FROM day_close
-             WHERE day = ?1 AND location_id = ?2 AND user_id IS NOT NULL
-               AND reopened_at IS NULL
-             ORDER BY user_id ASC",
-        )?;
-        let rows = stmt.query_map(params![day, location_id], row_to_day_close)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    })
-}
-
-fn user_name_for(db: &Db, user_id: Option<i64>) -> String {
-    let Some(uid) = user_id else {
-        return "Shop".into();
-    };
-    db.with_conn(|c| -> Result<String, DayCloseError> {
-        let name: Option<String> = c
-            .query_row(
-                "SELECT name FROM users WHERE id = ?1",
-                params![uid],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(name.unwrap_or_else(|| format!("user#{uid}")))
-    })
-    .unwrap_or_else(|_| format!("user#{uid}"))
-}
-
-fn row_to_totals(r: &DayClose, user_name: &str) -> DayCloseTotals {
-    DayCloseTotals {
-        user_id: r.user_id,
-        user_name: user_name.to_string(),
-        opening_cash_paise: r.opening_cash_paise,
-        cash_sales_paise: r.cash_sales_paise,
-        card_sales_paise: r.card_sales_paise,
-        upi_sales_paise: r.upi_sales_paise,
-        cash_in_paise: r.cash_in_paise,
-        cash_out_paise: r.cash_out_paise,
-        closing_cash_paise: r.closing_cash_paise,
-        actual_cash_paise: r.actual_cash_paise,
-        variance_paise: r.variance_paise,
-    }
-}
-
-fn sum_totals(rows: &[DayCloseTotals]) -> DayCloseTotals {
-    let mut t = DayCloseTotals {
-        user_id: None,
-        user_name: "Shop".into(),
-        opening_cash_paise: 0,
-        cash_sales_paise: 0,
-        card_sales_paise: 0,
-        upi_sales_paise: 0,
-        cash_in_paise: 0,
-        cash_out_paise: 0,
-        closing_cash_paise: 0,
-        actual_cash_paise: 0,
-        variance_paise: 0,
-    };
-    for r in rows {
-        t.opening_cash_paise = t.opening_cash_paise.saturating_add(r.opening_cash_paise);
-        t.cash_sales_paise = t.cash_sales_paise.saturating_add(r.cash_sales_paise);
-        t.card_sales_paise = t.card_sales_paise.saturating_add(r.card_sales_paise);
-        t.upi_sales_paise = t.upi_sales_paise.saturating_add(r.upi_sales_paise);
-        t.cash_in_paise = t.cash_in_paise.saturating_add(r.cash_in_paise);
-        t.cash_out_paise = t.cash_out_paise.saturating_add(r.cash_out_paise);
-        t.closing_cash_paise = t.closing_cash_paise.saturating_add(r.closing_cash_paise);
-        t.actual_cash_paise = t.actual_cash_paise.saturating_add(r.actual_cash_paise);
-        t.variance_paise = t.variance_paise.saturating_add(r.variance_paise);
-    }
-    t
 }
 
 fn today() -> String {
@@ -832,7 +537,6 @@ fn default_location(db: &Db) -> Result<i64, DayCloseError> {
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_cash_sales_for(
     state: tauri::State<'_, AppState>,
-    user_id: i64,
     date: String,
 ) -> AppResult<CashSalesSummary> {
     ipc_auth::authorize_err("cmd_cash_sales_for", state.inner())?;
@@ -841,19 +545,12 @@ pub fn cmd_cash_sales_for(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    // Mirror the `<= 1` dispatch in `trigger_day_close_auto_mode`: a shop-mode
-    // close counts one drawer for every user, so the figure the operator
-    // approves has to be the same aggregate the insert will store.
-    if count_active_cashiers(db)? <= 1 {
-        return Ok(cash_sales_all_users_for(db, &date)?);
-    }
-    Ok(cash_sales_for(db, user_id, &date)?)
+    Ok(cash_sales_all_users_for(db, &date)?)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_last_opening_for(
     state: tauri::State<'_, AppState>,
-    user_id: i64,
     date: String,
 ) -> AppResult<i64> {
     ipc_auth::authorize_err("cmd_last_opening_for", state.inner())?;
@@ -862,13 +559,7 @@ pub fn cmd_last_opening_for(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    // Same dispatch as above. The per-cashier carry-forward never matches a
-    // shop row (user_id NULL), so shop mode needs `last_opening_shop` or the
-    // form prefills ₹0 and the operator closes on a fabricated shortage.
-    if count_active_cashiers(db)? <= 1 {
-        return Ok(last_opening_shop(db, &date)?);
-    }
-    Ok(last_opening_for(db, user_id, &date)?)
+    Ok(last_opening_shop(db, &date)?)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -891,7 +582,7 @@ pub fn cmd_trigger_day_close<R: tauri::Runtime>(
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle<R>,
     req: NewDayClose,
-) -> AppResult<DayClosePreview> {
+) -> AppResult<i64> {
     ipc_auth::authorize_err("cmd_trigger_day_close", state.inner())?;
 
     // ponytail: do_backup first; does NOT touch state.db so safe before lock.
@@ -909,23 +600,7 @@ pub fn cmd_trigger_day_close<R: tauri::Runtime>(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let session = state
-        .session
-        .lock()
-        .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
-    let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
-    Ok(trigger_day_close_auto_mode(db, user.id, req)?)
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn cmd_count_active_cashiers(state: tauri::State<'_, AppState>) -> AppResult<i64> {
-    ipc_auth::authorize_err("cmd_count_active_cashiers", state.inner())?;
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    Ok(count_active_cashiers(db)?)
+    Ok(trigger_day_close_shop(db, req)?)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -972,8 +647,9 @@ fn row_to_day_close(r: &rusqlite::Row<'_>) -> rusqlite::Result<DayClose> {
         upi_sales_paise: r.get(7)?,
         expenses_paise: r.get(8)?,
         closing_cash_paise: r.get(9)?,
-        actual_cash_paise: r.get(10)?,
-        variance_paise: r.get(11)?,
+        // Nullable columns: a legacy row without a count reads as 0, not an error.
+        actual_cash_paise: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+        variance_paise: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
         note: r.get(12)?,
         created_at: r.get::<_, i64>(13)?,
         updated_at: r.get::<_, i64>(14)?,
@@ -993,6 +669,10 @@ pub fn cmd_list_day_close_paged(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    list_paged(db, &query)
+}
+
+fn list_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage<DayClose>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let sort_field =
@@ -1000,12 +680,23 @@ pub fn cmd_list_day_close_paged(
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
 
     db.with_raw(|c| {
-        let where_refs: Vec<&str> = Vec::new();
+        let mut wheres: Vec<&str> = vec!["reopened_at IS NULL"];
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
+        if let Some(q) = query.search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            let like = format!("%{q}%");
+            wheres.push("(note LIKE ? OR day LIKE ?)");
+            params.push(Box::new(like.clone()));
+            params.push(Box::new(like));
+        }
+        if let Some(day) = query.filters.get("day").and_then(|v| v.as_str()) {
+            wheres.push("day = ?");
+            params.push(Box::new(day.to_string()));
+        }
+
         let order_by = format!(
-            " ORDER BY {} COLLATE NOCASE {} LIMIT ? OFFSET ?",
-            sort_field, sort_dir
+            " ORDER BY {} COLLATE NOCASE {}, id {} LIMIT ? OFFSET ?",
+            sort_field, sort_dir, sort_dir
         );
         params.push(Box::new(limit));
         params.push(Box::new(offset));
@@ -1014,14 +705,14 @@ pub fn cmd_list_day_close_paged(
                            cash_sales_paise, card_sales_paise, upi_sales_paise, expenses_paise, \
                            closing_cash_paise, actual_cash_paise, variance_paise, note, \
                            created_at, updated_at, cash_in_paise, cash_out_paise \
-                           FROM day_close WHERE reopened_at IS NULL";
-        let count_select = "SELECT COUNT(*) FROM day_close WHERE reopened_at IS NULL";
+                           FROM day_close";
+        let count_select = "SELECT COUNT(*) FROM day_close";
 
         let (rows, total) = paged_query(
             c,
             base_select,
             count_select,
-            &where_refs,
+            &wheres,
             &order_by,
             &params,
             row_to_day_close,
@@ -1045,7 +736,11 @@ pub fn cmd_get_day_close(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_admin_reopen_day(state: tauri::State<'_, AppState>, id: i64) -> AppResult<bool> {
+pub fn cmd_admin_reopen_day(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+    reason: String,
+) -> AppResult<bool> {
     ipc_auth::authorize_err("cmd_admin_reopen_day", state.inner())?;
     let guard = state
         .db
@@ -1057,7 +752,7 @@ pub fn cmd_admin_reopen_day(state: tauri::State<'_, AppState>, id: i64) -> AppRe
         .lock()
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
     let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
-    Ok(admin_reopen(db, id, user.id)?)
+    Ok(admin_reopen(db, id, user.id, &reason)?)
 }
 
 // -----------------------------------------------------------------------------
@@ -1244,8 +939,11 @@ mod tests {
         )
         .expect("sale b");
 
-        let sum = cash_sales_for(&db, 1, "2026-06-19").expect("summary");
+        let sum = cash_sales_all_users_for(&db, "2026-06-19").expect("summary");
         assert_eq!(sum.cash_sales_paise, 150);
+        assert_eq!(sum.cash_from_sales_paise, 150);
+        assert_eq!(sum.khata_cash_paise, 0);
+        assert_eq!(sum.cash_refunds_paise, 0);
         assert_eq!(sum.non_cash_sales_paise, 200);
         assert_eq!(sum.total_sales_paise, 350);
     }
@@ -1287,9 +985,8 @@ mod tests {
             .expect("sale");
         }
 
-        let id = trigger_day_close(
+        trigger_day_close_shop(
             &db,
-            1,
             NewDayClose {
                 date: Some("2026-06-19".into()),
                 opening_cash: 500,
@@ -1301,9 +998,10 @@ mod tests {
             },
         )
         .expect("day close");
-        assert_eq!(id, 1);
 
         let row = get(&db, 1).expect("query").expect("exists");
+        assert_eq!(row.day, "2026-06-19");
+        assert_eq!(row.user_id, None);
         assert_eq!(row.cash_sales_paise, 300);
         assert_eq!(row.opening_cash_paise, 500);
         assert_eq!(row.closing_cash_paise, 850);
@@ -1312,9 +1010,8 @@ mod tests {
         assert_eq!(row.note, Some("clean close".into()));
 
         // E52: cannot close the same day again.
-        let res = trigger_day_close(
+        let res = trigger_day_close_shop(
             &db,
-            1,
             NewDayClose {
                 date: Some("2026-06-19".into()),
                 opening_cash: 0,
@@ -1353,7 +1050,11 @@ mod tests {
         .expect("first close");
         assert!(lock_state(&db, 1, "2026-06-19").expect("lock").is_locked);
 
-        assert!(admin_reopen(&db, first, 1).expect("reopen"));
+        assert!(matches!(
+            admin_reopen(&db, first, 1, "  "),
+            Err(DayCloseError::MissingReason)
+        ));
+        assert!(admin_reopen(&db, first, 1, "recount").expect("reopen"));
 
         // The shortage is still on disk — the whole point of the finding.
         let kept = get(&db, first).expect("get").expect("row survives the reopen");
@@ -1391,13 +1092,13 @@ mod tests {
         );
 
         // Re-opening an already-reopened row is a no-op, not a re-stamp.
-        assert!(!admin_reopen(&db, first, 1).expect("second reopen"));
+        assert!(!admin_reopen(&db, first, 1, "recount").expect("second reopen"));
     }
 
     /// A shop that banks the drawer nightly opens at ₹0. The old code read a
     /// literal 0 as "not supplied" and substituted yesterday's carry-forward,
     /// booking the whole float as a shortage. The carry-forward is now a form
-    /// prefill (`last_opening_for`), not a silent backend substitution.
+    /// prefill (`last_opening_shop`), not a silent backend substitution.
     #[test]
     fn trigger_day_close_honors_a_literal_zero_opening() {
         let db = crate::db::Db::open_in_memory().expect("mem db");
@@ -1416,14 +1117,10 @@ mod tests {
         .unwrap();
 
         // The prefill source still offers yesterday's close to the operator.
-        assert_eq!(
-            last_opening_for(&db, 1, "2026-06-19").expect("prefill"),
-            1000
-        );
+        assert_eq!(last_opening_shop(&db, "2026-06-19").expect("prefill"), 1000);
 
-        let id = trigger_day_close(
+        let id = trigger_day_close_shop(
             &db,
-            1,
             NewDayClose {
                 date: Some("2026-06-19".into()),
                 opening_cash: 0,
@@ -1464,11 +1161,10 @@ mod tests {
         })
         .unwrap();
 
-        let sum = cash_sales_for(&db, 1, "2026-06-19").expect("summary");
+        let sum = cash_sales_all_users_for(&db, "2026-06-19").expect("summary");
         assert_eq!(sum.cash_sales_paise, 200, "only the day's cash settlement");
-        // Shop mode aggregates every user and must agree.
-        let all = cash_sales_all_users_for(&db, "2026-06-19").expect("all users");
-        assert_eq!(all.cash_sales_paise, 200);
+        assert_eq!(sum.khata_cash_paise, 200);
+        assert_eq!(sum.cash_from_sales_paise, 0);
     }
 
     /// A phantom close on a future day blocks that day's real close forever
@@ -1486,10 +1182,6 @@ mod tests {
             notes: None,
             backup_decision: "fresh".into(),
         };
-        assert!(matches!(
-            trigger_day_close(&db, 1, req()),
-            Err(DayCloseError::FutureDate { .. })
-        ));
         assert!(matches!(
             trigger_day_close_shop(&db, req()),
             Err(DayCloseError::FutureDate { .. })
@@ -1520,10 +1212,50 @@ mod tests {
 
         let st = lock_state(&db, 1, "2026-06-19").expect("after");
         assert!(st.is_locked, "shop close locks the day for every user");
-        assert!(db
-            .with_conn(|c| -> anyhow::Result<bool> {
-                Ok(is_day_locked(c, "2026-06-19", 1)?)
-            })
-            .expect("choke point"));
+    }
+
+    /// B8: the history list searches note/day, filters one exact day, skips
+    /// superseded rows, and reads a legacy row with no count instead of failing.
+    #[test]
+    fn list_paged_searches_filters_a_day_and_reads_null_counts() {
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        let _ = seed_basic(&db);
+        db.with_conn(|c| -> anyhow::Result<()> {
+            c.execute(
+                "INSERT INTO day_close (day, location_id, user_id, opening_cash_paise, cash_sales_paise,
+                   card_sales_paise, upi_sales_paise, expenses_paise, closing_cash_paise,
+                   actual_cash_paise, variance_paise, note, created_at, updated_at, reopened_at)
+                 VALUES ('2026-06-17', 1, NULL, 0, 0, 0, 0, 0, 500, NULL, NULL, 'legacy', 0, 0, NULL),
+                        ('2026-06-18', 1, NULL, 0, 0, 0, 0, 0, 500, 480, -20, 'short drawer', 0, 0, NULL),
+                        ('2026-06-18', 1, NULL, 0, 0, 0, 0, 0, 500, 400, -100, 'superseded', 0, 0, 5)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let q = |search: Option<&str>, day: Option<&str>| ListQuery {
+            search: search.map(Into::into),
+            sort_field: None,
+            sort_dir: None,
+            filters: day
+                .map(|d| [("day".to_string(), serde_json::json!(d))].into())
+                .unwrap_or_default(),
+            limit: None,
+            offset: None,
+        };
+
+        let all = list_paged(&db, &q(None, None)).expect("all");
+        assert_eq!(all.total, 2, "superseded rows are not listed");
+        let legacy = all.rows.iter().find(|r| r.day == "2026-06-17").expect("legacy row");
+        assert_eq!((legacy.actual_cash_paise, legacy.variance_paise), (0, 0));
+
+        let by_note = list_paged(&db, &q(Some("short"), None)).expect("note");
+        assert_eq!(by_note.total, 1);
+        assert_eq!(by_note.rows[0].day, "2026-06-18");
+        assert_eq!(list_paged(&db, &q(Some("2026-06"), None)).expect("month").total, 2);
+
+        let day = list_paged(&db, &q(None, Some("2026-06-17"))).expect("day");
+        assert_eq!(day.total, 1);
+        assert_eq!(day.rows[0].note.as_deref(), Some("legacy"));
     }
 }

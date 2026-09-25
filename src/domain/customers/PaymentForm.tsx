@@ -173,7 +173,7 @@ export function PaymentForm(props: Props) {
           </Field>
         ) : null}
         <Field label="Date" required>
-          <DatePicker value={date} onChange={setDate} />
+          <DatePicker value={date} onChange={setDate} maxDate={todayLocalYyyymmdd()} />
         </Field>
       </div>
 

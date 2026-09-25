@@ -86,14 +86,3 @@ export type DayClose = {
   cash_out_paise: number; closing_cash_paise: number; actual_cash_paise: number;
   variance_paise: number; note: string | null; created_at: number; updated_at: number;
 };
-export type DayCloseMode = "shop" | "cashier";
-export type DayCloseTotals = {
-  user_id: number | null; user_name: string; opening_cash_paise: number;
-  cash_sales_paise: number; card_sales_paise: number; upi_sales_paise: number;
-  cash_in_paise: number; cash_out_paise: number; closing_cash_paise: number;
-  actual_cash_paise: number; variance_paise: number;
-};
-export type DayClosePreview = {
-  mode: DayCloseMode; day: string; location_id: number;
-  shop_total: DayCloseTotals; per_cashier: DayCloseTotals[];
-};

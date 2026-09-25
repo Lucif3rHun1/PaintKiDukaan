@@ -975,8 +975,8 @@ impl Db {
         // uniqueness invariant: `day_close_shop_uniq` for the shop-level
         // mode (user_id IS NULL) and `day_close_user_uniq` for the
         // per-cashier mode (user_id IS NOT NULL). Both indexes can coexist;
-        // the application chooses which to insert into based on
-        // `count_active_cashiers()`.
+        // new closes are always shop mode (one drawer); per-cashier rows are
+        // history.
         {
             let has_shop_uniq: bool = conn
                 .query_row(
@@ -1408,6 +1408,34 @@ impl Db {
             if !has {
                 conn.execute_batch(&format!("ALTER TABLE purchase_items ADD COLUMN {col} {ty};"))?;
             }
+        }
+
+        // M-INLINE-046: drafts accept 'day_close:YYYY-MM-DD', one Close Day draft
+        // per day so a half-done back-fill is never overwritten by another day's
+        // count. The old CHECK rejected every Close Day autosave. Explicit column
+        // list, never SELECT * (see 6878bdf).
+        let drafts_sql: String = conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='drafts'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !drafts_sql.contains("'day_close:*'") {
+            conn.execute_batch(
+                "CREATE TABLE drafts_new (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE NO ACTION,
+                    form_type  TEXT    NOT NULL CHECK(form_type IN ('sale','sale-final','sale-fbill','sale-quotation','purchase','return') OR form_type GLOB 'day_close:*'),
+                    data_json  TEXT    NOT NULL DEFAULT '{}',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(user_id, form_type)
+                );
+                INSERT INTO drafts_new (id, user_id, form_type, data_json, created_at, updated_at)
+                    SELECT id, user_id, form_type, data_json, created_at, updated_at FROM drafts;
+                DROP TABLE drafts;
+                ALTER TABLE drafts_new RENAME TO drafts;
+                CREATE INDEX IF NOT EXISTS idx_drafts_user ON drafts(user_id);",
+            )?;
         }
 
         // M-INLINE-044: `stock_balances.qty` must never be driven below zero.
@@ -2043,5 +2071,42 @@ mod tests {
             Ok(())
         })
         .expect("first_launch_setup INSERTs should succeed against prod cipher");
+    }
+    /// M-INLINE-046: Close Day drafts are keyed per day, on a fresh DB and on
+    /// one that still has the old drafts CHECK; existing drafts survive.
+    #[test]
+    fn drafts_accept_per_day_close_keys() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn::<_, _, rusqlite::Error>(|c| {
+            c.execute(
+                "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, is_active, created_at, updated_at) \
+                 VALUES ('Owner', 'owner', x'00', x'00', 6, 1, 0, 0)",
+                [],
+            )?;
+            let insert = "INSERT INTO drafts (user_id, form_type, data_json, created_at, updated_at) VALUES (1, ?1, '{}', 0, 0)";
+            c.execute(insert, ["day_close:2026-09-20"])?;
+            assert!(c.execute(insert, ["bogus"]).is_err());
+
+            c.execute_batch(
+                "DROP TABLE drafts;
+                 CREATE TABLE drafts (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE NO ACTION,
+                   form_type TEXT NOT NULL CHECK(form_type IN ('sale','sale-final','sale-fbill','sale-quotation','purchase','return')),
+                   data_json TEXT NOT NULL DEFAULT '{}',
+                   created_at INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL,
+                   UNIQUE(user_id, form_type)
+                 );
+                 INSERT INTO drafts (user_id, form_type, data_json, created_at, updated_at) VALUES (1, 'sale', '{\"a\":1}', 0, 0);",
+            )?;
+            assert!(c.execute(insert, ["day_close:2026-09-21"]).is_err());
+            Db::run_inline_migrations(c)?;
+            c.execute(insert, ["day_close:2026-09-21"])?;
+            let kept: String = c.query_row("SELECT data_json FROM drafts WHERE form_type = 'sale'", [], |r| r.get(0))?;
+            assert_eq!(kept, "{\"a\":1}");
+            Ok(())
+        })
+        .unwrap();
     }
 }

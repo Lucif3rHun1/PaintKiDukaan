@@ -31,6 +31,7 @@ import { listVendors } from "../../domain/vendors/api";
 import type { Vendor } from "../../domain/types";
 import { createInward, outstandingReport } from "../api";
 import { isDecimalUnit } from "../sales/useSaleDraft";
+import { todayLocalYyyymmdd } from "../../lib/date";
 import { extractError } from "../../lib/extractError";
 import { toast } from "../../lib/feedback/toast";
 import { formatQty } from "../../lib/format/qty";
@@ -325,7 +326,7 @@ export default function InwardPage() {
             />
           </Field>
           <Field label="Bill date">
-            <DatePicker value={draft.billDate} onChange={draft.setBillDate} />
+            <DatePicker value={draft.billDate} onChange={draft.setBillDate} maxDate={todayLocalYyyymmdd()} />
           </Field>
           <Field label="Location" htmlFor="inward-location">
             <Select

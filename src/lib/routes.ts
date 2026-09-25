@@ -15,6 +15,8 @@ export const routes = {
   newInward: "#/inward/new",
   inwardEntry: (id: number) => `#/inward/${id}`,
   dayClose: "#/day-close",
+  newDayClose: (date?: string) => (date ? `#/day-close/new?date=${date}` : "#/day-close/new"),
+  dayCloseDay: (day: string) => `#/day-close/${day}`,
   customers: "#/customers",
   customer: (id: number) => `#/customers/${id}`,
   vendors: "#/vendors",

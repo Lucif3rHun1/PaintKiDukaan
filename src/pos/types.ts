@@ -2,9 +2,6 @@
 // legacy imports keep working. Hand-written types stay in this file.
 export type {
   DayClose,
-  DayCloseMode,
-  DayClosePreview,
-  DayCloseTotals,
   Sale,
 } from "../domain/types.generated.ts";
 
@@ -183,8 +180,11 @@ export interface Purchase {
 
 export interface CashSalesSummary {
   date: string;
-  user_id: number;
+  /** Net cash into the drawer: sales cash + khata cash − cash refunds. */
   cash_sales_paise: number;
+  cash_from_sales_paise: number;
+  khata_cash_paise: number;
+  cash_refunds_paise: number;
   card_sales_paise: number;
   upi_sales_paise: number;
   non_cash_sales_paise: number;

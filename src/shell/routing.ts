@@ -1,9 +1,13 @@
 /** The one hash router: every page the app can show, parsed from `location.hash`. */
 
+import { isPastOrToday } from "../lib/date";
+
 export type ReportSection = "sales" | "inventory" | "customers";
 
 export type Route =
-  | { tab: "dashboard" | "barcodes" | "day-close" | "settings" | "health" | "logs" }
+  | { tab: "dashboard" | "barcodes" | "settings" | "health" | "logs" }
+  | { tab: "day-close"; view: "list" | "new" }
+  | { tab: "day-close"; view: "detail"; day: string }
   | { tab: "items"; view: "list" | "new" }
   | { tab: "items"; view: "detail" | "edit"; id: number }
   | { tab: "sales"; view: "list" | "new" | "return-list" | "return-new" }
@@ -57,7 +61,11 @@ const ROUTES: ReadonlyArray<readonly [RegExp, (m: RegExpMatchArray) => Route]> =
   [/^reports(?:\/(sales|inventory|customers))?$/, (m) => ({ tab: "sales-report", section: (m[1] ?? "sales") as ReportSection })],
   // Settings owns its sub-paths (category/item) and redirects unknown ones itself.
   [/^settings(?:\/.*)?$/, () => ({ tab: "settings" })],
-  [/^(barcodes|day-close|health|logs)$/, (m) => ({ tab: m[1] as "barcodes" })],
+  [/^day-close$/, () => ({ tab: "day-close", view: "list" })],
+  [/^day-close\/new$/, () => ({ tab: "day-close", view: "new" })],
+  // A day that can't have been closed yet (future, or not a date) is Not found.
+  [/^day-close\/(.+)$/, (m) => (isPastOrToday(m[1]) ? { tab: "day-close", view: "detail", day: m[1] } : { tab: "not-found" })],
+  [/^(barcodes|health|logs)$/, (m) => ({ tab: m[1] as "barcodes" })],
 ];
 
 export function parseHash(rawHash: string): Route {

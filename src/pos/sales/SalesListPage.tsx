@@ -45,6 +45,97 @@ const PAGE_SIZE = 25;
 
 const KINDS = [["", "All"], ...Object.entries(KIND_LABEL)] as const;
 
+/** The list's columns, shared with the day-close detail page. */
+export const SALE_COLUMNS: ColumnDef<Sale>[] = [
+  {
+    id: "date",
+    header: "Date",
+    width: "9rem",
+    sortable: true,
+    sortField: "created_at",
+    cell: (s) => (
+      <span className="text-foreground tabular-nums whitespace-nowrap">{formatDateTime(s.created_at)}</span>
+    ),
+  },
+  {
+    id: "no",
+    header: "Invoice",
+    width: "11rem",
+    cell: (s) => (
+      <a
+        href={routes.sale(s.id)}
+        onClick={(e) => e.stopPropagation()}
+        className="block max-w-full font-mono tabular-nums text-foreground underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card rounded whitespace-nowrap"
+        aria-label={`Open invoice ${s.no}`}
+        title={s.no}
+      >
+        {s.no}
+      </a>
+    ),
+  },
+  {
+    id: "kind",
+    header: "Kind",
+    width: "6rem",
+    cell: (s) => (
+      <Badge variant="muted" size="sm">
+        {KIND_LABEL[s.status]}
+      </Badge>
+    ),
+  },
+  {
+    id: "customer",
+    header: "Customer",
+    flex: true,
+    minWidth: "8rem",
+    sortable: true,
+    sortField: "customer_name",
+    cell: (s) =>
+      s.customer_name ? (
+        <span className="truncate text-foreground" title={s.customer_name}>{s.customer_name}</span>
+      ) : (
+        <span className="text-muted-foreground">Walk-in</span>
+      ),
+  },
+  {
+    id: "total",
+    header: "Total",
+    width: "7rem",
+    align: "right",
+    sortable: true,
+    sortField: "total",
+    cell: (s) => <Money paise={s.total} />,
+  },
+  {
+    id: "paid",
+    header: "Paid",
+    width: "7rem",
+    align: "right",
+    cell: (s) => <Money paise={s.effective_paid} />,
+  },
+  {
+    id: "balance",
+    header: "Balance",
+    width: "7rem",
+    align: "right",
+    // Only a bill is owed; FBills and quotations render "—".
+    cell: (s) => <Money paise={s.status === "final" ? s.total - s.effective_paid : 0} balance="receivable" />,
+  },
+  {
+    id: "status",
+    header: "Status",
+    width: "10rem",
+    cell: (s) => {
+      const { text, variant } = saleStatus(s);
+      return (
+        <Badge variant={variant} size="sm">
+          {text}
+        </Badge>
+      );
+    },
+  },
+];
+
 export function SalesListPage({ onCreate }: Props) {
   const [query, setQuery] = useHashQuery({
     from: shiftDaysLocal(6),
@@ -82,99 +173,6 @@ export function SalesListPage({ onCreate }: Props) {
   useEffect(() => {
     setQuery({ q: list.debouncedSearch });
   }, [list.debouncedSearch, setQuery]);
-
-  const columns = useMemo<ColumnDef<Sale>[]>(
-    () => [
-      {
-        id: "date",
-        header: "Date",
-        width: "9rem",
-        sortable: true,
-        sortField: "created_at",
-        cell: (s) => (
-          <span className="text-foreground tabular-nums whitespace-nowrap">{formatDateTime(s.created_at)}</span>
-        ),
-      },
-      {
-        id: "no",
-        header: "Invoice",
-        width: "11rem",
-        cell: (s) => (
-          <a
-            href={routes.sale(s.id)}
-            onClick={(e) => e.stopPropagation()}
-            className="block max-w-full font-mono tabular-nums text-foreground underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card rounded whitespace-nowrap"
-            aria-label={`Open invoice ${s.no}`}
-            title={s.no}
-          >
-            {s.no}
-          </a>
-        ),
-      },
-      {
-        id: "kind",
-        header: "Kind",
-        width: "6rem",
-        cell: (s) => (
-          <Badge variant="muted" size="sm">
-            {KIND_LABEL[s.status]}
-          </Badge>
-        ),
-      },
-      {
-        id: "customer",
-        header: "Customer",
-        flex: true,
-        minWidth: "8rem",
-        sortable: true,
-        sortField: "customer_name",
-        cell: (s) =>
-          s.customer_name ? (
-            <span className="truncate text-foreground" title={s.customer_name}>{s.customer_name}</span>
-          ) : (
-            <span className="text-muted-foreground">Walk-in</span>
-          ),
-      },
-      {
-        id: "total",
-        header: "Total",
-        width: "7rem",
-        align: "right",
-        sortable: true,
-        sortField: "total",
-        cell: (s) => <Money paise={s.total} />,
-      },
-      {
-        id: "paid",
-        header: "Paid",
-        width: "7rem",
-        align: "right",
-        cell: (s) => <Money paise={s.effective_paid} />,
-      },
-      {
-        id: "balance",
-        header: "Balance",
-        width: "7rem",
-        align: "right",
-        // Only a bill is owed; FBills and quotations render "—".
-        cell: (s) => <Money paise={s.status === "final" ? s.total - s.effective_paid : 0} balance="receivable" />,
-      },
-      {
-        id: "status",
-        header: "Status",
-        width: "10rem",
-        cell: (s) => {
-          const { text, variant } = saleStatus(s);
-          return (
-            <Badge variant={variant} size="sm">
-              {text}
-            </Badge>
-          );
-        },
-      },
-    ],
-    [],
-  );
 
   const rowActions = (s: Sale) => (
     <ActionMenu
@@ -264,7 +262,7 @@ export function SalesListPage({ onCreate }: Props) {
 
       <DataList
         source={list}
-        columns={columns}
+        columns={SALE_COLUMNS}
         keyExtractor={(s) => s.id}
         searchPlaceholder="Search bill no, customer, phone…"
         fill
