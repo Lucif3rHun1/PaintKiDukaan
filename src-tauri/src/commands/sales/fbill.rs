@@ -175,14 +175,16 @@ pub fn convert_to_fbill(db: &Db, user_id: i64, source_id: i64) -> Result<i64, Sa
             )));
         }
 
-        // Create new fbill — copy all financials, no stock effect, no expiry
+        // Create new fbill — copy all financials, no stock effect, no expiry.
+        // converted_from_id links the copy back to its source (the only other
+        // reader, quotation.rs, looks up quotation ids, never final/fbill ones).
         let new_id: i64 = c.query_row(
             "INSERT INTO sales
                 (no, customer_id, date, status, subtotal, bill_discount, total,
-                 paid_amount, payment_modes_json, user_id, created_by)
-             VALUES (?1,?2,?3,'fbill',?4,?5,?6,?7,?8,?9,?10)
+                 paid_amount, payment_modes_json, user_id, created_by, converted_from_id)
+             VALUES (?1,?2,?3,'fbill',?4,?5,?6,?7,?8,?9,?10,?11)
              RETURNING id",
-            params![no, customer_id, date, subtotal, bill_discount, total, paid_amount, payment_json, user_id, user_id],
+            params![no, customer_id, date, subtotal, bill_discount, total, paid_amount, payment_json, user_id, user_id, source_id],
             |r| r.get(0),
         )?;
 

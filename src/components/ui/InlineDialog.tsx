@@ -63,12 +63,15 @@ export function InlineDialog({
   }, [open]);
 
   useEffect(() => {
-    if (!open || !dialogRef.current?.open) return;
-    dialogRef.current
-      .querySelector<HTMLElement>(
+    const dialog = dialogRef.current;
+    if (!open || !dialog?.open) return;
+    // React's autoFocus runs before showModal, so a field opts in with data-autofocus.
+    (
+      dialog.querySelector<HTMLElement>("[data-autofocus]") ??
+      dialog.querySelector<HTMLElement>(
         'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
       )
-      ?.focus();
+    )?.focus();
   }, [open]);
 
   useEffect(() => {

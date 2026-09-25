@@ -75,25 +75,6 @@ export interface TopCustomerRow {
   bill_count: number;
 }
 
-export interface SalePaymentRecord {
-  id: number;
-  sale_id: number;
-  mode: PaymentMode;
-  amount: number;
-  date: string;
-  notes: string | null;
-  user_id: number;
-  created_at: number;
-}
-
-export interface NewSalePayment {
-  sale_id: number;
-  mode: PaymentMode;
-  amount: number;
-  date?: string | null;
-  notes?: string | null;
-}
-
 export interface ReturnCartLine {
   sale_item_id: number;
   item_id: number;
@@ -325,50 +306,6 @@ export interface ItemSearchHit {
   sell_unit: string;
   current_qty: number;
   min_stock?: number;
-}
-
-export interface CustomerLedgerPayment {
-  payment_id: number;
-  date: string;
-  amount: number;
-  mode: string;
-  notes: string | null;
-  created_at: number;
-}
-
-export interface CustomerLedgerBill {
-  sale_id: number;
-  date: string;
-  total: number;
-  paid_amount: number;
-  status: string;
-  created_at: number;
-}
-
-export type LedgerEntry =
-  | { kind: "sale"; sale: CustomerLedgerBill }
-  | { kind: "payment"; payment: CustomerLedgerPayment };
-
-export interface LedgerRow {
-  date: string;
-  entry: LedgerEntry;
-  running_balance: number;
-}
-
-export interface CustomerLedger {
-  customer_id: number;
-  opening_balance: number;
-  rows: LedgerRow[];
-  closing_balance: number;
-}
-
-export interface CustomerCreditSale {
-  sale_id: number;
-  no: string;
-  date: string;
-  total: number;
-  paid_amount: number;
-  outstanding: number;
 }
 
 export interface OutstandingReport {

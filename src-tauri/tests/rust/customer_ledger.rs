@@ -1,9 +1,7 @@
 //! Integration tests for the customer ledger commands (C3).
 //!
-//! Covers the 5 Tauri command wrappers that now live in
-//! `customer_ledger.rs`: `customer_ledger`, `customer_outstanding`,
-//! `record_customer_payment`, `create_customer_credit_invoice`, and
-//! `customer_credit_sales`. Tests drive the `_impl` functions directly
+//! Covers the Tauri commands in `customer_ledger.rs`: `customer_ledger`,
+//! `customer_outstanding` and `record_customer_payment`. Tests drive the `_impl` functions directly
 //! against a real SQLCipher in-memory DB (same production schema).
 
 
@@ -19,30 +17,23 @@ use paintkiduakan_lib::error::AppError;
 // ============================================================================
 
 #[test]
-fn ledger_returns_newest_first_with_running_balance() {
+fn ledger_runs_oldest_first_and_closes_on_outstanding() {
     let f = setup();
-    // One sale (debit), one payment (credit).
+    // One sale (debit), one payment (credit), another sale.
     create_sale_for_customer(&f, "INV-1", 1000, 0);
     record_payment(&f, CUSTOMER_ID, 300, "cash");
     create_sale_for_customer(&f, "INV-2", 500, 0);
 
-    let ledger = customer_ledger_impl(&f.db, CUSTOMER_ID, 200).unwrap();
+    let ledger = customer_ledger_impl(&f.db, CUSTOMER_ID, None, None).unwrap();
     assert_eq!(ledger.opening_balance_paise, 0);
-    assert!(ledger.rows.len() >= 3, "expected ≥3 rows, got {}", ledger.rows.len());
-    // Newest first (INV-2).
-    assert_eq!(ledger.rows[0].ref_no.as_deref(), Some("INV-2"));
-    assert_eq!(ledger.closing_balance_paise, 1200); // 1000 - 300 + 500
-}
-
-#[test]
-fn ledger_respects_limit() {
-    let f = setup();
-    create_sale_for_customer(&f, "A", 100, 0);
-    create_sale_for_customer(&f, "B", 200, 0);
-    create_sale_for_customer(&f, "C", 300, 0);
-
-    let ledger = customer_ledger_impl(&f.db, CUSTOMER_ID, 2).unwrap();
-    assert_eq!(ledger.rows.len(), 2);
+    let refs: Vec<_> = ledger.rows.iter().map(|r| r.ref_no.as_deref()).collect();
+    // Same day as the bills, but backdated to that day's midnight, so it sorts first.
+    assert_eq!(refs, vec![None, Some("INV-1"), Some("INV-2")]);
+    assert_eq!(ledger.closing_balance_paise, 1200); // 1000 + 500 - 300
+    assert_eq!(
+        ledger.closing_balance_paise,
+        customer_outstanding_impl(&f.db, CUSTOMER_ID).unwrap().outstanding
+    );
 }
 
 // ============================================================================
@@ -58,10 +49,10 @@ fn outstanding_with_opening_plus_sales_minus_payments() {
 
     let out = customer_outstanding_impl(&f.db, CUSTOMER_ID).unwrap();
     assert_eq!(out.opening_balance_paise, 0);
-    assert_eq!(out.total_sales, 1500); // 2000 - 500 (unpaid portion)
-    assert_eq!(out.total_paid, 500);   // paid_amount on the sale
-    assert_eq!(out.total_payments, 300); // standalone payment
-    assert_eq!(out.outstanding, 1200); // 0 + 1500 - 300
+    assert_eq!(out.billed_total, 2000);
+    assert_eq!(out.received_counter, 500); // paid_amount on the sale
+    assert_eq!(out.received_khata, 300); // standalone payment
+    assert_eq!(out.outstanding, 1200); // 0 + 2000 - 500 - 300
 }
 
 // ============================================================================
@@ -84,10 +75,12 @@ fn record_payment_reduces_outstanding() {
             mode: "cash".into(),
             date: "2026-07-24".into(),
             note: None,
+            reference: None,
+            sale_id: None,
         },
     )
     .unwrap();
-    assert_eq!(out2.total_payments, 400);
+    assert_eq!(out2.received_khata, 400);
     assert_eq!(out2.outstanding, 600); // 1000 - 400
 }
 
@@ -103,6 +96,8 @@ fn record_payment_rejects_zero_amount() {
             mode: "cash".into(),
             date: "2026-07-24".into(),
             note: None,
+            reference: None,
+            sale_id: None,
         },
     );
     assert!(matches!(res, Err(AppError::Validation(_))));
@@ -120,6 +115,8 @@ fn record_payment_rejects_empty_mode() {
             mode: "".into(),
             date: "2026-07-24".into(),
             note: None,
+            reference: None,
+            sale_id: None,
         },
     );
     assert!(matches!(res, Err(AppError::Validation(_))));
@@ -161,6 +158,8 @@ fn record_payment(f: &Fixture, customer_id: i64, amount: i64, mode: &str) {
             mode: mode.into(),
             date: "2026-07-24".into(),
             note: None,
+            reference: None,
+            sale_id: None,
         },
     )
     .unwrap();

@@ -9,7 +9,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
-import { Card, EmptyState, Money, PeriodDropdown, Skeleton, TopItemsCard, formatQtyValue, ConcernCard, DonutCard, Button } from "../../../components/ui";
+import { Card, EmptyState, Money, PeriodDropdown, resolvePeriod, Skeleton, TopItemsCard, formatQtyValue, ConcernCard, DonutCard, Button } from "../../../components/ui";
 import { TopMetricsRow, type TopMetric } from "./TopMetricsRow";
 import { QueryRegion, regionState } from "./shared";
 import {
@@ -98,7 +98,10 @@ export function InventoryTab() {
 
   const periodSales = useQuery({
     queryKey: ["dashboard", "sales", "period", fromDate, toDate],
-    queryFn: () => dailySales(fromDate, toDate),
+    queryFn: () => {
+      const period = resolvePeriod({ from: fromDate, to: toDate });
+      return dailySales(period.from, period.to);
+    },
     refetchInterval: STAGGER_INVENTORY,
     meta: INLINE_ERROR_META,
     enabled: canReadAnalytics,

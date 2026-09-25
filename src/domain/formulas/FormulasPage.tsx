@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Plus } from "lucide-react";
 import { useQueryClient, useQuery } from "@tanstack/react-query";
 
@@ -15,11 +15,11 @@ import { toast } from "../../lib/feedback/toast";
 import { useShortcut } from "../../lib/shortcuts";
 import { setHash } from "../../lib/navigate";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
+import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { invalidateList, invalidateListMetrics } from "../../lib/query";
 import { listFormulasPaged, listFormulaMetrics } from "./api";
 import type { Formula } from "./api";
 import { FormulaForm } from "./FormulaForm";
-import { useMemo } from "react";
 import { Skeleton } from "boneyard-js/react";
 
 type Mode = "list" | "create";
@@ -35,7 +35,8 @@ export function FormulasPage({ role }: Props) {
   const queryClient = useQueryClient();
   const canEdit = role === "owner";
   const [mode, setMode] = useState<Mode>("list");
-  const [filter, setFilter] = useState<Filter>(readFilterFromHash);
+  const [query, setQuery] = useHashQuery({ filter: "all" });
+  const filter: Filter = query.filter === "active" || query.filter === "inactive" ? query.filter : "all";
 
   const formulaMetrics = useQuery({
     queryKey: ["list-metrics", "cmd_formula_metrics"],
@@ -49,16 +50,6 @@ export function FormulasPage({ role }: Props) {
     filters: { active: filter === "all" ? undefined : filter === "active" },
     clientFn: listFormulasPaged,
   }), [filter]);
-
-  useEffect(() => {
-    writeFilterToHash(filter);
-  }, [filter]);
-
-  useEffect(() => {
-    const onHash = () => setFilter(readFilterFromHash());
-    window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
-  }, []);
 
   useFocusShortcut({ key: "F2", selector: '[data-shortcut="search"]', description: "Focus search" });
   useShortcut({
@@ -185,7 +176,7 @@ export function FormulasPage({ role }: Props) {
               type="button"
               role="radio"
               aria-checked={filter === f}
-              onClick={() => setFilter(f)}
+              onClick={() => setQuery({ filter: f })}
               className={
                 filter === f
                   ? "rounded bg-primary px-3 py-1 font-medium text-primary-foreground"
@@ -246,22 +237,4 @@ export function FormulasPage({ role }: Props) {
     </div>
   </Skeleton>
   );
-}
-
-function readFilterFromHash(): Filter {
-  if (typeof window === "undefined") return "all";
-  const m = window.location.hash.match(/[?&]filter=([a-z]+)/);
-  if (m && (m[1] === "active" || m[1] === "inactive" || m[1] === "all")) {
-    return m[1] as Filter;
-  }
-  return "all";
-}
-
-function writeFilterToHash(filter: Filter) {
-  if (typeof window === "undefined") return;
-  const base = window.location.hash.split("?")[0] || "#/formulas";
-  const next = `${base}?filter=${filter}`;
-  if (window.location.hash !== next) {
-    window.history.replaceState(null, "", next);
-  }
 }

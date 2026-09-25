@@ -16,6 +16,24 @@ export function invalidateDashboard(qc: QueryClient): Promise<void> {
   return qc.invalidateQueries({ queryKey: ["dashboard"] });
 }
 
+/** Sale detail pages (`["sale", id]`). Call after a mutation that changes a
+ *  bill's lines, conversion links or returned quantities (edit, convert, return). */
+export function invalidateSaleDetails(qc: QueryClient): Promise<void> {
+  return qc.invalidateQueries({ queryKey: ["sale"] });
+}
+
+/** Everything that shows a customer's balance: detail and ledger pages, the
+ *  list and its totals. Call after a payment or an edit to a customer. */
+export function invalidateCustomerViews(qc: QueryClient): Promise<unknown> {
+  return Promise.all([
+    qc.invalidateQueries({ queryKey: ["customer"] }),
+    qc.invalidateQueries({ queryKey: ["customer-outstanding"] }),
+    qc.invalidateQueries({ queryKey: ["customer-ledger"] }),
+    invalidateList(qc, "cmd_list_customers_paged"),
+    invalidateListMetrics(qc, "cmd_customer_metrics"),
+  ]);
+}
+
 /** The alert bell and the dashboard alert list. */
 export function invalidateAlerts(qc: QueryClient): Promise<void> {
   return qc.invalidateQueries({ queryKey: ALERTS_QUERY_KEY });

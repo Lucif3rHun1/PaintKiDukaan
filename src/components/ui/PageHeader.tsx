@@ -1,10 +1,24 @@
 import type { ReactNode } from "react";
+import { ArrowLeft } from "lucide-react";
+import { Button } from "./Button";
 import { cn } from "./cn";
+import { useShortcut } from "../../lib/shortcuts";
+import { setHash } from "../../lib/navigate";
 
 export type PageHeaderAccent = "blue" | "green" | "amber" | "purple" | "red" | "slate";
 
+export interface PageHeaderBack {
+  readonly label: string;
+  readonly href: string;
+}
+
 export interface PageHeaderProps {
+  /** Detail pages: a back link before the title; Esc follows it. */
+  readonly back?: PageHeaderBack;
   readonly title: string;
+  /** Beside the title, e.g. a count badge. */
+  readonly titleAddon?: ReactNode;
+  /** One muted line under the title; detail pages put the record's meta here. */
   readonly description?: string;
   readonly accent?: PageHeaderAccent;
   readonly actions?: ReactNode;
@@ -21,7 +35,9 @@ const accentClasses: Record<PageHeaderAccent, string> = {
 };
 
 export function PageHeader({
+  back,
   title,
+  titleAddon,
   description,
   accent = "slate",
   actions,
@@ -36,7 +52,11 @@ export function PageHeader({
     >
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 space-y-1">
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground text-balance">{title}</h1>
+          <div className="flex flex-wrap items-center gap-2">
+            {back ? <BackButton {...back} /> : null}
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground text-balance">{title}</h1>
+            {titleAddon}
+          </div>
           {description ? (
             <p className="max-w-3xl text-sm leading-6 text-muted-foreground text-pretty">{description}</p>
           ) : null}
@@ -45,5 +65,15 @@ export function PageHeader({
       </div>
       {children ? <div className="mt-3 border-t border-border pt-3">{children}</div> : null}
     </header>
+  );
+}
+
+function BackButton({ label, href }: PageHeaderBack) {
+  // Page scope: skipped while typing in a field or while a dialog or menu is open.
+  useShortcut({ key: "Escape", description: `Back to ${label}`, onMatch: () => setHash(href) });
+  return (
+    <Button type="button" variant="ghost" size="sm" icon={ArrowLeft} shortcut="Esc" onClick={() => setHash(href)}>
+      {label}
+    </Button>
   );
 }

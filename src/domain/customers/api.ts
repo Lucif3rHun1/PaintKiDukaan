@@ -3,7 +3,6 @@
  */
 import { invoke } from "../../lib/ipc";
 import type {
-  CreateCustomerCreditInvoiceArgs,
   Customer,
   CustomerLedger,
   CustomerOutstanding,
@@ -19,7 +18,13 @@ export interface CustomerMetrics {
   active: number;
   inactive: number;
   flagged: number;
+  /** Sum owed by customers with dues (advances excluded). */
+  receivable_total: number;
+  with_dues_count: number;
 }
+
+/** A list row: the customer plus what they owe now. */
+export type CustomerListRow = Customer & { outstanding_paise: number };
 
 export async function createCustomer(
   payload: NewCustomer,
@@ -44,8 +49,8 @@ export async function listCustomers(
   });
 }
 
-export async function listCustomersPaged(query: ListQuery): Promise<ListPage<Customer>> {
-  return invoke<ListPage<Customer>>("cmd_list_customers_paged", { query });
+export async function listCustomersPaged(query: ListQuery): Promise<ListPage<CustomerListRow>> {
+  return invoke<ListPage<CustomerListRow>>("cmd_list_customers_paged", { query });
 }
 
 export async function listCustomerMetrics(): Promise<CustomerMetrics> {
@@ -58,20 +63,17 @@ export async function customerOutstanding(
   return invoke<CustomerOutstanding>("customer_outstanding", { id });
 }
 
+/** `from` / `to` are inclusive local YYYY-MM-DD; empty is unbounded. */
 export async function fetchCustomerLedger(
   customerId: number,
-  limit = 100,
+  from: string,
+  to: string,
 ): Promise<CustomerLedger> {
   return invoke<CustomerLedger>("customer_ledger", {
     customer_id: customerId,
-    limit,
+    from_date: from || null,
+    to_date: to || null,
   });
-}
-
-export async function createCustomerCreditInvoice(
-  args: CreateCustomerCreditInvoiceArgs,
-): Promise<void> {
-  await invoke<void>("create_customer_credit_invoice", { args });
 }
 
 export async function recordCustomerPayment(

@@ -11,8 +11,6 @@ export { ItemForm } from "./items/ItemForm";
 export { ItemList } from "./items/ItemList";
 export { CustomerForm } from "./customers/CustomerForm";
 export { CustomerList } from "./customers/CustomerList";
-export { CustomerDetail } from "./customers/CustomerDetail";
-export { CustomerLedgerView } from "./customers/CustomerLedgerView";
 export { VendorForm } from "./vendors/VendorForm";
 export { VendorList } from "./vendors/VendorList";
 export { VendorPaymentForm } from "./vendors/VendorPaymentForm";

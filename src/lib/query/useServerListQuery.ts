@@ -68,6 +68,14 @@ export function useServerListQuery<T>(opts: UseServerListQueryOptions<T>): UseSe
   const [sortField, setSortField] = useState<string | null>(initialSort?.field ?? null);
   const [sortDir, setSortDir] = useState<SortDirection | null>(initialSort?.dir ?? null);
 
+  // New filters start again from page 1 (reset during render, React's pattern for prop-driven state).
+  const filtersKey = JSON.stringify(filters ?? null);
+  const [pageFiltersKey, setPageFiltersKey] = useState(filtersKey);
+  if (pageFiltersKey !== filtersKey) {
+    setPageFiltersKey(filtersKey);
+    setPageState(1);
+  }
+
   const debouncedSearch = useDebounce(searchState, debounceMs).trim();
 
   const setPage = useCallback<Dispatch<SetStateAction<number>>>((next) => {

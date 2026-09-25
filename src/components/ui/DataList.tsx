@@ -19,7 +19,7 @@ import { SkeletonRow } from "./SkeletonRow";
 import { SearchInput } from "./SearchInput";
 import { PaginationControls } from "./PaginationControls";
 import type { Role, SortDirection } from "../../domain/types";
-import { useServerListQuery } from "../../lib/query/useServerListQuery";
+import { useServerListQuery, type UseServerListQueryResult } from "../../lib/query/useServerListQuery";
 
 export type { SortDirection } from "../../domain/types";
 
@@ -96,7 +96,8 @@ export interface DataListClientSource<T> {
   refetch?: () => void;
 }
 
-export type DataListSource<T> = DataListServerSource<T> | DataListClientSource<T>;
+/** A `useServerListQuery` result is accepted as-is when the page needs its total, search or refetch. */
+export type DataListSource<T> = DataListServerSource<T> | DataListClientSource<T> | UseServerListQueryResult<T>;
 
 export interface DataListProps<T> {
   source: DataListSource<T>;
@@ -126,7 +127,6 @@ export interface DataListProps<T> {
    * Parent must be a flex column with a constrained height.
    */
   fill?: boolean;
-  estimateRowHeight?: number;
   emptyMessage?: string;
   emptyCta?: ReactNode;
   role?: DataListRole;
@@ -185,7 +185,8 @@ interface InternalSource<T> {
   error: Error | null;
   refetch?: () => void;
   search: string;
-  setSearch: (v: string) => void;
+  /** Absent for a client source without `onSearchChange`: the search box is hidden. */
+  setSearch?: (v: string) => void;
   page: number;
   setPage: (p: number) => void;
   pageCount: number;
@@ -195,15 +196,12 @@ interface InternalSource<T> {
   setSort: (f: string | null, d: SortDirection | null) => void;
 }
 
-function isServerSource<T>(s: DataListSource<T>): s is DataListServerSource<T> {
-  return "endpoint" in s && !("data" in s);
-}
-
 export function DataList<T>(props: DataListProps<T>): React.ReactElement {
   const src = props.source;
   if ("data" in src) {
     return <ClientDataList<T> {...props} source={src as DataListClientSource<T>} />;
   }
+  if ("rows" in src) return <DataListInner<T> {...props} source={src} />;
   return <ServerDataList<T> {...props} source={src as DataListServerSource<T>} />;
 }
 
@@ -234,7 +232,7 @@ function ClientDataList<T>(props: Omit<DataListProps<T>, "source"> & { source: D
     error: source.error ?? null,
     refetch: source.refetch,
     search: source.search ?? "",
-    setSearch: source.onSearchChange ?? (() => undefined),
+    setSearch: source.onSearchChange,
     page: source.page ?? 1,
     setPage: source.onPageChange ?? (() => undefined),
     pageCount: source.totalPages ?? 1,
@@ -272,7 +270,6 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
     caption,
     height = 480,
     fill = false,
-    estimateRowHeight = 36,
     emptyMessage = "No data",
     emptyCta,
     role,
@@ -334,7 +331,7 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
     getScrollElement: () => scrollerRef.current,
     estimateSize: (i) => {
       const it = flatItems[i];
-      return it?.kind === "group" ? 28 : estimateRowHeight;
+      return it?.kind === "group" ? 28 : 36;
     },
     overscan: 6,
   });
@@ -362,7 +359,7 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
           e.preventDefault();
           onRowClick(row, focusedIndex);
         }
-      } else if (e.key === "Escape" && search) {
+      } else if (e.key === "Escape" && search && setSearch) {
         e.preventDefault();
         setSearch("");
       }
@@ -432,16 +429,19 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
           <div className="flex flex-wrap items-center gap-2">{actions}</div>
         </div>
       ) : null}
+      {setSearch || headerActions || onExport || pageCount > 1 ? (
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 basis-full items-center gap-2 sm:min-w-[260px] sm:flex-1 sm:basis-auto">
-          <SearchInput
-            value={search}
-            onChange={(v) => setSearch(v)}
-            placeholder={searchPlaceholder ?? "Search…"}
-            debounceMs={100}
-            data-shortcut="search"
-          />
-        </div>
+        {setSearch ? (
+          <div className="flex min-w-0 basis-full items-center gap-2 sm:min-w-[260px] sm:flex-1 sm:basis-auto">
+            <SearchInput
+              value={search}
+              onChange={(v) => setSearch(v)}
+              placeholder={searchPlaceholder ?? "Search…"}
+              debounceMs={100}
+              data-shortcut="search"
+            />
+          </div>
+        ) : null}
         <div className="flex flex-wrap items-center gap-2">
           {headerActions}
           {onExport ? (
@@ -460,6 +460,7 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
           ) : null}
         </div>
       </div>
+      ) : null}
       {error ? (
         <LoadError
           error={error}

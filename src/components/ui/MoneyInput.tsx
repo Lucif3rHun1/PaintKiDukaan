@@ -16,6 +16,8 @@ export interface MoneyInputProps {
   min?: number;
   className?: string;
   tone?: "light" | "dark";
+  /** Also takes focus when its InlineDialog opens. */
+  autoFocus?: boolean;
 }
 
 function formatEditableValue(paise: number): string {
@@ -31,6 +33,7 @@ export function MoneyInput({
   min,
   className,
   tone = "light",
+  autoFocus,
 }: MoneyInputProps) {
   const errorId = useId();
   const [focused, setFocused] = useState(false);
@@ -99,6 +102,8 @@ export function MoneyInput({
           disabled={disabled}
           required={required}
           min={min}
+          autoFocus={autoFocus}
+          data-autofocus={autoFocus || undefined}
           aria-invalid={invalid || undefined}
           aria-describedby={invalid ? errorId : undefined}
           className={cn(

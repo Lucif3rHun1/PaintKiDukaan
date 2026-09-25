@@ -130,20 +130,21 @@ export interface LabelPrintRecord {
 
 export interface NewCustomer {
   name: string;
-  phone?: string | null;
-  email?: string | null;
-  address?: string | null;
+  phone: string;
   customer_type_id?: number | null;
+  is_flagged?: boolean;
   opening_balance_paise?: number;
+  notes?: string | null;
 }
 
+/** Only the fields being changed. Flag, opening and archive are owner-only. */
 export interface CustomerUpdate {
   name?: string;
-  phone?: string | null;
-  email?: string | null;
-  address?: string | null;
+  phone?: string;
   customer_type_id?: number | null;
+  is_flagged?: boolean;
   opening_balance_paise?: number;
+  notes?: string | null;
   is_active?: boolean;
 }
 
@@ -313,62 +314,50 @@ export function isAppError(e: unknown): e is AppError {
   );
 }
 
+/** All-time figures for one customer. `outstanding` = opening + billed − counter − khata. */
 export interface CustomerOutstanding {
   customer_id: number;
   opening_balance_paise: number;
-  total_sales: number;
-  total_paid: number;
-  total_payments: number;
+  /** Final bills, net of returns. */
+  billed_total: number;
+  /** Paid at the counter on those bills. */
+  received_counter: number;
+  /** Later payments (khata). */
+  received_khata: number;
   outstanding: number;
 }
 
-
-export interface CustomerBill {
-  sale_id: number;
-  sale_number: string;
-  created_at: number;
-  total_paise: number;
-  paid_paise: number;
-  status: string;
-}
-
-export interface CustomerLedgerTransaction {
-  id: number;
-  date: string; // ISO YYYY-MM-DD
-  kind: "sale" | "payment";
+export interface CustomerLedgerRow {
+  kind: "sale" | "return" | "payment";
+  source_id: number;
+  date: string; // local YYYY-MM-DD
   ref_no: string | null;
-  description: string | null;
+  particulars: string | null;
+  mode: string | null;
   debit_paise: number;
   credit_paise: number;
   balance_paise: number;
+  /** Who recorded a payment; null for bills and returns. */
+  recorded_by: string | null;
 }
 
 export interface CustomerLedger {
   customer_id: number;
+  /** Balance brought forward to the start of the period. */
   opening_balance_paise: number;
   closing_balance_paise: number;
-  rows: CustomerLedgerTransaction[];
-}
-
-export interface CreditInvoiceLine {
-  item_id: number;
-  qty: number;
-  unit_price_paise: number;
-}
-
-export interface CreateCustomerCreditInvoiceArgs {
-  customer_id: number;
-  date: string; // ISO YYYY-MM-DD
-  description: string | null;
-  lines: CreditInvoiceLine[];
+  rows: CustomerLedgerRow[];
 }
 
 export interface RecordCustomerPaymentArgs {
   customer_id: number;
   amount: number; // paise
   mode: string;
-  date: string; // ISO YYYY-MM-DD
+  date: string; // local YYYY-MM-DD
   note: string | null;
+  reference: string | null;
+  /** A final bill of this customer the payment settles against. */
+  sale_id: number | null;
 }
 
 export interface SecurityPolicy {

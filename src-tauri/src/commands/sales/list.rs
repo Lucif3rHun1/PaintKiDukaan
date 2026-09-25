@@ -2,6 +2,7 @@
 use chrono::NaiveDate;
 use serde::Serialize;
 use crate::commands::auth::AppState;
+use crate::db::Db;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
@@ -22,6 +23,10 @@ pub fn cmd_list_sales_paged(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    list_sales_paged(db, &query)
+}
+
+pub(crate) fn list_sales_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage<Sale>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let sort_field =
@@ -32,9 +37,20 @@ pub fn cmd_list_sales_paged(
         let mut wheres: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
+        if let Some(q) = query.search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            let like = format!("%{}%", q);
+            wheres.push("(s.no LIKE ? OR c.name LIKE ? OR c.phone LIKE ?)".to_string());
+            for _ in 0..3 {
+                params.push(Box::new(like.clone()));
+            }
+        }
         if let Some(s) = query.filters.get("status").and_then(|v| v.as_str()) {
             wheres.push("s.status = ?".to_string());
             params.push(Box::new(s.to_string()));
+        }
+        // Money still owed on a bill; FBills and quotations are outside the ledger.
+        if query.filters.get("unpaid").and_then(|v| v.as_bool()) == Some(true) {
+            wheres.push("s.status = 'final' AND s.total > s.paid_amount".to_string());
         }
         if let Some(cid) = query.filters.get("customer_id").and_then(|v| v.as_i64()) {
             wheres.push("s.customer_id = ?".to_string());
@@ -74,7 +90,8 @@ pub fn cmd_list_sales_paged(
                     COALESCE(c.name, '') \
              FROM sales s \
              LEFT JOIN customers c ON c.id = s.customer_id";
-        let count_select = "SELECT COUNT(*) FROM sales s";
+        let count_select =
+            "SELECT COUNT(*) FROM sales s LEFT JOIN customers c ON c.id = s.customer_id";
 
         let (rows, total) = paged_query(
             c,
@@ -107,6 +124,10 @@ pub fn cmd_list_sale_returns_paged(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    list_sale_returns_paged(db, &query)
+}
+
+pub(crate) fn list_sale_returns_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage<SaleReturn>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let sort_field =
@@ -128,6 +149,11 @@ pub fn cmd_list_sale_returns_paged(
         if let Some(cid) = query.filters.get("customer_id").and_then(|v| v.as_i64()) {
             wheres.push("s.customer_id = ?".to_string());
             params.push(Box::new(cid));
+        }
+        // One return always belongs to one bill (return_sale.rs rejects lines from another sale).
+        if let Some(sid) = query.filters.get("sale_id").and_then(|v| v.as_i64()) {
+            wheres.push("sr.sale_id = ?".to_string());
+            params.push(Box::new(sid));
         }
         if let Some(d) = query.filters.get("from_date").and_then(|v| v.as_str()) {
             if !d.is_empty() {
@@ -315,25 +341,50 @@ pub fn cmd_sale_returns_period_summary(
     })
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn cmd_list_sale_payments(
-    state: tauri::State<'_, AppState>,
-    _sale_id: i64,
-) -> AppResult<Vec<serde_json::Value>> {
-    ipc_auth::authorize_err("cmd_list_sale_payments", state.inner())?;
-    Ok(Vec::new())
+/// A khata payment recorded against a bill. Counter tenders taken at billing
+/// time are on the sale itself (`payment_modes`), not here.
+#[derive(Debug, Serialize)]
+pub struct SalePayment {
+    pub id: i64,
+    pub mode: String,
+    pub amount_paise: i64,
+    pub reference: Option<String>,
+    pub note: Option<String>,
+    pub created_at: i64,
+}
+
+pub(crate) fn list_sale_payments(db: &Db, sale_id: i64) -> AppResult<Vec<SalePayment>> {
+    db.with_raw(|c| {
+        let mut stmt = c.prepare(
+            "SELECT id, mode, amount_paise, reference, note, created_at
+             FROM customer_payments WHERE sale_id = ?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([sale_id], |r| {
+            Ok(SalePayment {
+                id: r.get(0)?,
+                mode: r.get(1)?,
+                amount_paise: r.get(2)?,
+                reference: r.get(3)?,
+                note: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_record_sale_payment(
+pub fn cmd_list_sale_payments(
     state: tauri::State<'_, AppState>,
-    _sale_id: i64,
-    _amount: i64,
-    _mode: String,
-    _date: Option<String>,
-) -> AppResult<i64> {
-    ipc_auth::authorize_err("cmd_record_sale_payment", state.inner())?;
-    Err(AppError::Internal("not implemented".into()))
+    sale_id: i64,
+) -> AppResult<Vec<SalePayment>> {
+    ipc_auth::authorize_err("cmd_list_sale_payments", state.inner())?;
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
+    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    list_sale_payments(db, sale_id)
 }
 
 // audit M56: `cmd_void_sale` was a registered, owner-gated IPC command whose
@@ -344,3 +395,93 @@ pub fn cmd_record_sale_payment(
 // `sales::create_sale_return` (linked, idempotent on quantity, owner PIN
 // enforced by the command body); formula lines stay non-returnable by ADR-013.
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seeded() -> Db {
+        let db = Db::open_in_memory().unwrap();
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 0, 0);
+                 INSERT INTO customers (name, phone, created_at, updated_at) VALUES ('Sharma Hardware', '9876500001', 0, 0);
+                 INSERT INTO customers (name, phone, created_at, updated_at) VALUES ('Rakesh Painter', '9123400002', 0, 0);
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount) VALUES ('INV-1', 1, 'final', 1, 1000, 1000, 400);
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount) VALUES ('INV-2', NULL, 'final', 1, 500, 500, 500);
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount) VALUES ('QTN-1', 2, 'quotation', 1, 900, 900, 0);
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount) VALUES ('INV-3', 2, 'final', 1, 700, 700, 700);",
+            )
+            .unwrap();
+        });
+        db
+    }
+
+    fn nos(page: &ListPage<Sale>) -> Vec<&str> {
+        let mut v: Vec<&str> = page.rows.iter().map(|s| s.no.as_str()).collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn search(q: &str) -> ListQuery {
+        ListQuery { search: Some(q.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn search_matches_bill_no_customer_name_and_phone() {
+        let db = seeded();
+        let by_name = list_sales_paged(&db, &search("sharma")).unwrap();
+        assert_eq!((nos(&by_name), by_name.total), (vec!["INV-1"], 1));
+        let by_phone = list_sales_paged(&db, &search("91234")).unwrap();
+        assert_eq!((nos(&by_phone), by_phone.total), (vec!["INV-3", "QTN-1"], 2));
+        let by_no = list_sales_paged(&db, &search(" inv-2 ")).unwrap();
+        assert_eq!((nos(&by_no), by_no.total), (vec!["INV-2"], 1));
+    }
+
+    #[test]
+    fn unpaid_keeps_only_final_bills_with_a_balance() {
+        let db = seeded();
+        let mut query = ListQuery::default();
+        query.filters.insert("unpaid".into(), serde_json::Value::Bool(true));
+        let page = list_sales_paged(&db, &query).unwrap();
+        assert_eq!((nos(&page), page.total), (vec!["INV-1"], 1));
+    }
+
+    #[test]
+    fn returns_filter_by_sale_id() {
+        let db = seeded();
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO sale_returns (sale_id, refund_total_paise, no, date, created_at, created_by) VALUES (1, 100, 'RET-1', '2026-09-24', 0, 1);
+                 INSERT INTO sale_returns (sale_id, refund_total_paise, no, date, created_at, created_by) VALUES (4, 200, 'RET-2', '2026-09-24', 0, 1);
+                 INSERT INTO sale_returns (sale_id, refund_total_paise, no, date, created_at, created_by) VALUES (1, 50, 'RET-3', '2026-09-25', 0, 1);",
+            )
+            .unwrap();
+        });
+        let mut query = ListQuery::default();
+        query.filters.insert("sale_id".into(), serde_json::Value::from(1));
+        let page = list_sale_returns_paged(&db, &query).unwrap();
+        let mut nos: Vec<&str> = page.rows.iter().map(|r| r.no.as_str()).collect();
+        nos.sort_unstable();
+        assert_eq!((nos, page.total), (vec!["RET-1", "RET-3"], 2));
+    }
+
+    #[test]
+    fn sale_payments_lists_khata_payments_against_that_bill() {
+        let db = seeded();
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO customer_payments (customer_id, sale_id, mode, amount_paise, reference, created_at, created_by) VALUES (1, 1, 'upi', 300, 'UTR1', 5, 1);
+                 INSERT INTO customer_payments (customer_id, sale_id, mode, amount_paise, created_at, created_by) VALUES (1, NULL, 'cash', 100, 6, 1);
+                 INSERT INTO customer_payments (customer_id, sale_id, mode, amount_paise, created_at, created_by) VALUES (1, 1, 'cash', 200, 7, 1);",
+            )
+            .unwrap();
+        });
+        let got: Vec<(String, i64)> = list_sale_payments(&db, 1)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.mode, p.amount_paise))
+            .collect();
+        assert_eq!(got, vec![("upi".to_string(), 300), ("cash".to_string(), 200)]);
+        assert!(list_sale_payments(&db, 3).unwrap().is_empty());
+    }
+}

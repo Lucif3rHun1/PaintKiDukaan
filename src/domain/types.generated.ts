@@ -15,6 +15,9 @@ export type Sale = {
   total: number; paid_amount: number; payment_modes: PaymentSplit[];
   validity_days: number | null; converted_from_id: number | null;
   user_id: number; created_at: number; items: SaleItem[];
+  // Detail only (get_sale); null in lists.
+  converted_from_no?: string | null; converted_to_id?: number | null;
+  converted_to_no?: string | null; created_by_name?: string | null;
 };
 export type Item = {
   id: number; sku_code: string; barcode: string | null; name: string;
@@ -62,44 +65,10 @@ export type ItemUpdate = {
   barcode?: string | null; is_active?: boolean | null;
 };
 export type Customer = {
-  id: number; name: string; phone: string; email: string | null; address: string | null;
+  id: number; name: string; phone: string; address: string | null;
   customer_type_id: number | null; type_name: string | null; is_flagged: boolean;
   opening_balance_paise: number; notes: string | null; is_active: boolean;
-  created_at: number; updated_at: number; credit_limit: number | null;
-};
-export type NewCustomer = {
-  name: string; phone: string; customer_type_id: number | null;
-  is_flagged?: boolean; opening_balance_paise?: number; notes?: string | null;
-};
-export type CustomerUpdate = {
-  name?: string; phone?: string | null; customer_type_id?: number | null;
-  is_flagged?: boolean; opening_balance_paise?: number;
-  notes?: string | null; is_active?: boolean;
-};
-export type CustomerBill = {
-  sale_id: number; sale_number: string; created_at: number;
-  total_paise: number; paid_paise: number; status: string;
-};
-export type CustomerOutstanding = {
-  customer_id: number; opening_balance_paise: number;
-  total_sales: number; total_paid: number; total_payments: number;
-  outstanding: number;
-};
-export type CustomerLedgerTransaction = {
-  id: number; date: string; kind: "sale" | "payment"; ref_no: string | null;
-  description: string | null; debit_paise: number; credit_paise: number;
-  balance_paise: number;
-};
-export type CustomerLedger = {
-  customer_id: number; opening_balance_paise: number;
-  closing_balance_paise: number; rows: CustomerLedgerTransaction[];
-};
-export type CreditInvoiceLine = { item_id: number; qty: number; unit_price_paise: number };
-export type CreateCustomerCreditInvoiceArgs = {
-  customer_id: number; date: string; description: string | null; lines: CreditInvoiceLine[];
-};
-export type RecordCustomerPaymentArgs = {
-  customer_id: number; amount: number; mode: string; date: string; note: string | null;
+  created_at: number; updated_at: number;
 };
 export type Vendor = {
   id: number; name: string; phone: string | null; contact_person: string | null;

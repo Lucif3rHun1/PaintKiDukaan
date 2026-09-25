@@ -29,6 +29,12 @@ pub struct Sale {
     pub user_id: i64,
     pub created_at: i64,
     pub items: Vec<SaleItem>,
+    // Detail only: filled by `final_sale::get`, None in lists.
+    pub converted_from_no: Option<String>,
+    /// The first sale converted from this one (quotation → bill, bill → FBill).
+    pub converted_to_id: Option<i64>,
+    pub converted_to_no: Option<String>,
+    pub created_by_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -328,6 +334,10 @@ pub(crate) fn row_to_sale_header(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sale
         user_id: r.get(12)?,
         created_at: r.get::<_, i64>(13)?,
         items: Vec::new(),
+        converted_from_no: None,
+        converted_to_id: None,
+        converted_to_no: None,
+        created_by_name: None,
     })
 }
 
@@ -354,6 +364,10 @@ pub(crate) fn row_to_sale_header_with_name(r: &rusqlite::Row<'_>) -> rusqlite::R
         user_id: r.get(12)?,
         created_at: r.get::<_, i64>(13)?,
         items: Vec::new(),
+        converted_from_no: None,
+        converted_to_id: None,
+        converted_to_no: None,
+        created_by_name: None,
     })
 }
 

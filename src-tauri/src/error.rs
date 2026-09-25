@@ -25,6 +25,10 @@ pub enum AppError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// A conflict with an existing record the UI can offer to open.
+    #[error("conflict: {message} (existing id {existing_id})")]
+    ConflictWith { message: String, existing_id: i64 },
+
     #[error("unauthorized: {0}")]
     Unauthorized(String),
 
@@ -98,7 +102,7 @@ impl AppError {
             AppError::Db(_) => "db",
             AppError::NotFound(_) => "not_found",
             AppError::Validation(_) => "validation",
-            AppError::Conflict(_) => "conflict",
+            AppError::Conflict(_) | AppError::ConflictWith { .. } => "conflict",
             AppError::Unauthorized(_) => "unauthorized",
             AppError::WrongPin => "wrong_pin",
             AppError::WrongRecoveryPassphrase => "wrong_recovery_passphrase",
@@ -134,7 +138,9 @@ impl AppError {
             AppError::Wiped => "Data was wiped. Restore from recovery passphrase.".into(),
             AppError::NotFound(_) => "Not found".into(),
             AppError::LockedOut { until } => locked_out_message(*until),
-            AppError::Validation(msg) | AppError::Conflict(msg) => msg.clone(),
+            AppError::Validation(msg)
+            | AppError::Conflict(msg)
+            | AppError::ConflictWith { message: msg, .. } => msg.clone(),
             // ponytail: internal variants collapse to a single toast — keep
             // raw detail in `message`/logs only, never leak here.
             AppError::Db(_)
@@ -168,7 +174,7 @@ impl Serialize for AppError {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let field_count = match self {
-            AppError::LockedOut { .. } => 4,
+            AppError::LockedOut { .. } | AppError::ConflictWith { .. } => 4,
             _ => 3,
         };
         let mut st = s.serialize_struct("AppError", field_count)?;
@@ -176,8 +182,10 @@ impl Serialize for AppError {
         st.serialize_field("message", &self.safe_message())?;
         // Human-friendly toast text. Frontend extractError() prefers this.
         st.serialize_field("user_message", &self.user_message())?;
-        if let AppError::LockedOut { until } = self {
-            st.serialize_field("locked_until", until)?;
+        match self {
+            AppError::LockedOut { until } => st.serialize_field("locked_until", until)?,
+            AppError::ConflictWith { existing_id, .. } => st.serialize_field("existing_id", existing_id)?,
+            _ => {}
         }
         st.end()
     }

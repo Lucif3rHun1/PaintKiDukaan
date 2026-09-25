@@ -16,6 +16,7 @@ export const routes = {
   inwardEntry: (id: number) => `#/inward/${id}`,
   dayClose: "#/day-close",
   customers: "#/customers",
+  customer: (id: number) => `#/customers/${id}`,
   vendors: "#/vendors",
   items: "#/items",
   formulas: "#/formulas",
@@ -25,3 +26,17 @@ export const routes = {
   health: "#/health",
   logs: "#/logs",
 } as const;
+
+/** The page a ledger row opens, or null when its record has no page (payments, adjustments). */
+export function recordHref(kind: string, id: number): string | null {
+  switch (kind) {
+    case "sale":
+      return routes.sale(id);
+    case "return":
+      return routes.saleReturn(id);
+    case "purchase":
+      return routes.inwardEntry(id);
+    default:
+      return null;
+  }
+}

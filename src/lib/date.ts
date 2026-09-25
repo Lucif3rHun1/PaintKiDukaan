@@ -28,6 +28,12 @@ export function todayLocalYyyymmdd(): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+/** 1 April of the current Indian financial year, local. */
+export function fyStartLocal(): string {
+  const d = new Date();
+  return `${d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1}-04-01`;
+}
+
 /** Shift today's date by `daysBack` days (positive = past) in local timezone. */
 export function shiftDaysLocal(daysBack: number): string {
   const d = new Date();
@@ -40,4 +46,37 @@ function todayLocalYyyymmddFrom(d: Date): string {
   const mm = String(d.getMonth() + 1).padStart(2, "0");
   const dd = String(d.getDate()).padStart(2, "0");
   return `${yyyy}-${mm}-${dd}`;
+}
+
+// Spelled out: ICU now renders en-IN/en-GB September as "Sept".
+export const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** List-cell timestamp, local time: "24 Sep 18:31"; the year is added when it is not this year. */
+export function formatDateTime(ms: number): string {
+  const d = new Date(ms);
+  if (isNaN(d.getTime())) return "—";
+  return `${dayMonth(d)} ${hhmm(d)}`;
+}
+
+/** Detail-page form, always with the year: "24 Sep 2026, 18:31". "—" when invalid. */
+export function formatDateTimeFull(ms: number): string {
+  const d = new Date(ms);
+  if (isNaN(d.getTime())) return "—";
+  return `${d.getDate()} ${SHORT_MONTHS[d.getMonth()]} ${d.getFullYear()}, ${hhmm(d)}`;
+}
+
+function hhmm(d: Date): string {
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+/** A local `YYYY-MM-DD` date as "1 Sep"; the year is added when it is not this year. */
+export function formatYyyymmdd(ymd: string): string {
+  const [y, m, d] = ymd.split("-").map(Number);
+  const date = new Date(y, m - 1, d);
+  return isNaN(date.getTime()) ? "—" : dayMonth(date);
+}
+
+function dayMonth(d: Date): string {
+  const year = d.getFullYear() === new Date().getFullYear() ? "" : ` ${d.getFullYear()}`;
+  return `${d.getDate()} ${SHORT_MONTHS[d.getMonth()]}${year}`;
 }

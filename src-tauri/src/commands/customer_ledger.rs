@@ -1,52 +1,52 @@
-//! Customer ledger reads + writes + Tauri command wrappers.
+//! Customer ledger reads + payments + Tauri command wrappers.
+//!
+//! Ledger rows: each final bill at its gross value, each return as its own
+//! row, each khata payment. The pair (bill + its returns) nets to today's
+//! `total - paid_amount`, so the closing balance equals
+//! `customer_outstanding_impl`. FBills never appear (they carry no dues).
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::commands::auth::AppState;
-use crate::commands::{customers, sales};
-use crate::commands::sales::date_to_ms;
+use crate::commands::customers;
+use crate::commands::purchases::ms_to_date;
+use crate::commands::sales::{date_to_ms, now_epoch_ms, today};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
 use crate::session::{current_user, require_auth, require_role, Role};
 
+/// One ledger line. `kind` is `sale` | `return` | `payment`; `source_id` is the
+/// id of the sale, sale return or customer payment behind it.
 #[derive(Debug, Clone, Serialize)]
-pub struct CustomerLedgerTransaction {
-    pub id: i64,
+pub struct CustomerLedgerRow {
+    pub kind: &'static str,
+    pub source_id: i64,
+    /// Local YYYY-MM-DD.
     pub date: String,
-    pub kind: String,
     pub ref_no: Option<String>,
-    pub description: Option<String>,
+    pub particulars: Option<String>,
+    /// Comma-separated tender modes, `balance` (dues) excluded.
+    pub mode: Option<String>,
     pub debit_paise: i64,
     pub credit_paise: i64,
     pub balance_paise: i64,
-    #[serde(skip_serializing)]
-    sort_ms: i64,
+    /// Who recorded a payment row; `None` for bills and returns.
+    pub recorded_by: Option<String>,
+    #[serde(skip)]
+    created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CustomerLedger {
     pub customer_id: i64,
+    /// Balance brought forward into the period (the customer's opening
+    /// balance when the period is unbounded).
     pub opening_balance_paise: i64,
     pub closing_balance_paise: i64,
-    pub rows: Vec<CustomerLedgerTransaction>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CreditInvoiceLine {
-    pub item_id: i64,
-    pub qty: f64,
-    pub unit_price_paise: i64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CreateCustomerCreditInvoice {
-    pub customer_id: i64,
-    pub date: String,
-    pub description: Option<String>,
-    pub lines: Vec<CreditInvoiceLine>,
+    pub rows: Vec<CustomerLedgerRow>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -56,170 +56,193 @@ pub struct RecordCustomerPayment {
     pub mode: String,
     pub date: String,
     pub note: Option<String>,
+    pub reference: Option<String>,
+    /// Optional bill this payment is against: must be a final bill of the
+    /// same customer.
+    pub sale_id: Option<i64>,
 }
 
 // ---- Reads -----------------------------------------------------------------
 
-pub fn customer_ledger_impl(db: &Db, customer_id: i64, limit: i64) -> AppResult<CustomerLedger> {
+fn kind_rank(kind: &str) -> u8 {
+    match kind {
+        "sale" => 0,
+        "return" => 1,
+        _ => 2,
+    }
+}
+
+/// `from` / `to` are inclusive local YYYY-MM-DD bounds; `None` or empty is
+/// unbounded. Rows before `from` fold into the brought-forward balance.
+pub fn customer_ledger_impl(
+    db: &Db,
+    customer_id: i64,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> AppResult<CustomerLedger> {
     db.with_raw(|c| {
-        let opening_balance_paise: i64 = c.query_row(
+        let opening: i64 = c.query_row(
             "SELECT opening_balance_paise FROM customers WHERE id = ?1",
             params![customer_id],
             |r| r.get(0),
         )?;
+        let mut rows: Vec<CustomerLedgerRow> = Vec::new();
 
-        // Debit the unpaid remainder, not the bill total: money taken at the
-        // counter lives in `sales.paid_amount`, never in `customer_payments`.
-        // Keeps the closing balance equal to `customer_outstanding_impl`.
         let mut stmt = c.prepare(
-            "SELECT id, no, created_at, COALESCE(total - paid_amount, 0)
-             FROM sales
-             WHERE customer_id = ?1 AND status = 'final'
-             ORDER BY created_at ASC, id ASC",
+            "SELECT s.id, s.no, NULLIF(s.date, ''), s.created_at,
+                    s.total + COALESCE((SELECT SUM(refund_total_paise) FROM sale_returns WHERE sale_id = s.id), 0),
+                    s.paid_amount + COALESCE((SELECT SUM(p.amount_paise) FROM sale_return_payments p
+                        JOIN sale_returns r ON r.id = p.sale_return_id
+                        WHERE r.sale_id = s.id AND p.mode <> 'balance'), 0),
+                    (SELECT GROUP_CONCAT(DISTINCT mode) FROM sale_payments WHERE sale_id = s.id AND mode <> 'balance'),
+                    (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id)
+             FROM sales s
+             WHERE s.customer_id = ?1 AND s.status = 'final'",
         )?;
-        let sale_rows = stmt.query_map(params![customer_id], |r| {
-            let created_at_ms: i64 = r.get(2)?;
-            Ok(CustomerLedgerTransaction {
-                id: r.get::<_, i64>(0)?,
-                date: ms_to_date(created_at_ms),
-                kind: "sale".to_string(),
-                ref_no: r.get::<_, String>(1).ok(),
-                description: None,
-                debit_paise: r.get::<_, i64>(3)?,
-                credit_paise: 0,
+        let sales = stmt.query_map(params![customer_id], |r| {
+            let created_at: i64 = r.get(3)?;
+            let items: i64 = r.get(7)?;
+            Ok(CustomerLedgerRow {
+                kind: "sale",
+                source_id: r.get(0)?,
+                date: r.get::<_, Option<String>>(2)?.unwrap_or_else(|| ms_to_date(created_at)),
+                ref_no: r.get(1)?,
+                particulars: Some(format!("{items} item{}", if items == 1 { "" } else { "s" })),
+                mode: r.get(6)?,
+                debit_paise: r.get(4)?,
+                credit_paise: r.get(5)?,
                 balance_paise: 0,
-                sort_ms: created_at_ms,
+                recorded_by: None,
+                created_at,
             })
         })?;
-        let mut rows: Vec<CustomerLedgerTransaction> = sale_rows.collect::<Result<Vec<_>, _>>()?;
+        rows.extend(sales.collect::<Result<Vec<_>, _>>()?);
+
+        // A return credits its full value; cash handed back is its debit.
+        let mut stmt = c.prepare(
+            "SELECT r.id, r.no, s.no, NULLIF(r.date, ''), r.created_at, r.refund_total_paise,
+                    COALESCE((SELECT SUM(amount_paise) FROM sale_return_payments
+                        WHERE sale_return_id = r.id AND mode <> 'balance'), 0),
+                    (SELECT GROUP_CONCAT(DISTINCT mode) FROM sale_return_payments
+                        WHERE sale_return_id = r.id AND mode <> 'balance')
+             FROM sale_returns r JOIN sales s ON s.id = r.sale_id
+             WHERE s.customer_id = ?1 AND s.status = 'final'",
+        )?;
+        let returns = stmt.query_map(params![customer_id], |r| {
+            let created_at: i64 = r.get(4)?;
+            let sale_no: String = r.get(2)?;
+            Ok(CustomerLedgerRow {
+                kind: "return",
+                source_id: r.get(0)?,
+                date: r.get::<_, Option<String>>(3)?.unwrap_or_else(|| ms_to_date(created_at)),
+                ref_no: r.get(1)?,
+                particulars: Some(format!("against {sale_no}")),
+                mode: r.get(7)?,
+                debit_paise: r.get(6)?,
+                credit_paise: r.get(5)?,
+                balance_paise: 0,
+                recorded_by: None,
+                created_at,
+            })
+        })?;
+        rows.extend(returns.collect::<Result<Vec<_>, _>>()?);
 
         let mut stmt = c.prepare(
-            "SELECT id, created_at, amount_paise, mode, note
-             FROM customer_payments
-             WHERE customer_id = ?1
-             ORDER BY created_at ASC, id ASC",
+            "SELECT p.id, p.created_at, p.amount_paise, p.mode, p.reference, p.note, s.no, u.name
+             FROM customer_payments p LEFT JOIN sales s ON s.id = p.sale_id
+             LEFT JOIN users u ON u.id = p.created_by
+             WHERE p.customer_id = ?1",
         )?;
-        let payment_rows = stmt.query_map(params![customer_id], |r| {
-            let created_at_ms: i64 = r.get(1)?;
-            Ok(CustomerLedgerTransaction {
-                id: r.get::<_, i64>(0)?,
-                date: ms_to_date(created_at_ms),
-                kind: "payment".to_string(),
+        let payments = stmt.query_map(params![customer_id], |r| {
+            let created_at: i64 = r.get(1)?;
+            let parts: Vec<String> = [
+                r.get::<_, Option<String>>(6)?.map(|no| format!("against {no}")),
+                r.get(4)?,
+                r.get(5)?,
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+            Ok(CustomerLedgerRow {
+                kind: "payment",
+                source_id: r.get(0)?,
+                date: ms_to_date(created_at),
                 ref_no: None,
-                description: r.get::<_, String>(4).ok(),
+                particulars: (!parts.is_empty()).then(|| parts.join(" · ")),
+                mode: r.get(3)?,
                 debit_paise: 0,
-                credit_paise: r.get::<_, i64>(2)?,
+                credit_paise: r.get(2)?,
                 balance_paise: 0,
-                sort_ms: created_at_ms,
+                recorded_by: r.get(7)?,
+                created_at,
             })
         })?;
-        rows.extend(payment_rows.collect::<Result<Vec<_>, _>>()?);
+        rows.extend(payments.collect::<Result<Vec<_>, _>>()?);
 
-        rows.sort_by(|a, b| a.sort_ms.cmp(&b.sort_ms).then_with(|| a.id.cmp(&b.id)));
+        rows.sort_by(|a, b| {
+            (&a.date, a.created_at, kind_rank(a.kind), a.source_id)
+                .cmp(&(&b.date, b.created_at, kind_rank(b.kind), b.source_id))
+        });
 
-        let mut balance = opening_balance_paise;
-        for row in &mut rows {
+        let from = from.filter(|d| !d.is_empty());
+        let to = to.filter(|d| !d.is_empty());
+        let mut balance = opening;
+        let mut brought_forward = opening;
+        let mut kept = Vec::new();
+        for mut row in rows {
+            if to.is_some_and(|t| row.date.as_str() > t) {
+                break;
+            }
             balance += row.debit_paise - row.credit_paise;
             row.balance_paise = balance;
+            if from.is_some_and(|f| row.date.as_str() < f) {
+                brought_forward = balance;
+            } else {
+                kept.push(row);
+            }
         }
-
-        let closing_balance_paise = balance;
-
-        rows.reverse();
-        rows.truncate(limit.max(1) as usize);
 
         Ok(CustomerLedger {
             customer_id,
-            opening_balance_paise,
-            closing_balance_paise,
-            rows,
+            opening_balance_paise: brought_forward,
+            closing_balance_paise: balance,
+            rows: kept,
         })
     })
 }
 
 // ---- Outstanding balance ---------------------------------------------------
 
+/// All-time: opening + billed − counter − khata = outstanding. Billed and
+/// counter are net of returns (a return lowers `total` and, for cash handed
+/// back, `paid_amount`).
 pub fn customer_outstanding_impl(db: &Db, id: i64) -> AppResult<customers::CustomerOutstanding> {
     db.with_raw(|c| {
-        let opening: i64 = c.query_row(
-            "SELECT opening_balance_paise FROM customers WHERE id = ?1",
+        let (opening, billed_total, received_counter): (i64, i64, i64) = c.query_row(
+            "SELECT c.opening_balance_paise, COALESCE(SUM(s.total), 0), COALESCE(SUM(s.paid_amount), 0)
+             FROM customers c LEFT JOIN sales s ON s.customer_id = c.id AND s.status = 'final'
+             WHERE c.id = ?1 GROUP BY c.id",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let received_khata: i64 = c.query_row(
+            "SELECT COALESCE(SUM(amount_paise), 0) FROM customer_payments WHERE customer_id = ?1",
             params![id],
             |r| r.get(0),
         )?;
-        let total_sales: i64 = c.query_row(
-            "SELECT COALESCE(SUM(total - paid_amount), 0) FROM sales WHERE customer_id = ?1 AND status = 'final'",
-            params![id], |r| r.get(0),
-        )?;
-        let total_payments: i64 = c.query_row(
-            "SELECT COALESCE(SUM(amount_paise), 0) FROM customer_payments WHERE customer_id = ?1",
-            params![id], |r| r.get(0),
-        )?;
-        let total_paid: i64 = c.query_row(
-            "SELECT COALESCE(SUM(paid_amount), 0) FROM sales WHERE customer_id = ?1 AND status = 'final'",
-            params![id], |r| r.get(0),
-        )?;
-        let outstanding = opening + total_sales - total_payments;
         Ok(customers::CustomerOutstanding {
             customer_id: id,
             opening_balance_paise: opening,
-            total_sales,
-            total_paid,
-            total_payments,
-            outstanding,
+            billed_total,
+            received_counter,
+            received_khata,
+            outstanding: opening + billed_total - received_counter - received_khata,
         })
     })
 }
 
 // ---- Writes ----------------------------------------------------------------
-
-pub fn create_customer_credit_invoice_impl(
-    db: &Db,
-    user: &crate::session::User,
-    req: CreateCustomerCreditInvoice,
-) -> AppResult<i64> {
-    require_role(user, &[Role::Owner, Role::Cashier])?;
-
-    let customer_id = req.customer_id;
-    let customer = db
-        .with_raw(|c| customers::get_by_id(c, customer_id))?
-        .ok_or_else(|| AppError::NotFound(format!("customer {}", customer_id)))?;
-
-    if req.lines.is_empty() {
-        return Err(AppError::Validation(
-            "credit invoice must have at least one line".into(),
-        ));
-    }
-
-    let lines: Vec<sales::CartLine> = req
-        .lines
-        .into_iter()
-        .map(|l| sales::CartLine {
-            kind: "item".into(),
-            item_id: Some(l.item_id),
-            formula_id: None,
-            display_name: None,
-            qty: l.qty,
-            price: l.unit_price_paise,
-            unit_type: "pcs".into(),
-            line_discount: 0,
-            shade_note: req.description.clone(),
-        })
-        .collect();
-
-    let sale = sales::NewSale {
-        customer_id: Some(customer.id),
-        kind: "final".into(),
-        date: Some(req.date),
-        bill_discount: 0,
-        paid_amount: 0,
-        payment_modes: Vec::new(),
-        validity_days: None,
-        acknowledge_flag: false,
-        lines,
-    };
-
-    sales::create_final_bill(db, user.id, sale).map_err(AppError::from)
-}
 
 pub fn record_customer_payment_impl(
     db: &Db,
@@ -234,8 +257,15 @@ pub fn record_customer_payment_impl(
     if req.mode.trim().is_empty() {
         return Err(AppError::Validation("payment mode is required".into()));
     }
-
-    let created_at = date_to_ms(&req.date);
+    // Today keeps the real time so the payment sorts after today's bills; a
+    // backdated payment sits at that day's local midnight. A future date would
+    // count in the balance but fall outside the ledger's default period.
+    let today = today();
+    if req.date > today {
+        return Err(AppError::Validation("payment date cannot be in the future".into()));
+    }
+    let created_at = if req.date == today { now_epoch_ms() } else { date_to_ms(&req.date) };
+    let reference = req.reference.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let customer_id = req.customer_id;
 
     db.with_conn_immediate(|c| -> AppResult<()> {
@@ -247,13 +277,27 @@ pub fn record_customer_payment_impl(
         if !exists {
             return Err(AppError::NotFound(format!("customer {}", customer_id)));
         }
+        if let Some(sale_id) = req.sale_id {
+            let ok: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sales WHERE id = ?1 AND customer_id = ?2 AND status = 'final')",
+                params![sale_id, customer_id],
+                |r| r.get(0),
+            )?;
+            if !ok {
+                return Err(AppError::Validation(
+                    "a payment can only be against a final bill of this customer".into(),
+                ));
+            }
+        }
         c.execute(
             "INSERT INTO customer_payments (customer_id, sale_id, mode, amount_paise, reference, note, created_at, created_by)
-             VALUES (?1, NULL, ?2, ?3, NULL, ?4, ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 customer_id,
+                req.sale_id,
                 req.mode,
                 req.amount,
+                reference,
                 req.note,
                 created_at,
                 user.id,
@@ -271,7 +315,8 @@ pub fn record_customer_payment_impl(
 pub fn customer_ledger(
     state: State<'_, AppState>,
     customer_id: i64,
-    limit: Option<i64>,
+    from_date: Option<String>,
+    to_date: Option<String>,
 ) -> AppResult<CustomerLedger> {
     ipc_auth::authorize_err("customer_ledger", state.inner())?;
     let guard = state
@@ -279,32 +324,7 @@ pub fn customer_ledger(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    customer_ledger_impl(db, customer_id, limit.unwrap_or(100))
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn create_customer_credit_invoice(
-    state: State<'_, AppState>,
-    args: CreateCustomerCreditInvoice,
-) -> AppResult<()> {
-    ipc_auth::authorize_err("create_customer_credit_invoice", state.inner())?;
-    let user = current_user(state.inner())?;
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    create_customer_credit_invoice_impl(db, &user, args)?;
-    Ok(())
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn customer_credit_sales(
-    state: State<'_, AppState>,
-    _customer_id: i64,
-) -> AppResult<Vec<serde_json::Value>> {
-    ipc_auth::authorize_err("customer_credit_sales", state.inner())?;
-    Ok(Vec::new())
+    customer_ledger_impl(db, customer_id, from_date.as_deref(), to_date.as_deref())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -337,105 +357,174 @@ pub fn customer_outstanding(
     customer_outstanding_impl(db, id)
 }
 
-// ---- Helpers ---------------------------------------------------------------
-
-fn ms_to_date(ms: i64) -> String {
-    use chrono::TimeZone;
-    chrono::Utc
-        .timestamp_millis_opt(ms)
-        .single()
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::Db;
+    use crate::session::User;
 
-    #[test]
-    fn ledger_running_balance_computed_oldest_first() {
+    fn owner() -> User {
+        User { id: 1, name: "O".into(), role: Role::Owner }
+    }
+
+    /// Customer 1 (opening 100), customer 2. Bills are inserted with explicit
+    /// local dates; returns and payments mirror what return_sale / record
+    /// payment write.
+    fn seeded() -> Db {
         let db = Db::open_in_memory().unwrap();
         db.with_raw(|c| {
-            c.execute("INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 0, 0)", []).unwrap();
-            c.execute("INSERT INTO locations (name, is_active, created_at, updated_at) VALUES ('Shop', 1, 0, 0)", []).unwrap();
-            c.execute("INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('X', '9876543210', 100, 0, 0)", []).unwrap();
-            c.execute("INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at) \
-                 VALUES ('INV-1', 1, 'final', 1, 500, 0, 500, 0, 1736503200000, 1736503200000)", []).unwrap();
-            c.execute("INSERT INTO customer_payments (customer_id, sale_id, mode, amount_paise, created_at, created_by) VALUES (1, NULL, 'cash', 200, 2000, 1)", []).unwrap();
-            c.execute("INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at) \
-                 VALUES ('INV-2', 1, 'final', 1, 300, 0, 300, 0, 1736506800000, 1736506800000)", []).unwrap();
+            c.execute_batch(
+                "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 0, 0);
+                 INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('X', '9876543210', 100, 0, 0);
+                 INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('Y', '9876543211', 0, 0, 0);
+                 -- INV-1: 1000 on credit, then a 200 return credited to dues (total 1000 -> 800).
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at)
+                   VALUES ('INV-1', 1, 'final', 1, 1000, 0, 800, 0, '2026-03-10', 10, 10);
+                 INSERT INTO sale_returns (no, sale_id, refund_total_paise, date, created_at, created_by) VALUES ('RET-1', 1, 200, '2026-04-05', 30, 1);
+                 INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at, created_by) VALUES (1, 'balance', 200, 30, 1);
+                 -- INV-2: 500 paid in cash, 100 of it handed back on return (500/500 -> 400/400).
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at)
+                   VALUES ('INV-2', 1, 'final', 1, 500, 0, 400, 400, '2026-04-02', 20, 20);
+                 INSERT INTO sale_payments (sale_id, mode, amount_paise, created_at, created_by) VALUES (2, 'cash', 500, 20, 1);
+                 INSERT INTO sale_returns (no, sale_id, refund_total_paise, date, created_at, created_by) VALUES ('RET-2', 2, 100, '2026-04-06', 40, 1);
+                 INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at, created_by) VALUES (2, 'cash', 100, 40, 1);
+                 -- Quotation, FBill and another customer's bill never show.
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at)
+                   VALUES ('QTN-1', 1, 'quotation', 1, 999, 0, 999, 0, '2026-04-03', 25, 25);
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at)
+                   VALUES ('FB-1', 1, 'fbill', 1, 999, 0, 999, 0, '2026-04-03', 26, 26);
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at)
+                   VALUES ('INV-9', 2, 'final', 1, 700, 0, 700, 0, '2026-04-03', 27, 27);",
+            )
+            .unwrap();
         });
-
-        let ledger = customer_ledger_impl(&db, 1, 200).unwrap();
-        assert_eq!(ledger.opening_balance_paise, 100);
-        assert_eq!(ledger.rows.len(), 3);
-        assert_eq!(ledger.rows[0].ref_no.as_deref(), Some("INV-2"));
-        assert_eq!(ledger.rows[0].balance_paise, 700);
-        assert_eq!(ledger.rows[1].ref_no.as_deref(), Some("INV-1"));
-        assert_eq!(ledger.rows[1].balance_paise, 400);
-        assert_eq!(ledger.rows[2].credit_paise, 200);
-        assert_eq!(ledger.rows[2].balance_paise, -100);
-        assert_eq!(ledger.closing_balance_paise, 700);
+        record_customer_payment_impl(
+            &db,
+            &owner(),
+            RecordCustomerPayment {
+                customer_id: 1,
+                amount: 300,
+                mode: "upi".into(),
+                date: "2026-04-08".into(),
+                note: Some("part".into()),
+                reference: Some(" UTR42 ".into()),
+                sale_id: Some(1),
+            },
+        )
+        .unwrap();
+        db
     }
 
     #[test]
-    fn customer_outstanding_command() {
-        let db = Db::open_in_memory().unwrap();
-        db.with_raw(|c| {
-            c.execute("INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 0, 0)", []).unwrap();
-        });
-        let cust_id = db.with_raw(|c| {
-            c.execute(
-                "INSERT INTO customers (name, phone, opening_balance_paise) VALUES ('X', '9876543210', 500)",
-                [],
-            ).unwrap();
-            c.last_insert_rowid()
-        });
-        db.with_raw(|c| {
-            c.execute(
-                "INSERT INTO sales (no, customer_id, total, paid_amount, status, date, subtotal, user_id) VALUES ('INV-1', ?1, 1000, 400, 'final', 1704067200000, 1000, 1)",
-                [cust_id],
-            ).unwrap();
-            c.execute(
-                "INSERT INTO customer_payments (customer_id, amount_paise, mode, created_at, created_by) VALUES (?1, 200, 'cash', 1704153600000, 1)",
-                [cust_id],
-            ).unwrap();
-        });
-        let out = customer_outstanding_impl(&db, cust_id).unwrap();
-        assert_eq!(out.customer_id, cust_id);
-        assert_eq!(out.opening_balance_paise, 500);
-        assert_eq!(out.total_sales, 600);
-        assert_eq!(out.total_paid, 400);
-        assert_eq!(out.total_payments, 200);
-        assert_eq!(out.outstanding, 900);
-    }
-
-    #[test]
-    fn ledger_closing_matches_outstanding_for_partly_paid_sale() {
-        let db = Db::open_in_memory().unwrap();
-        db.with_raw(|c| {
-            c.execute("INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 0, 0)", []).unwrap();
-            c.execute("INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('X', '9876543210', 0, 0, 0)", []).unwrap();
-            // Paid in full at the counter — must leave the ledger flat.
-            c.execute("INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at) \
-                 VALUES ('INV-1', 1, 'final', 1, 10000000, 0, 10000000, 10000000, 1736503200000, 1736503200000)", []).unwrap();
-            // Half at the counter, half still owed.
-            c.execute("INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at) \
-                 VALUES ('INV-2', 1, 'final', 1, 4000, 0, 4000, 1500, 1736506800000, 1736506800000)", []).unwrap();
-            c.execute("INSERT INTO customer_payments (customer_id, sale_id, mode, amount_paise, created_at, created_by) VALUES (1, NULL, 'upi', 500, 1736510400000, 1)", []).unwrap();
-        });
-
-        let ledger = customer_ledger_impl(&db, 1, 200).unwrap();
-        let outstanding = customer_outstanding_impl(&db, 1).unwrap();
-        assert_eq!(ledger.closing_balance_paise, outstanding.outstanding);
-        assert_eq!(ledger.closing_balance_paise, 2000);
-        // The fully-paid bill debits nothing.
-        let inv1 = ledger
+    fn ledger_shows_gross_bills_and_return_rows_and_closes_on_outstanding() {
+        let db = seeded();
+        let ledger = customer_ledger_impl(&db, 1, None, None).unwrap();
+        let summary: Vec<(&str, Option<&str>, i64, i64, i64)> = ledger
             .rows
             .iter()
-            .find(|r| r.ref_no.as_deref() == Some("INV-1"))
-            .unwrap();
-        assert_eq!(inv1.debit_paise, 0);
+            .map(|r| (r.kind, r.ref_no.as_deref(), r.debit_paise, r.credit_paise, r.balance_paise))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("sale", Some("INV-1"), 1000, 0, 1100),
+                ("sale", Some("INV-2"), 500, 500, 1100),
+                ("return", Some("RET-1"), 0, 200, 900),
+                ("return", Some("RET-2"), 100, 100, 900),
+                ("payment", None, 0, 300, 600),
+            ]
+        );
+        assert_eq!(ledger.opening_balance_paise, 100);
+        assert_eq!(ledger.closing_balance_paise, 600);
+        assert_eq!(customer_outstanding_impl(&db, 1).unwrap().outstanding, 600);
+
+        let inv2 = &ledger.rows[1];
+        assert_eq!(inv2.mode.as_deref(), Some("cash"));
+        let ret1 = &ledger.rows[2];
+        assert_eq!(ret1.mode, None, "a dues-only return has no tender");
+        assert_eq!(ret1.particulars.as_deref(), Some("against INV-1"));
+        let pay = &ledger.rows[4];
+        assert_eq!(pay.date, "2026-04-08");
+        assert_eq!(pay.particulars.as_deref(), Some("against INV-1 · UTR42 · part"));
+        assert_eq!(pay.recorded_by.as_deref(), Some("O"));
+        assert_eq!(ret1.recorded_by, None);
+    }
+
+    #[test]
+    fn ledger_period_brings_balance_forward_and_stops_at_to() {
+        let db = seeded();
+        let ledger = customer_ledger_impl(&db, 1, Some("2026-04-01"), Some("2026-04-05")).unwrap();
+        // INV-1 (10 Mar) folds into b/f; RET-2 and the payment fall after `to`.
+        assert_eq!(ledger.opening_balance_paise, 1100);
+        let refs: Vec<_> = ledger.rows.iter().map(|r| r.ref_no.as_deref()).collect();
+        assert_eq!(refs, vec![Some("INV-2"), Some("RET-1")]);
+        assert_eq!(ledger.closing_balance_paise, 900);
+
+        let empty = customer_ledger_impl(&db, 1, Some("2027-01-01"), Some("2027-12-31")).unwrap();
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.opening_balance_paise, 600);
+        assert_eq!(empty.closing_balance_paise, 600);
+    }
+
+    #[test]
+    fn outstanding_splits_counter_and_khata() {
+        let db = seeded();
+        let out = customer_outstanding_impl(&db, 1).unwrap();
+        assert_eq!(out.opening_balance_paise, 100);
+        assert_eq!(out.billed_total, 1200);
+        assert_eq!(out.received_counter, 400);
+        assert_eq!(out.received_khata, 300);
+        assert_eq!(out.outstanding, 600);
+    }
+
+    #[test]
+    fn payment_against_a_bill_must_be_this_customers_final_bill() {
+        let db = seeded();
+        let pay = |sale_id| {
+            record_customer_payment_impl(
+                &db,
+                &owner(),
+                RecordCustomerPayment {
+                    customer_id: 1,
+                    amount: 50,
+                    mode: "cash".into(),
+                    date: today(),
+                    note: None,
+                    reference: None,
+                    sale_id: Some(sale_id),
+                },
+            )
+        };
+        // 3 = quotation, 4 = FBill, 5 = customer 2's bill.
+        for bad in [3, 4, 5, 999] {
+            assert!(matches!(pay(bad), Err(AppError::Validation(_))), "sale {bad}");
+        }
+        let before = now_epoch_ms();
+        pay(2).unwrap();
+        let at: i64 = db.with_raw(|c| {
+            c.query_row("SELECT created_at FROM customer_payments ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+                .unwrap()
+        });
+        assert!(at >= before, "a payment dated today keeps the real time");
+    }
+
+    #[test]
+    fn payment_cannot_be_dated_in_the_future() {
+        let db = seeded();
+        let tomorrow = (chrono::Local::now() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let res = record_customer_payment_impl(
+            &db,
+            &owner(),
+            RecordCustomerPayment {
+                customer_id: 1,
+                amount: 50,
+                mode: "cash".into(),
+                date: tomorrow,
+                note: None,
+                reference: None,
+                sale_id: None,
+            },
+        );
+        assert!(matches!(res, Err(AppError::Validation(_))));
     }
 }

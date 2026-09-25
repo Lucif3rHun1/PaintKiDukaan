@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, CheckCircle2, Save, Search, Trash2 } from "lucide-react";
-import { invalidateList, invalidateStockViews } from "@/lib/query/invalidateList";
+import { invalidateCustomerViews, invalidateList, invalidateSaleDetails, invalidateStockViews } from "@/lib/query/invalidateList";
 
 import { Alert, Button, Card, KbdHint, Money, MoneyInput, PageHeader, QtyInput } from "../../components/ui";
 import { UnsavedChangesModal } from "../../components/ui/UnsavedChangesModal";
@@ -375,6 +375,8 @@ export default function ReturnPage({ user, onBack }: Props) {
       void invalidateStockViews(queryClient);
       void invalidateList(queryClient, "cmd_list_sale_returns_paged");
       void invalidateList(queryClient, "cmd_list_sales_paged");
+      void invalidateSaleDetails(queryClient);
+      void invalidateCustomerViews(queryClient);
       setStatus(`Return #${saved} saved`);
       window.location.hash = `#/sales/return/${saved}`;
     } catch (e) {

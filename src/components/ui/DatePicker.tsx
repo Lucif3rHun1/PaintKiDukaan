@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { Calendar, ChevronLeft, ChevronRight } from "lucide-react";
 import { cn } from "./cn";
+import { SHORT_MONTHS } from "../../lib/date";
 
 export interface DatePickerProps {
   value?: string; // ISO date string YYYY-MM-DD
@@ -10,10 +11,6 @@ export interface DatePickerProps {
 }
 
 const DAYS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
-const MONTHS = [
-  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
 
 function getDaysInMonth(year: number, month: number) {
   return new Date(year, month + 1, 0).getDate();
@@ -128,7 +125,7 @@ export function DatePicker({ value, onChange, placeholder = "Pick date", classNa
   for (let d = 1; d <= daysInMonth; d++) cells.push(d);
 
   const displayText = value
-    ? `${MONTHS[month]} ${selectedDay}, ${year}`
+    ? `${SHORT_MONTHS[month]} ${selectedDay}, ${year}`
     : placeholder;
 
   return (
@@ -187,7 +184,7 @@ export function DatePicker({ value, onChange, placeholder = "Pick date", classNa
               <ChevronLeft className="h-4 w-4" />
             </button>
             <span className="text-sm font-medium text-foreground">
-              {MONTHS[viewMonth]} {viewYear}
+              {SHORT_MONTHS[viewMonth]} {viewYear}
             </span>
             <button
               type="button"
@@ -222,7 +219,7 @@ export function DatePicker({ value, onChange, placeholder = "Pick date", classNa
                   key={d}
                   type="button"
                   onClick={() => select(viewYear, viewMonth, d)}
-                  aria-label={`${d} ${MONTHS[viewMonth]} ${viewYear}`}
+                  aria-label={`${d} ${SHORT_MONTHS[viewMonth]} ${viewYear}`}
                   aria-current={isToday ? "date" : undefined}
                   aria-pressed={isSelected}
                   className={cn(

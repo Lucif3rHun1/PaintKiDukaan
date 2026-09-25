@@ -4,6 +4,7 @@
 //! - `is_flagged` and `opening_balance_paise` updates are owner-only; cashier can set
 //!   `opening_balance_paise` on create.
 //! - `customer_outstanding` = opening + Σ(sales.total - paid) - Σ(payments).
+//! - A duplicate phone is `AppError::ConflictWith` carrying the existing id.
 
 use crate::commands::_util::case_fold_lower;
 use crate::commands::auth::AppState;
@@ -12,7 +13,7 @@ use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
 use crate::session::{current_user, require_auth, require_role, Role};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -35,9 +36,12 @@ pub struct Customer {
 pub struct CustomerOutstanding {
     pub customer_id: i64,
     pub opening_balance_paise: i64,
-    pub total_sales: i64,
-    pub total_paid: i64,
-    pub total_payments: i64,
+    /// Σ final bills, net of returns.
+    pub billed_total: i64,
+    /// Σ paid at the counter, net of cash handed back on returns.
+    pub received_counter: i64,
+    /// Σ khata payments (customer_payments).
+    pub received_khata: i64,
     pub outstanding: i64,
 }
 
@@ -140,20 +144,7 @@ fn create_customer_impl(
     };
 
     db.with_tx(|tx| {
-        // Uniqueness is enforced by UNIQUE index, but we check explicitly for
-        // a friendlier error.
-        let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM customers WHERE phone = ?1)",
-                params![payload.phone],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if exists {
-            return Err(AppError::Conflict(format!(
-                "phone {} already exists", payload.phone
-            )));
-        }
+        phone_free(tx, &payload.phone, 0)?;
         tx.execute(
             "INSERT INTO customers (name, phone, customer_type_id, is_flagged, opening_balance_paise, notes, is_active) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
@@ -238,16 +229,7 @@ fn update_customer_impl(
             add!("name =", v.clone())
         }
         if let Some(v) = &patch.phone {
-            let taken: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM customers WHERE phone = ?1 AND id <> ?2)",
-                    params![v, id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if taken {
-                return Err(AppError::Conflict(format!("phone {v} already exists")));
-            }
+            phone_free(tx, v, id)?;
             add!("phone =", v.clone());
         }
         if let Some(v) = &patch.customer_type_id {
@@ -376,51 +358,23 @@ pub fn lookup_customer(state: State<'_, AppState>, phone: String) -> AppResult<O
     })
 }
 
-#[derive(Debug, Serialize, Clone)]
-pub struct CustomerBill {
-    pub sale_id: i64,
-    pub date: String,
-    pub total: i64,
-    pub paid_amount: i64,
-    pub status: String,
-    pub created_at: i64,
-}
-
-fn list_customer_bills_impl(db: &Db, customer_id: i64) -> AppResult<Vec<CustomerBill>> {
-    db.with_raw(|c| {
-        let mut stmt = c.prepare(
-            "SELECT id, date, total, paid_amount, status, created_at \
-             FROM sales \
-             WHERE customer_id = ?1 AND status = 'final' \
-             ORDER BY date DESC, id DESC",
-        )?;
-        let rows = stmt.query_map(params![customer_id], |r| {
-            Ok(CustomerBill {
-                sale_id: r.get(0)?,
-                date: r.get(1)?,
-                total: r.get(2)?,
-                paid_amount: r.get(3)?,
-                status: r.get(4)?,
-                created_at: r.get::<_, i64>(5)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    })
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn list_customer_bills(
-    state: State<'_, AppState>,
-    customer_id: i64,
-) -> AppResult<Vec<CustomerBill>> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let user = require_auth("list_customer_bills", state.inner())?;
-    require_role(&user, &[Role::Owner, Role::Cashier])?;
-    list_customer_bills_impl(db, customer_id)
+/// Uniqueness is enforced by a UNIQUE index; checking first gives the UI the
+/// existing customer's id so it can offer to open it.
+fn phone_free(c: &rusqlite::Connection, phone: &str, except_id: i64) -> AppResult<()> {
+    let existing: Option<i64> = c
+        .query_row(
+            "SELECT id FROM customers WHERE phone = ?1 AND id <> ?2",
+            params![phone, except_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match existing {
+        Some(existing_id) => Err(AppError::ConflictWith {
+            message: format!("phone {phone} already exists"),
+            existing_id,
+        }),
+        None => Ok(()),
+    }
 }
 
 fn fetch_customer_tx(tx: &rusqlite::Connection, id: i64) -> AppResult<Customer> {
@@ -704,7 +658,7 @@ mod tests {
     fn create_customer_inline_rejects_duplicate_phone() {
 
         let db = Db::open_in_memory().unwrap();
-        let _first = create_customer_inline_impl(
+        let first = create_customer_inline_impl(
             &db,
             &cashier(),
             CreateCustomerInline {
@@ -723,7 +677,10 @@ mod tests {
                 customer_type_id: None,
             },
         );
-        assert!(matches!(dup, Err(AppError::Conflict(_))));
+        assert!(
+            matches!(dup, Err(AppError::ConflictWith { existing_id, .. }) if existing_id == first.id),
+            "duplicate phone names the existing customer"
+        );
     }
 
     #[test]
@@ -805,64 +762,64 @@ mod tests {
     }
 
     #[test]
-    fn list_customer_bills_returns_final_sales_ordered_by_date_desc() {
-
+    fn list_carries_outstanding_filters_and_sorts_by_it_and_metrics_sum_dues() {
         let db = Db::open_in_memory().unwrap();
-        // Seed a user for FK constraints
         db.with_raw(|c| {
-            c.execute("INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 0, 0)", []).unwrap();
+            c.execute_batch(
+                "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 0, 0);
+                 INSERT INTO customers (name, phone, opening_balance_paise, is_flagged, created_at, updated_at) VALUES ('Owes', '9000000001', 100, 1, 0, 0);
+                 INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('Advance', '9000000002', 0, 0, 0);
+                 INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('Clear', '9000000003', 0, 0, 0);
+                 INSERT INTO customers (name, phone, opening_balance_paise, is_active, created_at, updated_at) VALUES ('Gone', '9000000004', 50, 0, 0, 0);
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at)
+                   VALUES ('INV-1', 1, 'final', 1, 1000, 0, 1000, 400, 0, 0);
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at)
+                   VALUES ('QTN-1', 3, 'quotation', 1, 5000, 0, 5000, 0, 0, 0);
+                 INSERT INTO customer_payments (customer_id, mode, amount_paise, created_at, created_by) VALUES (1, 'cash', 200, 0, 1);
+                 INSERT INTO customer_payments (customer_id, mode, amount_paise, created_at, created_by) VALUES (2, 'cash', 300, 0, 1);",
+            )
+            .unwrap();
         });
-        let customer = create_customer_impl(
-            &db,
-            &cashier(),
-            NewCustomer {
-                name: "Bill".into(),
-                phone: "9876543210".into(),
-                customer_type_id: None,
-                is_flagged: None,
-                opening_balance_paise: Some(0),
-                notes: None,
-            },
-        )
-        .unwrap();
+        let q = |v: serde_json::Value| -> ListQuery { serde_json::from_value(v).unwrap() };
 
-        db.with_raw(|c| {
-            c.execute(
-                "INSERT INTO sales (no, customer_id, total, paid_amount, status, date, subtotal, user_id) VALUES ('QTN-1', ?1, 100, 50, 'quotation', 1736467200000, 100, 1)",
-                [customer.id],
-            ).unwrap();
-            c.execute(
-                "INSERT INTO sales (no, customer_id, total, paid_amount, status, date, subtotal, user_id) VALUES ('INV-1', ?1, 250, 200, 'final', 1736899200000, 250, 1)",
-                [customer.id],
-            ).unwrap();
-            c.execute(
-                "INSERT INTO sales (no, customer_id, total, paid_amount, status, date, subtotal, user_id) VALUES ('INV-2', ?1, 180, 180, 'final', 1736640000000, 180, 1)",
-                [customer.id],
-            ).unwrap();
-            c.execute(
-                "INSERT INTO sales (no, customer_id, total, paid_amount, status, date, subtotal, user_id) VALUES ('INV-3', ?1, 300, 0, 'final', 1736899200000, 300, 1)",
-                [customer.id],
-            ).unwrap();
-        });
+        let page = list_customers_paged(&db, q(serde_json::json!({"sort_field": "outstanding_paise", "sort_dir": "desc"}))).unwrap();
+        let got: Vec<(&str, i64)> = page.rows.iter().map(|r| (r.customer.name.as_str(), r.outstanding_paise)).collect();
+        // 100 + 1000 − 400 − 200 = 500; the quotation owes nothing.
+        assert_eq!(got, vec![("Owes", 500), ("Clear", 0), ("Advance", -300)]);
 
-        let bills = list_customer_bills_impl(&db, customer.id).unwrap();
-        assert_eq!(bills.len(), 3, "draft sale should be excluded");
-        assert_eq!(bills[0].total, 300);
-        assert_eq!(bills[1].total, 250);
-        assert_eq!(bills[2].total, 180);
+        let dues = list_customers_paged(&db, q(serde_json::json!({"filters": {"has_balance": true}}))).unwrap();
+        assert_eq!(dues.total, 1);
+        assert_eq!(dues.rows[0].customer.name, "Owes");
+
+        let m = customer_metrics(&db).unwrap();
+        assert_eq!((m.total, m.active, m.inactive, m.flagged), (4, 3, 1, 1));
+        // Archived 'Gone' owes 50 but is outside the default list, so not counted.
+        assert_eq!((m.receivable_total, m.with_dues_count), (500, 1));
     }
-
 }
 
 // ---- Unified List Display System (PR-1, Wave 2) ----
 
 const CUSTOMERS_SORT_WHITELIST: &[&str] = &["name", "phone", "opening_balance_paise", "created_at"];
 
+/// Same balance as `customer_outstanding_impl` and the outstanding report:
+/// opening + Σ(final total − paid) − Σ(khata payments).
+pub(crate) const OUTSTANDING_SQL: &str = "(c.opening_balance_paise \
+    + COALESCE((SELECT SUM(s.total - s.paid_amount) FROM sales s WHERE s.customer_id = c.id AND s.status = 'final'), 0) \
+    - COALESCE((SELECT SUM(p.amount_paise) FROM customer_payments p WHERE p.customer_id = c.id), 0))";
+
+#[derive(Debug, Serialize)]
+pub struct CustomerListRow {
+    #[serde(flatten)]
+    pub customer: Customer,
+    pub outstanding_paise: i64,
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_list_customers_paged(
     state: State<'_, AppState>,
     query: ListQuery,
-) -> AppResult<ListPage<Customer>> {
+) -> AppResult<ListPage<CustomerListRow>> {
     let user = require_auth("cmd_list_customers_paged", state.inner())?;
     require_role(&user, &[Role::Owner, Role::Cashier])?;
     let guard = state
@@ -870,10 +827,19 @@ pub fn cmd_list_customers_paged(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    list_customers_paged(db, query)
+}
+
+pub(crate) fn list_customers_paged(db: &Db, query: ListQuery) -> AppResult<ListPage<CustomerListRow>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
-    let sort_field = sanitize_sort(query.sort_field.as_deref(), CUSTOMERS_SORT_WHITELIST, "name");
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
+    let order_expr = if query.sort_field.as_deref() == Some("outstanding_paise") {
+        format!("{OUTSTANDING_SQL} {sort_dir}, c.name COLLATE NOCASE ASC")
+    } else {
+        let field = sanitize_sort(query.sort_field.as_deref(), CUSTOMERS_SORT_WHITELIST, "name");
+        format!("c.{field} COLLATE NOCASE {sort_dir}")
+    };
 
     db.with_raw(|c| {
         let mut wheres: Vec<String> = Vec::new();
@@ -902,41 +868,46 @@ pub fn cmd_list_customers_paged(
                 wheres.push("c.is_flagged = 1".to_string());
             }
         }
+        if query.filters.get("has_balance").and_then(|v| v.as_bool()) == Some(true) {
+            wheres.push(format!("{OUTSTANDING_SQL} > 0"));
+        }
 
         let where_refs: Vec<&str> = wheres.iter().map(|s| s.as_str()).collect();
-        let order_by = format!(
-            " ORDER BY c.{} COLLATE NOCASE {} LIMIT ? OFFSET ?",
-            sort_field, sort_dir
-        );
+        let order_by = format!(" ORDER BY {order_expr} LIMIT ? OFFSET ?");
         params.push(Box::new(limit));
         params.push(Box::new(offset));
 
-        let base_select = "SELECT c.id, c.name, c.phone, c.customer_type_id, t.name, \
-                           c.is_flagged, c.opening_balance_paise, c.notes, c.is_active, \
-                           c.created_at, c.updated_at \
-                           FROM customers c LEFT JOIN customer_types t ON t.id = c.customer_type_id";
+        let base_select = format!(
+            "SELECT c.id, c.name, c.phone, c.customer_type_id, t.name, \
+             c.is_flagged, c.opening_balance_paise, c.notes, c.is_active, \
+             c.created_at, c.updated_at, {OUTSTANDING_SQL} \
+             FROM customers c LEFT JOIN customer_types t ON t.id = c.customer_type_id"
+        );
         let count_select = "SELECT COUNT(*) FROM customers c";
 
         let (rows, total) = paged_query(
             c,
-            base_select,
+            &base_select,
             count_select,
             &where_refs,
             &order_by,
             &params,
             |r| {
-                Ok(Customer {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    phone: r.get(2)?,
-                    customer_type_id: r.get(3)?,
-                    type_name: r.get(4)?,
-                    is_flagged: r.get::<_, i64>(5)? != 0,
-                    opening_balance_paise: r.get(6)?,
-                    notes: r.get(7)?,
-                    is_active: r.get::<_, i64>(8)? != 0,
-                    created_at: r.get::<_, i64>(9)?,
-                    updated_at: r.get::<_, i64>(10)?,
+                Ok(CustomerListRow {
+                    customer: Customer {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        phone: r.get(2)?,
+                        customer_type_id: r.get(3)?,
+                        type_name: r.get(4)?,
+                        is_flagged: r.get::<_, i64>(5)? != 0,
+                        opening_balance_paise: r.get(6)?,
+                        notes: r.get(7)?,
+                        is_active: r.get::<_, i64>(8)? != 0,
+                        created_at: r.get::<_, i64>(9)?,
+                        updated_at: r.get::<_, i64>(10)?,
+                    },
+                    outstanding_paise: r.get(11)?,
                 })
             },
         )?;
@@ -950,6 +921,10 @@ pub struct CustomerMetrics {
     pub active: i64,
     pub inactive: i64,
     pub flagged: i64,
+    /// Σ outstanding over active customers who owe (advances and archived
+    /// excluded, matching the list's default "Has balance" view).
+    pub receivable_total: i64,
+    pub with_dues_count: i64,
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -961,28 +936,26 @@ pub fn cmd_customer_metrics(state: State<'_, AppState>) -> AppResult<CustomerMet
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    customer_metrics(db)
+}
+
+pub(crate) fn customer_metrics(db: &Db) -> AppResult<CustomerMetrics> {
     db.with_raw(|c| {
-        let total: i64 = c.query_row("SELECT COUNT(*) FROM customers", [], |r| r.get(0))?;
-        let active: i64 = c.query_row(
-            "SELECT COUNT(*) FROM customers WHERE is_active = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        let inactive: i64 = c.query_row(
-            "SELECT COUNT(*) FROM customers WHERE is_active = 0",
-            [],
-            |r| r.get(0),
-        )?;
-        let flagged: i64 = c.query_row(
-            "SELECT COUNT(*) FROM customers WHERE is_flagged = 1",
-            [],
-            |r| r.get(0),
-        )?;
+        let sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(is_active), 0), COALESCE(SUM(is_flagged), 0), \
+                    COALESCE(SUM(CASE WHEN is_active = 1 AND o > 0 THEN o END), 0), \
+                    COUNT(CASE WHEN is_active = 1 AND o > 0 THEN 1 END) \
+             FROM (SELECT c.is_active, c.is_flagged, {OUTSTANDING_SQL} AS o FROM customers c)"
+        );
+        let (total, active, flagged, receivable_total, with_dues_count): (i64, i64, i64, i64, i64) =
+            c.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
         Ok(CustomerMetrics {
             total,
             active,
-            inactive,
+            inactive: total - active,
             flagged,
+            receivable_total,
+            with_dues_count,
         })
     })
 }

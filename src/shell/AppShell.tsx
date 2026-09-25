@@ -11,7 +11,7 @@ import { KbdHint } from "../components/ui/KbdHint";
 import { useMediaQuery } from "../lib/hooks/useMediaQuery";
 import { ShortcutOverlay, type ShortcutGroup } from "../components/ui/ShortcutOverlay";
 import { usePageBadge } from "../pos/hooks";
-import { useShortcut } from "../lib/shortcuts";
+import { popModalScope, pushModalScope, useShortcut } from "../lib/shortcuts";
 import { toTitleCase } from "../lib/format/titleCase";
 import { INLINE_ERROR_META } from "../lib/query/meta";
 import { routes } from "../lib/routes";
@@ -76,11 +76,12 @@ function hasPageHeader(route: Route): boolean {
     case "sales-report":
     case "settings":
     case "day-close":
+    case "customers":
       return true;
     case "formulas":
       return route.view === "list";
     case "sales":
-      return route.view === "return-new";
+      return route.view === "list" || route.view === "detail" || route.view === "return-new";
     case "inward":
       return route.view === "new";
     default:
@@ -240,7 +241,8 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            {canSell ? (
+            {/* The sales list has its own New sale (F6) as its one filled button; Ctrl+N still works. */}
+            {canSell && !(route.tab === "sales" && route.view === "list") ? (
               <Button type="button" variant="primary" size="sm" icon={Plus} shortcut="Ctrl+N" onClick={() => onNavigate(routes.newSale)}>
                 New sale
               </Button>
@@ -435,13 +437,16 @@ function AccountMenu({ user, shopName, collapsed, onLock, onLogout }: { user: Ap
     }
     function handleEscape(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        e.stopPropagation(); // see AlertBell: the popped modal scope can't stop Esc = back
         closeMenu();
         triggerRef.current?.focus();
       }
     }
+    pushModalScope(); // Esc closes the menu, not the page behind it
     document.addEventListener("mousedown", handleOutside);
     document.addEventListener("keydown", handleEscape);
     return () => {
+      popModalScope();
       document.removeEventListener("mousedown", handleOutside);
       document.removeEventListener("keydown", handleEscape);
     };
@@ -553,13 +558,16 @@ function MobileMoreMenu({ entries, activeId, onNavigate }: { entries: readonly N
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      e.stopPropagation(); // see AlertBell: the popped modal scope can't stop Esc = back
       setOpen(false);
       triggerRef.current?.focus();
     };
     window.setTimeout(() => firstItemRef.current?.focus(), 0);
+    pushModalScope(); // Esc closes the menu, not the page behind it
     document.addEventListener("mousedown", onClick);
     document.addEventListener("keydown", onKeyDown);
     return () => {
+      popModalScope();
       document.removeEventListener("mousedown", onClick);
       document.removeEventListener("keydown", onKeyDown);
     };

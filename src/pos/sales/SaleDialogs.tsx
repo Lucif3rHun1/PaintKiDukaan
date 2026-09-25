@@ -2,14 +2,13 @@
 // (customer, item, shade formula). They share nothing but the fact that at
 // most one is open at a time — which is exactly what the barcode scanner
 // needs to know, so the open state is a single value rather than three flags.
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { InlineDialog } from "../../components/ui";
 import { CustomerForm } from "../../domain/customers/CustomerForm";
 import { ItemForm } from "../../domain/items/ItemForm";
 import { FormulaForm } from "../../domain/formulas/FormulaForm";
-import { listCustomerTypes } from "../../domain/customerTypes/api";
 import { toast } from "../../lib/feedback/toast";
-import type { Customer, CustomerType, Formula, Item } from "../../domain/types";
+import type { Customer, Formula, Item } from "../../domain/types";
 
 export type SaleDialog = "customer" | "item" | "formula";
 
@@ -38,20 +37,9 @@ export function SaleDialogs({
   onCustomerCreated,
   onFormulaCreated,
 }: Props) {
-  const [customerTypes, setCustomerTypes] = useState<CustomerType[]>([]);
-
-  useEffect(() => {
-    listCustomerTypes()
-      .then((rows) => setCustomerTypes(rows ?? []))
-      .catch((e: unknown) => {
-        console.error("[SalesPage] failed to load customer types", e);
-        setCustomerTypes([]);
-      });
-  }, []);
-
   return (
     <>
-      {/* Create customer dialog — uses the same full CustomerForm as CustomerDetail */}
+      {/* Create customer dialog — the same CustomerForm as the Customers page */}
       <InlineDialog
         open={open === "customer"}
         onClose={onClose}
@@ -59,17 +47,17 @@ export function SaleDialogs({
         description="Capture walk-in customers without leaving the bill."
         size="md"
       >
-        <CustomerForm
-          mode="create"
-          types={customerTypes}
-          onSaved={(c: Customer) => {
-            onClose();
-            onCustomerCreated(c);
-            toast.success(`Customer "${c.name}" created`);
-          }}
-          onCancel={onClose}
-          role={role}
-        />
+        {open === "customer" ? (
+          <CustomerForm
+            onSaved={(c: Customer) => {
+              onClose();
+              onCustomerCreated(c);
+              toast.success(`Customer "${c.name}" created`);
+            }}
+            onCancel={onClose}
+            role={role}
+          />
+        ) : null}
       </InlineDialog>
 
       {/* Create item dialog — owner-only, uses the same full ItemForm as ItemDetail */}

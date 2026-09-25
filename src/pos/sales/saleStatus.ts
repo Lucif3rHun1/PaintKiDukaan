@@ -3,6 +3,8 @@
 
 import type { Sale } from "../types";
 
+export const KIND_LABEL: Record<Sale["status"], string> = { final: "Bill", fbill: "FBill", quotation: "Quotation" };
+
 export type SaleStatusVariant = "success" | "info" | "warning" | "danger" | "muted";
 
 export interface SaleStatus {

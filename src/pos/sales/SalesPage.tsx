@@ -19,7 +19,6 @@ import {
   Button,
   Card,
   EmptyState,
-  InlineDialog,
   Money,
   MoneyInput,
   MoneyStatic,
@@ -32,20 +31,27 @@ import { ItemSearchInput } from "@/components/ui/ItemSearchInput";
 import { Cart } from "./Cart";
 import { PaymentStrip } from "./PaymentStrip";
 import { SaleDialogs, useSaleDialogs } from "./SaleDialogs";
-import { canConvertQuotation, useSaleDraft, type SaleKind } from "./useSaleDraft";
+import { isFlagged, useSaleDraft, type SaleKind } from "./useSaleDraft";
+import { ConvertQuotationDialog } from "./ConvertDialogs";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { saleStatus } from "./saleStatus";
 import { useQueryClient } from "@tanstack/react-query";
-import { invalidateList, invalidateListMetrics, invalidateStockViews } from "@/lib/query/invalidateList";
+import {
+  invalidateCustomerViews,
+  invalidateList,
+  invalidateListMetrics,
+  invalidateSaleDetails,
+  invalidateStockViews,
+} from "@/lib/query/invalidateList";
 import { useSecurity } from "../../lib/security/state";
 import { useFormShortcuts } from "../../lib/shortcuts/useFormShortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
 import { toTitleCase } from "../../lib/format/titleCase";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
-import { editSale, getCustomer } from "../../domain/ipc";
+import { isModalOpen } from "../../lib/shortcuts";
+import { editSale } from "../../domain/ipc";
 import {
-  convertQuotation,
   createSale,
   deleteDraft,
   getSale,
@@ -60,8 +66,8 @@ import {
   type ReceiptPrintSettings,
 } from "./printReceipt";
 import { loadString } from "../../shell/routes/settings/components/SettingsFields";
-import type { NewSale, PaymentSplit, Sale } from "../types";
-import type { Customer, SaleUnit } from "../../domain/types";
+import type { NewSale, Sale } from "../types";
+import type { SaleUnit } from "../../domain/types";
 import { listSaleUnits } from "../../domain/units/api";
 import { setHash } from "../../lib/navigate";
 
@@ -69,10 +75,6 @@ interface Props {
   user: { id: number; name: string; role: "owner" | "cashier" | "stocker" };
   onExit: () => void;
   editSaleId?: number;
-}
-
-function isFlagged(c: Customer | null): boolean {
-  return !!c && (c.is_flagged === true || c.is_active === false);
 }
 
 export default function SalesPage({ user, onExit, editSaleId }: Props) {
@@ -103,13 +105,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [saleUnits, setSaleUnits] = useState<SaleUnit[]>([]);
 
-  // Convert-to-invoice confirm. The tender is chosen here, not assumed:
-  // hardcoding a full cash payment put money in the drawer report that was
-  // never taken.
   const [convertSale, setConvertSale] = useState<Sale | null>(null);
-  const [convertSplits, setConvertSplits] = useState<PaymentSplit[]>([]);
-  const [convertCustomer, setConvertCustomer] = useState<Customer | null>(null);
-  const [convertAck, setConvertAck] = useState(false);
 
   const [showExitModal, setShowExitModal] = useState(false);
   const [pendingExit, setPendingExit] = useState<(() => void) | null>(null);
@@ -139,7 +135,10 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
     description: "Focus scan input",
   });
   useGlobalShortcuts({
-    onSave: () => handleSubmit({ preventDefault: () => {} } as FormEvent),
+    // A dialog on this page (new customer, item) saves itself on Ctrl+S.
+    onSave: () => {
+      if (!isModalOpen()) handleSubmit({ preventDefault: () => {} } as FormEvent);
+    },
   });
 
   // ---- Sale units (for FBill custom lines) ----
@@ -153,18 +152,6 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
   const customLineNames = customLines
     .map((l) => (l.item_name ?? "").trim() || "untitled")
     .join(", ");
-
-  const convertPaid = convertSplits.reduce((sum, p) => sum + p.amount, 0);
-  const convertBalance = (convertSale?.total ?? 0) - convertPaid;
-  const canConvert =
-    convertSale !== null &&
-    canConvertQuotation({
-      total: convertSale.total,
-      paid: convertPaid,
-      hasCustomer: convertSale.customer_id !== null,
-      flagged: isFlagged(convertCustomer),
-      acknowledged: convertAck,
-    });
 
   // ---- Save sale / quotation ----
   const walkInUnpaid = kind !== "quotation" && customer === null && balance > 0;
@@ -212,6 +199,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
           toast.success("FBill updated");
           void invalidateList(queryClient, "cmd_list_sales_paged");
           void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
+          void invalidateSaleDetails(queryClient);
           resetDraft();
           resetDirty();
           onExit();
@@ -243,6 +231,7 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
           void invalidateStockViews(queryClient);
           void invalidateList(queryClient, "cmd_list_sales_paged");
           void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
+          void invalidateCustomerViews(queryClient);
           void resetDraft();
           resetDirty();
           if (shouldPrintAfterSaveRef.current) {
@@ -313,47 +302,6 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
     } catch (e: unknown) {
       toast.warning(`Receipt not printed: ${extractError(e)}`);
     }
-  }
-
-  // ---- Convert quotation ----
-  function openConvert(sale: Sale) {
-    if (sale.status !== "quotation") return;
-    setConvertSale(sale);
-    setConvertSplits([{ mode: "cash", amount: sale.total }]);
-    setConvertAck(false);
-    setConvertCustomer(null);
-    if (sale.customer_id) {
-      getCustomer(sale.customer_id)
-        .then((c) => setConvertCustomer(c))
-        // Flag state unknown — leaving `convertAck` false makes the server
-        // guard reject a flagged customer rather than wave one through.
-        .catch(() => { /* non-critical */ });
-    }
-  }
-
-  function confirmConvert() {
-    const sale = convertSale;
-    if (!sale || !canConvert || busy) return;
-    const modes = convertSplits.filter((s) => s.amount > 0);
-    setBusy(true);
-    convertQuotation({
-      quotation_id: sale.id,
-      paid_amount: modes.reduce((sum, p) => sum + p.amount, 0),
-      payment_modes: modes,
-      acknowledge_flag: convertAck,
-    })
-      .then((newId) => {
-        setConvertSale(null);
-        toast.success(`Quotation ${sale.no} → Bill #${newId}`);
-        void refreshRecent();
-        // Converting deducts stock and mints a bill — same invalidations the
-        // create path runs, not just the dashboard.
-        void invalidateStockViews(queryClient);
-        void invalidateList(queryClient, "cmd_list_sales_paged");
-        void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
-      })
-      .catch((e: unknown) => toast.error(extractError(e)))
-      .finally(() => setBusy(false));
   }
 
   // ---- Recent sales ----
@@ -805,10 +753,10 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
                           <div className="px-3 pb-2">
                             <button
                               type="button"
-                              onClick={() => openConvert(s)}
+                              onClick={() => setConvertSale(s)}
                               className="rounded px-2 py-0.5 text-xs text-primary hover:bg-primary/10 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                             >
-                              Convert to invoice
+                              Convert to bill
                             </button>
                           </div>
                         ) : null}
@@ -830,65 +778,14 @@ export default function SalesPage({ user, onExit, editSaleId }: Props) {
         onFormulaCreated={draft.addFormulaLine}
       />
 
-      <InlineDialog
-        open={convertSale !== null}
+      <ConvertQuotationDialog
+        sale={convertSale}
         onClose={() => setConvertSale(null)}
-        title="Convert to invoice"
-        description={
-          convertSale
-            ? `${convertSale.no} · ${convertSale.customer_name ? toTitleCase(convertSale.customer_name) : "Walk-in"}`
-            : undefined
-        }
-        size="sm"
-      >
-        {convertSale ? (
-          <div className="space-y-3 text-sm">
-            <div className="grid grid-cols-[1fr_8rem] items-center gap-3 text-base font-semibold">
-              <span>Total</span>
-              <MoneyStatic paise={convertSale.total} className="text-base font-semibold" />
-            </div>
-            <PaymentStrip
-              total={convertSale.total}
-              splits={convertSplits}
-              onChange={setConvertSplits}
-              paid={convertPaid}
-              balance={convertBalance}
-            />
-            {isFlagged(convertCustomer) ? (
-              <Alert title="Flagged customer">
-                This customer is flagged. Acknowledge before converting.
-                <label className="mt-2 flex items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={convertAck}
-                    onChange={(e) => setConvertAck(e.target.checked)}
-                  />
-                  I have verified the customer and wish to proceed.
-                </label>
-              </Alert>
-            ) : null}
-            {convertSale.customer_id === null && convertBalance !== 0 ? (
-              <p className="text-xs text-muted-foreground">
-                Walk-in invoices must be paid in full.
-              </p>
-            ) : null}
-            <div className="flex justify-end gap-2 pt-1">
-              <Button type="button" variant="secondary" onClick={() => setConvertSale(null)}>
-                Cancel
-              </Button>
-              <Button
-                type="button"
-                variant="primary"
-                loading={busy}
-                disabled={!canConvert || busy}
-                onClick={confirmConvert}
-              >
-                Convert
-              </Button>
-            </div>
-          </div>
-        ) : null}
-      </InlineDialog>
+        onConverted={() => {
+          setConvertSale(null);
+          void refreshRecent();
+        }}
+      />
 
       <UnsavedChangesModal
         open={showExitModal}

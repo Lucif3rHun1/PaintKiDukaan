@@ -1,8 +1,7 @@
 //! Integration tests for the public sales command surface.
 //!
-//! Covers `cmd_create_sale` (the real `cmd_finalize_sale`), the equivalent
-//! real path for `cmd_record_sale_payment` (credit-side payment goes through
-//! `customer_ledger::record_customer_payment_impl`), the void-shaped refund
+//! Covers `cmd_create_sale` (the real `cmd_finalize_sale`), credit-side
+//! payment (`customer_ledger::record_customer_payment_impl`), the void-shaped refund
 //! path (`sales::create_sale_return`), and the `cmd_convert_quotation` path.
 //! All tests run against a real SQLCipher database with the production
 //! `schema_final` applied — see `common.rs` for the shared fixture.
@@ -190,33 +189,8 @@ fn convert_quotation_creates_new_final_sale_without_deducting_stock_twice() {
 }
 
 // ============================================================================
-// record_payment (cmd_record_sale_payment)
+// record_customer_payment_impl (credit-side payment)
 // ============================================================================
-//
-// `cmd_record_sale_payment` is declared in lib.rs but its body returns
-// `AppError::Internal("not implemented")` — see commands/sales.rs:2655-2665.
-// The "real" payment-on-credit path goes through `customer_ledger` and is
-// covered here against the real `_impl` function.
-
-#[test]
-fn record_sale_payment_stub_is_documented_as_not_implemented() {
-    // The Tauri command body is `Err(AppError::Internal("not implemented"))`.
-    // We can't invoke it without a `tauri::State`, so this test pins the
-    // contract for the day a real implementation lands: the command exists,
-    // is wired through `invoke_handler`, and is in the ACL at Cashier level.
-    // See learnings.md §3 and §7.
-    let fx = setup();
-    let _ = fx.db; // fixture present, no action needed
-    let acl_entry = paintkiduakan_lib::security::ipc_auth::COMMAND_ACL
-        .iter()
-        .find(|e| e.name == "cmd_record_sale_payment")
-        .expect("cmd_record_sale_payment should be in the ACL");
-    let min_role = acl_entry.min_role;
-    assert!(
-        min_role >= paintkiduakan_lib::security::ipc_auth::Role::Cashier,
-        "record_sale_payment should be Cashier or above (got {min_role:?})"
-    );
-}
 
 #[test]
 fn customer_ledger_payment_reduces_outstanding_in_paise() {
@@ -251,6 +225,8 @@ fn customer_ledger_payment_reduces_outstanding_in_paise() {
             mode: "cash".into(),
             date: TEST_DAY.into(),
             note: Some("partial settlement".into()),
+            reference: None,
+            sale_id: None,
         },
     )
     .expect("record_customer_payment should succeed");
@@ -276,6 +252,8 @@ fn customer_ledger_payment_rejects_zero_amount() {
             mode: "cash".into(),
             date: TEST_DAY.into(),
             note: None,
+            reference: None,
+            sale_id: None,
         },
     );
     assert_app_error_msg(res, "payment amount must be > 0");
@@ -293,6 +271,8 @@ fn customer_ledger_payment_rejects_empty_mode() {
             mode: "  ".into(),
             date: TEST_DAY.into(),
             note: None,
+            reference: None,
+            sale_id: None,
         },
     );
     assert_app_error_msg(res, "payment mode is required");
@@ -310,6 +290,8 @@ fn customer_ledger_payment_rejects_unknown_customer() {
             mode: "cash".into(),
             date: TEST_DAY.into(),
             note: None,
+            reference: None,
+            sale_id: None,
         },
     );
     assert_app_error_msg(res, "customer 9999999");
@@ -340,15 +322,17 @@ fn customer_ledger_read_summarises_sale_and_payment_rows() {
             mode: "upi".into(),
             date: TEST_DAY.into(),
             note: None,
+            reference: None,
+            sale_id: None,
         },
     )
     .expect("payment");
 
-    let ledger = customer_ledger_impl(&fx.db, CUSTOMER_ID, 10).expect("ledger");
+    let ledger = customer_ledger_impl(&fx.db, CUSTOMER_ID, None, None).expect("ledger");
     assert_eq!(ledger.customer_id, CUSTOMER_ID);
     assert_eq!(ledger.opening_balance_paise, 0);
     // One sale debit + one payment credit.
-    let kinds: Vec<&str> = ledger.rows.iter().map(|r| r.kind.as_str()).collect();
+    let kinds: Vec<&str> = ledger.rows.iter().map(|r| r.kind).collect();
     assert!(kinds.contains(&"sale"));
     assert!(kinds.contains(&"payment"));
     // closing = opening + debits - credits = 0 + 10000 - 100 = 9900.

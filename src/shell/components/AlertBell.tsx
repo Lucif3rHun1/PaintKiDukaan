@@ -13,6 +13,7 @@ import {
 } from "../../domain/alerts";
 import { Badge, cn, EmptyState, LoadError } from "../../components/ui";
 import { useSecurity, type Role } from "../../lib/security/state";
+import { popModalScope, pushModalScope } from "../../lib/shortcuts";
 import { SkeletonRow } from "../../components/ui/SkeletonRow";
 import { INLINE_ERROR_META, invalidateAlerts } from "../../lib/query";
 import { toast } from "../../lib/feedback/toast";
@@ -107,11 +108,19 @@ export function AlertBell({ currentRole }: AlertBellProps) {
     if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      // Esc closes the panel, not the page behind it (Esc = back on detail pages).
+      // The modal scope alone isn't enough: React can flush the close (and pop the
+      // scope) before the event reaches window, so keep it from getting there.
+      event.stopPropagation();
       setOpen(false);
       triggerRef.current?.focus();
     };
+    pushModalScope();
     document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      popModalScope();
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, [open]);
 
   useEffect(() => {

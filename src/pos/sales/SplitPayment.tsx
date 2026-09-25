@@ -28,7 +28,7 @@ const PAYMENT_MODE_BUTTONS: readonly {
   { value: "bank", label: "Bank" },
 ];
 
-const PAYMENT_MODE_LABELS: Record<PaymentMode, string> = {
+export const PAYMENT_MODE_LABELS: Record<PaymentMode, string> = {
   cash: "Cash",
   upi: "UPI",
   card: "Card",
@@ -36,6 +36,17 @@ const PAYMENT_MODE_LABELS: Record<PaymentMode, string> = {
   cheque: "Cheque",
   balance: "Balance",
 };
+
+/** Older payments were saved with these modes. */
+const LEGACY_MODE_LABELS: Record<string, string> = { neft: "Bank", other: "Other" };
+
+/** Label for a stored mode, or a comma list of them: "cash,upi" → "Cash, UPI". */
+export function paymentModeLabel(modes: string): string {
+  return modes
+    .split(",")
+    .map((m) => PAYMENT_MODE_LABELS[m as PaymentMode] ?? LEGACY_MODE_LABELS[m] ?? m)
+    .join(", ");
+}
 
 export function SplitPayment({ total, splits, onChange, balanceTenderAvailable }: Props) {
   const rootRef = useRef<HTMLDivElement>(null);

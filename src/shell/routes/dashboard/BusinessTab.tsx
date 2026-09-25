@@ -12,7 +12,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
-import { Badge, Button, Card, Money, PeriodDropdown, Skeleton, SkeletonRow, TopItemsCard, TrendChartCard, formatQtyValue } from "../../../components/ui";
+import { Badge, Button, Card, Money, PeriodDropdown, resolvePeriod, Skeleton, SkeletonRow, TopItemsCard, TrendChartCard, formatQtyValue } from "../../../components/ui";
 import { INLINE_ERROR_META } from "../../../lib/query";
 import {
   comparisonMetrics,
@@ -32,8 +32,6 @@ import { QueryRegion, Row, regionState } from "./shared";
 import { TopMetricsRow, type TopMetric } from "./TopMetricsRow";
 
 const STAGGER_BUSINESS = 32_000;
-const ALL_RANGE_START = "1900-01-01";
-const ALL_RANGE_END = "9999-12-31";
 
 function valuesByDate<T>(rows: readonly T[], dates: readonly string[], dateOf: (row: T) => string, valueOf: (row: T) => number) {
   const map = new Map<string, number>();
@@ -50,10 +48,8 @@ export function BusinessTab() {
   const [trendFrom, setTrendFrom] = useState(() => shiftDaysLocal(6));
   const [trendTo, setTrendTo] = useState(today);
 
-  const oFrom = overviewFrom || ALL_RANGE_START;
-  const oTo = overviewTo || ALL_RANGE_END;
-  const tFrom = trendFrom || ALL_RANGE_START;
-  const tTo = trendTo || ALL_RANGE_END;
+  const { from: oFrom, to: oTo } = resolvePeriod({ from: overviewFrom, to: overviewTo });
+  const { from: tFrom, to: tTo } = resolvePeriod({ from: trendFrom, to: trendTo });
 
   const isOverviewToday = overviewFrom === today && overviewTo === today;
 

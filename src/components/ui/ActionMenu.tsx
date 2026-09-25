@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, isValidElement } from "react"
 import { createPortal } from "react-dom";
 import { MoreHorizontal } from "lucide-react";
 import { cn } from "./cn";
+import { popModalScope, pushModalScope } from "../../lib/shortcuts";
 
 interface Action {
   label: string;
@@ -171,6 +172,13 @@ export function ActionMenu({ label, actions, items, className }: Props) {
       window.removeEventListener("resize", dismissOnScroll);
     };
   }, [open, visibleActions.length, closeMenu]);
+
+  // An open menu owns Esc and the arrows: page shortcuts (Esc = back) stand down.
+  useEffect(() => {
+    if (!open) return;
+    pushModalScope();
+    return popModalScope;
+  }, [open]);
 
   // Keyboard navigation while the menu is open.
   useEffect(() => {

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Draft } from "../../domain/types";
@@ -59,6 +59,8 @@ describe("SalesListPage", () => {
   });
 
   beforeEach(() => {
+    vi.clearAllMocks();
+    window.history.replaceState(null, "", "#/sales");
     api.getDraft.mockResolvedValue(null);
     api.listSalesPaged.mockResolvedValue({ rows: [], total: 0 });
     api.salesPeriodSummary.mockResolvedValue({
@@ -69,38 +71,84 @@ describe("SalesListPage", () => {
     });
   });
 
-  it("hides the draft action when every saved draft has no items", async () => {
-    api.getDraft.mockImplementation((formType: string) =>
-      Promise.resolve(draft(formType, [])),
-    );
+  it("hides the draft action when the saved sale draft has no items", async () => {
+    api.getDraft.mockResolvedValue(draft("sale", []));
 
     renderPage();
 
-    await waitFor(() => expect(api.getDraft).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(api.getDraft).toHaveBeenCalledWith("sale"));
+    expect(api.getDraft).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: /draft.*open/i })).not.toBeInTheDocument();
   });
 
-  it("shows the draft action when a saved draft has items", async () => {
-    api.getDraft.mockImplementation((formType: string) =>
-      Promise.resolve(formType === "sale-final" ? draft(formType, [{ item_id: 7 }]) : null),
-    );
+  it("shows the draft action when the saved sale draft has items", async () => {
+    api.getDraft.mockResolvedValue(draft("sale", [{ item_id: 7 }]));
 
     renderPage();
 
     expect(await screen.findByRole("button", { name: /draft.*open \(1 item\)/i })).toBeInTheDocument();
   });
 
-  it("explains total sales with collected and on-credit amounts", async () => {
+  it("summarises the period's bills on one line", async () => {
     renderPage();
 
-    expect(await screen.findByText("Total sales")).toBeInTheDocument();
-    expect(screen.getByText("₹100.00")).toBeInTheDocument();
-    expect(screen.getByText("Collected ₹70.00")).toBeInTheDocument();
-    expect(screen.getByText("On credit ₹30.00")).toBeInTheDocument();
-    expect(screen.getByRole("progressbar", { name: "Collected share" })).toHaveAttribute(
-      "aria-valuenow",
-      "70",
+    const line = await screen.findByText((_, el) => el?.tagName === "P" && (el.textContent ?? "").startsWith("Bills,"));
+    expect(line).toHaveTextContent(/Bills, last 7 days: 2.*₹100\.00.*collected ₹70\.00 \(70%\).*credit ₹30\.00.*avg ₹50\.00/);
+  });
+
+  it("keeps the table when the totals fail, with a Retry", async () => {
+    api.salesPeriodSummary.mockRejectedValue(new Error("db locked"));
+
+    renderPage();
+
+    expect(await screen.findByText("Totals unavailable")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(screen.getByRole("grid")).toBeInTheDocument();
+  });
+
+  it("filters to unpaid bills and records it in the hash", async () => {
+    renderPage();
+    await waitFor(() => expect(api.listSalesPaged).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "Unpaid", pressed: false }));
+
+    await waitFor(() =>
+      expect(api.listSalesPaged).toHaveBeenLastCalledWith(
+        expect.objectContaining({ filters: expect.objectContaining({ unpaid: true }) }),
+      ),
     );
+    expect(window.location.hash).toBe("#/sales?unpaid=1");
+    expect(screen.getByRole("button", { name: "Unpaid", pressed: true })).toBeInTheDocument();
+  });
+
+  it("restores search, kind and unpaid from the hash, as after Back from a bill", async () => {
+    window.history.replaceState(null, "", "#/sales?kind=final&unpaid=1&q=sharma");
+
+    renderPage();
+
+    await waitFor(() =>
+      expect(api.listSalesPaged).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: "sharma",
+          filters: expect.objectContaining({ status: "final", unpaid: true }),
+        }),
+      ),
+    );
+    expect(screen.getByRole("button", { name: "Bill", pressed: true })).toBeInTheDocument();
+    expect(await screen.findByText("No bills match")).toBeInTheDocument();
+  });
+
+  it("clears search, kind and unpaid from the filtered empty state", async () => {
+    window.history.replaceState(null, "", "#/sales?kind=final&unpaid=1&q=sharma");
+    renderPage();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Clear filters" }));
+
+    expect(window.location.hash).toBe("#/sales");
+    await waitFor(() => expect(api.listSalesPaged.mock.lastCall?.[0]).not.toHaveProperty("search"));
+    expect(api.listSalesPaged.mock.lastCall?.[0].filters).not.toHaveProperty("status");
+    expect(api.listSalesPaged.mock.lastCall?.[0].filters).not.toHaveProperty("unpaid");
+    expect(await screen.findByText("No bills in this period")).toBeInTheDocument();
   });
 });
 

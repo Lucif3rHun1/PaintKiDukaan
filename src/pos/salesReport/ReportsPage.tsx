@@ -22,7 +22,7 @@ import {
   StockStatusBadge,
   TabsLegacy,
 } from "../../components/ui";
-import { PeriodDropdown } from "../../components/ui/PeriodDropdown";
+import { PeriodDropdown, resolvePeriod } from "../../components/ui/PeriodDropdown";
 import type { ColumnDef } from "../../components/ui";
 import { useShortcut } from "../../lib/shortcuts";
 import { formatDateForDisplay, todayLocalYyyymmdd, shiftDaysLocal } from "../../lib/date";
@@ -228,7 +228,8 @@ export default function ReportsPage({ user, section }: Props) {
     if (user.role !== "owner") return;
     setLoading(true);
     setSalesError(null);
-    Promise.all([dailySales(from, to), salesBreakdown(from, to)])
+    const period = resolvePeriod({ from, to });
+    Promise.all([dailySales(period.from, period.to), salesBreakdown(period.from, period.to)])
       .then(([s, b]) => {
         setSales(s);
         setBreakdown(b);

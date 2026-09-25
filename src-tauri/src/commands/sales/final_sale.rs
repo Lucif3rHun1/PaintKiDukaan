@@ -158,9 +158,23 @@ pub fn get(db: &Db, id: i64) -> anyhow::Result<Option<Sale>> {
         } else {
             None
         };
+        // Conversion links both ways, plus who rang it up (cashiers can't call list_users).
+        let (converted_from_no, converted_to_id, converted_to_no, created_by_name) = c.query_row(
+            "SELECT (SELECT no FROM sales WHERE id = s.converted_from_id), t.id, t.no,
+                    (SELECT name FROM users WHERE id = s.user_id)
+             FROM sales s
+             LEFT JOIN sales t ON t.id = (SELECT MIN(id) FROM sales WHERE converted_from_id = s.id)
+             WHERE s.id = ?1",
+            params![sale.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
         Ok(Some(Sale {
             customer_name,
             items,
+            converted_from_no,
+            converted_to_id,
+            converted_to_no,
+            created_by_name,
             ..sale
         }))
     })
@@ -330,3 +344,34 @@ pub fn cmd_list_sales(
     .map_err(|e| AppError::Internal(e.to_string()))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::sales::fbill::convert_to_fbill;
+
+    #[test]
+    fn get_links_conversions_both_ways_and_names_the_cashier() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('Ramesh', 'cashier', X'00', X'00', 6, 0, 0);
+                 INSERT INTO sales (no, status, user_id, subtotal, total, paid_amount) VALUES ('QTN-1', 'quotation', 1, 500, 500, 0);
+                 INSERT INTO sales (no, status, user_id, subtotal, total, paid_amount, converted_from_id) VALUES ('INV-1', 'final', 1, 500, 500, 500, 1);",
+            )
+            .unwrap();
+        });
+        let fbill_id = convert_to_fbill(&db, 1, 2).unwrap();
+
+        let quotation = get(&db, 1).unwrap().unwrap();
+        assert_eq!((quotation.converted_to_id, quotation.converted_to_no.as_deref()), (Some(2), Some("INV-1")));
+        let bill = get(&db, 2).unwrap().unwrap();
+        assert_eq!(bill.converted_from_no.as_deref(), Some("QTN-1"));
+        assert_eq!(bill.converted_to_id, Some(fbill_id));
+        assert_eq!(bill.created_by_name.as_deref(), Some("Ramesh"));
+        let fbill = get(&db, fbill_id).unwrap().unwrap();
+        assert_eq!(
+            (fbill.converted_from_id, fbill.converted_from_no.as_deref(), fbill.converted_to_id),
+            (Some(2), Some("INV-1"), None)
+        );
+    }
+}

@@ -119,6 +119,8 @@ export interface AppError {
     | "io";
   message: string;
   user_message?: string;
+  /** `conflict` with an existing record the UI can offer to open (duplicate phone). */
+  existing_id?: number;
 }
 
 export function isAppError(e: unknown): e is AppError {
@@ -177,24 +179,6 @@ export interface Sale {
 }
 
 // ── Customers / Vendors ────────────────────────────────────────────────────
-
-export interface CustomerLedgerTransaction {
-  id: number;
-  date: string; // ISO YYYY-MM-DD
-  kind: "sale" | "payment";
-  ref_no: string | null;
-  description: string | null;
-  debit_paise: number;
-  credit_paise: number;
-  balance_paise: number;
-}
-
-export interface CustomerLedger {
-  customer_id: number;
-  opening_balance_paise: number;
-  closing_balance_paise: number;
-  rows: CustomerLedgerTransaction[];
-}
 
 export interface VendorOutstanding {
   vendor_id: number;

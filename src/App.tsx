@@ -19,13 +19,9 @@ import { RoleGuard } from "./lib/security/roleGuard";
 import { queryClient } from "./lib/query/queryClient";
 
 /* ── Domain UI (Slice B) ─────────────────────────────────── */
-import { CustomerForm } from "./domain/customers/CustomerForm";
-import { CustomerDetail } from "./domain/customers/CustomerDetail";
-import { CustomerPaymentForm } from "./domain/customers/CustomerPaymentForm";
 import { VendorForm } from "./domain/vendors/VendorForm";
 import { VendorPaymentForm } from "./domain/vendors/VendorPaymentForm";
 import { VendorDetail } from "./domain/vendors/VendorDetail";
-import { listCustomerTypes } from "./domain/customerTypes/api";
 /* ── POS UI (Slice C) ────────────────────────────────────── */
 import { AppShell } from "./shell/AppShell";
 import { HASH_REDIRECTS, parseHash } from "./shell/routing";
@@ -36,7 +32,7 @@ import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { UnsavedChangesModal } from "./components/ui/UnsavedChangesModal";
 import { isAnyFormDirty } from "./pos/hooks";
 import { setHash } from "./lib/navigate";
-import type { Customer, CustomerType, Vendor } from "./domain/types";
+import type { Vendor } from "./domain/types";
 import { useUpdater } from "./shell/hooks/useUpdater";
 
 export function requestGracefulQuit(requestConfirmation: () => void): void {
@@ -64,6 +60,9 @@ const BulkLabelsPage = lazy(() =>
 );
 const CustomerList = lazy(() =>
   import("./domain/customers/CustomerList").then((m) => ({ default: m.CustomerList })),
+);
+const CustomerDetailPage = lazy(() =>
+  import("./domain/customers/CustomerDetailPage").then((m) => ({ default: m.CustomerDetailPage })),
 );
 const VendorList = lazy(() =>
   import("./domain/vendors/VendorList").then((m) => ({ default: m.VendorList })),
@@ -152,28 +151,12 @@ export default function App() {
   const [vendorDetailTarget, setVendorDetailTarget] = useState<Vendor | null>(null);
   const [vendorPaymentTarget, setVendorPaymentTarget] = useState<Vendor | null>(null);
 
-  /* ── Customer modal state ─────────────────────────────── */
-  const [customerCreateOpen, setCustomerCreateOpen] = useState(false);
-  const [customerEditTarget, setCustomerEditTarget] = useState<Customer | null>(null);
-  const [customerDetailTarget, setCustomerDetailTarget] = useState<Customer | null>(null);
-  const [customerPaymentTarget, setCustomerPaymentTarget] = useState<Customer | null>(null);
-  const [customerTypes, setCustomerTypes] = useState<CustomerType[]>([]);
   const [refreshKey, setRefreshKey] = useState(0);
   const [showNavGuard, setShowNavGuard] = useState(false);
   const [pendingNav, setPendingNav] = useState<string | null>(null);
   const [pendingQuit, setPendingQuit] = useState(false);
   const [wipeConfirm, setWipeConfirm] = useState(false);
   const [wipeLoading, setWipeLoading] = useState(false);
-
-  // Fetch customer types once the app is unlocked
-  useEffect(() => {
-    if (phase === "unlocked") {
-      listCustomerTypes().then((d) => setCustomerTypes(d ?? [])).catch((e: unknown) => {
-        // eslint-disable-next-line no-console
-        console.error("[App] failed to load customer types", e);
-      });
-    }
-  }, [phase]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -538,22 +521,7 @@ export default function App() {
             <ErrorBoundary context="Sales — detail">
               <Suspense fallback={<RouteFallback />}>
                 <div>
-                  <SaleDetailPage
-                    id={route.id}
-                    onBack={() => setHash(routes.sales)}
-                    onEdit={(sale) => setHash(routes.editSale(sale.id))}
-                    onConvert={async (sale) => {
-                      try {
-                        const { convertToFbill } = await import("./pos/api");
-                        const newId = await convertToFbill(sale.id);
-                        toast.success("Converted to FBill");
-                        setHash(routes.editSale(newId));
-                      } catch (e) {
-                        console.error(e);
-                        toast.error("Failed to convert");
-                      }
-                    }}
-                  />
+                  <SaleDetailPage id={route.id} />
                 </div>
               </Suspense>
             </ErrorBoundary>
@@ -694,13 +662,11 @@ export default function App() {
           <ErrorBoundary context="Customers">
             <Suspense fallback={<RouteFallback />}>
               <div className="flex h-full flex-col">
-                <CustomerList
-                  role={role}
-                  refreshKey={refreshKey}
-                  onCreate={() => setCustomerCreateOpen(true)}
-                  onSelect={(c) => setCustomerDetailTarget(c)}
-                  onRecordPayment={(c) => setCustomerPaymentTarget(c)}
-                />
+                {route.view === "detail" ? (
+                  <CustomerDetailPage key={route.id} id={route.id} role={role} />
+                ) : (
+                  <CustomerList role={role} />
+                )}
               </div>
             </Suspense>
           </ErrorBoundary>
@@ -804,65 +770,6 @@ export default function App() {
             vendor={vendorDetailTarget}
             onEdit={(v) => { setVendorDetailTarget(null); setVendorEditTarget(v); }}
             onRecordPayment={(v) => { setVendorDetailTarget(null); setVendorPaymentTarget(v); }}
-          />
-        )}
-      </InlineDialog>
-
-      {/* ── Customer modals ────────────────────────────── */}
-      <InlineDialog
-        open={customerCreateOpen}
-        onClose={() => setCustomerCreateOpen(false)}
-        title="Add customer"
-      >
-        <CustomerForm
-          mode="create"
-          types={customerTypes}
-          onSaved={() => { setCustomerCreateOpen(false); setRefreshKey((k) => k + 1); toast.success("Customer created"); }}
-          onCancel={() => setCustomerCreateOpen(false)}
-        />
-      </InlineDialog>
-
-      <InlineDialog
-        open={!!customerEditTarget}
-        onClose={() => setCustomerEditTarget(null)}
-        title="Edit customer"
-      >
-        {customerEditTarget && (
-          <CustomerForm
-            mode="edit"
-            initial={customerEditTarget}
-            types={customerTypes}
-            onSaved={(c) => { setCustomerEditTarget(null); setRefreshKey((k) => k + 1); }}
-            onCancel={() => setCustomerEditTarget(null)}
-          />
-        )}
-      </InlineDialog>
-
-      <InlineDialog
-        open={!!customerDetailTarget}
-        onClose={() => setCustomerDetailTarget(null)}
-        title="Customer details"
-        size="lg"
-      >
-        {customerDetailTarget && (
-          <CustomerDetail
-            customer={customerDetailTarget}
-            onEdit={() => { setCustomerDetailTarget(null); setCustomerEditTarget(customerDetailTarget); }}
-            onRecordPayment={() => { setCustomerDetailTarget(null); setCustomerPaymentTarget(customerDetailTarget); }}
-          />
-        )}
-      </InlineDialog>
-
-      <InlineDialog
-        open={!!customerPaymentTarget}
-        onClose={() => setCustomerPaymentTarget(null)}
-        title="Record customer payment"
-      >
-        {customerPaymentTarget && (
-          <CustomerPaymentForm
-            customer={customerPaymentTarget}
-            onSaved={() => { setCustomerPaymentTarget(null); setRefreshKey((k) => k + 1); }}
-            onCancel={() => setCustomerPaymentTarget(null)}
           />
         )}
       </InlineDialog>

@@ -4,9 +4,11 @@ export { useServerListQuery, type UseServerListQueryOptions, type UseServerListQ
 export { useClientListQuery, type UseClientListQueryOptions, type UseClientListQueryResult } from "./useClientListQuery";
 export {
   invalidateAlerts,
+  invalidateCustomerViews,
   invalidateDashboard,
   invalidateList,
   invalidateListMetrics,
+  invalidateSaleDetails,
   invalidateStockViews,
 } from "./invalidateList";
 export { createServerSource, buildListArgs, useServerListArgs } from "./createServerSource";

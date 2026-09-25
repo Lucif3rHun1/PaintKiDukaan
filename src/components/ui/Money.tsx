@@ -6,19 +6,22 @@ export interface MoneyProps {
   compact?: boolean;
   muted?: boolean;
   negative?: boolean;
+  /** An outstanding balance: 0 is "—", below 0 is a muted "Advance ₹x", and money owed to us is red. */
+  balance?: "receivable" | "payable";
   className?: string;
 }
 
-export function Money({ paise, compact, muted, negative, className }: MoneyProps) {
-  const text = compact
-    ? formatRupeesCompact(paise)
-    : formatRupeesFromPaise(paise);
+export function Money({ paise, compact, muted, negative, balance, className }: MoneyProps) {
+  const format = compact ? formatRupeesCompact : formatRupeesFromPaise;
+  const settled = balance !== undefined && paise <= 0;
+  const text = !settled ? format(paise) : paise === 0 ? "—" : `Advance ${format(-paise)}`;
+  const destructive = balance ? balance === "receivable" && paise > 0 : negative || paise < 0;
   return (
     <span
       className={cn(
         "tabular-nums",
-        muted && "text-muted-foreground",
-        (negative || paise < 0) && "text-destructive",
+        (muted || settled) && "text-muted-foreground",
+        destructive && "text-destructive",
         className,
       )}
     >

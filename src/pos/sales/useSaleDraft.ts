@@ -37,6 +37,10 @@ export function hasMeaningfulDraftContent(lines: readonly CartLine[]): boolean {
   );
 }
 
+export function isFlagged(c: Customer | null | undefined): boolean {
+  return !!c && (c.is_flagged === true || c.is_active === false);
+}
+
 /**
  * Mirror of the server rules `convert_quotation` enforces before it mints a
  * bill (`src-tauri/src/commands/sales/{quotation,helpers}.rs`): the tender may
@@ -188,6 +192,22 @@ export function useSaleDraft({ editSaleId, onLoadFailed }: UseSaleDraftOptions) 
       void resetDraft();
     }
   }, [draft, draftLoading]);
+
+  // "New sale" from a customer's page opens `#/sales/new?customer=<id>`.
+  useEffect(() => {
+    const [path, qs = ""] = window.location.hash.slice(1).split("?");
+    const id = Number(new URLSearchParams(qs).get("customer"));
+    if (!id) return;
+    window.history.replaceState(null, "", `${window.location.pathname}#${path}`);
+    getCustomer(id)
+      .then((c) => {
+        if (c) {
+          setCustomer(c);
+          setWalkIn(false);
+        }
+      })
+      .catch(() => { /* the cashier can still pick the customer by hand */ });
+  }, []);
 
   useEffect(() => {
     window.dispatchEvent(new CustomEvent("paintkiduakan:page-badge", {
