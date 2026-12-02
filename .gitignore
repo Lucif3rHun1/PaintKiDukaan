@@ -70,3 +70,8 @@ minisign.pub
 .slim/deepwork/
 # Archived unused drafts moved out of src/ compiler scope (reversible, local only)
 .slim/cleanup-archive/
+
+# Visual evidence screenshots (regenerable bulk, ~76MB) — verdict JSON/MD stay tracked
+docs/visual-consistency/evidence/**/*.png
+docs/visual-consistency/evidence/**/*.jpg
+docs/visual-consistency/evidence/**/*.jpeg
