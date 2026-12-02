@@ -1,0 +1,17 @@
+{
+  "score": 64,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "From/To date inputs collapsed to ~18px wide (-12)",
+    "Copy ID and Edit buttons ~32px high, under 44px (-4)",
+    "Table headers beyond viewport (-6)",
+    "Top nav labels clipped (-4)"
+  ],
+  "suggestions": [
+    "Date input min width",
+    "44px actions at 375",
+    "Table scroll inside card"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Summary block and empty state clear. Deductions -26."
+}

@@ -1,0 +1,14 @@
+{
+  "score": 64,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "badge overlaps customer-types",
+    "active tab weak",
+    "ellipsis"
+  ],
+  "suggestions": [
+    "badge position/active state"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/settings/catalog/catalog?tab=units. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/settings--catalog--units--1280-light.png."
+}

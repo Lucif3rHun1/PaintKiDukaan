@@ -6,7 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, Banknote, UserPlus } from "lucide-react";
 
-import { ActionMenu, Badge, Button, DataList, EmptyState, InlineDialog, Money, PageHeader, SummaryLine } from "../../components/ui";
+import { ActionMenu, Badge, Button, DataList, EmptyState, InlineDialog, Money, PageHeader, SummaryLine, UnsavedChangesModal, useUnsavedCloseGuard } from "../../components/ui";
 import type { ColumnDef } from "../../components/ui";
 import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { toast } from "../../lib/feedback/toast";
@@ -35,6 +35,13 @@ export function CustomerList({ role }: Props) {
   const [creating, setCreating] = useState(false);
   const [payTarget, setPayTarget] = useState<CustomerListRow | null>(null);
   const [archiveTarget, setArchiveTarget] = useState<CustomerListRow | null>(null);
+  // The create form has no restorable draft: close guard is Discard + Cancel only.
+  const createGuard = useUnsavedCloseGuard();
+  const closeCreate = () => {
+    createGuard.clearDirty();
+    setCreating(false);
+  };
+  const requestCloseCreate = () => createGuard.requestClose(closeCreate);
 
   const metrics = useQuery({
     queryKey: ["list-metrics", "cmd_customer_metrics"],
@@ -203,33 +210,43 @@ export function CustomerList({ role }: Props) {
         }
         toolbar={
           <>
-            <Button type="button" size="sm" variant={query.dues ? "secondary" : "outline"} aria-pressed={query.dues === "1"} onClick={() => toggle("dues")}>
-              Has balance
-            </Button>
-            <Button type="button" size="sm" variant={query.flagged ? "secondary" : "outline"} aria-pressed={query.flagged === "1"} onClick={() => toggle("flagged")}>
-              Flagged
-            </Button>
-            <Button type="button" size="sm" variant={query.archived ? "secondary" : "outline"} aria-pressed={query.archived === "1"} onClick={() => toggle("archived")}>
-              Show archived{m ? ` (${m.inactive})` : ""}
-            </Button>
+            <div role="group" aria-label="Filter" className="inline-flex gap-0.5 rounded-md border border-border p-0.5">
+              <Button type="button" size="xs" variant={query.dues ? "secondary" : "ghost"} aria-pressed={query.dues === "1"} onClick={() => toggle("dues")}>
+                Has balance
+              </Button>
+              <Button type="button" size="xs" variant={query.flagged ? "secondary" : "ghost"} aria-pressed={query.flagged === "1"} onClick={() => toggle("flagged")}>
+                Flagged
+              </Button>
+              <Button type="button" size="xs" variant={query.archived ? "secondary" : "ghost"} aria-pressed={query.archived === "1"} onClick={() => toggle("archived")}>
+                Show archived{m ? ` (${m.inactive})` : ""}
+              </Button>
+            </div>
           </>
         }
       />
 
-      <InlineDialog open={creating} onClose={() => setCreating(false)} title="New customer" size="md">
+      <InlineDialog open={creating} onClose={requestCloseCreate} title="New customer" size="md">
         {creating ? (
+          <div onChange={createGuard.markDirty}>
           <CustomerForm
             role={role}
             onSaved={(c) => {
-              setCreating(false);
+              closeCreate();
               void invalidateCustomerViews(queryClient);
               toast.success(`${toTitleCase(c.name)} added`);
               setHash(routes.customer(c.id));
             }}
-            onCancel={() => setCreating(false)}
+            onCancel={requestCloseCreate}
           />
+          </div>
         ) : null}
       </InlineDialog>
+
+      <UnsavedChangesModal
+        open={createGuard.guardOpen}
+        onDiscard={createGuard.discardAndClose}
+        onCancel={createGuard.keepEditing}
+      />
 
       <InlineDialog open={payTarget !== null} onClose={() => setPayTarget(null)} title={`Record payment · ${payTarget ? toTitleCase(payTarget.name) : ""}`} size="md">
         {payTarget ? <PaymentForm customer={payTarget} onSaved={() => setPayTarget(null)} onCancel={() => setPayTarget(null)} /> : null}

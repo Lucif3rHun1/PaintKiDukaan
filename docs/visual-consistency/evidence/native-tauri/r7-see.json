@@ -1,0 +1,277 @@
+{
+  "debug_logs" : [
+    "[2026-11-29T21:07:00.529Z] DEBUG: Runtime host: remote onDemand via \/Users\/lucif3rhun1\/Library\/Application Support\/Peekaboo\/daemon-113a0330f9c0c471.sock (build 4.9.10 (4.9.10))",
+    "[2026-11-29T21:07:00.529Z] VERBOSE [Operation]: Starting operation {menubar=false, app=none, operation=see_command, mode=window, annotate=false, hasAnalyzePrompt=false}",
+    "[2026-11-29T21:07:00.529Z] VERBOSE [Performance]: Starting timer 'see_command'",
+    "[2026-11-29T21:07:00.550Z] VERBOSE [Capture]: Starting capture and detection phase",
+    "[2026-11-29T21:07:00.550Z] VERBOSE [Capture]: Using desktop observation pipeline {target=window-id:10323}",
+    "[2026-11-29T21:07:00.550Z] VERBOSE [Operation]: Starting operation {mode=window, operation=capture_phase}",
+    "[2026-11-29T21:07:00.550Z] VERBOSE [Performance]: Starting timer 'capture_phase'",
+    "[2026-11-29T21:07:00.883Z] VERBOSE [Operation]: Operation completed {success=true, operation=capture_phase, mode=window}",
+    "[2026-11-29T21:07:00.883Z] VERBOSE [Performance]: Timer 'capture_phase' completed {duration_ms=332}",
+    "[2026-11-29T21:07:00.883Z] VERBOSE [Performance]: Desktop observation span {duration_ms=0, span=state.snapshot}",
+    "[2026-11-29T21:07:00.883Z] VERBOSE [Performance]: Desktop observation span {duration_ms=0, span=target.resolve}",
+    "[2026-11-29T21:07:00.883Z] VERBOSE [Performance]: Desktop observation span {duration_ms=155, span=capture.window}",
+    "[2026-11-29T21:07:00.883Z] VERBOSE [Performance]: Desktop observation span {duration_ms=23, span=detection.ax}",
+    "[2026-11-29T21:07:00.883Z] VERBOSE [Performance]: Desktop observation span {duration_ms=1, span=output.write}",
+    "[2026-11-29T21:07:00.883Z] VERBOSE [Performance]: Desktop observation span {duration_ms=1, span=output.raw.write}",
+    "[2026-11-29T21:07:00.883Z] VERBOSE [Performance]: Desktop observation span {duration_ms=1, span=snapshot.write}",
+    "[2026-11-29T21:07:00.883Z] VERBOSE [Performance]: Desktop observation span {duration_ms=299, span=desktop.observe}",
+    "[2026-11-29T21:07:00.883Z] VERBOSE [Capture]: Capture completed successfully {observedFocus=rawTrue=0 rawFalse=7 rawUnknown=0 rawFocusedTypes=[] rawResolver=noFocusedElement cached=false partial=false truncated=false attached=false, snapshotId=ps1_b9a1c19ba67b3c451a085e5f1a66e1ec, screenshotSize=150254, elementCount=7}"
+  ],
+  "data" : {
+    "ui_elements" : [
+      {
+        "role_description" : "close button",
+        "label" : "close button",
+        "role" : "button",
+        "id" : "elem_2",
+        "ax_role" : "AXButton",
+        "is_actionable" : true,
+        "bounds" : {
+          "width" : 16,
+          "height" : 16,
+          "x" : 124,
+          "y" : 60
+        },
+        "is_enabled" : true
+      },
+      {
+        "role_description" : "full screen button",
+        "label" : "full screen button",
+        "role" : "button",
+        "id" : "elem_3",
+        "help" : "this button also has an action to zoom the window",
+        "ax_role" : "AXButton",
+        "is_actionable" : true,
+        "bounds" : {
+          "width" : 16,
+          "height" : 16,
+          "x" : 170,
+          "y" : 60
+        },
+        "is_enabled" : true
+      },
+      {
+        "role_description" : "minimize button",
+        "label" : "minimize button",
+        "role" : "button",
+        "id" : "elem_5",
+        "ax_role" : "AXButton",
+        "is_actionable" : true,
+        "bounds" : {
+          "width" : 16,
+          "height" : 16,
+          "x" : 147,
+          "y" : 60
+        },
+        "is_enabled" : true
+      },
+      {
+        "role_description" : "group",
+        "label" : "group",
+        "role" : "group",
+        "id" : "elem_1",
+        "ax_role" : "AXGroup",
+        "is_actionable" : false,
+        "bounds" : {
+          "width" : 1280,
+          "height" : 800,
+          "x" : 116,
+          "y" : 52
+        },
+        "is_enabled" : true
+      },
+      {
+        "role_description" : "group",
+        "label" : "group",
+        "role" : "group",
+        "id" : "elem_4",
+        "ax_role" : "AXGroup",
+        "is_actionable" : false,
+        "bounds" : {
+          "width" : 14,
+          "height" : 14,
+          "x" : 171,
+          "y" : 61
+        }
+      },
+      {
+        "role_description" : "standard window",
+        "title" : "PaintKiDukaan v0.4.0",
+        "label" : "PaintKiDukaan v0.4.0",
+        "role" : "other",
+        "id" : "elem_0",
+        "ax_role" : "AXWindow",
+        "is_actionable" : false,
+        "bounds" : {
+          "width" : 1280,
+          "height" : 800,
+          "x" : 116,
+          "y" : 52
+        }
+      },
+      {
+        "role_description" : "text",
+        "label" : "PaintKiDukaan v0.4.0",
+        "role" : "other",
+        "id" : "elem_6",
+        "ax_role" : "AXStaticText",
+        "is_actionable" : false,
+        "value" : "PaintKiDukaan v0.4.0",
+        "bounds" : {
+          "width" : 143,
+          "height" : 18.310546875,
+          "x" : 198,
+          "y" : 58.689453125
+        },
+        "is_enabled" : true
+      }
+    ],
+    "mutation_targeting_available" : true,
+    "ui_map" : "",
+    "semantic_scope" : "exact_or_requested",
+    "screenshot_annotated" : "",
+    "element_count" : 7,
+    "application_name" : "paintkiduakan-master",
+    "is_dialog" : false,
+    "execution_time" : 0.3541320562362671,
+    "capture_mode" : "window",
+    "used_cache" : false,
+    "screenshot_raw" : "\/private\/var\/folders\/0z\/w045n5q55416kc7_zpn172yw0000gn\/T\/opencode\/pkb-native-tauri\/r7-relaunch.png",
+    "interactable_count" : 3,
+    "observation" : {
+      "spans" : [
+        {
+          "metadata" : {
+
+          },
+          "name" : "state.snapshot",
+          "duration_ms" : 0.002833
+        },
+        {
+          "metadata" : {
+
+          },
+          "name" : "target.resolve",
+          "duration_ms" : 0.324584
+        },
+        {
+          "metadata" : {
+            "engine" : "CGWindowList"
+          },
+          "name" : "capture.window",
+          "duration_ms" : 155.136542
+        },
+        {
+          "metadata" : {
+
+          },
+          "name" : "detection.ax",
+          "duration_ms" : 23.496125
+        },
+        {
+          "metadata" : {
+
+          },
+          "name" : "output.write",
+          "duration_ms" : 1.256541
+        },
+        {
+          "metadata" : {
+
+          },
+          "name" : "output.raw.write",
+          "duration_ms" : 0.737666
+        },
+        {
+          "metadata" : {
+
+          },
+          "name" : "snapshot.write",
+          "duration_ms" : 0.515042
+        },
+        {
+          "metadata" : {
+
+          },
+          "name" : "desktop.observe",
+          "duration_ms" : 298.976833
+        }
+      ],
+      "warnings" : [
+
+      ],
+      "target" : {
+        "requested_kind" : "window-id",
+        "resolved_kind" : "window-id",
+        "open_if_needed" : false,
+        "source" : "window-id",
+        "hints" : [
+
+        ],
+        "window_id" : 10323,
+        "bounds" : [
+          [
+            116,
+            52
+          ],
+          [
+            1280,
+            800
+          ]
+        ]
+      },
+      "state_snapshot" : {
+        "running_application_count" : 0,
+        "display_count" : 0,
+        "window_count" : 0
+      }
+    },
+    "snapshot_id" : "ps1_b9a1c19ba67b3c451a085e5f1a66e1ec",
+    "coordinate_context" : {
+      "native_scale" : 2,
+      "version" : 1,
+      "logical_space" : "global_display_points",
+      "output_scale" : 1,
+      "window" : {
+        "window_id" : 10323,
+        "title" : "PaintKiDukaan v0.4.0",
+        "index" : 0
+      },
+      "display" : {
+        "index" : 0
+      },
+      "reference_id" : "ps1_b9a1c19ba67b3c451a085e5f1a66e1ec",
+      "delivered_image_size" : [
+        1280,
+        800
+      ],
+      "logical_bounds" : [
+        [
+          116,
+          52
+        ],
+        [
+          1280,
+          800
+        ]
+      ],
+      "origin" : "top_left",
+      "requested_scale" : {
+        "logical1x" : {
+
+        }
+      }
+    },
+    "window_title" : "PaintKiDukaan v0.4.0",
+    "snapshot_reusable" : true
+  },
+  "target_receipt" : {
+    "pid" : 78182,
+    "process_start_identity_decimal" : "1795986401067825",
+    "window_id" : 10323,
+    "process_start_identity" : 1795986401067825
+  },
+  "success" : true
+}

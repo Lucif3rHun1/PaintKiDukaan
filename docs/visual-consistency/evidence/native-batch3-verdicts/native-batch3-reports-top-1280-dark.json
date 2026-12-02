@@ -1,0 +1,12 @@
+{
+  "score": 82,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Brand and customer-type headers and values truncated (for example B...T...U...R...)"
+  ],
+  "suggestions": [
+    "Inspect the existing table column layout; use a minimal name width or responsive reflow inside the existing kit; no new DataTable and no all-tables style"
+  ],
+  "reasoning": "Report top content readable; truncated table columns are the deduction."
+}

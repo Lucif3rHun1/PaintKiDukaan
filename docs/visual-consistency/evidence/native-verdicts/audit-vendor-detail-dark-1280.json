@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Dash shown for zero per shared Money convention (Money.tsx:9,17), not a defect"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Vendor header, action hierarchy (Pay vendor F7), KPI row and ledger match the customer detail pattern. Zero-value dashes are the intended shared convention."
+}

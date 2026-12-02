@@ -19,6 +19,9 @@ export interface MetricCardProps {
   onRetry?: () => void;
   tone?: "primary" | "success" | "warning" | "info" | "destructive";
   footer?: ReactNode;
+  /** Neutral value text (tone on the icon only). Dashboard passes this;
+   *  detail pages keep the legacy tone-colored value. */
+  neutralValue?: boolean;
 }
 
 const toneTextClasses: Record<NonNullable<MetricCardProps["tone"]>, string> = {
@@ -37,6 +40,11 @@ const toneIconBgClasses: Record<NonNullable<MetricCardProps["tone"]>, string> = 
   destructive: "bg-destructive/10 text-destructive",
 };
 
+// Values stay neutral (text-foreground): tone lives on the icon and deltas
+// only. Semantic text color is reserved for receivable>0 / 90+ bucket /
+// negative margin (destructive) and margin/net>=0 (success), applied by
+// callers on the specific line.
+
 export function MetricCard({
   icon: Icon,
   label,
@@ -46,6 +54,7 @@ export function MetricCard({
   footer,
   error,
   onRetry,
+  neutralValue = false,
 }: MetricCardProps) {
   return (
     <Card className="h-full" depth="raised" size="sm">
@@ -64,7 +73,7 @@ export function MetricCard({
           <div
             className={cnTone(
               "text-2xl font-bold leading-7 tabular-nums",
-              toneTextClasses[tone],
+              neutralValue ? "text-foreground" : toneTextClasses[tone],
             )}
           >
             {children}

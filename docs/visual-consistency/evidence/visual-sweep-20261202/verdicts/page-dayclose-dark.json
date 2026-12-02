@@ -1,0 +1,9 @@
+{
+  "score": 94,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Day Close: backup-overdue banner, Today row with Close Day, history table 30 Nov Matched. Clean.",
+  "screenshot": "/tmp/pkb-vis/page-dayclose-dark.png"
+}

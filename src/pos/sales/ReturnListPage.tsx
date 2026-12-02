@@ -72,7 +72,7 @@ export const RETURN_COLUMNS: ColumnDef<SaleReturn>[] = [
   {
     id: "bill",
     header: "Bill",
-    width: "9rem",
+    width: "12rem",
     cell: (r) => (
       <a
         href={routes.sale(r.sale_id)}
@@ -126,7 +126,9 @@ export const RETURN_COLUMNS: ColumnDef<SaleReturn>[] = [
     cell: (r) =>
       r.reason ? (
         <span className="truncate text-muted-foreground" title={r.reason}>{r.reason}</span>
-      ) : null,
+      ) : (
+        <span className="text-muted-foreground" aria-label="No reason">—</span>
+      ),
   },
   {
     id: "refund",

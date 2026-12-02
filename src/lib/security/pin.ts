@@ -43,9 +43,28 @@ export const restoreFromRecoverySchema = z
     message: "PINs do not match",
   });
 
-export const firstLaunchRestoreSchema = z.object({
+export const firstLaunchRestoreSchema = z
+  .object({
+    envelopePath: z.string().min(1, "Pick a backup file"),
+    passphrase: recoveryPassphraseSchema,
+    newPin: pinSchema,
+    newPinConfirm: pinSchema,
+  })
+  .refine((d) => d.newPin === d.newPinConfirm, {
+    path: ["newPinConfirm"],
+    message: "PINs do not match",
+  });
+
+/**
+ * Existing-install restore (PLAN §4.1, D3): the installed owner proves
+ * themselves with the current owner PIN (counter-aware, backend-enforced)
+ * plus the artifact recovery password. The local owner PIN and keywrap
+ * stay as they are.
+ */
+export const existingRestoreSchema = z.object({
   envelopePath: z.string().min(1, "Pick a backup file"),
   passphrase: recoveryPassphraseSchema,
+  ownerPin: pinSchema,
 });
 
 export const changePinSchema = z
@@ -73,6 +92,7 @@ export type FirstLaunchInput = z.infer<typeof firstLaunchSchema>;
 export type UnlockInput = z.infer<typeof unlockSchema>;
 export type RestoreFromRecoveryInput = z.infer<typeof restoreFromRecoverySchema>;
 export type FirstLaunchRestoreInput = z.infer<typeof firstLaunchRestoreSchema>;
+export type ExistingRestoreInput = z.infer<typeof existingRestoreSchema>;
 export type CreateUserInput = z.infer<typeof createUserSchema>;
 
 export const pdeSetupSchema = z

@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None confirmed. Double vertical scroll is contained table pane inside page (accepted). 'Asian Paints'/'AP' are placeholders (BrandAdmin.tsx:249,266), not values"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Tab strip, heading and add-brand row clear. Prior 87 deductions withdrawn."
+}

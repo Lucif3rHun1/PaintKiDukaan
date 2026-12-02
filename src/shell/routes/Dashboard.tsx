@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { Alert, Badge, Button, LoadError, PageHeader, Skeleton, TabsLegacy, type TabItem } from "../../components/ui";
+import { Alert, Badge, Button, LoadError, Skeleton, TabsLegacy, type TabItem } from "../../components/ui";
 import { formatYyyymmdd, shiftDaysLocal } from "../../lib/date";
 import { listDayClose } from "../../pos/api";
 import { useSecurity } from "../../lib/security/state";
@@ -148,23 +148,20 @@ export function Dashboard() {
   };
 
   return (
-    <div className="mx-auto w-full max-w-screen-xl min-w-0 space-y-3">
-      <PageHeader
-        title="Dashboard"
-        description={canReadBusiness
-          ? "Current business state, material risks, and the next useful actions."
-          : "Current stock pressure and the next useful inventory actions."}
-        accent="slate"
-      >
+    <div className="mx-auto w-full max-w-screen-xl min-w-0 space-y-2">
+      <header className="space-y-2">
+        <h1 className="text-lg font-semibold tracking-tight">Dashboard</h1>
         {availableTabs.length > 1 ? (
-          <TabsLegacy
-            items={availableTabs}
-            value={dashTab}
-            onChange={setDashTab}
-            ariaLabel="Dashboard sections"
-          />
+          <div className="flex justify-start">
+            <TabsLegacy
+              items={availableTabs}
+              value={dashTab}
+              onChange={setDashTab}
+              ariaLabel="Dashboard sections"
+            />
+          </div>
         ) : null}
-      </PageHeader>
+      </header>
 
       <QuickActionsBar role={role} dayCloseOverdue={Boolean(dayClose.data?.overdue)} />
 
@@ -172,7 +169,7 @@ export function Dashboard() {
         dayClose.error && !dayClose.data ? (
           <LoadError compact error={dayClose.error} title="Couldn't load day-close status" onRetry={() => void dayClose.refetch()} />
         ) : dayClose.data ? (
-          <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+          <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
             <span>{dayClose.data.latest ? `Last close: ${formatYyyymmdd(dayClose.data.latest)}` : "No day closed yet"}</span>
             {dayClose.data.latest === yesterday ? <span>· Today open</span> : null}
             {dayClose.data.overdue ? <Badge variant="warning" size="sm">Overdue</Badge> : null}

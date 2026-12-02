@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 
@@ -101,6 +101,69 @@ fn json_type_name(v: &Value) -> &'static str {
     }
 }
 
+/// Strip one layer of surrounding quotes left by a double-encoded write
+/// (a JSON-stringified value stored literally, e.g. `"Acme"` instead of
+/// `Acme`). Trims whitespace first; only strips when the first and last
+/// chars are the same quote (`"` or `'`) with at least 2 chars total, so
+/// interior quotes (`say "hi"`) are preserved. Idempotent: a clean value
+/// passes through unchanged.
+pub(crate) fn strip_surrounding_quotes(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 {
+        let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
+        if (first == b'"' || first == b'\'') && first == last {
+            return trimmed[1..trimmed.len() - 1].to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Normalize a setting value on the write/read path: trim + strip one
+/// quote layer on strings, pass every other JSON type through untouched.
+fn normalize_setting_value(value: Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(strip_surrounding_quotes(&s)),
+        other => other,
+    }
+}
+
+/// M-INLINE-048: strip one legacy quote layer from the shop-identity TEXT
+/// columns. Unconditional and idempotent — rows without matching
+/// surrounding quotes compare equal and are never rewritten, so re-runs
+/// are no-ops. Same semantics as [`strip_surrounding_quotes`].
+pub(crate) fn strip_legacy_quotes_from_settings(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<()> {
+    const COLS: &[&str] = &["shop_name", "address", "phone", "gstin"];
+    for col in COLS {
+        let exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('settings') WHERE name = ?1",
+                [col],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !exists {
+            continue;
+        }
+        let select = format!("SELECT id, {col} FROM settings WHERE {col} IS NOT NULL");
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = conn.prepare(&select)?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.filter_map(Result::ok).collect()
+        };
+        for (id, current) in rows {
+            let cleaned = strip_surrounding_quotes(&current);
+            if cleaned != current {
+                let update = format!("UPDATE settings SET {col} = ?1 WHERE id = ?2");
+                conn.execute(&update, rusqlite::params![cleaned, id])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
@@ -117,23 +180,27 @@ fn setting_readable(role: Role, key: &str) -> bool {
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn get_setting(state: State<'_, AppState>, key: String) -> Result<String, String> {
-    let user = crate::session::require_auth("get_setting", state.inner()).map_err(|e| e.to_string())?;
+    let user =
+        crate::session::require_auth("get_setting", state.inner()).map_err(|e| e.to_string())?;
     if !setting_readable(user.role, &key) {
         return Err(format!("setting '{key}' denied: insufficient role"));
     }
     let settings = state.settings.lock().map_err(|e| e.to_string())?;
     match settings.get(&key) {
+        // Strip one legacy quote layer on the way out so rows written
+        // before M-INLINE-048 (or by a double-encoding caller) never
+        // surface with literal quotes. Wire format unchanged.
+        Some(Value::String(s)) => {
+            serde_json::to_string(&Value::String(strip_surrounding_quotes(s)))
+                .map_err(|e| e.to_string())
+        }
         Some(v) => serde_json::to_string(v).map_err(|e| e.to_string()),
         None => Ok(String::new()),
     }
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn set_setting(
-    state: State<'_, AppState>,
-    key: String,
-    value: Value,
-) -> Result<(), String> {
+pub fn set_setting(state: State<'_, AppState>, key: String, value: Value) -> Result<(), String> {
     ipc_auth::authorize_err("set_setting", state.inner())?;
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
     let mut settings_guard = state.settings.lock().map_err(|e| e.to_string())?;
@@ -155,6 +222,10 @@ pub fn set_setting_impl(
     key: &str,
     value: Value,
 ) -> Result<(), String> {
+    // Strip one legacy quote layer (plus surrounding whitespace) before
+    // validation + persistence, so a double-encoded write lands clean in
+    // both the SQL row and the in-memory HashMap.
+    let value = normalize_setting_value(value);
     if let Some(col) = sql_col_for(key) {
         let db = db.ok_or_else(|| "database not unlocked".to_string())?;
         validate_sql_value_type(col, &value)?;
@@ -184,7 +255,7 @@ pub fn hydrate_settings_from_sql(db: &Db, settings: &Mutex<HashMap<String, Value
         }
     };
     for (k, v) in snapshot {
-        guard.insert(k, v);
+        guard.insert(k, normalize_setting_value(v));
     }
 }
 
@@ -256,10 +327,7 @@ pub(crate) fn write_sql_setting(db: &Db, col: &str, value: &Value) -> rusqlite::
             rusqlite::params![now_unix_ms()],
         )?;
         let sql = format!("UPDATE settings SET {col} = ?1, updated_at = ?2 WHERE id = 1");
-        conn.execute(
-            &sql,
-            rusqlite::params![sql_val, now_unix_ms()],
-        )?;
+        conn.execute(&sql, rusqlite::params![sql_val, now_unix_ms()])?;
         Ok(())
     })?;
     let mut hasher = DefaultHasher::new();
@@ -484,5 +552,111 @@ mod tests {
             guard.get("failed_attempts_lockout"),
             Some(&Value::Number(7.into()))
         );
+    }
+
+    #[test]
+    fn strip_surrounding_quotes_strips_one_layer_only() {
+        assert_eq!(strip_surrounding_quotes("\"Acme Paints\""), "Acme Paints");
+        assert_eq!(strip_surrounding_quotes("'Acme'"), "Acme");
+        assert_eq!(strip_surrounding_quotes("  \"Acme\"  "), "Acme");
+        // Only one layer: a doubly-wrapped value keeps its inner pair.
+        assert_eq!(strip_surrounding_quotes("\"\"Acme\"\""), "\"Acme\"");
+        // Interior quotes are preserved.
+        assert_eq!(strip_surrounding_quotes("say \"hi\""), "say \"hi\"");
+        // Mismatched ends, lone quotes, and plain values pass through trimmed.
+        assert_eq!(strip_surrounding_quotes("\"Acme'"), "\"Acme'");
+        assert_eq!(strip_surrounding_quotes("\""), "\"");
+        assert_eq!(strip_surrounding_quotes(""), "");
+        assert_eq!(strip_surrounding_quotes("Acme"), "Acme");
+        assert_eq!(strip_surrounding_quotes("  Acme  "), "Acme");
+    }
+
+    #[test]
+    fn set_setting_impl_strips_quotes_before_sql_and_memory_write() {
+        let db = Db::open_in_memory().expect("mem db");
+        let settings = Mutex::new(HashMap::<String, Value>::new());
+        set_setting_impl(
+            Some(&db),
+            &mut settings.lock().unwrap_or_else(|e| e.into_inner()),
+            "shop_name",
+            Value::String("\"Acme Paints\"".into()),
+        )
+        .expect("quoted write accepted");
+
+        let guard = settings.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            guard.get("shop_name"),
+            Some(&Value::String("Acme Paints".into())),
+            "in-memory layer must hold the stripped value"
+        );
+        drop(guard);
+
+        // The SQL row must hold the stripped value too.
+        let rehydrated = Mutex::new(HashMap::<String, Value>::new());
+        hydrate_settings_from_sql(&db, &rehydrated);
+        let guard = rehydrated.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            guard.get("shop_name"),
+            Some(&Value::String("Acme Paints".into())),
+            "SQL layer must hold the stripped value"
+        );
+    }
+
+    #[test]
+    fn hydrate_strips_legacy_quoted_sql_rows() {
+        let db = Db::open_in_memory().expect("mem db");
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT OR REPLACE INTO settings (id, shop_name, phone, created_at, updated_at) \
+                 VALUES (1, '\"Quoted Shop\"', '''123''', 0, 0)",
+            )
+            .expect("seed quoted rows");
+        });
+
+        let settings = Mutex::new(HashMap::<String, Value>::new());
+        hydrate_settings_from_sql(&db, &settings);
+        let guard = settings.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            guard.get("shop_name"),
+            Some(&Value::String("Quoted Shop".into()))
+        );
+        assert_eq!(guard.get("phone"), Some(&Value::String("123".into())));
+    }
+
+    #[test]
+    fn legacy_quote_migration_strips_once_and_is_idempotent() {
+        let db = Db::open_in_memory().expect("mem db");
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT OR REPLACE INTO settings (id, shop_name, address, phone, created_at, updated_at) \
+                 VALUES (1, '\"Quoted\"', '  padded  ', 'plain', 0, 0)",
+            )
+            .expect("seed rows");
+        });
+
+        let read_shop: Box<dyn Fn() -> String> = Box::new(|| {
+            db.with_raw(|c| {
+                c.query_row("SELECT shop_name FROM settings WHERE id = 1", [], |r| {
+                    r.get::<_, String>(0)
+                })
+            })
+            .expect("read shop_name")
+        });
+
+        db.with_raw(strip_legacy_quotes_from_settings)
+            .expect("migration");
+        assert_eq!(read_shop(), "Quoted");
+        db.with_raw(|c| {
+            c.query_row("SELECT address FROM settings WHERE id = 1", [], |r| {
+                r.get::<_, String>(0)
+            })
+        })
+        .map(|address: String| assert_eq!(address, "padded"))
+        .expect("read address");
+
+        // Second run: no-op, values byte-identical.
+        db.with_raw(strip_legacy_quotes_from_settings)
+            .expect("re-run");
+        assert_eq!(read_shop(), "Quoted");
     }
 }

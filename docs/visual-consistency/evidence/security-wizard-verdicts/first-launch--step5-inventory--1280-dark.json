@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Inventory ready state, location list and Continue hierarchy are clear. Final Submit not clicked."
+}

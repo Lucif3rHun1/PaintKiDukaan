@@ -1,0 +1,9 @@
+{
+  "score": 95,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Units tab: Sale Units (3) and Purchase Units (6) groups, precision radios, toggles and Edit actions aligned.",
+  "screenshot": "/tmp/pkb-vis/settings-catalog-units-dark.png"
+}

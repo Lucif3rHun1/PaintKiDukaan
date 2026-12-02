@@ -115,7 +115,7 @@ fn fake_pin_decoy_db_creates_at_sibling_path_with_separate_dek() {
 
     // Decoy DB can be created at the sibling path with an independent DEK.
     let dek_decoy = kdf::random_dek();
-    let _decoy = Db::open(&decoy_path, &dek_decoy).expect("open decoy DB");
+    let _decoy = Db::create_new(&decoy_path, &dek_decoy).expect("open decoy DB");
     assert!(decoy_path.exists(), "decoy DB file was not created");
 
     // Real DB content is byte-for-byte unchanged after decoy provisioning.
@@ -162,12 +162,8 @@ fn recovery_passphrase_roundtrip_recovers_dek() {
         updated_at: 1_000,
     };
 
-    let unwrapped = keywrap::unwrap_with_recovery(&row, passphrase)
-        .expect("unwrap_with_recovery");
-    assert_eq!(
-        *unwrapped, dek,
-        "recovery roundtrip DEK mismatch"
-    );
+    let unwrapped = keywrap::unwrap_with_recovery(&row, passphrase).expect("unwrap_with_recovery");
+    assert_eq!(*unwrapped, dek, "recovery roundtrip DEK mismatch");
 
     // Sanity: wrong passphrase must error, not silently return a key.
     let err = keywrap::unwrap_with_recovery(&row, "wrong-passphrase")
@@ -184,8 +180,7 @@ fn lockout_row_records_failed_attempts_until_threshold() {
     use paintkiduakan_lib::db::keywrap::{self, LockoutRow};
 
     let dir = TempDir::new().expect("tempdir");
-    let conn = rusqlite::Connection::open(dir.path().join("keystore.db"))
-        .expect("open keystore");
+    let conn = rusqlite::Connection::open(dir.path().join("keystore.db")).expect("open keystore");
     conn.execute_batch(keywrap::KEYSTORE_SCHEMA)
         .expect("apply keystore schema");
 
@@ -306,8 +301,7 @@ fn label_print_validates_tspl_format_envelope() {
     // Rust-side `build_label` to integration-test. We instead assert that a
     // representative TSPL payload respects the ZPL envelope (`^XA` ... `^XZ`),
     // which is the minimum correctness contract any TSPL consumer relies on.
-    let payload: &[u8] =
-        b"^XA^FO100,100^BCN,80,Y,N,N^FDTEST-SKU-001^FS^XZ";
+    let payload: &[u8] = b"^XA^FO100,100^BCN,80,Y,N,N^FDTEST-SKU-001^FS^XZ";
 
     assert!(
         payload.starts_with(b"^XA"),
@@ -366,15 +360,24 @@ fn scan_event_serializes_with_barcode_and_ts_fields() {
 fn wedge_buffer_default_starts_empty() {
     use paintkiduakan_lib::scan::WedgeBuffer;
     let mut buf = WedgeBuffer::default();
-    assert!(buf.chars.is_empty(), "default WedgeBuffer.chars must be empty");
-    assert!(buf.started.is_none(), "default WedgeBuffer.started must be None");
+    assert!(
+        buf.chars.is_empty(),
+        "default WedgeBuffer.chars must be empty"
+    );
+    assert!(
+        buf.started.is_none(),
+        "default WedgeBuffer.started must be None"
+    );
     assert!(
         buf.last_keypress.is_none(),
         "default WedgeBuffer.last_keypress must be None",
     );
     buf.chars.push('A');
     buf.chars.push('B');
-    assert_eq!(buf.chars, "AB", "WedgeBuffer.chars is a String and must accept push");
+    assert_eq!(
+        buf.chars, "AB",
+        "WedgeBuffer.chars is a String and must accept push"
+    );
 }
 
 #[test]
@@ -420,9 +423,15 @@ fn file_picker_resolves_default_backup_dir() {
     assert!(!targets.is_empty(), "at least one backup target expected");
 
     let default = &targets[0];
-    assert_eq!(default.id, "local-default", "first target must be the default");
+    assert_eq!(
+        default.id, "local-default",
+        "first target must be the default"
+    );
     assert_eq!(default.kind, "local", "default target must be local");
-    assert!(default.available, "default backup dir must be created+available");
+    assert!(
+        default.available,
+        "default backup dir must be created+available"
+    );
 
     // Per-platform path check (via cfg): the actual implementation joins
     // dirs::data_local_dir() + "paintkiduakan" + "backups". The AC path
@@ -453,7 +462,10 @@ fn update_gate_check_returns_target_version() {
     // env!("CARGO_PKG_VERSION") and rename the existing fn to
     // `cmd_current_target_triple`. Roadmap-deferred.
     let target = paintkiduakan_lib::commands::updater::cmd_current_target();
-    assert!(!target.is_empty(), "cmd_current_target must return non-empty");
+    assert!(
+        !target.is_empty(),
+        "cmd_current_target must return non-empty"
+    );
     let parts: Vec<&str> = target.split('-').collect();
     // rustc target triples have 2-4 hyphen-separated parts depending on the
     // platform tier: Apple's tier-3 simplified triple is "darwin-aarch64" (2);
@@ -464,7 +476,9 @@ fn update_gate_check_returns_target_version() {
     );
     // Every rustc target triple starts with an arch token of lowercase letters.
     assert!(
-        parts[0].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
+        parts[0]
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
         "target triple arch token must be lowercase; got {target:?}",
     );
 }

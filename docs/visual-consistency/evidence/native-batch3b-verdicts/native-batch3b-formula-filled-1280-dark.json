@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "New formula filled with price 2500.00; caret not verified; no deduction. Visual pass only (F-B1 not scored)."
+}

@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "No design-side deduction. Literal quotes in Shop name, Phone, Address and header are data finding F1 (cause unestablished), excluded from this score"
+  ],
+  "suggestions": [
+    "Resolve F1 by data check, not layout change"
+  ],
+  "reasoning": "Label, field, helper and Save hierarchy are clean; Ctrl+S hint and right-aligned Save are consistent."
+}

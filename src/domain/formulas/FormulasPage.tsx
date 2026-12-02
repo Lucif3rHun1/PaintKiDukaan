@@ -96,7 +96,7 @@ export function FormulasPage({ role }: { role: Role }) {
             {f.base_item_name ?? "With base"}
           </a>
         ) : (
-          <span className="text-muted-foreground">{f.with_base ? "With base" : "—"}</span>
+          <span className="text-muted-foreground">—</span>
         ),
     },
     {

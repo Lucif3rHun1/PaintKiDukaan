@@ -108,11 +108,13 @@ export function InwardListPage({ onCreate }: Props) {
       {
         id: "bill",
         header: "Vendor bill",
-        width: "8rem",
+        width: "10rem",
         cell: (p) =>
           p.bill_number ? (
             <span className="truncate font-mono tabular-nums text-foreground" title={p.bill_number}>{p.bill_number}</span>
-          ) : null,
+          ) : (
+            <span className="text-muted-foreground" aria-label="No vendor bill">—</span>
+          ),
       },
       {
         id: "lines",

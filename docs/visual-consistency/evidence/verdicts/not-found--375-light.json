@@ -1,0 +1,14 @@
+{
+  "score": 82,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Top nav labels clipped (-4)",
+    "Top bar repeats 'Page not found' title beside page heading (-4)"
+  ],
+  "suggestions": [
+    "Hide duplicate title in top bar on not-found route",
+    "Nav label fallback as above"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Centered empty state, copy and single action match §6 empty pattern. Deductions -4 nav, -4 duplicate title."
+}

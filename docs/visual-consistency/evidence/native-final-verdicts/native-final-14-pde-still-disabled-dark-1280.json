@@ -1,0 +1,12 @@
+{
+  "score": 87,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Delete timeout slider shows '0 min' between 'Min 1 min' and '30 min' (visible label contradiction; binding not verified)"
+  ],
+  "suggestions": [
+    "Verify slider binding in source before visual change"
+  ],
+  "reasoning": "Disabled badge, Set up PDE entry and Safety Settings layout are clear. Deduction is the timeout label only; no security claim made."
+}

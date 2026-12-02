@@ -1,0 +1,15 @@
+[
+  {
+    "name": "r3-customers-payment-dialog-computed",
+    "file": "r3-shots/r3-customers-payment-dialog-computed.png",
+    "pre": "clicked",
+    "eval": "{\"open\":true,\"modal\":true,\"rect\":[264,275,512,545],\"position\":\"static\",\"top\":\"275px\",\"transform\":\"matrix(1, 0, 0, 1, 0, 0)\",\"margin\":\"0px\",\"inset\":\"\",\"backdropBg\":\"rgb(255, 255, 255)\",\"backdropDisplay\":\"block\",\"topLayer\":true}",
+    "hash": "#/customers/1",
+    "theme": "light",
+    "len": 1147,
+    "text": "PaintKiDukaan Dashboard Alt+1 Counter Sales Alt+2 Returns Alt+9 Inward Alt+3 Day Close Parties Customers Alt+4 Vendors Alt+8 Stock Items Alt+7 Shade formulas Barcode labels Alt+0 Reports Reports Alt+5 Stock Outstanding Admin Settings Alt+6 Health Logs O Owner Owner \"LOCAL TEST SHOP\" · Owner New sale Ctrl+N Never backed up Backup status Never backed up Customers Esc Visual QA Customer Retailer 9000",
+    "locked": false,
+    "sw": 1280,
+    "cw": 1280
+  }
+]

@@ -1,0 +1,9 @@
+{
+  "score": 96,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Business tab dark: 4 metric cards aligned, chart+top-customers render, shortcut chips and Overdue badges consistent. No truncation or overlap at 1280x800.",
+  "screenshot": "/tmp/pkb-vis/unlocked.png"
+}

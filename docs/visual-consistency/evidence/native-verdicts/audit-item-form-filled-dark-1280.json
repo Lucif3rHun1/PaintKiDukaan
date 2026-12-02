@@ -1,0 +1,13 @@
+{
+  "score": 80,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Same Sale Unit / Units per pack overlap as capture 8",
+    "Orange 'No categories configured' helper and auto-barcode preview are clear"
+  ],
+  "suggestions": [
+    "Same as capture 8"
+  ],
+  "reasoning": "Same form defect as capture 8; state and preview are good."
+}

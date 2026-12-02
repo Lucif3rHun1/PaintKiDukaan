@@ -1,0 +1,17 @@
+{
+  "score": 76,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Metric cards in 2×2 grid, §5 asks one column (-6)",
+    "Action row wraps; orphan '…' button on second row (-4)",
+    "Record payment button touches right edge (-4)",
+    "Top nav labels clipped (-4)"
+  ],
+  "suggestions": [
+    "One-column metric stack at 375",
+    "Consistent action row with overflow menu",
+    "Nav fallback"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Header, ledger and notes sections clean. Deductions -18."
+}

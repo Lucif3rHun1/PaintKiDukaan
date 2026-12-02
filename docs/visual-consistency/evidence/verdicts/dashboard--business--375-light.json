@@ -1,0 +1,17 @@
+{
+  "score": 66,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Top nav labels clipped to fragments ('ashb…','i…') (-4)",
+    "Quick-action row wraps; Close Day button sits on separate row with mismatched width (-8)",
+    "Business metric cards stack long, Overdue chip misaligned (-6)",
+    "Ghost nav labels: provisional engine artifact, not confirmed (-8 counted above as layout)"
+  ],
+  "suggestions": [
+    "Two-column equal-width action grid below 480px",
+    "Nav: icon plus short label or tooltip, no clipping",
+    "Verify nav label render in Tauri"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Single column and card order follow §5. Deductions: nav clipping -4, action-row wrap -8, metric/chip alignment -6, provisional text clipping -8 (not confirmed)."
+}

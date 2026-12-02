@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. '—' zero discount is shared convention"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Items, totals, balance due and action hierarchy clear."
+}

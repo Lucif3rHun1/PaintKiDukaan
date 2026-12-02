@@ -1,0 +1,16 @@
+{
+  "score": 68,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Customers-owe table overflows: BALANCE column cut at right edge (-14)",
+    "'All clear' empty copy oversized relative to panel (-4)",
+    "Top nav labels clipped (-4)"
+  ],
+  "suggestions": [
+    "Table card-list at 375 or horizontal scroll inside card only",
+    "Empty state at body scale",
+    "Nav fallback"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Tabs and purple active underline clear. Deductions -22."
+}

@@ -1,0 +1,12 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "'Next' is ~42px, below the 44px primary mobile target (-4)."
+  ],
+  "suggestions": [
+    "Set the mobile primary action to ≥44px."
+  ],
+  "reasoning": "Normalized from Designer raw 96 (baseline 100) to canonical 86 (baseline 90): deductions preserved, not re-scored. Verdict revise: pass requires score >= 90 and no measured AA failure. Fixture evidence only (real phase component, inert; not a live flow). Single-column mobile layout otherwise follows DESIGN §5."
+}

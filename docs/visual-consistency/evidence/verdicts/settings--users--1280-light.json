@@ -1,0 +1,13 @@
+{
+  "score": 56,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "name input ~38px",
+    "table narrow"
+  ],
+  "suggestions": [
+    "form minwidth"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/settings/team/users. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/settings--users--1280-light.png."
+}

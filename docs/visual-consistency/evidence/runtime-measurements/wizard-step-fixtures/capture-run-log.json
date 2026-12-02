@@ -1,0 +1,712 @@
+{
+  "captures": [
+    {
+      "file": "first-launch--step2-shop--empty--1280-dark.png",
+      "kind": "top",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "5f2be70c10a8c457",
+        "bytes": 83468
+      },
+      "domScrollH": 943,
+      "winScrollY": 0,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Set up your shop"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step2-shop--empty--1280-dark--BOTTOM.png",
+      "kind": "bottom",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "ec90b39f1c93eafa",
+        "bytes": 69669
+      },
+      "domScrollH": 943,
+      "winScrollY": 143,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Set up your shop"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step2-shop--filled--1280-dark.png",
+      "kind": "top",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "63d64ef5d6be057a",
+        "bytes": 82875
+      },
+      "domScrollH": 943,
+      "winScrollY": 0,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Set up your shop"
+      ],
+      "invalidIds": [],
+      "filledIds": [
+        "shopName",
+        "phone"
+      ],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step2-shop--filled--1280-dark--BOTTOM.png",
+      "kind": "bottom",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "34752444673a27f1",
+        "bytes": 69171
+      },
+      "domScrollH": 943,
+      "winScrollY": 143,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Set up your shop"
+      ],
+      "invalidIds": [],
+      "filledIds": [
+        "shopName",
+        "phone"
+      ],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step3-pin--empty--1280-dark.png",
+      "kind": "top",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "f9695bf41e44a419",
+        "bytes": 72780
+      },
+      "domScrollH": 943,
+      "winScrollY": 0,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Set up your shop"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step3-pin--empty--1280-dark--BOTTOM.png",
+      "kind": "bottom",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "4edd7ed383d6d17e",
+        "bytes": 57002
+      },
+      "domScrollH": 943,
+      "winScrollY": 143,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Set up your shop"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step3-pin--filled--1280-dark.png",
+      "kind": "top",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "bbd30018112d7808",
+        "bytes": 68591
+      },
+      "domScrollH": 943,
+      "winScrollY": 0,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Set up your shop"
+      ],
+      "invalidIds": [],
+      "filledIds": [
+        "pin",
+        "pinConfirm"
+      ],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step3-pin--filled--1280-dark--BOTTOM.png",
+      "kind": "bottom",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "d89ef6f742fa9242",
+        "bytes": 52678
+      },
+      "domScrollH": 943,
+      "winScrollY": 143,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Set up your shop"
+      ],
+      "invalidIds": [],
+      "filledIds": [
+        "pin",
+        "pinConfirm"
+      ],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step4-recovery--empty--1280-dark.png",
+      "kind": "top",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "c0e82faa365507d5",
+        "bytes": 90749
+      },
+      "domScrollH": 943,
+      "winScrollY": 0,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Set up your shop"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step4-recovery--empty--1280-dark--BOTTOM.png",
+      "kind": "bottom",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "46bef6c4f1dcb69d",
+        "bytes": 75501
+      },
+      "domScrollH": 943,
+      "winScrollY": 143,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Set up your shop"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step4-recovery--filled--1280-dark.png",
+      "kind": "top",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "bc46a7469375b841",
+        "bytes": 88682
+      },
+      "domScrollH": 943,
+      "winScrollY": 0,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Set up your shop"
+      ],
+      "invalidIds": [],
+      "filledIds": [
+        "passphrase",
+        "passphraseConfirm"
+      ],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step4-recovery--filled--1280-dark--BOTTOM.png",
+      "kind": "bottom",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "8d5b99317a91df10",
+        "bytes": 73421
+      },
+      "domScrollH": 943,
+      "winScrollY": 143,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Set up your shop"
+      ],
+      "invalidIds": [],
+      "filledIds": [
+        "passphrase",
+        "passphraseConfirm"
+      ],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step5-inventory--1280-dark.png",
+      "kind": "top",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "0944d434e57d6252",
+        "bytes": 78295
+      },
+      "domScrollH": 943,
+      "winScrollY": 0,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Inventory Ready"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "first-launch--step5-inventory--1280-dark--BOTTOM.png",
+      "kind": "bottom",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "59de09251cffc264",
+        "bytes": 62495
+      },
+      "domScrollH": 943,
+      "winScrollY": 143,
+      "heads": [
+        "PaintKiDukaan",
+        "PaintKiDukaan",
+        "Inventory Ready"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "restore--step1-file--empty--1280-dark.png",
+      "kind": "top",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "9873ad42d6995ede",
+        "bytes": 60454
+      },
+      "domScrollH": 943,
+      "winScrollY": 0,
+      "heads": [
+        "Restore from backup"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "restore--step1-file--empty--1280-dark--BOTTOM.png",
+      "kind": "bottom",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "c86c7ea09838c560",
+        "bytes": 44142
+      },
+      "domScrollH": 943,
+      "winScrollY": 143,
+      "heads": [
+        "Restore from backup"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "restore--step1-file--filled--1280-dark.png",
+      "kind": "top",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "6b0b8c57e5a7413d",
+        "bytes": 61014
+      },
+      "domScrollH": 943,
+      "winScrollY": 0,
+      "heads": [
+        "Restore from backup"
+      ],
+      "invalidIds": [],
+      "filledIds": [
+        "envelopePath"
+      ],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "restore--step1-file--filled--1280-dark--BOTTOM.png",
+      "kind": "bottom",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "a4c056603ac20496",
+        "bytes": 44743
+      },
+      "domScrollH": 943,
+      "winScrollY": 143,
+      "heads": [
+        "Restore from backup"
+      ],
+      "invalidIds": [],
+      "filledIds": [
+        "envelopePath"
+      ],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "restore--step2-passphrase--empty--1280-dark.png",
+      "kind": "top",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "a55ac60d7b067558",
+        "bytes": 56452
+      },
+      "domScrollH": 943,
+      "winScrollY": 0,
+      "heads": [
+        "Restore from backup"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "restore--step2-passphrase--empty--1280-dark--BOTTOM.png",
+      "kind": "bottom",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "adf928e2a924fcc2",
+        "bytes": 40087
+      },
+      "domScrollH": 943,
+      "winScrollY": 143,
+      "heads": [
+        "Restore from backup"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "restore--step2-passphrase--filled--1280-dark.png",
+      "kind": "top",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "13a013809fe82639",
+        "bytes": 55863
+      },
+      "domScrollH": 943,
+      "winScrollY": 0,
+      "heads": [
+        "Restore from backup"
+      ],
+      "invalidIds": [],
+      "filledIds": [
+        "restorePassphrase"
+      ],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "restore--step2-passphrase--filled--1280-dark--BOTTOM.png",
+      "kind": "bottom",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "e5bdca641cfb33d2",
+        "bytes": 39463
+      },
+      "domScrollH": 943,
+      "winScrollY": 143,
+      "heads": [
+        "Restore from backup"
+      ],
+      "invalidIds": [],
+      "filledIds": [
+        "restorePassphrase"
+      ],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "restore--step3-confirm--1280-dark.png",
+      "kind": "top",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "d6dac5aa839bc60e",
+        "bytes": 66831
+      },
+      "domScrollH": 943,
+      "winScrollY": 0,
+      "heads": [
+        "Restore from backup"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    },
+    {
+      "file": "restore--step3-confirm--1280-dark--BOTTOM.png",
+      "kind": "bottom",
+      "route": "#/__security/first-launch",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "png": {
+        "w": 1280,
+        "h": 800,
+        "sha256_16": "9a0a8280cb32f9e5",
+        "bytes": 52867
+      },
+      "domScrollH": 943,
+      "winScrollY": 143,
+      "heads": [
+        "Restore from backup"
+      ],
+      "invalidIds": [],
+      "filledIds": [],
+      "bodyBg": "rgb(2, 8, 23)",
+      "tauriInternals": "undefined",
+      "tauriGlobal": "undefined"
+    }
+  ],
+  "actions": [
+    {
+      "action": "navigate",
+      "target": "http://127.0.0.1:1420/#/__security/first-launch",
+      "note": "fixture-only URL; no bridge injected"
+    },
+    {
+      "action": "pointer-click",
+      "target": "Set up a new shop",
+      "note": null
+    },
+    {
+      "action": "type",
+      "target": "shopName",
+      "note": "dummy shopName length=18 expected=18"
+    },
+    {
+      "action": "type",
+      "target": "address",
+      "note": "dummy address length=32 expected=32"
+    },
+    {
+      "action": "type",
+      "target": "phone",
+      "note": "dummy phone length=10 expected=10"
+    },
+    {
+      "action": "pointer-click",
+      "target": "Continue (shop -> pin)",
+      "note": null
+    },
+    {
+      "action": "type",
+      "target": "pin",
+      "note": "dummy 6-digit PIN length=6 expected=6"
+    },
+    {
+      "action": "type",
+      "target": "pinConfirm",
+      "note": "dummy 6-digit PIN confirm length=6 expected=6"
+    },
+    {
+      "action": "pointer-click",
+      "target": "Continue (pin -> recovery)",
+      "note": null
+    },
+    {
+      "action": "type",
+      "target": "passphrase",
+      "note": "dummy recovery phrase length=31 expected=31"
+    },
+    {
+      "action": "type",
+      "target": "passphraseConfirm",
+      "note": "dummy recovery phrase confirm length=31 expected=31"
+    },
+    {
+      "action": "pointer-click",
+      "target": "Continue (recovery -> inventory); inventory Continue NOT clicked",
+      "note": null
+    },
+    {
+      "action": "navigate",
+      "target": "http://127.0.0.1:1420/?state=restore-reset#/__security/first-launch",
+      "note": "fixture-only URL; no bridge injected"
+    },
+    {
+      "action": "pointer-click",
+      "target": "Restore from a backup",
+      "note": null
+    },
+    {
+      "action": "type",
+      "target": "envelopePath",
+      "note": "manual path (no browse) length=31 expected=31"
+    },
+    {
+      "action": "pointer-click",
+      "target": "Continue (file -> passphrase)",
+      "note": null
+    },
+    {
+      "action": "type",
+      "target": "restorePassphrase",
+      "note": "dummy restore phrase length=31 expected=31"
+    },
+    {
+      "action": "pointer-click",
+      "target": "Continue (passphrase -> confirm); 'Restore and continue' NOT clicked",
+      "note": null
+    }
+  ],
+  "network": [
+    [
+      "127.0.0.1:1420",
+      572
+    ]
+  ],
+  "closeTarget": {
+    "success": true
+  },
+  "status": "DONE"
+}

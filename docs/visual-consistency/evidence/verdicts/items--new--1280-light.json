@@ -1,0 +1,12 @@
+{
+  "score": 74,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "pricing below first viewport"
+  ],
+  "suggestions": [
+    "capture lower sections,not automatically defect"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/items/new. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/items--new--1280-light.png."
+}

@@ -1,0 +1,12 @@
+{
+  "score": 88,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Received KPI sub-line wraps: 'At counter ₹0.00 · Payments' then '₹0.00' on second line"
+  ],
+  "suggestions": [
+    "Put the Received sub-line on one line or lay it out in a grid (minor style)"
+  ],
+  "reasoning": "Balance-due dash is the intended zero convention, withdrawn as a deduction. Remaining gap is the wrapped sub-line only."
+}

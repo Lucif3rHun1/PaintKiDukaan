@@ -279,6 +279,7 @@ export function ItemList({ role }: Props) {
   });
 
   const moreItems = [
+    ...(role !== "stocker" ? [{ label: "Receive stock", icon: ArrowDownToLine, onSelect: () => setHash(routes.newInward) }] : []),
     ...(isOwner ? [{ label: "Import", icon: FileUp, onSelect: () => setImportOpen(true) }] : []),
     ...(isOwner ? [{ label: "Normalise names", icon: Sparkles, onSelect: () => setConfirm("normalise") }] : []),
   ];
@@ -302,11 +303,6 @@ export function ItemList({ role }: Props) {
               />
             ) : null}
             {moreItems.length ? <ActionMenu label="More" items={moreItems} /> : null}
-            {role !== "stocker" ? (
-              <Button type="button" size="sm" variant="outline" icon={ArrowDownToLine} onClick={() => setHash(routes.newInward)}>
-                Receive stock
-              </Button>
-            ) : null}
             {canEdit ? (
               <Button type="button" size="sm" icon={Plus} shortcut="F6" onClick={() => setHash(routes.newItem)}>
                 New item

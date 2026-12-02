@@ -112,14 +112,12 @@ function ShowPinsToggle({ shown, onToggle }: { shown: boolean; onToggle: () => v
 
 function PdeSettingsCard() {
   const pde = useQuery({ queryKey: ["settings", "pde"], queryFn: () => getPdeStatus(), gcTime: 0 });
-  // The Safety Settings card's query: its save writes the new policy here, so the duress warning follows it.
-  const policyQ = useQuery({ queryKey: ["settings", "securityPolicy"], queryFn: ipc.getSecurityPolicy, gcTime: 0 });
   const [showWizard, setShowWizard] = useState(false);
   const [showDecoyChange, setShowDecoyChange] = useState(false);
   const [showDuressChange, setShowDuressChange] = useState(false);
   const reload = () => void pde.refetch();
 
-  const loadError = pde.error ?? policyQ.error;
+  const loadError = pde.error;
   if (loadError) {
     return (
       <LoadError
@@ -127,13 +125,12 @@ function PdeSettingsCard() {
         title="Couldn't load decoy and duress PIN status"
         onRetry={() => {
           void pde.refetch();
-          void policyQ.refetch();
         }}
       />
     );
   }
 
-  if (!pde.data || !policyQ.data) {
+  if (!pde.data) {
     return (
       <Card>
         <Section title="Plausible Deniability" description="Decoy and duress PIN setup.">
@@ -160,7 +157,6 @@ function PdeSettingsCard() {
   }
 
   const pdeStatus = pde.data;
-  const policy = policyQ.data;
 
   return (
     <Card>
@@ -179,7 +175,7 @@ function PdeSettingsCard() {
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">
               PDE creates a separate protected shop data store with fake data. Use the decoy PIN to show
-              fake data to an intruder, or the duress PIN to silently delete real data.
+              fake data to an intruder, or the duress PIN to open the decoy shop.
             </p>
             <Button onClick={() => setShowWizard(true)}>
               <Shield className="mr-2 h-4 w-4" />
@@ -188,10 +184,10 @@ function PdeSettingsCard() {
           </div>
         ) : (
           <div className="space-y-4">
-            {pdeStatus.has_duress && !policy.wipe_on_duress && (
-              <Alert variant="warning" title="Duress PIN without self-destruct">
-                The emergency PIN currently shows the same fake shop as your decoy PIN.
-                Enable "Delete data on duress" in Safety Settings for the emergency PIN to actually protect your data.
+            {pdeStatus.has_duress && (
+              <Alert variant="info" title="Duress PIN opens the decoy shop">
+                Automatic deletion is disabled in this release, so the emergency PIN shows fake
+                data instead of erasing real data.
               </Alert>
             )}
 
@@ -361,7 +357,8 @@ function SecurityPolicyForm({ initial }: { initial: SecurityPolicy }) {
     try {
       await ipc.updateSecurityPolicy(policy);
       queryClient.setQueryData(["settings", "securityPolicy"], policy);
-      toast.success("Safety settings saved");
+      // The security.* keys are runtime-only, so the toast must not claim durability.
+      toast.success("Safety settings applied for this session");
     } catch (e) {
       toast.error("Failed to save safety settings", extractError(e));
     } finally {
@@ -380,20 +377,10 @@ function SecurityPolicyForm({ initial }: { initial: SecurityPolicy }) {
       }
     >
       <div className="space-y-4">
-        <label className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface-sunken p-3">
-          <div>
-            <span className="text-sm font-medium text-foreground">Delete data on duress</span>
-            <p className="text-xs text-muted-foreground">Silently delete real data when duress PIN is used.</p>
-          </div>
-          <input
-            type="checkbox"
-            className="h-5 w-5 rounded border-border bg-card text-primary focus:ring-primary"
-            checked={policy.wipe_on_duress}
-            onChange={(e) =>
-              setPolicy((p) => ({ ...p, wipe_on_duress: e.target.checked }))
-            }
-          />
-        </label>
+        <Alert variant="info" title="Automatic deletion unavailable">
+          Automatic deletion is off in this release and cannot be turned on from here. The duress
+          PIN opens the decoy shop instead of erasing real data.
+        </Alert>
 
         <div className="space-y-1.5">
           <label className="text-sm font-medium text-foreground" htmlFor="wipeTimeout">
@@ -405,19 +392,18 @@ function SecurityPolicyForm({ initial }: { initial: SecurityPolicy }) {
             min={1}
             max={30}
             value={policy.wipe_timeout_minutes}
-            onChange={(e) =>
-              setPolicy((p) => ({
-                ...p,
-                wipe_timeout_minutes: Number(e.target.value),
-              }))
-            }
-            className="w-full accent-accent"
+            disabled
+            className="w-full accent-primary disabled:cursor-not-allowed disabled:opacity-60"
           />
           <div className="flex justify-between text-xs text-muted-foreground">
             <span>1 min</span>
             <span className="font-medium text-foreground">{policy.wipe_timeout_minutes} min</span>
             <span>30 min</span>
           </div>
+          <p className="text-xs text-muted-foreground">
+            Delay before a duress-triggered delete, in minutes. Kept in the valid 1–30 range; it
+            applies only if automatic deletion is enabled.
+          </p>
         </div>
 
         <div className="space-y-1.5">
@@ -430,13 +416,12 @@ function SecurityPolicyForm({ initial }: { initial: SecurityPolicy }) {
             onChange={(e) =>
               setPolicy((p) => ({
                 ...p,
-                hostile_response: e.target.value as "warn" | "lock" | "wipe",
+                hostile_response: e.target.value as "warn" | "lock",
               }))
             }
             options={[
               { value: "warn", label: "Warn — show alert to user" },
               { value: "lock", label: "Lock — auto-lock the app immediately" },
-              { value: "wipe", label: "Delete — erase real data" },
             ]}
             size="md"
           />

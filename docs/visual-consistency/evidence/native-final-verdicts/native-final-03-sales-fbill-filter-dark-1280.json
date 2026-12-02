@@ -1,0 +1,12 @@
+{
+  "score": 88,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Same Customer truncation; selected filter chip is not visibly distinct in this frame (not deducted, noted)"
+  ],
+  "suggestions": [
+    "Same Customer column min-width fix"
+  ],
+  "reasoning": "Single FBill row confirms the filter applied. Visual defect limited to truncation."
+}

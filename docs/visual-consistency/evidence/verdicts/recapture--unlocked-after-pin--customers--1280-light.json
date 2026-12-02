@@ -1,0 +1,13 @@
+{
+  "score": 84,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Count pill reads 1 with 'Customers 1' summary, but no populated row visible below the search (-6; Obscura render gap, no app-bug penalty)"
+  ],
+  "suggestions": [
+    "Confirm populated row in WebView capture",
+    "Confirm count-0 path uses shared EmptyState"
+  ],
+  "reasoning": "Baseline 90. Post-unlock shell valid. F6 badge clipping and placeholder alignment attributed to Obscura, not deducted. Supersedes 88 proposal (double-counted -12)."
+}

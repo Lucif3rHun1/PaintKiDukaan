@@ -1,0 +1,16 @@
+{
+  "score": 68,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Table columns off right edge: BILLS, CASH, UPI cut (-14)",
+    "KPI grid 2-col, §5 asks one column (-6)",
+    "Download button crowds filter row (-4)",
+    "Top nav labels clipped (-4)"
+  ],
+  "suggestions": [
+    "Stacked KPIs; table card-list or scroll inside card",
+    "Nav fallback"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Deductions -28."
+}

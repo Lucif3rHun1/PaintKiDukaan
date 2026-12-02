@@ -1,11 +1,19 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { FolderOpen } from "lucide-react";
 
 import { Alert, Button, Card, InlineDialog } from "../../components/ui";
-import { restore, testRestore } from "./api";
+import {
+  LEGACY_V1_REFUSAL,
+  RECOVERY_PASSPHRASE_MIN_LENGTH,
+  describePassphraseProblem,
+  isLegacyV1Envelope,
+  isMissingCredentialError,
+  restoreExisting,
+  sanitizeBackupError,
+  testRestore,
+} from "./api";
 import { ipc } from "../lib/ipc";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { extractError } from "../../lib/extractError";
 
 export interface RestoreDialogProps {
   open: boolean;
@@ -13,9 +21,20 @@ export interface RestoreDialogProps {
   onDone: () => void;
 }
 
+/**
+ * Existing-install restore (PLAN §4.1, D3).
+ *
+ * The installed owner proves themselves with the current owner PIN
+ * (counter-aware, backend-enforced) plus the artifact recovery password,
+ * then gives explicit final confirmation. The local owner PIN and keywrap
+ * stay as they are; the backend disables non-owner accounts and preserves
+ * rows. V1 envelopes are refused with a clear reason (D4) — never
+ * consumed, never deleted. Secrets are masked and cleared on close.
+ */
 export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
   const [path, setPath] = useState("");
   const [passphrase, setPassphrase] = useState("");
+  const [ownerPin, setOwnerPin] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** A passing test of exactly this file and password; Recover stays disabled until then. */
@@ -26,11 +45,20 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
   const reset = () => {
     setPath("");
     setPassphrase("");
+    setOwnerPin("");
     setError(null);
     setTested(false);
     setPickError(null);
     setConfirm(false);
   };
+
+  // Secrets must not survive close or unmount.
+  useEffect(() => {
+    if (!open) reset();
+  }, [open ]);
+  useEffect(() => () => reset(), []);
+
+  const legacy = isLegacyV1Envelope(path);
 
   const handleBrowse = async () => {
     setPickError(null);
@@ -41,7 +69,7 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
         setTested(false);
       }
     } catch (e) {
-      setPickError(extractError(e));
+      setPickError(sanitizeBackupError(e));
     }
   };
 
@@ -52,8 +80,13 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
   };
 
   const runTest = async () => {
-    if (!path || !passphrase) {
-      setError("Pick a file and enter the password");
+    if (legacy) {
+      setError(LEGACY_V1_REFUSAL);
+      return;
+    }
+    const problem = describePassphraseProblem(passphrase);
+    if (!path || problem) {
+      setError(problem ?? "Pick a backup file and enter the recovery password.");
       return;
     }
     setBusy(true);
@@ -67,7 +100,7 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
         setTested(true);
       }
     } catch (e) {
-      setError(extractError(e));
+      setError(sanitizeBackupError(e));
     } finally {
       setBusy(false);
     }
@@ -77,16 +110,25 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
     setBusy(true);
     setError(null);
     try {
-      await restore(path, passphrase);
+      await restoreExisting({ envelopePath: path, passphrase, ownerPin });
       onDone();
       reset();
       onClose();
     } catch (e) {
-      setError(extractError(e));
+      if (isMissingCredentialError(e) && passphrase.length < RECOVERY_PASSPHRASE_MIN_LENGTH) {
+        setError(
+          "No recovery password is held for this backup. Type the recovery password above and test again, or record an explicit Skip at day close — the close is never bypassed silently.",
+        );
+      } else {
+        setError(sanitizeBackupError(e));
+      }
     } finally {
       setBusy(false);
     }
   };
+
+  const pinValid = /^\d{6}$/.test(ownerPin);
+  const canRecover = tested && pinValid && !legacy;
 
   return (
     <>
@@ -94,13 +136,20 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
         open={open}
         onClose={close}
         title="Recover from backup file"
-        description="Pick a backup file and enter the recovery password. The previous shop data is saved separately."
+        description="Pick a v2 backup file, enter the recovery password and your current owner PIN. The previous shop data is saved separately."
         size="md"
       >
         <div className="space-y-4">
           <Alert variant="warning" title="Current shop data will be replaced">
             Test the selected backup first. Applying recovery keeps the previous data separately, but interrupts current work.
+            Non-owner accounts stay disabled afterwards; their history is preserved and the owner resets passwords.
           </Alert>
+
+          {legacy ? (
+            <Alert variant="destructive" title="V1 backup cannot be restored here">
+              {LEGACY_V1_REFUSAL}
+            </Alert>
+          ) : null}
 
           <Card depth="flat" className="bg-surface-sunken">
             <Card.Body className="space-y-4">
@@ -115,7 +164,8 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
                       setTested(false);
                     }}
                     className="input min-w-0 flex-1 font-mono text-xs"
-                    placeholder="/abs/path/to/backup.pkb1"
+                    placeholder="/abs/path/to/backup.pkb2"
+                    autoComplete="off"
                   />
                   <Button
                     type="button"
@@ -141,8 +191,30 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
                     setTested(false);
                   }}
                   className="input"
+                  autoComplete="off"
+                  placeholder={`At least ${RECOVERY_PASSPHRASE_MIN_LENGTH} characters`}
                 />
               </label>
+
+              <div className="block text-sm">
+                <label className="mb-1 block font-medium text-foreground" htmlFor="owner-pin">
+                  Current owner PIN
+                </label>
+                <input
+                  id="owner-pin"
+                  type="password"
+                  inputMode="numeric"
+                  value={ownerPin}
+                  onChange={(e) => setOwnerPin(e.target.value)}
+                  className="input"
+                  autoComplete="off"
+                  placeholder="6-digit owner PIN"
+                  aria-describedby="owner-pin-hint"
+                />
+                <span id="owner-pin-hint" className="mt-1 block text-xs text-muted-foreground">
+                  Wrong attempts count against lockout, like unlock.
+                </span>
+              </div>
             </Card.Body>
           </Card>
 
@@ -164,7 +236,7 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
               type="button"
               variant="secondary"
               size="sm"
-              disabled={busy}
+              disabled={busy || legacy}
               onClick={runTest}
             >
               Test recover
@@ -173,7 +245,7 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
               type="button"
               variant="danger"
               size="sm"
-              disabled={busy || !tested}
+              disabled={busy || !canRecover}
               onClick={() => setConfirm(true)}
             >
               Recover…
@@ -185,7 +257,7 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
       <ConfirmDialog
         open={confirm}
         title="Apply recovery?"
-        body="The current shop data will be replaced. The previous data is saved separately."
+        body="The current shop data will be replaced. The previous data is saved separately. Non-owner accounts stay disabled until the owner resets passwords."
         confirmLabel="Apply recovery"
         destructive
         onCancel={() => setConfirm(false)}

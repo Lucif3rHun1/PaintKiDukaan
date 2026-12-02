@@ -187,12 +187,14 @@ export function VendorList({ role }: Props) {
         }
         toolbar={
           <>
-            <Button type="button" size="sm" variant={query.dues ? "secondary" : "outline"} aria-pressed={query.dues === "1"} onClick={() => toggle("dues")}>
-              Has balance
-            </Button>
-            <Button type="button" size="sm" variant={query.archived ? "secondary" : "outline"} aria-pressed={query.archived === "1"} onClick={() => toggle("archived")}>
-              Show archived{m ? ` (${m.inactive})` : ""}
-            </Button>
+            <div role="group" aria-label="Filter" className="inline-flex gap-0.5 rounded-md border border-border p-0.5">
+              <Button type="button" size="xs" variant={query.dues ? "secondary" : "ghost"} aria-pressed={query.dues === "1"} onClick={() => toggle("dues")}>
+                Has balance
+              </Button>
+              <Button type="button" size="xs" variant={query.archived ? "secondary" : "ghost"} aria-pressed={query.archived === "1"} onClick={() => toggle("archived")}>
+                Show archived{m ? ` (${m.inactive})` : ""}
+              </Button>
+            </div>
           </>
         }
       />

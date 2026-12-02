@@ -1,0 +1,13 @@
+{
+  "score": 78,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "With empty search + All levels the table shows 'No matching entries' while the tab counts 293 entries \u2014 persistent across 6s, not a loading delay"
+  ],
+  "suggestions": [
+    "Empty query should match all (fix filter), or show load error if fetch failed"
+  ],
+  "reasoning": "Logs: header counts (500 lines / 293 entries) contradict empty table on default filter. Functional defect, needs writer fix.",
+  "screenshot": "/tmp/pkb-vis/page-logs-dark2.png"
+}

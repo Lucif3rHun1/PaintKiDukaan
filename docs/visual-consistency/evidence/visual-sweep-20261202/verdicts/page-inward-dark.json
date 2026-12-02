@@ -1,0 +1,9 @@
+{
+  "score": 95,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Inward: summary, search, PINV-0001 row with vendor, lines, total. Clean.",
+  "screenshot": "/tmp/pkb-vis/page-inward-dark.png"
+}

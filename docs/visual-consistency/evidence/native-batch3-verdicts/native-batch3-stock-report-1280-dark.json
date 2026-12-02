@@ -1,0 +1,12 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Group side panel retail value text clipped at 1280 width"
+  ],
+  "suggestions": [
+    "Reflow the existing group side panel so the value fits; do not shrink global table columns"
+  ],
+  "reasoning": "Layout coherent apart from clipped retail value in the group side panel."
+}

@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. 'Set up fake shop' below fold is expected contained scroll"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Summary card, 'What happens next' and primary action hierarchy are clear. Not clicked."
+}

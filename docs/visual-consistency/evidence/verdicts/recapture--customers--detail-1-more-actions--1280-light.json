@@ -1,0 +1,15 @@
+{
+  "score": 70,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Flag and Archive menu opens correctly, anchored under the ellipsis trigger.",
+    "Archive is shown in destructive red without a separate confirmation cue visible in this state.",
+    "Header action row is crowded: Edit, New sale, Record payment and the ellipsis sit close together."
+  ],
+  "suggestions": [
+    "Keep the menu anchored as is; it is the correct reference for overflow menus.",
+    "Give header actions more gap or move secondary actions into the menu."
+  ],
+  "reasoning": "PROVISIONAL recapture review, Obscura engine (not Tauri WebView), first viewport; internal DESIGN.md consistency only; WCAG unmeasured. Source: Recapture session. Menu behavior and placement are correct. Header density is the main issue."
+}

@@ -8,6 +8,15 @@ const ROLE_RANK: Readonly<Record<Role, number>> = {
 };
 
 const SHELL_TARGET_MIN_ROLE: Readonly<Record<string, Role>> = {
+  // Catalogue/dashboard tabs every signed-in role opens. Listed explicitly so
+  // the default below can deny: a future sensitive tab added without a matrix
+  // entry is invisible until it is classified here (fail-closed, ISSUE-01).
+  dashboard: "stocker",
+  items: "stocker",
+  formulas: "stocker",
+  barcodes: "stocker",
+  "barcode-labels": "stocker", // NAV id for routes.labels (#/barcodes)
+  "not-found": "stocker", // Unknown hashes carry no data; still render them.
   sales: "cashier",
   "sales-return": "cashier",
   inward: "cashier",
@@ -23,7 +32,8 @@ const SHELL_TARGET_MIN_ROLE: Readonly<Record<string, Role>> = {
 };
 
 export function roleCanAccessShellTarget(role: Role, targetId: string): boolean {
-  const minimumRole = SHELL_TARGET_MIN_ROLE[targetId] ?? "stocker";
+  const minimumRole = SHELL_TARGET_MIN_ROLE[targetId];
+  if (minimumRole == null) return false; // Unknown target: default-deny.
   return ROLE_RANK[role] >= ROLE_RANK[minimumRole];
 }
 

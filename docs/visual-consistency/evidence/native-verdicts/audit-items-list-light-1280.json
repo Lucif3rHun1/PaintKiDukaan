@@ -1,0 +1,13 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Lock icon in top-right header: raw PNG pixels 1.05 contrast vs white (non-text comparison; live computed colour not measured).",
+    "Light table, badges and buttons coherent"
+  ],
+  "suggestions": [
+    "Inspect lock icon SVG class inheritance; set foreground through an existing token; re-measure raw pixels; no WCAG claim"
+  ],
+  "reasoning": "Light theme structure is sound; header icon visibility is the issue."
+}

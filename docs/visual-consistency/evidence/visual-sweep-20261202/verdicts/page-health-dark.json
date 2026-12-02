@@ -1,0 +1,11 @@
+{
+  "score": 93,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "'0 h ago' spacing; 'Browser engine / Drive protection (C:)' show Not detected on macOS dev (environment, expected)"
+  ],
+  "suggestions": [],
+  "reasoning": "Health: Healthy badge, no-risks banner, Operations/Application/System cards, Run check F5. Clean.",
+  "screenshot": "/tmp/pkb-vis/page-health-dark.png"
+}

@@ -1,0 +1,12 @@
+{
+  "score": 88,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Customer column truncated 'Test Custome…' (same as earlier sales-list); Paid and Balance visible"
+  ],
+  "suggestions": [
+    "Give Customer column flexible min-width"
+  ],
+  "reasoning": "FBill and INV rows, kind badges and status chips read clearly. Truncation is the only layout defect."
+}

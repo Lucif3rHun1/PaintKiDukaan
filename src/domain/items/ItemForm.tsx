@@ -22,6 +22,7 @@ import {
   Skeleton,
 } from "../../components/ui";
 import { toast } from "../../lib/feedback/toast";
+import { commitPendingMoneyEdit, hasRejectedMoneyEdit } from "../../lib/moneyEdit";
 import { useFormShortcuts } from "../../lib/shortcuts/useFormShortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { adjustStock, createItem, getItem, listBrands, listItems, updateItem, previewNextBarcode } from "./api";
@@ -38,7 +39,7 @@ import { invalidateStockViews } from "../../lib/query";
 import type { Brand, Category, Item, SaleUnit, NewItem, Location, SubLocation } from "../types";
 import { listSaleUnits } from "../units/api";
 import { extractError } from "../../lib/extractError";
-import { useDirtyForm } from "../../pos/hooks";
+import { setNavGuardActions, useDirtyForm } from "../../pos/hooks";
 import { getPref, setPref } from "../../lib/storage";
 
 interface Props {
@@ -180,6 +181,9 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
   async function submit(): Promise<{ item: Item; openingError?: string } | null> {
     if (busy) return null;
     setError(null);
+    // A rejected price was never written through: saving it would write the
+    // previous price instead of the one on screen.
+    if (hasRejectedMoneyEdit(formRef.current)) return null;
     if (!validate()) return null;
     setNameSuggestions([]);
     setBusy(true);
@@ -257,12 +261,17 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
   }
 
   // The native <form onSubmit> handles Enter; F9 / Ctrl+S / Esc come from here.
+  // The price fields write through on blur only: commit the pending one first.
+  const requestSave = () => {
+    commitPendingMoneyEdit(formRef.current);
+    formRef.current?.requestSubmit();
+  };
   useFormShortcuts({
-    onSubmit: () => formRef.current?.requestSubmit(),
+    onSubmit: requestSave,
     onCancel,
     submitOnEnter: false,
   });
-  useGlobalShortcuts({ onSave: () => formRef.current?.requestSubmit() });
+  useGlobalShortcuts({ onSave: requestSave });
 
   const displayBarcode = mode === "edit" ? (initial?.barcode ?? "") : predictedBarcode;
   const loadMessage = (list: SourceList, what: string) =>
@@ -549,8 +558,18 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
 /** #/items/new and #/items/:id/edit. A cashier can't edit items and lands on the item page. */
 export function ItemFormPage({ id, role }: { id?: number; role: Role }) {
   const qc = useQueryClient();
-  // Any edit arms the app's unsaved-changes guard (Esc, Cancel, Back, the nav).
+  // Any edit arms the app's unsaved-changes guard; the guard's Discard
+  // disarms it. No Save as Draft: nothing could restore an item draft.
   const { markDirty, resetDirty } = useDirtyForm();
+  // ponytail: no dep array — resetDirty is stable, registration is idempotent.
+  useEffect(() => {
+    setNavGuardActions({
+      discard: async () => {
+        resetDirty();
+      },
+    });
+    return () => setNavGuardActions(null);
+  });
   const itemQ = useQuery({
     queryKey: ["item", id],
     queryFn: () => getItem(id!),

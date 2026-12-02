@@ -1,0 +1,122 @@
+[
+ {
+  "name": "first-launch--1280-light",
+  "url": "http://127.0.0.1:1420/#/__security/first-launch",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "allowLocked": true,
+  "eval": "(()=>{const de=document.documentElement;const sc=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,50),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const ctl=[...document.querySelectorAll('input,button,select,textarea,a,[role=alert]')].filter(e=>e.getBoundingClientRect().width>0).map(e=>{const r=e.getBoundingClientRect();return {tag:e.tagName,type:e.type||null,text:(e.textContent||e.placeholder||e.id||'').trim().slice(0,32),x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),disabled:!!e.disabled}});return JSON.stringify({docClientH:de.clientHeight,docScrollH:de.scrollHeight,docClientW:de.clientWidth,docScrollW:de.scrollWidth,winScrollY:Math.round(scrollY),scrollers:sc,controls:ctl.slice(0,40),text:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,260),hash:location.hash,theme:document.documentElement.getAttribute('data-theme')})})()"
+ },
+ {
+  "name": "first-launch--375-light",
+  "url": "http://127.0.0.1:1420/#/__security/first-launch",
+  "w": 375,
+  "h": 812,
+  "theme": "light",
+  "wait": 3000,
+  "allowLocked": true,
+  "eval": "(()=>{const de=document.documentElement;const sc=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,50),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const ctl=[...document.querySelectorAll('input,button,select,textarea,a,[role=alert]')].filter(e=>e.getBoundingClientRect().width>0).map(e=>{const r=e.getBoundingClientRect();return {tag:e.tagName,type:e.type||null,text:(e.textContent||e.placeholder||e.id||'').trim().slice(0,32),x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),disabled:!!e.disabled}});return JSON.stringify({docClientH:de.clientHeight,docScrollH:de.scrollHeight,docClientW:de.clientWidth,docScrollW:de.scrollWidth,winScrollY:Math.round(scrollY),scrollers:sc,controls:ctl.slice(0,40),text:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,260),hash:location.hash,theme:document.documentElement.getAttribute('data-theme')})})()"
+ },
+ {
+  "name": "first-launch--1280-dark",
+  "url": "http://127.0.0.1:1420/#/__security/first-launch",
+  "w": 1280,
+  "h": 800,
+  "theme": "dark",
+  "wait": 3000,
+  "allowLocked": true,
+  "eval": "(()=>{const de=document.documentElement;const sc=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,50),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const ctl=[...document.querySelectorAll('input,button,select,textarea,a,[role=alert]')].filter(e=>e.getBoundingClientRect().width>0).map(e=>{const r=e.getBoundingClientRect();return {tag:e.tagName,type:e.type||null,text:(e.textContent||e.placeholder||e.id||'').trim().slice(0,32),x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),disabled:!!e.disabled}});return JSON.stringify({docClientH:de.clientHeight,docScrollH:de.scrollHeight,docClientW:de.clientWidth,docScrollW:de.scrollWidth,winScrollY:Math.round(scrollY),scrollers:sc,controls:ctl.slice(0,40),text:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,260),hash:location.hash,theme:document.documentElement.getAttribute('data-theme')})})()"
+ },
+ {
+  "name": "locked--1280-light",
+  "url": "http://127.0.0.1:1420/#/__security/locked",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "allowLocked": true,
+  "eval": "(()=>{const de=document.documentElement;const sc=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,50),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const ctl=[...document.querySelectorAll('input,button,select,textarea,a,[role=alert]')].filter(e=>e.getBoundingClientRect().width>0).map(e=>{const r=e.getBoundingClientRect();return {tag:e.tagName,type:e.type||null,text:(e.textContent||e.placeholder||e.id||'').trim().slice(0,32),x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),disabled:!!e.disabled}});return JSON.stringify({docClientH:de.clientHeight,docScrollH:de.scrollHeight,docClientW:de.clientWidth,docScrollW:de.scrollWidth,winScrollY:Math.round(scrollY),scrollers:sc,controls:ctl.slice(0,40),text:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,260),hash:location.hash,theme:document.documentElement.getAttribute('data-theme')})})()"
+ },
+ {
+  "name": "locked--375-light",
+  "url": "http://127.0.0.1:1420/#/__security/locked",
+  "w": 375,
+  "h": 812,
+  "theme": "light",
+  "wait": 3000,
+  "allowLocked": true,
+  "eval": "(()=>{const de=document.documentElement;const sc=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,50),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const ctl=[...document.querySelectorAll('input,button,select,textarea,a,[role=alert]')].filter(e=>e.getBoundingClientRect().width>0).map(e=>{const r=e.getBoundingClientRect();return {tag:e.tagName,type:e.type||null,text:(e.textContent||e.placeholder||e.id||'').trim().slice(0,32),x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),disabled:!!e.disabled}});return JSON.stringify({docClientH:de.clientHeight,docScrollH:de.scrollHeight,docClientW:de.clientWidth,docScrollW:de.scrollWidth,winScrollY:Math.round(scrollY),scrollers:sc,controls:ctl.slice(0,40),text:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,260),hash:location.hash,theme:document.documentElement.getAttribute('data-theme')})})()"
+ },
+ {
+  "name": "locked--1280-dark",
+  "url": "http://127.0.0.1:1420/#/__security/locked",
+  "w": 1280,
+  "h": 800,
+  "theme": "dark",
+  "wait": 3000,
+  "allowLocked": true,
+  "eval": "(()=>{const de=document.documentElement;const sc=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,50),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const ctl=[...document.querySelectorAll('input,button,select,textarea,a,[role=alert]')].filter(e=>e.getBoundingClientRect().width>0).map(e=>{const r=e.getBoundingClientRect();return {tag:e.tagName,type:e.type||null,text:(e.textContent||e.placeholder||e.id||'').trim().slice(0,32),x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),disabled:!!e.disabled}});return JSON.stringify({docClientH:de.clientHeight,docScrollH:de.scrollHeight,docClientW:de.clientWidth,docScrollW:de.scrollWidth,winScrollY:Math.round(scrollY),scrollers:sc,controls:ctl.slice(0,40),text:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,260),hash:location.hash,theme:document.documentElement.getAttribute('data-theme')})})()"
+ },
+ {
+  "name": "restore-recovery--1280-light",
+  "url": "http://127.0.0.1:1420/#/__security/restore-recovery",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "allowLocked": true,
+  "eval": "(()=>{const de=document.documentElement;const sc=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,50),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const ctl=[...document.querySelectorAll('input,button,select,textarea,a,[role=alert]')].filter(e=>e.getBoundingClientRect().width>0).map(e=>{const r=e.getBoundingClientRect();return {tag:e.tagName,type:e.type||null,text:(e.textContent||e.placeholder||e.id||'').trim().slice(0,32),x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),disabled:!!e.disabled}});return JSON.stringify({docClientH:de.clientHeight,docScrollH:de.scrollHeight,docClientW:de.clientWidth,docScrollW:de.scrollWidth,winScrollY:Math.round(scrollY),scrollers:sc,controls:ctl.slice(0,40),text:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,260),hash:location.hash,theme:document.documentElement.getAttribute('data-theme')})})()"
+ },
+ {
+  "name": "restore-recovery--375-light",
+  "url": "http://127.0.0.1:1420/#/__security/restore-recovery",
+  "w": 375,
+  "h": 812,
+  "theme": "light",
+  "wait": 3000,
+  "allowLocked": true,
+  "eval": "(()=>{const de=document.documentElement;const sc=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,50),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const ctl=[...document.querySelectorAll('input,button,select,textarea,a,[role=alert]')].filter(e=>e.getBoundingClientRect().width>0).map(e=>{const r=e.getBoundingClientRect();return {tag:e.tagName,type:e.type||null,text:(e.textContent||e.placeholder||e.id||'').trim().slice(0,32),x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),disabled:!!e.disabled}});return JSON.stringify({docClientH:de.clientHeight,docScrollH:de.scrollHeight,docClientW:de.clientWidth,docScrollW:de.scrollWidth,winScrollY:Math.round(scrollY),scrollers:sc,controls:ctl.slice(0,40),text:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,260),hash:location.hash,theme:document.documentElement.getAttribute('data-theme')})})()"
+ },
+ {
+  "name": "restore-recovery--1280-dark",
+  "url": "http://127.0.0.1:1420/#/__security/restore-recovery",
+  "w": 1280,
+  "h": 800,
+  "theme": "dark",
+  "wait": 3000,
+  "allowLocked": true,
+  "eval": "(()=>{const de=document.documentElement;const sc=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,50),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const ctl=[...document.querySelectorAll('input,button,select,textarea,a,[role=alert]')].filter(e=>e.getBoundingClientRect().width>0).map(e=>{const r=e.getBoundingClientRect();return {tag:e.tagName,type:e.type||null,text:(e.textContent||e.placeholder||e.id||'').trim().slice(0,32),x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),disabled:!!e.disabled}});return JSON.stringify({docClientH:de.clientHeight,docScrollH:de.scrollHeight,docClientW:de.clientWidth,docScrollW:de.scrollWidth,winScrollY:Math.round(scrollY),scrollers:sc,controls:ctl.slice(0,40),text:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,260),hash:location.hash,theme:document.documentElement.getAttribute('data-theme')})})()"
+ },
+ {
+  "name": "keystore-error--1280-light",
+  "url": "http://127.0.0.1:1420/#/__security/keystore-error",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "allowLocked": true,
+  "eval": "(()=>{const de=document.documentElement;const sc=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,50),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const ctl=[...document.querySelectorAll('input,button,select,textarea,a,[role=alert]')].filter(e=>e.getBoundingClientRect().width>0).map(e=>{const r=e.getBoundingClientRect();return {tag:e.tagName,type:e.type||null,text:(e.textContent||e.placeholder||e.id||'').trim().slice(0,32),x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),disabled:!!e.disabled}});return JSON.stringify({docClientH:de.clientHeight,docScrollH:de.scrollHeight,docClientW:de.clientWidth,docScrollW:de.scrollWidth,winScrollY:Math.round(scrollY),scrollers:sc,controls:ctl.slice(0,40),text:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,260),hash:location.hash,theme:document.documentElement.getAttribute('data-theme')})})()"
+ },
+ {
+  "name": "keystore-error--375-light",
+  "url": "http://127.0.0.1:1420/#/__security/keystore-error",
+  "w": 375,
+  "h": 812,
+  "theme": "light",
+  "wait": 3000,
+  "allowLocked": true,
+  "eval": "(()=>{const de=document.documentElement;const sc=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,50),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const ctl=[...document.querySelectorAll('input,button,select,textarea,a,[role=alert]')].filter(e=>e.getBoundingClientRect().width>0).map(e=>{const r=e.getBoundingClientRect();return {tag:e.tagName,type:e.type||null,text:(e.textContent||e.placeholder||e.id||'').trim().slice(0,32),x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),disabled:!!e.disabled}});return JSON.stringify({docClientH:de.clientHeight,docScrollH:de.scrollHeight,docClientW:de.clientWidth,docScrollW:de.scrollWidth,winScrollY:Math.round(scrollY),scrollers:sc,controls:ctl.slice(0,40),text:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,260),hash:location.hash,theme:document.documentElement.getAttribute('data-theme')})})()"
+ },
+ {
+  "name": "keystore-error--1280-dark",
+  "url": "http://127.0.0.1:1420/#/__security/keystore-error",
+  "w": 1280,
+  "h": 800,
+  "theme": "dark",
+  "wait": 3000,
+  "allowLocked": true,
+  "eval": "(()=>{const de=document.documentElement;const sc=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,50),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const ctl=[...document.querySelectorAll('input,button,select,textarea,a,[role=alert]')].filter(e=>e.getBoundingClientRect().width>0).map(e=>{const r=e.getBoundingClientRect();return {tag:e.tagName,type:e.type||null,text:(e.textContent||e.placeholder||e.id||'').trim().slice(0,32),x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),disabled:!!e.disabled}});return JSON.stringify({docClientH:de.clientHeight,docScrollH:de.scrollHeight,docClientW:de.clientWidth,docScrollW:de.scrollWidth,winScrollY:Math.round(scrollY),scrollers:sc,controls:ctl.slice(0,40),text:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,260),hash:location.hash,theme:document.documentElement.getAttribute('data-theme')})})()"
+ }
+]

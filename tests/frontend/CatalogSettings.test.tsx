@@ -30,9 +30,25 @@ const locationsApiMocks = vi.hoisted(() => ({
 
 const customerTypesApiMocks = vi.hoisted(() => ({ listCustomerTypes: vi.fn() }));
 
+const itemsApiMocks = vi.hoisted(() => ({
+  listBrands: vi.fn(),
+  createBrand: vi.fn(),
+  updateBrandCodePrefix: vi.fn(),
+  deactivateBrand: vi.fn(),
+}));
+
+const categoriesApiMocks = vi.hoisted(() => ({
+  listCategories: vi.fn(),
+  listCategoriesPaged: vi.fn(),
+  createCategory: vi.fn(),
+  deactivateCategory: vi.fn(),
+}));
+
 vi.mock("../../src/shell/lib/ipc", () => ({ ipc: ipcMocks }));
 vi.mock("../../src/domain/locations/api", () => locationsApiMocks);
 vi.mock("../../src/domain/customerTypes/api", () => customerTypesApiMocks);
+vi.mock("../../src/domain/items/api", () => itemsApiMocks);
+vi.mock("../../src/domain/categories/api", () => categoriesApiMocks);
 vi.mock("../../src/domain/units/api", () => unitsApiMocks);
 vi.mock("../../src/lib/feedback/toast", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
@@ -47,6 +63,7 @@ import {
   LocationsSettings,
   CustomerTypesSettings,
   CatalogUnitsSettings,
+  CatalogSettings,
 } from "../../src/shell/routes/settings/CatalogSettings";
 
 function createWrapper() {
@@ -94,6 +111,14 @@ beforeEach(() => {
   unitsApiMocks.listPurchaseUnits.mockReset().mockResolvedValue([]);
   unitsApiMocks.createPurchaseUnit.mockReset().mockResolvedValue(1);
   unitsApiMocks.updatePurchaseUnit.mockReset().mockResolvedValue(undefined);
+  itemsApiMocks.listBrands.mockReset().mockResolvedValue([]);
+  itemsApiMocks.createBrand.mockReset().mockResolvedValue(undefined);
+  itemsApiMocks.updateBrandCodePrefix.mockReset().mockResolvedValue(undefined);
+  itemsApiMocks.deactivateBrand.mockReset().mockResolvedValue(undefined);
+  categoriesApiMocks.listCategories.mockReset().mockResolvedValue([]);
+  categoriesApiMocks.listCategoriesPaged.mockReset().mockResolvedValue({ rows: [], total: 0 });
+  categoriesApiMocks.createCategory.mockReset().mockResolvedValue(undefined);
+  categoriesApiMocks.deactivateCategory.mockReset().mockResolvedValue(undefined);
 });
 
 describe("LocationsSettings", () => {
@@ -239,6 +264,32 @@ describe("CatalogUnitsSettings", () => {
     render(<CatalogUnitsSettings />, { wrapper: createWrapper() });
     await screen.findByText("No sale units");
     expect(screen.getByRole("button", { name: "Add sale unit" })).toBeDisabled();
+  });
+});
+
+describe("CatalogSettings tab badges", () => {
+  it("shows a count pill on every tab", async () => {
+    itemsApiMocks.listBrands.mockResolvedValue([
+      { id: 1, name: "Asian Paints", prefix: "AP", next_seq: 1 },
+      { id: 2, name: "Berger", prefix: "BR", next_seq: 1 },
+    ]);
+    categoriesApiMocks.listCategories.mockResolvedValue([
+      { id: 1, name: "Interior" },
+      { id: 2, name: "Exterior" },
+      { id: 3, name: "Wood" },
+    ]);
+    unitsApiMocks.listSaleUnits.mockResolvedValue(SAMPLE_UNITS);
+    unitsApiMocks.listPurchaseUnits.mockResolvedValue([{ id: 7, label: "Carton" }]);
+    locationsApiMocks.listLocations.mockResolvedValue(SAMPLE_LOCATIONS);
+    customerTypesApiMocks.listCustomerTypes.mockResolvedValue([{ name: "Retail" }]);
+
+    render(<CatalogSettings />, { wrapper: createWrapper() });
+
+    expect(await screen.findByRole("tab", { name: /Brands\s*2/ })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Categories\s*3/ })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Units\s*2/ })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Locations\s*1/ })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Customer types\s*1/ })).toBeInTheDocument();
   });
 });
 

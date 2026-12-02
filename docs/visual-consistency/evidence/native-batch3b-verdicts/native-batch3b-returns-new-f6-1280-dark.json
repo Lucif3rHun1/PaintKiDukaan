@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "New return: bill picker open; Save initially disabled; red page accent intentional."
+}

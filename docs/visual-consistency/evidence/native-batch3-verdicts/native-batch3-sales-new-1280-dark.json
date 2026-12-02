@@ -1,0 +1,12 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Empty cart shows green 'Fully paid ₹0.00' status, which is misleading"
+  ],
+  "suggestions": [
+    "Use a neutral status or hide it while the cart is empty; keep zero total valid for non-empty sales; preserve paise fields"
+  ],
+  "reasoning": "Layout coherent; status semantics for an empty cart is the deduction."
+}

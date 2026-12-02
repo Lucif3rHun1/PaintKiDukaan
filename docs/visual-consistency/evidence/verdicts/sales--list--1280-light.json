@@ -1,0 +1,14 @@
+{
+  "score": 55,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "ENGINE-ARTIFACT SUSPECT, not a confirmed app bug: the list body is empty although 2 bills exist; virtualized rows may not render in this engine.",
+    "Segmented filter labels are crowded; padding is too small for the segment width."
+  ],
+  "suggestions": [
+    "Verify list rendering with an allowed instrument (Tauri WebView or a second engine) before judging the empty body.",
+    "Measure segmented label padding and width at 1280."
+  ],
+  "reasoning": "PROVISIONAL Designer review of a viewed capture; internal DESIGN.md consistency only; first viewport only (full-page unsupported); WCAG contrast unmeasured; engine (Obscura vs Tauri WebView) difference unverified. Low score is not acceptance of broken UI. Sales list, light theme, 1280x800. Empty body is unverified and may be an engine artifact. Capture file: evidence/captures/sales--list--1280-light.png."
+}

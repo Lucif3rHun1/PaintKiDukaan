@@ -1,0 +1,18 @@
+{
+  "score": 56,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Items table collapsed to ~260px; item name wraps 5 lines with empty card space right (-20, layout; cause provisional Obscura table sizing)",
+    "Header 'New sale' label gap; Ctrl+N badge crowds button edge (-4, provisional engine)",
+    "'Print' icon cut at left edge of button (-4, provisional)",
+    "'Return items' label tight to right button edge (-2)",
+    "Card-to-canvas separation weak in dark theme; not measured (-4)"
+  ],
+  "suggestions": [
+    "Full-width items table with min Item column (DESIGN §5: secondary data to row detail)",
+    "Measure header and action padding in Tauri WebView",
+    "Measure card vs canvas contrast; WCAG not measured"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Visual-only re-score by FinalVerifier from the screenshot (source: IntegrityVerifier session ses_dd7aa20dcffe52SemQxSkZIdpE, latest report). Baseline 90. Deductions -34. Cash-vs-paid line excluded: non-visual money, not a visual deduction. Same visual defects as light sales detail-1."
+}

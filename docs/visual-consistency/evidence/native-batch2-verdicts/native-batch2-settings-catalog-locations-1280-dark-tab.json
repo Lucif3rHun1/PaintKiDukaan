@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Chevron beside Users is group/hover state, not proven stray"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Locations card, add row and removable rows clear."
+}

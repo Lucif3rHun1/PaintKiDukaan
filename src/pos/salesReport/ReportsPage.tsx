@@ -22,7 +22,7 @@ export default function ReportsPage({ section }: { section: ReportSection }) {
       <PageHeader
         title="Reports"
         description="Analyze sales, stock health, and outstanding balances across the shop."
-        accent="purple"
+        accent="blue"
       >
         <TabsLegacy
           items={SECTIONS}

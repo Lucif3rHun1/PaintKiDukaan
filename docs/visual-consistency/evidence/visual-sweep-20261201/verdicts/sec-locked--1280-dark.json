@@ -1,0 +1,10 @@
+{
+  "score": 93,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [
+    "none"
+  ],
+  "reasoning": "PROVISIONAL visual verdict, Peekaboo/Brave, dark, first viewport. DEV fixture #/__security/locked renders real LockScreen with fixture users (Owner/Asha), role chip, PIN field, disabled Unlock, recovery link. Clean, no clipping."
+}

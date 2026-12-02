@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-use crate::crypto::kdf::{self, KdfParams, derive_pin_kek, random_salt};
+use crate::crypto::kdf::{self, derive_pin_kek, random_salt, KdfParams};
 use crate::db::keywrap::{self, PinRole};
 use crate::error::AppError;
 
@@ -20,7 +20,8 @@ pub struct UnlockResult {
 ///   2. Attempt AES-GCM unwrap of row's wrapped_dek
 ///   3. If success: this is the matching PIN
 ///
-/// On duress match: schedules background secure-delete of real DB (if `wipe_enabled`).
+/// On duress match: the decoy database is opened and the destructive duress
+/// wipe is refused (interim fail-closed policy — see [`spawn_duress_wipe`]).
 /// On real/decoy match: returns the corresponding DEK and DB path.
 pub fn try_unlock(
     db_path: &Path,
@@ -30,8 +31,9 @@ pub fn try_unlock(
     wipe_enabled: bool,
     wipe_timeout_minutes: u64,
 ) -> Result<UnlockResult, AppError> {
-    let kp = crate::commands::auth::keystore_path(db_path);
-    let conn = crate::commands::auth::open_keystore(&kp)?;
+    // Resolving read: a migrated-only install opens its keywrap through the
+    // read-only fallback without touching the original.
+    let conn = crate::commands::auth::open_keystore_for_db_read(db_path)?;
     let rows = keywrap::read_all(&conn)?;
 
     if rows.is_empty() {
@@ -60,7 +62,11 @@ pub fn try_unlock(
                                 wipe_enabled,
                                 wipe_timeout_minutes,
                             );
-                            (decoy_db_path.to_path_buf(), true)
+                            // `wipe` is false: the duress deletion is disabled
+                            // by the interim fail-closed policy, so no
+                            // background secure-delete is scheduled and the
+                            // flag must not claim otherwise.
+                            (decoy_db_path.to_path_buf(), false)
                         }
                     };
                     matched = Some(UnlockResult {
@@ -84,8 +90,8 @@ pub fn try_unlock(
     // for those, which is the only case the migration exists for.
     if let Some(ref result) = matched {
         if let Some(row) = rows.iter().find(|r| r.role == result.role) {
-            let stored: KdfParams = serde_json::from_slice(&row.pin_params)
-                .unwrap_or(KdfParams::PIN);
+            let stored: KdfParams =
+                serde_json::from_slice(&row.pin_params).unwrap_or(KdfParams::PIN);
             let target = KdfParams::PIN;
             if stored.m_cost_kib != target.m_cost_kib || stored.t_cost != target.t_cost {
                 let new_salt = random_salt();
@@ -130,96 +136,34 @@ pub fn try_unlock(
     })
 }
 
-/// Every `.pkb1` envelope in the backup folder, for the duress wipe to destroy.
+/// Duress-triggered destructive wipe — DISABLED by the interim fail-closed
+/// policy (owner-approved 2026-11-30).
 ///
-/// Deliberately a loose `*.pkb1` sweep rather than the scheduler's strict
-/// `paintkiduakan-<stamp>.pkb1` shape: a backup the owner renamed still holds
-/// the real ledger, and this is the one path where missing a file defeats the
-/// feature. Returns empty when the folder cannot be resolved or read.
-fn backup_envelopes() -> Vec<std::path::PathBuf> {
-    let Some(dir) = dirs::data_local_dir() else {
-        return Vec::new();
-    };
-    let dir = dir.join("paintkiduakan").join("backups");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "pkb1"))
-        .collect()
-}
-
-/// Remove the real keywrap row from the sidecar belonging to `db_path`.
+/// The duress PIN still opens the decoy database: the PDE evasion feature is
+/// unchanged and is deliberately NOT enhanced. What is disabled is the
+/// automatic destruction that used to follow — the real database, the real
+/// keywrap row, every `*.pkb1` envelope in the owner's backup folder, the
+/// shell bags and the thumbnail cache. It was destructive by design with no
+/// owner-approved typed, validated and persisted policy behind it (F-33), and
+/// F-02a means the snapshot it relied on never produced a usable envelope
+/// anyway.
 ///
-/// Takes the *database* path and derives the sidecar itself. The duress wipe
-/// used to hand its `.db` straight to `open_keystore`; with the real DB already
-/// secure-deleted that path no longer existed, so `open_keystore` created a
-/// fresh empty sidecar, `delete_by_role` hit an empty table — the real keywrap
-/// row survived the duress event — and the sealed empty keystore was written
-/// back over the real DB path, which then defeated recovery too.
-fn delete_real_keywrap(db_path: &Path) {
-    let ks = crate::commands::auth::keystore_path(db_path);
-    match crate::commands::auth::open_keystore(&ks) {
-        Ok(conn) => {
-            if let Err(e) = keywrap::delete_by_role(&conn, PinRole::Real) {
-                log::error!("duress wipe: real keywrap row survives: {e}");
-            }
-            if let Err(e) = conn.close() {
-                log::error!("duress wipe: keystore reseal failed: {e}");
-            }
-        }
-        Err(e) => {
-            log::error!("duress wipe: keystore open failed, real keywrap row survives: {e}")
-        }
-    }
-}
-
+/// Nothing is deleted here. The call only records the refusal, so the attempt
+/// is visible in the log without touching a single file. `wipe_enabled` and
+/// `wipe_timeout_minutes` are accepted and reported for the audit trail.
 pub(crate) fn spawn_duress_wipe(
     real_db_path: &Path,
     keystore_db_path: &Path,
     wipe_enabled: bool,
     wipe_timeout_minutes: u64,
 ) {
-    if !wipe_enabled {
-        return;
-    }
-
-    let real = real_db_path.to_path_buf();
-    let ks = keystore_db_path.to_path_buf();
-    let delay_secs = wipe_timeout_minutes * 60;
-
-    std::thread::Builder::new()
-        .name("pkb-bg".into())
-        .spawn(move || {
-            if delay_secs > 0 {
-                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
-            }
-
-            for ext in ["", "-wal", "-shm"] {
-                let p = if ext.is_empty() {
-                    real.clone()
-                } else {
-                    real.with_extension(format!("db{ext}"))
-                };
-                let _ = crate::security::anti_forensic::secure_delete(&p);
-            }
-
-            delete_real_keywrap(&ks);
-
-            // Every backup envelope is a full copy of the real database. A
-            // passphrase-keyed one reopens with the recovery passphrase, which
-            // is exactly what coercion extracts — so leaving them behind makes
-            // the whole duress wipe cosmetic.
-            for env in backup_envelopes() {
-                let _ = crate::security::anti_forensic::secure_delete(&env);
-            }
-
-            let _ = crate::security::anti_forensic::clear_shellbags_and_recent();
-            let _ = crate::security::anti_forensic::clear_thumbnail_cache();
-        })
-        .ok();
+    log::warn!(
+        "[DURESS] {} (enabled={wipe_enabled}, timeout_minutes={wipe_timeout_minutes}, \
+         db={}, keystore={})",
+        crate::security::destructive_policy::DURESS_WIPE_REFUSED,
+        real_db_path.display(),
+        keystore_db_path.display(),
+    );
 }
 
 #[cfg(test)]
@@ -340,11 +284,12 @@ mod tests {
         assert_eq!(result.db_path, decoy_db);
     }
 
-    /// The duress path had no test at all, which is the one that matters most:
-    /// it must open the DECOY database, never the real one, and it must report
-    /// the wipe as triggered so the caller knows the real keywrap is going away.
+    /// Regression (interim fail-closed policy, owner-approved 2026-11-30): the
+    /// duress PIN still opens the decoy database — the PDE evasion feature is
+    /// unchanged — but it no longer schedules any deletion, so the flag must
+    /// not claim a wipe happened.
     #[test]
-    fn try_unlock_duress_pin_opens_the_decoy_and_reports_the_wipe() {
+    fn try_unlock_duress_pin_opens_the_decoy_and_schedules_no_wipe() {
         let dir = tempfile::tempdir().unwrap();
         let real_db = dir.path().join("real.db");
         let decoy_db = dir.path().join("decoy.db");
@@ -353,12 +298,19 @@ mod tests {
         };
         let db_path = ks.with_extension("db");
 
-        // wipe_enabled = false so the test asserts routing without letting the
-        // background wipe touch anything.
-        let result = try_unlock(&db_path, "333333", &real_db, &decoy_db, false, 1).unwrap();
+        // wipe_enabled = true so the test asserts the policy, not the old
+        // "wipe_enabled = false" shortcut that used to keep the background
+        // wipe from touching anything.
+        let result = try_unlock(&db_path, "333333", &real_db, &decoy_db, true, 1).unwrap();
         assert_eq!(result.role, PinRole::Duress);
-        assert_eq!(result.db_path, decoy_db, "duress must never open the real DB");
-        assert!(result.wipe_triggered);
+        assert_eq!(
+            result.db_path, decoy_db,
+            "duress must never open the real DB"
+        );
+        assert!(
+            !result.wipe_triggered,
+            "no duress deletion is scheduled any more, so the flag must be false"
+        );
     }
 
     #[test]
@@ -376,31 +328,82 @@ mod tests {
         assert!(matches!(err, AppError::WrongPin));
     }
 
-    /// Regression: the wipe was handed the DATABASE path where a keystore path
-    /// was expected, so it opened a brand-new empty sidecar, deleted nothing,
-    /// and the real keywrap row outlived the duress event. Exercises the
-    /// keystore half of the wipe directly — `spawn_duress_wipe` itself also
-    /// sweeps the user's backup folder, which a test must not do.
+    /// Regression (interim fail-closed policy): the duress path must not
+    /// delete the real keywrap row any more. It used to, and it also used to
+    /// sweep the owner's whole backup folder — a duress PIN destroyed every
+    /// recovery artifact the shop had.
     #[test]
-    fn duress_wipe_deletes_the_real_keywrap_row_from_the_sidecar() {
+    fn duress_wipe_leaves_the_real_keywrap_row_in_the_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let Some(ks) = setup_pde_keystore(dir.path(), "111111", "222222", "333333") else {
             return;
         };
         let db_path = ks.with_extension("db");
 
-        // The real DB is already secure-deleted by the time the wipe reaches
-        // the sidecar, so db_path deliberately does not exist here.
+        // The real DB is not secure-deleted by the wipe any more, so it does
+        // not exist here either.
         assert!(!db_path.exists());
-        delete_real_keywrap(&db_path);
+        spawn_duress_wipe(&db_path, &db_path, true, 1);
 
         let conn = crate::commands::auth::open_keystore(&ks).unwrap();
-        let roles: Vec<PinRole> = keywrap::read_all(&conn).unwrap().iter().map(|r| r.role).collect();
+        let roles: Vec<PinRole> = keywrap::read_all(&conn)
+            .unwrap()
+            .iter()
+            .map(|r| r.role)
+            .collect();
         drop(conn);
         assert!(
-            !roles.contains(&PinRole::Real),
-            "duress wipe left the real keywrap row behind: {roles:?}"
+            roles.contains(&PinRole::Real),
+            "duress must not delete the real keywrap row: {roles:?}"
         );
-        assert_eq!(roles.len(), 2, "decoy + duress must survive: {roles:?}");
+        assert_eq!(
+            roles.len(),
+            3,
+            "real + decoy + duress must survive: {roles:?}"
+        );
+    }
+
+    /// The disabled duress wipe must not touch a single file: the live
+    /// database, its sidecars, the keystore and any backup envelope have to
+    /// come out byte-identical.
+    #[test]
+    fn duress_wipe_deletes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_db = dir.path().join("real.db");
+        let wal = dir.path().join("real.db-wal");
+        let shm = dir.path().join("real.db-shm");
+        let keystore = dir.path().join("real.keystore");
+        let envelope = dir.path().join("paintkiduakan-20260101-000000.pkb1");
+        for (path, bytes) in [
+            (&real_db, b"live database bytes".as_slice()),
+            (&wal, b"wal bytes".as_slice()),
+            (&shm, b"shm bytes".as_slice()),
+            (&keystore, b"keystore bytes".as_slice()),
+            (&envelope, b"PKB1 envelope bytes".as_slice()),
+        ] {
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        spawn_duress_wipe(&real_db, &keystore, true, 1);
+
+        for (path, bytes) in [
+            (&real_db, b"live database bytes".as_slice()),
+            (&wal, b"wal bytes".as_slice()),
+            (&shm, b"shm bytes".as_slice()),
+            (&keystore, b"keystore bytes".as_slice()),
+            (&envelope, b"PKB1 envelope bytes".as_slice()),
+        ] {
+            assert!(
+                path.exists(),
+                "{} was deleted by the duress path",
+                path.display()
+            );
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                bytes,
+                "{} was modified by the duress path",
+                path.display()
+            );
+        }
     }
 }

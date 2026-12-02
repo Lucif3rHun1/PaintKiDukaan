@@ -1,0 +1,17 @@
+{
+  "score": 56,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Top nav labels fragmented (-4)",
+    "Unpaid chip wraps alone onto second row (-6)",
+    "Segmented 'Quotation' label tight to segment edge, not clipped (-4)",
+    "List body empty though header says 2 bills (provisional engine suspect) (-20)"
+  ],
+  "suggestions": [
+    "Single-row chip group or fit-content segmented control at 375",
+    "Verify rows in Tauri WebView before judging body",
+    "Nav label fallback"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: IntegrityVerifier (authoritative correction). Baseline 90. Deductions -34, same -20 empty-body rule as items 375 and 1280 sales list (55). Designer's 72 is not supported."
+}

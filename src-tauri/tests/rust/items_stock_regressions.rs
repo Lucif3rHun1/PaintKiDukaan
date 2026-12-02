@@ -65,8 +65,10 @@ fn list_paged_low_stock_compares_each_item_to_its_own_min_stock() {
         limit: None,
         offset: None,
     };
-    q.filters
-        .insert("stock_state".into(), serde_json::Value::String("low".into()));
+    q.filters.insert(
+        "stock_state".into(),
+        serde_json::Value::String("low".into()),
+    );
 
     let res = items::cmd_list_items_paged(app.state::<AppState>(), q).unwrap();
     let ids: Vec<i64> = res.rows.iter().map(|r| r.id).collect();
@@ -190,7 +192,12 @@ fn sell(db: &Db, item_id: i64, qty: f64, fallback_location: i64) -> Result<(), S
     db.with_tx(|tx| {
         deduct_stock_for_line(
             tx,
-            StockLineRef { kind: "item", item_id: Some(item_id), formula_id: None, qty },
+            StockLineRef {
+                kind: "item",
+                item_id: Some(item_id),
+                formula_id: None,
+                qty,
+            },
             fallback_location,
             REF_SALE_ID,
             OWNER_ID,
@@ -300,7 +307,12 @@ fn genuinely_short_line_still_reports_insufficient_stock_and_writes_nothing() {
 
     let err = sell(&fx.db, item, 12.0, LOCATION_ID).expect_err("12 of 10 must be refused");
     match err {
-        SaleError::InsufficientStock { item_id, available, requested, .. } => {
+        SaleError::InsufficientStock {
+            item_id,
+            available,
+            requested,
+            ..
+        } => {
             assert_eq!(item_id, item);
             assert!((available - 10.0).abs() < 1e-9, "available was {available}");
             assert!((requested - 12.0).abs() < 1e-9, "requested was {requested}");
@@ -328,9 +340,16 @@ fn fractional_bins_split_without_emitting_a_float_residue_movement() {
     sell(&fx.db, item, 0.3, LOCATION_ID).expect("0.3 of 0.3 must sell");
 
     let moves = sale_movements(&fx.db, REF_SALE_ID);
-    assert_eq!(moves.len(), 2, "two bins, two movements, no noise row: {moves:?}");
+    assert_eq!(
+        moves.len(),
+        2,
+        "two bins, two movements, no noise row: {moves:?}"
+    );
     let drawn: f64 = moves.iter().map(|(_, q)| -*q).sum();
-    assert!((drawn - 0.3).abs() < 1e-9, "movements must sum to the line: {drawn}");
+    assert!(
+        (drawn - 0.3).abs() < 1e-9,
+        "movements must sum to the line: {drawn}"
+    );
     assert!(
         balances(&fx.db, item).iter().all(|(_, q)| q.abs() < 1e-9),
         "both bins end at zero"
@@ -395,5 +414,8 @@ fn an_open_bin_is_picked_before_a_closed_one_holding_more() {
         vec![(open_bin, -4.0), (dead_bin, -2.0)],
         "the open bin drains first; the closed one covers only the shortfall"
     );
-    assert_eq!(balances(&fx.db, item), vec![(open_bin, 0.0), (dead_bin, 18.0)]);
+    assert_eq!(
+        balances(&fx.db, item),
+        vec![(open_bin, 0.0), (dead_bin, 18.0)]
+    );
 }

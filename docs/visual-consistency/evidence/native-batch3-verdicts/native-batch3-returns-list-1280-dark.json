@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Earlier REFUNDED clipping finding withdrawn: column reachable through deliberate contained horizontal scroll"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Empty list and contained scroll coherent. Replaces earlier 88 revise."
+}

@@ -1,0 +1,12 @@
+{
+  "score": null,
+  "verdict": "unverified",
+  "category_match": null,
+  "differences": [
+    "lock gate: app shows 'Enter your PIN'; unlocked content not rendered"
+  ],
+  "suggestions": [
+    "re-run with unlocked Tauri WebView session (owner unlocks PIN in the Tauri window, then capture)"
+  ],
+  "reasoning": "UNVERIFIED, not a pass. Peekaboo/Brave capture at 127.0.0.1:1420, dark, 1280x819. Every app route renders the lock screen in a fresh browser profile (no keychain session, no Tauri IPC bridge). No PIN available to this lane; PIN guessing refused; no DB writes attempted. Route: #/vendors. Same lock pixels as lock--1280-dark.png."
+}

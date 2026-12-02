@@ -22,6 +22,8 @@ import {
   Skeleton,
   ledgerExportRows,
   type LedgerData,
+  UnsavedChangesModal,
+  useUnsavedCloseGuard,
 } from "../../components/ui";
 import { extractError } from "../../lib/extractError";
 import { toast } from "../../lib/feedback/toast";
@@ -50,6 +52,13 @@ export function CustomerDetailPage({ id, role }: Props) {
   const queryClient = useQueryClient();
   const [period, setPeriod] = useHashQuery({ from: fyStartLocal(), to: todayLocalYyyymmdd(), ref: "" });
   const [dialog, setDialog] = useState<"edit" | "pay" | null>(null);
+  // The edit form has no restorable draft: close guard is Discard + Cancel only.
+  const editGuard = useUnsavedCloseGuard();
+  const closeEdit = () => {
+    editGuard.clearDirty();
+    setDialog(null);
+  };
+  const requestCloseEdit = () => editGuard.requestClose(closeEdit);
 
   const customerQ = useQuery({ queryKey: ["customer", id], queryFn: () => getCustomer(id) });
   const outstandingQ = useQuery({
@@ -257,20 +266,28 @@ export function CustomerDetailPage({ id, role }: Props) {
 
       {/* Mounted only while open: a fresh form each time, so a flag change or a
           saved payment never leaves stale values behind. */}
-      <InlineDialog open={dialog === "edit"} onClose={() => setDialog(null)} title="Edit customer" size="md">
+      <InlineDialog open={dialog === "edit"} onClose={requestCloseEdit} title="Edit customer" size="md">
         {dialog === "edit" ? (
+          <div onChange={editGuard.markDirty}>
           <CustomerForm
             initial={customer}
             role={role}
             onSaved={(c) => {
-              setDialog(null);
+              closeEdit();
               void invalidateCustomerViews(queryClient);
               toast.success(`${toTitleCase(c.name)} saved`);
             }}
-            onCancel={() => setDialog(null)}
+            onCancel={requestCloseEdit}
           />
+          </div>
         ) : null}
       </InlineDialog>
+
+      <UnsavedChangesModal
+        open={editGuard.guardOpen}
+        onDiscard={editGuard.discardAndClose}
+        onCancel={editGuard.keepEditing}
+      />
 
       <InlineDialog open={dialog === "pay"} onClose={() => setDialog(null)} title={`Record payment · ${name}`} size="md">
         {dialog === "pay" ? (

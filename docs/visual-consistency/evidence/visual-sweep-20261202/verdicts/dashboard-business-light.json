@@ -1,0 +1,11 @@
+{
+  "score": 95,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "Sidebar stays dark in light theme (by design, shell dark / content light)"
+  ],
+  "suggestions": [],
+  "reasoning": "Business light: cards, chart, tables crisp on light slate; icon chips and badges legible. Sidebar-dark is intended contrast.",
+  "screenshot": "/tmp/pkb-vis/dashboard-business-light.png"
+}

@@ -78,7 +78,7 @@ export function DayCloseListPage() {
       },
       {
         id: "cash",
-        header: <span title="Net cash: sales + khata cash − cash refunds">Cash*</span>,
+        header: <span title="Sales cash + khata cash − cash refunds">Net cash</span>,
         width: "7rem",
         align: "right",
         cell: (d) => <Money paise={d.cash_sales_paise} />,

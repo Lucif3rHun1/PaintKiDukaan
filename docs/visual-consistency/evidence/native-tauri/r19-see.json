@@ -1,0 +1,1313 @@
+{
+  "debug_logs" : [
+    "[2026-11-29T21:13:54.830Z] DEBUG: Runtime host: remote onDemand via \/Users\/lucif3rhun1\/Library\/Application Support\/Peekaboo\/daemon-113a0330f9c0c471.sock (build 4.9.10 (4.9.10))",
+    "[2026-11-29T21:13:54.830Z] VERBOSE [Operation]: Starting operation {app=none, hasAnalyzePrompt=false, operation=see_command, menubar=false, mode=window, annotate=false}",
+    "[2026-11-29T21:13:54.830Z] VERBOSE [Performance]: Starting timer 'see_command'",
+    "[2026-11-29T21:13:54.842Z] VERBOSE [Capture]: Starting capture and detection phase",
+    "[2026-11-29T21:13:54.842Z] VERBOSE [Capture]: Using desktop observation pipeline {target=window-id:10323}",
+    "[2026-11-29T21:13:54.842Z] VERBOSE [Operation]: Starting operation {operation=capture_phase, mode=window}",
+    "[2026-11-29T21:13:54.842Z] VERBOSE [Performance]: Starting timer 'capture_phase'",
+    "[2026-11-29T21:13:55.139Z] VERBOSE [Operation]: Operation completed {success=true, mode=window, operation=capture_phase}",
+    "[2026-11-29T21:13:55.139Z] VERBOSE [Performance]: Timer 'capture_phase' completed {duration_ms=296}",
+    "[2026-11-29T21:13:55.139Z] VERBOSE [Performance]: Desktop observation span {span=state.snapshot, duration_ms=0}",
+    "[2026-11-29T21:13:55.139Z] VERBOSE [Performance]: Desktop observation span {span=target.resolve, duration_ms=0}",
+    "[2026-11-29T21:13:55.139Z] VERBOSE [Performance]: Desktop observation span {span=capture.window, duration_ms=127}",
+    "[2026-11-29T21:13:55.139Z] VERBOSE [Performance]: Desktop observation span {span=detection.ax, duration_ms=25}",
+    "[2026-11-29T21:13:55.139Z] VERBOSE [Performance]: Desktop observation span {span=output.write, duration_ms=2}",
+    "[2026-11-29T21:13:55.139Z] VERBOSE [Performance]: Desktop observation span {span=output.raw.write, duration_ms=1}",
+    "[2026-11-29T21:13:55.139Z] VERBOSE [Performance]: Desktop observation span {span=snapshot.write, duration_ms=1}",
+    "[2026-11-29T21:13:55.139Z] VERBOSE [Performance]: Desktop observation span {span=desktop.observe, duration_ms=267}",
+    "[2026-11-29T21:13:55.139Z] VERBOSE [Capture]: Capture completed successfully {snapshotId=ps1_c8feb4e92195ce09cf52b718ec88e80e, screenshotSize=145774, elementCount=59, observedFocus=rawTrue=0 rawFalse=59 rawUnknown=0 rawFocusedTypes=[] rawResolver=noFocusedElement cached=false partial=false truncated=false attached=false}"
+  ],
+  "target_receipt" : {
+    "pid" : 78182,
+    "process_start_identity" : 1795986401067825,
+    "window_id" : 10323,
+    "process_start_identity_decimal" : "1795986401067825"
+  },
+  "data" : {
+    "coordinate_context" : {
+      "version" : 1,
+      "origin" : "top_left",
+      "delivered_image_size" : [
+        1280,
+        800
+      ],
+      "window" : {
+        "title" : "PaintKiDukaan v0.4.0",
+        "window_id" : 10323,
+        "index" : 0
+      },
+      "logical_space" : "global_display_points",
+      "output_scale" : 1,
+      "requested_scale" : {
+        "logical1x" : {
+
+        }
+      },
+      "native_scale" : 2,
+      "reference_id" : "ps1_c8feb4e92195ce09cf52b718ec88e80e",
+      "logical_bounds" : [
+        [
+          116,
+          52
+        ],
+        [
+          1280,
+          800
+        ]
+      ],
+      "display" : {
+        "index" : 0
+      }
+    },
+    "capture_mode" : "window",
+    "element_count" : 59,
+    "used_cache" : false,
+    "application_name" : "paintkiduakan-master",
+    "window_title" : "PaintKiDukaan v0.4.0",
+    "snapshot_reusable" : true,
+    "execution_time" : 0.3089909553527832,
+    "ui_elements" : [
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Back",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "Back",
+        "is_actionable" : true,
+        "ax_role" : "AXButton",
+        "role" : "button",
+        "id" : "elem_50",
+        "role_description" : "button",
+        "bounds" : {
+          "height" : 44,
+          "x" : 852,
+          "width" : 67,
+          "y" : 635
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Continue",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "Continue",
+        "is_actionable" : false,
+        "ax_role" : "AXButton",
+        "role" : "button",
+        "id" : "elem_51",
+        "role_description" : "button",
+        "bounds" : {
+          "height" : 44,
+          "x" : 930,
+          "width" : 371,
+          "y" : 635
+        },
+        "is_enabled" : false
+      },
+      {
+        "role" : "button",
+        "ax_role" : "AXButton",
+        "is_actionable" : true,
+        "id" : "elem_54",
+        "label" : "close button",
+        "role_description" : "close button",
+        "bounds" : {
+          "x" : 124,
+          "y" : 60,
+          "width" : 16,
+          "height" : 16
+        },
+        "is_enabled" : true
+      },
+      {
+        "role" : "button",
+        "ax_role" : "AXButton",
+        "is_actionable" : true,
+        "id" : "elem_55",
+        "label" : "full screen button",
+        "role_description" : "full screen button",
+        "bounds" : {
+          "x" : 170,
+          "y" : 60,
+          "width" : 16,
+          "height" : 16
+        },
+        "is_enabled" : true,
+        "help" : "this button also has an action to zoom the window"
+      },
+      {
+        "role" : "button",
+        "ax_role" : "AXButton",
+        "is_actionable" : true,
+        "id" : "elem_57",
+        "label" : "minimize button",
+        "role_description" : "minimize button",
+        "bounds" : {
+          "x" : 147,
+          "y" : 60,
+          "width" : 16,
+          "height" : 16
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Create owner PIN",
+        "is_selected" : false,
+        "value" : "6 digits (e.g. 123456)",
+        "title" : "Create owner PIN",
+        "is_actionable" : true,
+        "ax_role" : "AXTextField",
+        "role" : "textField",
+        "id" : "elem_41",
+        "role_description" : "secure text field",
+        "bounds" : {
+          "height" : 44,
+          "x" : 852,
+          "width" : 448,
+          "y" : 447
+        },
+        "is_enabled" : true,
+        "is_value_settable" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Confirm PIN",
+        "is_selected" : false,
+        "value" : "Re-enter the same PIN",
+        "title" : "Confirm PIN",
+        "is_actionable" : true,
+        "ax_role" : "AXTextField",
+        "role" : "textField",
+        "id" : "elem_48",
+        "role_description" : "secure text field",
+        "bounds" : {
+          "height" : 44,
+          "x" : 852,
+          "width" : 448,
+          "y" : 567
+        },
+        "is_enabled" : true,
+        "is_value_settable" : true
+      },
+      {
+        "help" : "",
+        "description" : "PaintKiDukaan",
+        "label" : "PaintKiDukaan",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXImage",
+        "role" : "image",
+        "id" : "elem_7",
+        "role_description" : "image",
+        "bounds" : {
+          "height" : 80,
+          "x" : 395,
+          "width" : 81,
+          "y" : 310
+        },
+        "is_enabled" : true
+      },
+      {
+        "role" : "group",
+        "ax_role" : "AXGroup",
+        "is_actionable" : false,
+        "id" : "elem_1",
+        "label" : "group",
+        "role_description" : "group",
+        "bounds" : {
+          "x" : 116,
+          "y" : 52,
+          "width" : 1280,
+          "height" : 800
+        },
+        "is_enabled" : true
+      },
+      {
+        "role" : "group",
+        "ax_role" : "AXGroup",
+        "is_actionable" : false,
+        "id" : "elem_2",
+        "label" : "group",
+        "role_description" : "group",
+        "bounds" : {
+          "x" : 116,
+          "y" : 52,
+          "width" : 1280,
+          "height" : 800
+        }
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "main",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_5",
+        "role_description" : "main",
+        "bounds" : {
+          "height" : 768,
+          "x" : 116,
+          "width" : 1280,
+          "y" : 84
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "complementary",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_6",
+        "role_description" : "complementary",
+        "bounds" : {
+          "height" : 768,
+          "x" : 116,
+          "width" : 640,
+          "y" : 84
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_10",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 20,
+          "x" : 371,
+          "width" : 130,
+          "y" : 454
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "form",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_15",
+        "role_description" : "form",
+        "bounds" : {
+          "height" : 422,
+          "x" : 852,
+          "width" : 448,
+          "y" : 257
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_16",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 20,
+          "x" : 852,
+          "width" : 448,
+          "y" : 277
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "Setup progress",
+        "label" : "Setup progress",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "Setup progress",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_20",
+        "role_description" : "navigation",
+        "bounds" : {
+          "height" : 56,
+          "x" : 852,
+          "width" : 448,
+          "y" : 347
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_22",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 56,
+          "x" : 852,
+          "width" : 75,
+          "y" : 347
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_24",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 56,
+          "x" : 926,
+          "width" : 76,
+          "y" : 347
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_26",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 56,
+          "x" : 1001,
+          "width" : 75,
+          "y" : 347
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_27",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 36,
+          "x" : 1020,
+          "width" : 37,
+          "y" : 347
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_30",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 56,
+          "x" : 1076,
+          "width" : 75,
+          "y" : 347
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_33",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 56,
+          "x" : 1150,
+          "width" : 76,
+          "y" : 347
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_36",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 56,
+          "x" : 1225,
+          "width" : 75,
+          "y" : 347
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_42",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 18,
+          "x" : 865,
+          "width" : 422,
+          "y" : 460
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_43",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 32,
+          "x" : 852,
+          "width" : 448,
+          "y" : 495
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_45",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 68,
+          "x" : 852,
+          "width" : 448,
+          "y" : 543
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "group",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_49",
+        "role_description" : "group",
+        "bounds" : {
+          "height" : 18,
+          "x" : 865,
+          "width" : 422,
+          "y" : 580
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "application status",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_52",
+        "role_description" : "application status",
+        "bounds" : {
+          "height" : 10,
+          "x" : 116,
+          "width" : 1280,
+          "y" : 84
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "alert",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXGroup",
+        "role" : "group",
+        "id" : "elem_53",
+        "role_description" : "alert",
+        "bounds" : {
+          "height" : 10,
+          "x" : 116,
+          "width" : 1280,
+          "y" : 84
+        },
+        "is_enabled" : true
+      },
+      {
+        "role" : "group",
+        "ax_role" : "AXGroup",
+        "is_actionable" : false,
+        "id" : "elem_56",
+        "label" : "group",
+        "role_description" : "group",
+        "bounds" : {
+          "x" : 171,
+          "y" : 61,
+          "width" : 14,
+          "height" : 14
+        }
+      },
+      {
+        "role" : "other",
+        "ax_role" : "AXWindow",
+        "is_actionable" : false,
+        "id" : "elem_0",
+        "label" : "PaintKiDukaan v0.4.0",
+        "role_description" : "standard window",
+        "bounds" : {
+          "x" : 116,
+          "y" : 52,
+          "width" : 1280,
+          "height" : 800
+        },
+        "title" : "PaintKiDukaan v0.4.0"
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "scroll area",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXScrollArea",
+        "role" : "other",
+        "id" : "elem_3",
+        "role_description" : "scroll area",
+        "bounds" : {
+          "height" : 768,
+          "x" : 116,
+          "width" : 1280,
+          "y" : 84
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "PaintKiDukaan",
+        "label" : "PaintKiDukaan",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXWebArea",
+        "role" : "other",
+        "id" : "elem_4",
+        "role_description" : "HTML content",
+        "bounds" : {
+          "height" : 768,
+          "x" : 116,
+          "width" : 1280,
+          "y" : 84
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "PaintKiDukaan",
+        "is_selected" : false,
+        "value" : "1",
+        "title" : "PaintKiDukaan",
+        "is_actionable" : false,
+        "ax_role" : "AXHeading",
+        "role" : "other",
+        "id" : "elem_8",
+        "role_description" : "heading",
+        "bounds" : {
+          "height" : 36,
+          "x" : 341,
+          "width" : 191,
+          "y" : 410
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "PaintKiDukaan",
+        "is_selected" : false,
+        "value" : "PaintKiDukaan",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_9",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 36,
+          "x" : 341,
+          "width" : 190,
+          "y" : 410
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Paint shop manager",
+        "is_selected" : false,
+        "value" : "Paint shop manager",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_11",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 18,
+          "x" : 371,
+          "width" : 130,
+          "y" : 455
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Manage inventory & sales",
+        "is_selected" : false,
+        "value" : "Manage inventory & sales",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_12",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 18,
+          "x" : 369,
+          "width" : 167,
+          "y" : 513
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Protected PIN security",
+        "is_selected" : false,
+        "value" : "Protected PIN security",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_13",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 18,
+          "x" : 369,
+          "width" : 146,
+          "y" : 557
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Recovery password backup",
+        "is_selected" : false,
+        "value" : "Recovery password backup",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_14",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 18,
+          "x" : 369,
+          "width" : 178,
+          "y" : 601
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Setup progress",
+        "is_selected" : false,
+        "value" : "Setup progress",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_17",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 18,
+          "x" : 852,
+          "width" : 102,
+          "y" : 278
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Set up your shop",
+        "is_selected" : false,
+        "value" : "2",
+        "title" : "Set up your shop",
+        "is_actionable" : false,
+        "ax_role" : "AXHeading",
+        "role" : "other",
+        "id" : "elem_18",
+        "role_description" : "heading",
+        "bounds" : {
+          "height" : 28,
+          "x" : 852,
+          "width" : 448,
+          "y" : 299
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Set up your shop",
+        "is_selected" : false,
+        "value" : "Set up your shop",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_19",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 24,
+          "x" : 852,
+          "width" : 147,
+          "y" : 301
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "content list",
+        "is_selected" : false,
+        "value" : "",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXList",
+        "role" : "other",
+        "id" : "elem_21",
+        "role_description" : "content list",
+        "bounds" : {
+          "height" : 56,
+          "x" : 852,
+          "width" : 448,
+          "y" : 347
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Get Started",
+        "is_selected" : false,
+        "value" : "Get Started",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_23",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 16,
+          "x" : 855,
+          "width" : 68,
+          "y" : 389
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Shop",
+        "is_selected" : false,
+        "value" : "Shop",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_25",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 16,
+          "x" : 949,
+          "width" : 30,
+          "y" : 389
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "3",
+        "is_selected" : false,
+        "value" : "3",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_28",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 18,
+          "x" : 1034,
+          "width" : 10,
+          "y" : 356
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Security",
+        "is_selected" : false,
+        "value" : "Security",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_29",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 16,
+          "x" : 1014,
+          "width" : 49,
+          "y" : 389
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "4",
+        "is_selected" : false,
+        "value" : "4",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_31",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 18,
+          "x" : 1108,
+          "width" : 10,
+          "y" : 356
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Recovery",
+        "is_selected" : false,
+        "value" : "Recovery",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_32",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 16,
+          "x" : 1086,
+          "width" : 55,
+          "y" : 389
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "5",
+        "is_selected" : false,
+        "value" : "5",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_34",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 18,
+          "x" : 1183,
+          "width" : 10,
+          "y" : 356
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Inventory",
+        "is_selected" : false,
+        "value" : "Inventory",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_35",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 16,
+          "x" : 1160,
+          "width" : 56,
+          "y" : 389
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "6",
+        "is_selected" : false,
+        "value" : "6",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_37",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 18,
+          "x" : 1258,
+          "width" : 10,
+          "y" : 356
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Emergency",
+        "is_selected" : false,
+        "value" : "Emergency",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_38",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 16,
+          "x" : 1230,
+          "width" : 66,
+          "y" : 389
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Create owner PIN",
+        "is_selected" : false,
+        "value" : "Create owner PIN",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_39",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 17,
+          "x" : 852,
+          "width" : 115,
+          "y" : 427
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Create owner PIN",
+        "is_selected" : false,
+        "value" : "Create owner PIN",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_40",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 17,
+          "x" : 852,
+          "width" : 116,
+          "y" : 427
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "This PIN will be used every time you open the app. Only you (the owner) know this.",
+        "is_selected" : false,
+        "value" : "This PIN will be used every time you open the app. Only you (the owner) know this.",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_44",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 32,
+          "x" : 852,
+          "width" : 440,
+          "y" : 495
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Confirm PIN",
+        "is_selected" : false,
+        "value" : "Confirm PIN",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_46",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 17,
+          "x" : 852,
+          "width" : 80,
+          "y" : 547
+        },
+        "is_enabled" : true
+      },
+      {
+        "help" : "",
+        "description" : "",
+        "label" : "Confirm PIN",
+        "is_selected" : false,
+        "value" : "Confirm PIN",
+        "title" : "",
+        "is_actionable" : false,
+        "ax_role" : "AXStaticText",
+        "role" : "other",
+        "id" : "elem_47",
+        "role_description" : "text",
+        "bounds" : {
+          "height" : 17,
+          "x" : 852,
+          "width" : 80,
+          "y" : 547
+        },
+        "is_enabled" : true
+      },
+      {
+        "role" : "other",
+        "ax_role" : "AXStaticText",
+        "is_actionable" : false,
+        "id" : "elem_58",
+        "label" : "PaintKiDukaan v0.4.0",
+        "role_description" : "text",
+        "bounds" : {
+          "x" : 198,
+          "y" : 58.689453125,
+          "width" : 143,
+          "height" : 18.310546875
+        },
+        "is_enabled" : true,
+        "value" : "PaintKiDukaan v0.4.0"
+      }
+    ],
+    "snapshot_id" : "ps1_c8feb4e92195ce09cf52b718ec88e80e",
+    "is_dialog" : false,
+    "ui_map" : "",
+    "observation" : {
+      "state_snapshot" : {
+        "running_application_count" : 0,
+        "display_count" : 0,
+        "window_count" : 0
+      },
+      "target" : {
+        "open_if_needed" : false,
+        "hints" : [
+
+        ],
+        "requested_kind" : "window-id",
+        "resolved_kind" : "window-id",
+        "bounds" : [
+          [
+            116,
+            52
+          ],
+          [
+            1280,
+            800
+          ]
+        ],
+        "window_id" : 10323,
+        "source" : "window-id"
+      },
+      "spans" : [
+        {
+          "duration_ms" : 0.003875,
+          "name" : "state.snapshot",
+          "metadata" : {
+
+          }
+        },
+        {
+          "duration_ms" : 0.271584,
+          "name" : "target.resolve",
+          "metadata" : {
+
+          }
+        },
+        {
+          "duration_ms" : 127.408083,
+          "name" : "capture.window",
+          "metadata" : {
+            "engine" : "CGWindowList"
+          }
+        },
+        {
+          "duration_ms" : 24.949166,
+          "name" : "detection.ax",
+          "metadata" : {
+
+          }
+        },
+        {
+          "duration_ms" : 1.569916,
+          "name" : "output.write",
+          "metadata" : {
+
+          }
+        },
+        {
+          "duration_ms" : 0.731083,
+          "name" : "output.raw.write",
+          "metadata" : {
+
+          }
+        },
+        {
+          "duration_ms" : 0.827625,
+          "name" : "snapshot.write",
+          "metadata" : {
+
+          }
+        },
+        {
+          "duration_ms" : 266.693125,
+          "name" : "desktop.observe",
+          "metadata" : {
+
+          }
+        }
+      ],
+      "warnings" : [
+
+      ]
+    },
+    "interactable_count" : 6,
+    "screenshot_raw" : "\/private\/var\/folders\/0z\/w045n5q55416kc7_zpn172yw0000gn\/T\/opencode\/pkb-native-tauri\/r19-after.png",
+    "mutation_targeting_available" : true,
+    "semantic_scope" : "exact_or_requested",
+    "screenshot_annotated" : ""
+  },
+  "success" : true
+}

@@ -1,0 +1,13 @@
+{
+  "score": 58,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "menu not actually open"
+  ],
+  "suggestions": [
+    "mark ACTION STATE NOT VERIFIED",
+    "recapture"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/sales/:id. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/sales--detail-1-actions--1280-light.png. ACTION STATE NOT VERIFIED: menu did not open in this capture."
+}

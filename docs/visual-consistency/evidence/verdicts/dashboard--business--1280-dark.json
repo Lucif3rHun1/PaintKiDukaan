@@ -1,0 +1,16 @@
+{
+  "score": 78,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Header 'New sale' label shows glyph gap; Ctrl+N badge crowds button edge (-4, provisional)",
+    "Quick-action 'New Sale' icon cut at left edge of button (-4, provisional)",
+    "Card-to-background separation weak in dark theme; not measured (-4)"
+  ],
+  "suggestions": [
+    "Measure card vs canvas contrast; compare surface-raised token in DESIGN §2",
+    "Check header and quick-action padding in Tauri WebView",
+    "Do not penalise fold cropping of chart in first viewport"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: IntegrityVerifier correction (authoritative; supersedes 76). Baseline 90. Deductions -12. Cards are colour-differentiated, so 'identical metric walls' is not supported. Earlier 76 superseded."
+}

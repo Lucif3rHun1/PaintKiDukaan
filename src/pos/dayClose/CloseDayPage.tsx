@@ -1,6 +1,7 @@
 // Close Day (template C): count the drawer against the day's cash and save the close.
 
-import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
@@ -25,14 +26,26 @@ import { setHash } from "../../lib/navigate";
 import { invalidateDashboard, invalidateList } from "../../lib/query/invalidateList";
 import { routes } from "../../lib/routes";
 import { isModalOpen, useShortcut } from "../../lib/shortcuts";
+import { useSecurity } from "../../lib/security/state";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { backupGateCheck, cashSalesFor, lastOpeningFor, saveDraft, triggerDayClose } from "../api";
 import { useAutosave } from "../hooks/useAutosave";
-import { useDirtyForm } from "../hooks/useDirtyForm";
+import { setNavGuardActions, useDirtyForm } from "../hooks/useDirtyForm";
 import type { NewDayClose } from "../types";
 import { CashBreakdown, FigureRow as Row, VarianceBadge, useDayCloseRows, varianceStatus } from "./shared";
 
 const DENOMINATIONS = [2000, 500, 200, 100, 50, 20, 10, 5, 2, 1];
+
+/** Minimum recovery-phrase length, enforced client-side and server-side (PLAN §4.1, D1). */
+const RECOVERY_PHRASE_MIN_LENGTH = 12;
+
+/** Backend errors may echo filesystem paths — scrub them before display. */
+function sanitizeCloseError(e: unknown): string {
+  return extractError(e)
+    .replace(/(?:[A-Za-z]:\\|\/)[^\n"'()[\]{}<>]*?\.(?:pkb[12]|db|sqlite|keystore)\b/gi, "selected file")
+    .replace(/(\/[^\s"'()]+)+/g, "selected file")
+    .replace(/[A-Za-z]:\\[^\s"'()]+/g, "selected file");
+}
 
 /** What autosave keeps under 'day_close'; all money in paise. */
 interface DayCloseDraft {
@@ -74,7 +87,25 @@ export function CloseDayPage() {
   const [confirming, setConfirming] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [backupPassphrase, setBackupPassphrase] = useState("");
+  const [phraseError, setPhraseError] = useState<string | null>(null);
   const [showExitModal, setShowExitModal] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  // D1 lifecycle, frontend memory only: lock drops the typed phrase, so the
+  // dialog asks again instead of reusing a secret it no longer holds.
+  // Unmount discards this local state with the component — the phrase is
+  // never written to the autosave draft, storage, or logs.
+  useEffect(
+    () =>
+      useSecurity.subscribe((s) => {
+        if (s.phase !== "unlocked" || s.session.locked) {
+          setBackupPassphrase("");
+          setPhraseError(null);
+        }
+      }),
+    [],
+  );
 
   // staleTime 0: bills, returns and closes don't invalidate these, and the backend recomputes on close.
   const summary = useQuery({
@@ -152,6 +183,8 @@ export function CloseDayPage() {
     setNotes("");
     setDenom({});
     setUseDenom(false);
+    setBackupPassphrase("");
+    setPhraseError(null);
     resetDirty();
     void resetDraft();
   }
@@ -159,6 +192,24 @@ export function CloseDayPage() {
   const exitHref = withLastQuery(routes.dayClose);
   const leave = () => setHash(exitHref);
   const requestExit = () => (dirty ? setShowExitModal(true) : leave());
+
+  // Save/discard cores shared by the page exit dialog and the app-wide nav guard.
+  // Write now: leaving unmounts autosave and cancels its pending 2 s save.
+  async function persistDayCloseDraft() {
+    if (draftData == null) return;
+    await saveDraft(draftKey, JSON.stringify(draftData));
+    resetDirty();
+  }
+
+  async function discardDayCloseDraft() {
+    clearForm();
+  }
+
+  // ponytail: no dep array — the guard always needs the latest count closure.
+  useEffect(() => {
+    setNavGuardActions({ saveDraft: persistDayCloseDraft, discard: discardDayCloseDraft });
+    return () => setNavGuardActions(null);
+  });
 
   // A missing carry-forward would close on ₹0 opening and fake a shortage: wait for it or a typed value.
   const openingKnown = openingQ.data !== undefined || openingTyped !== null;
@@ -176,15 +227,38 @@ export function CloseDayPage() {
             : "Loading opening cash…";
   const openConfirm = () => {
     if (!canClose || isModalOpen()) return;
+    // F9 does not blur: commit a MoneyInput still being typed first, then
+    // reject its invalid text before the dialog — MoneyInput never writes it
+    // through, so the old count would otherwise close the day as-is.
+    const active = document.activeElement;
+    if (
+      rootRef.current &&
+      active instanceof HTMLElement &&
+      rootRef.current.contains(active) &&
+      (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)
+    ) {
+      flushSync(() => active.blur());
+    }
+    // MoneyInput never writes a rejected amount through, so the old count would
+    // close the day as-is. It marks that state with aria-invalid.
+    if (rootRef.current?.querySelector('input[inputmode="decimal"][aria-invalid="true"]')) return;
     setSubmitError(null);
+    setPhraseError(null);
     setConfirming(true);
   };
   useShortcut({ key: "F9", allowInInputs: true, description: "Close day", onMatch: openConfirm });
   useGlobalShortcuts({ onSave: openConfirm });
 
-  async function submit(decision: NewDayClose["backup_decision"]) {
+  async function submit(decision: NewDayClose["backup_decision"], phrase?: string) {
+    if (decision === "back_up") {
+      if (!phrase || phrase.length < RECOVERY_PHRASE_MIN_LENGTH) {
+        setPhraseError(`Recovery password must be at least ${RECOVERY_PHRASE_MIN_LENGTH} characters.`);
+        return;
+      }
+    }
     setSubmitting(true);
     setSubmitError(null);
+    setPhraseError(null);
     try {
       await triggerDayClose({
         date,
@@ -194,7 +268,12 @@ export function CloseDayPage() {
         counted_cash: countedPaise,
         notes: notes.trim() || null,
         backup_decision: decision,
+        // The phrase travels only with back_up; skip/fresh send nothing and
+        // the backend refuses back_up without it — never a silent skip.
+        ...(decision === "back_up" ? { backup_passphrase: phrase } : {}),
       });
+      setBackupPassphrase("");
+      setPhraseError(null);
       resetDirty();
       void resetDraft();
       invalidateDashboard(queryClient);
@@ -202,9 +281,17 @@ export function CloseDayPage() {
       toast.success("Day closed");
       setHash(routes.dayCloseDay(date));
     } catch (e) {
-      setSubmitError(extractError(e));
+      // Never leak the selected path: sanitize before display.
+      setSubmitError(sanitizeCloseError(e));
       setSubmitting(false);
     }
+  }
+
+  function closeConfirm() {
+    if (submitting) return;
+    setConfirming(false);
+    setBackupPassphrase("");
+    setPhraseError(null);
   }
 
   // Figures depend on the sales load: skeleton while loading, '—' when it failed.
@@ -219,7 +306,7 @@ export function CloseDayPage() {
   const needsBackupPrompt = gate.data?.needs_prompt === true || gate.isError;
 
   return (
-    <div>
+    <div ref={rootRef}>
       <PageHeader
         back={{ label: "Day Close", href: exitHref, onBack: requestExit }}
         title="Close Day"
@@ -377,9 +464,7 @@ export function CloseDayPage() {
 
       <InlineDialog
         open={confirming}
-        onClose={() => {
-          if (!submitting) setConfirming(false);
-        }}
+        onClose={closeConfirm}
         title="Confirm day close"
         description={`Review the reconciliation for ${formatYyyymmdd(date)} before closing.`}
         size="md"
@@ -391,6 +476,27 @@ export function CloseDayPage() {
             <Row label="Counted" value={<Money paise={countedPaise} />} />
             <Row label="Variance" value={variance === undefined ? "—" : <VarianceBadge paise={variance} />} />
           </div>
+          {needsBackupPrompt ? (
+            <Field
+              label="Recovery password"
+              required
+              hint={`At least ${RECOVERY_PHRASE_MIN_LENGTH} characters. Kept in memory only — never stored, never logged.`}
+              error={phraseError ?? undefined}
+            >
+              <input
+                type="password"
+                value={backupPassphrase}
+                onChange={(e) => {
+                  setBackupPassphrase(e.target.value);
+                  if (phraseError) setPhraseError(null);
+                }}
+                className="input w-full"
+                placeholder="Used to protect this backup"
+                autoComplete="off"
+                aria-label="Recovery password for backup"
+              />
+            </Field>
+          ) : null}
           {submitError ? (
             <Alert variant="destructive" title="Day not closed">
               {submitError}
@@ -399,7 +505,12 @@ export function CloseDayPage() {
           <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-4">
             {needsBackupPrompt ? (
               <>
-                <Button type="button" data-autofocus loading={submitting} onClick={() => void submit("back_up")}>
+                <Button
+                  type="button"
+                  data-autofocus
+                  loading={submitting}
+                  onClick={() => void submit("back_up", backupPassphrase)}
+                >
                   Back up &amp; close
                 </Button>
                 <Button type="button" variant="secondary" disabled={submitting} onClick={() => void submit("skip")}>
@@ -411,7 +522,7 @@ export function CloseDayPage() {
                 Confirm close
               </Button>
             )}
-            <Button type="button" variant="ghost" disabled={submitting} onClick={() => setConfirming(false)}>
+            <Button type="button" variant="ghost" disabled={submitting} onClick={closeConfirm}>
               Cancel
             </Button>
           </div>
@@ -421,20 +532,12 @@ export function CloseDayPage() {
       <UnsavedChangesModal
         open={showExitModal}
         onSaveDraft={() => {
-          // Write now: leaving unmounts autosave and cancels its pending 2 s save.
-          void saveDraft(draftKey, JSON.stringify(draftData)).then(
-            () => {
-              setShowExitModal(false);
-              resetDirty();
-              leave();
-            },
-            (e: unknown) => toast.error(extractError(e)),
-          );
+          setShowExitModal(false);
+          void persistDayCloseDraft().then(leave, (e: unknown) => toast.error(extractError(e)));
         }}
         onDiscard={() => {
           setShowExitModal(false);
-          clearForm();
-          leave();
+          void discardDayCloseDraft().then(leave);
         }}
         onCancel={() => setShowExitModal(false)}
       />

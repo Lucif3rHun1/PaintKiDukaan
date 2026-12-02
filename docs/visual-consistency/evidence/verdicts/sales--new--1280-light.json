@@ -1,0 +1,14 @@
+{
+  "score": 80,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Scan input text sits high and inset from the box edge (same family as the showcase input alignment issue).",
+    "Otherwise strong POS hierarchy; no other defect recorded."
+  ],
+  "suggestions": [
+    "Measure the scan input text box and line-height before changing the shared input recipe.",
+    "Keep the POS hierarchy; do not restyle the cart to fix the input."
+  ],
+  "reasoning": "PROVISIONAL Designer review of a viewed capture; internal DESIGN.md consistency only; first viewport only (full-page unsupported); WCAG contrast unmeasured; engine (Obscura vs Tauri WebView) difference unverified. Low score is not acceptance of broken UI. New sale, light theme, 1280x800. Capture file: evidence/captures/sales--new--1280-light.png."
+}

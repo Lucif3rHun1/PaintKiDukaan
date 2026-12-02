@@ -1,0 +1,14 @@
+{
+  "score": 82,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Same input alignment issue as the scan input (text high).",
+    "Search dropdown is clear but not verified for keyboard focus or dismissal."
+  ],
+  "suggestions": [
+    "Confirm dropdown open, keyboard selection and Escape dismissal in the Tauri WebView before scoring again.",
+    "Measure the input text box with the same method as sales--new--1280-light."
+  ],
+  "reasoning": "PROVISIONAL Designer review of a viewed capture; internal DESIGN.md consistency only; first viewport only (full-page unsupported); WCAG contrast unmeasured; engine (Obscura vs Tauri WebView) difference unverified. Low score is not acceptance of broken UI. New sale search-result probe, light theme, 1280x800. Capture file: evidence/captures/sales--new--search-result-probe--1280-light.png."
+}

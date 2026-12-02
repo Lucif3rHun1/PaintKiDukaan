@@ -1,16 +1,23 @@
 //! Paged lists, period summaries, payment stubs.
-use chrono::NaiveDate;
-use serde::Serialize;
-use crate::commands::auth::AppState;
-use crate::db::Db;
-use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
-use crate::error::{AppError, AppResult};
-use crate::security::ipc_auth;
 use super::helpers::*;
 use super::return_sale::{load_payment_modes, return_header, SaleReturn, RETURN_SELECT};
+use crate::commands::auth::AppState;
+use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
+use crate::db::Db;
+use crate::error::{AppError, AppResult};
+use crate::security::ipc_auth;
+use chrono::NaiveDate;
+use serde::Serialize;
 
-const SALES_SORT_WHITELIST: &[&str] =
-    &["date", "no", "total", "subtotal", "paid_amount", "customer_name", "created_at"];
+const SALES_SORT_WHITELIST: &[&str] = &[
+    "date",
+    "no",
+    "total",
+    "subtotal",
+    "paid_amount",
+    "customer_name",
+    "created_at",
+];
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_list_sales_paged(
@@ -29,15 +36,19 @@ pub fn cmd_list_sales_paged(
 pub(crate) fn list_sales_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage<Sale>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
-    let sort_field =
-        sanitize_sort(query.sort_field.as_deref(), SALES_SORT_WHITELIST, "date");
+    let sort_field = sanitize_sort(query.sort_field.as_deref(), SALES_SORT_WHITELIST, "date");
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
 
     db.with_raw(|c| {
         let mut wheres: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
-        if let Some(q) = query.search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        if let Some(q) = query
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
             let like = format!("%{}%", q);
             wheres.push("(s.no LIKE ? OR c.name LIKE ? OR c.phone LIKE ?)".to_string());
             for _ in 0..3 {
@@ -97,15 +108,11 @@ pub(crate) fn list_sales_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage
             row_to_sale_header,
         )?;
 
-        Ok(ListPage {
-            rows,
-            total,
-        })
+        Ok(ListPage { rows, total })
     })
 }
 
-const SALE_RETURNS_SORT_WHITELIST: &[&str] =
-    &["id", "no", "refund_total", "created_at"];
+const SALE_RETURNS_SORT_WHITELIST: &[&str] = &["id", "no", "refund_total", "created_at"];
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_list_sale_returns_paged(
@@ -121,11 +128,17 @@ pub fn cmd_list_sale_returns_paged(
     list_sale_returns_paged(db, &query)
 }
 
-pub(crate) fn list_sale_returns_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage<SaleReturn>> {
+pub(crate) fn list_sale_returns_paged(
+    db: &Db,
+    query: &ListQuery,
+) -> AppResult<ListPage<SaleReturn>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
-    let sort_field =
-        sanitize_sort(query.sort_field.as_deref(), SALE_RETURNS_SORT_WHITELIST, "id");
+    let sort_field = sanitize_sort(
+        query.sort_field.as_deref(),
+        SALE_RETURNS_SORT_WHITELIST,
+        "id",
+    );
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
 
     let sort_col = match sort_field.as_str() {
@@ -222,8 +235,7 @@ pub(crate) fn sales_period_summary(
     let status_filter = status.as_deref().unwrap_or("final");
     db.with_raw(|c| {
         let mut wheres: Vec<String> = vec!["status = ?".to_string()];
-        let mut params: Vec<Box<dyn rusqlite::ToSql>> =
-            vec![Box::new(status_filter.to_string())];
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(status_filter.to_string())];
         if let Some(d) = from_date.as_deref() {
             if !d.is_empty() {
                 wheres.push("date >= ?".to_string());
@@ -292,7 +304,10 @@ pub(crate) fn sale_returns_period_summary(
             rusqlite::params![from, to],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(SaleReturnsPeriodSummary { count, total_refund_paise })
+        Ok(SaleReturnsPeriodSummary {
+            count,
+            total_refund_paise,
+        })
     })
 }
 
@@ -381,7 +396,10 @@ mod tests {
     }
 
     fn search(q: &str) -> ListQuery {
-        ListQuery { search: Some(q.into()), ..Default::default() }
+        ListQuery {
+            search: Some(q.into()),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -390,7 +408,10 @@ mod tests {
         let by_name = list_sales_paged(&db, &search("sharma")).unwrap();
         assert_eq!((nos(&by_name), by_name.total), (vec!["INV-1"], 1));
         let by_phone = list_sales_paged(&db, &search("91234")).unwrap();
-        assert_eq!((nos(&by_phone), by_phone.total), (vec!["INV-3", "QTN-1"], 2));
+        assert_eq!(
+            (nos(&by_phone), by_phone.total),
+            (vec!["INV-3", "QTN-1"], 2)
+        );
         let by_no = list_sales_paged(&db, &search(" inv-2 ")).unwrap();
         assert_eq!((nos(&by_no), by_no.total), (vec!["INV-2"], 1));
     }
@@ -399,7 +420,9 @@ mod tests {
     fn unpaid_keeps_only_final_bills_with_a_balance() {
         let db = seeded();
         let mut query = ListQuery::default();
-        query.filters.insert("unpaid".into(), serde_json::Value::Bool(true));
+        query
+            .filters
+            .insert("unpaid".into(), serde_json::Value::Bool(true));
         let page = list_sales_paged(&db, &query).unwrap();
         assert_eq!((nos(&page), page.total), (vec!["INV-1"], 1));
     }
@@ -432,32 +455,63 @@ mod tests {
         // Sharma's credit of 2800 (2500 on account + 300 returned) clears the opening
         // 1000, then INV-A's 1500, then 300 of INV-B on top of its own 1000 payment.
         // INV-C counts as paid in full, not 800: its extra 300 is that credit.
-        let paid = ["INV-A", "INV-B", "INV-C", "INV-D", "QTN-1", "INV-W", "INV-R"].map(|no| sale(no).effective_paid);
+        let paid = [
+            "INV-A", "INV-B", "INV-C", "INV-D", "QTN-1", "INV-W", "INV-R",
+        ]
+        .map(|no| sale(no).effective_paid);
         assert_eq!(paid, [2000, 1300, 500, 0, 0, 700, 0]);
 
         // Σ bill balances + unpaid opening = the customer's outstanding.
         let outstanding = |id: i64| -> i64 {
             db.with_raw(|c| {
-                c.query_row(&format!("SELECT {} FROM customers c WHERE c.id = ?1", crate::commands::customers::OUTSTANDING_SQL), [id], |r| r.get(0))
-                    .unwrap()
+                c.query_row(
+                    &format!(
+                        "SELECT {} FROM customers c WHERE c.id = ?1",
+                        crate::commands::customers::OUTSTANDING_SQL
+                    ),
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
             })
         };
-        let sharma = ["INV-A", "INV-B", "INV-C", "INV-D"].map(balance).iter().sum::<i64>();
+        let sharma = ["INV-A", "INV-B", "INV-C", "INV-D"]
+            .map(balance)
+            .iter()
+            .sum::<i64>();
         assert_eq!(outstanding(1), sharma);
         // Rakesh's 400 only reaches his 1000 opening, so 600 of it stays unpaid.
         assert_eq!(outstanding(2), 600 + balance("INV-R"));
 
-        assert_eq!(crate::commands::sales::get(&db, 2).unwrap().unwrap().effective_paid, 1300);
+        assert_eq!(
+            crate::commands::sales::get(&db, 2)
+                .unwrap()
+                .unwrap()
+                .effective_paid,
+            1300
+        );
         let mut query = ListQuery::default();
-        query.filters.insert("unpaid".into(), serde_json::Value::Bool(true));
+        query
+            .filters
+            .insert("unpaid".into(), serde_json::Value::Bool(true));
         let unpaid = list_sales_paged(&db, &query).unwrap();
-        assert_eq!((nos(&unpaid), unpaid.total), (vec!["INV-B", "INV-D", "INV-R"], 3));
+        assert_eq!(
+            (nos(&unpaid), unpaid.total),
+            (vec!["INV-B", "INV-D", "INV-R"], 3)
+        );
 
         // Sorting by paid and the period summary use the same effective paid.
-        let by_paid = ListQuery { sort_field: Some("paid_amount".into()), sort_dir: Some("desc".into()), ..Default::default() };
+        let by_paid = ListQuery {
+            sort_field: Some("paid_amount".into()),
+            sort_dir: Some("desc".into()),
+            ..Default::default()
+        };
         assert_eq!(list_sales_paged(&db, &by_paid).unwrap().rows[0].no, "INV-A");
         let summary = sales_period_summary(&db, None, None, None).unwrap();
-        assert_eq!((summary.count, summary.paid_paise), (6, 2000 + 1300 + 500 + 700));
+        assert_eq!(
+            (summary.count, summary.paid_paise),
+            (6, 2000 + 1300 + 500 + 700)
+        );
     }
 
     #[test]
@@ -472,7 +526,9 @@ mod tests {
             .unwrap();
         });
         let mut query = ListQuery::default();
-        query.filters.insert("sale_id".into(), serde_json::Value::from(1));
+        query
+            .filters
+            .insert("sale_id".into(), serde_json::Value::from(1));
         let page = list_sale_returns_paged(&db, &query).unwrap();
         let mut nos: Vec<&str> = page.rows.iter().map(|r| r.no.as_str()).collect();
         nos.sort_unstable();
@@ -508,20 +564,43 @@ mod tests {
         let page = list_sale_returns_paged(&db, &search("RET-1")).unwrap();
         let r = &page.rows[0];
         assert_eq!(
-            (r.sale_no.as_str(), r.customer_id, r.customer_name.as_deref(), r.customer_phone.as_deref(), r.created_by_name.as_deref()),
-            ("INV-1", Some(1), Some("Sharma Hardware"), Some("9876500001"), Some("O"))
+            (
+                r.sale_no.as_str(),
+                r.customer_id,
+                r.customer_name.as_deref(),
+                r.customer_phone.as_deref(),
+                r.created_by_name.as_deref()
+            ),
+            (
+                "INV-1",
+                Some(1),
+                Some("Sharma Hardware"),
+                Some("9876500001"),
+                Some("O")
+            )
         );
-        let modes: Vec<(&str, i64)> = r.payment_modes.iter().map(|p| (p.mode.as_str(), p.amount)).collect();
+        let modes: Vec<(&str, i64)> = r
+            .payment_modes
+            .iter()
+            .map(|p| (p.mode.as_str(), p.amount))
+            .collect();
         assert_eq!(modes, vec![("cash", 60), ("balance", 40)]);
         let walk_in = list_sale_returns_paged(&db, &search("RET-3")).unwrap();
-        assert_eq!((walk_in.rows[0].customer_id, walk_in.rows[0].payment_modes.len()), (None, 0));
+        assert_eq!(
+            (
+                walk_in.rows[0].customer_id,
+                walk_in.rows[0].payment_modes.len()
+            ),
+            (None, 0)
+        );
 
         let mut day = ListQuery::default();
         day.filters.insert("from_date".into(), "2026-09-25".into());
         day.filters.insert("to_date".into(), "2026-09-25".into());
         assert_eq!(ret_nos(day), one("RET-3"));
 
-        let summary = sale_returns_period_summary(&db, Some("2026-09-24"), Some("2026-09-24")).unwrap();
+        let summary =
+            sale_returns_period_summary(&db, Some("2026-09-24"), Some("2026-09-24")).unwrap();
         assert_eq!((summary.count, summary.total_refund_paise), (2, 300));
         let all = sale_returns_period_summary(&db, Some(""), None).unwrap();
         assert_eq!((all.count, all.total_refund_paise), (3, 350));
@@ -542,13 +621,23 @@ mod tests {
         });
         let ret = crate::commands::sales::get_return(&db, 1).unwrap().unwrap();
         assert_eq!(
-            (ret.sale_no.as_str(), ret.sale_date.as_str(), ret.customer_name.as_deref(), ret.created_by_name.as_deref()),
+            (
+                ret.sale_no.as_str(),
+                ret.sale_date.as_str(),
+                ret.customer_name.as_deref(),
+                ret.created_by_name.as_deref()
+            ),
             ("INV-1", "2026-09-20", Some("Sharma Hardware"), Some("O"))
         );
         let l = &ret.lines[0];
-        assert_eq!((l.unit_type.as_str(), l.qty, l.refund_paise, l.item_id), ("kg", 2.5, 40, None));
+        assert_eq!(
+            (l.unit_type.as_str(), l.qty, l.refund_paise, l.item_id),
+            ("kg", 2.5, 40, None)
+        );
         assert_eq!(ret.payment_modes[0].amount, 100);
-        assert!(crate::commands::sales::get_return(&db, 9).unwrap().is_none());
+        assert!(crate::commands::sales::get_return(&db, 9)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -568,7 +657,13 @@ mod tests {
             .map(|p| (p.mode, p.amount_paise, p.created_by_name))
             .collect();
         let by = Some("O".to_string());
-        assert_eq!(got, vec![("upi".to_string(), 300, by.clone()), ("cash".to_string(), 200, by)]);
+        assert_eq!(
+            got,
+            vec![
+                ("upi".to_string(), 300, by.clone()),
+                ("cash".to_string(), 200, by)
+            ]
+        );
         assert!(list_sale_payments(&db, 3).unwrap().is_empty());
     }
 }

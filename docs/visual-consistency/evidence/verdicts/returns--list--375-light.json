@@ -1,0 +1,14 @@
+{
+  "score": 80,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Returns rows not rendered for 1 return; empty-state absent (provisional, verify) (-6)",
+    "Top nav labels clipped (-4)"
+  ],
+  "suggestions": [
+    "Verify rows in Tauri with data",
+    "Nav label fallback"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Header and single-column layout correct. Deductions -6 unverified missing row, -4 nav."
+}

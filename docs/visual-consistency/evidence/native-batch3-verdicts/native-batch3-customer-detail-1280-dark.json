@@ -1,0 +1,13 @@
+{
+  "score": 88,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Received KPI sub-line 'At counter ₹0.00 · Payments' wraps '₹0.00' to next line",
+    "REF glyph overlap not verified; not deducted"
+  ],
+  "suggestions": [
+    "Keep the Received sub-line on one line or lay out inside the existing KPI grid"
+  ],
+  "reasoning": "Balance ₹2,450.00 matches the list at this capture time (pre-return). Wrap is a 2-point deduction."
+}

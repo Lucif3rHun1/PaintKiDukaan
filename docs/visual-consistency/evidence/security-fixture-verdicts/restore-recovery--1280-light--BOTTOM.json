@@ -1,0 +1,8 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Normalized from Designer raw 100 (baseline 100) to canonical 90 (baseline 90): deductions preserved, not re-scored. Verdict pass: pass requires score >= 90 and no measured AA failure. Fixture evidence only (real phase component, inert; not a live flow). Bottom shows full recovery card. No defects visible."
+}

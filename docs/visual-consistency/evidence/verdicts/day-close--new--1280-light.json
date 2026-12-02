@@ -1,0 +1,13 @@
+{
+  "score": 78,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "mono note",
+    "muted placeholder unmeasured"
+  ],
+  "suggestions": [
+    "verify input recipe"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/day-close/new. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/day-close--new--1280-light.png."
+}

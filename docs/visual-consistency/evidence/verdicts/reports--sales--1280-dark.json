@@ -1,0 +1,15 @@
+{
+  "score": 80,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "'Br…' and 'Credit (unp…' truncated headers and labels (-4)",
+    "Credit label truncated (-4)",
+    "Blank row inside daily table (-2)"
+  ],
+  "suggestions": [
+    "Column widths",
+    "Remove empty row"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 1280 dark JSON. Baseline 90. Purple tab underline, KPI strip, totals row align with light. Deductions -10."
+}

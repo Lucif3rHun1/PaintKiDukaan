@@ -4,6 +4,7 @@ import { Alert, Button, Card, Field, LoadError, Skeleton } from "../../../compon
 import { useGlobalShortcuts } from "../../../lib/shortcuts/useGlobalShortcuts";
 import { useDirtyForm } from "../../../pos/hooks/useDirtyForm";
 import { ipc } from "../../lib/ipc";
+import { loadString } from "./components/SettingsFields";
 import { extractError } from "../../../lib/extractError";
 
 const GSTIN_PATTERN = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
@@ -23,10 +24,10 @@ export function ShopInfoSettings() {
 
   useEffect(() => {
     Promise.all([
-      ipc.getSetting("shop_name"),
-      ipc.getSetting("phone"),
-      ipc.getSetting("gstin"),
-      ipc.getSetting("address"),
+      loadString(ipc.getSetting, "shop_name"),
+      loadString(ipc.getSetting, "phone"),
+      loadString(ipc.getSetting, "gstin"),
+      loadString(ipc.getSetting, "address"),
     ])
       .then(([name, phone, gstin, address]) =>
         setInfo({ name: name ?? "", phone: phone ?? "", gstin: gstin ?? "", address: address ?? "" }),

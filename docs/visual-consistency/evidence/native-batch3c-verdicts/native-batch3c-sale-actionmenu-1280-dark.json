@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Menu overlaps Customer heading edge as normal popover; Share highlight is keyboard focus"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Download PDF, Share and Convert to FBill items with icons; focus state visible; no action executed."
+}

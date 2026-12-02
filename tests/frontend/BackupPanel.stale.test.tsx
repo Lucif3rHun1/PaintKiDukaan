@@ -4,12 +4,19 @@ import { render, screen, waitFor } from "@testing-library/react";
 const apiMocks = vi.hoisted(() => ({
   listTargets: vi.fn(),
   backupNow: vi.fn(),
-  restore: vi.fn(),
+  restoreExisting: vi.fn(),
   testRestore: vi.fn(),
   status: vi.fn(),
 }));
 
-vi.mock("../../src/shell/backup/api", () => apiMocks);
+vi.mock("../../src/shell/backup/api", async (importOriginal) => ({
+  ...((await importOriginal()) as Record<string, unknown>),
+  listTargets: apiMocks.listTargets,
+  backupNow: apiMocks.backupNow,
+  restoreExisting: apiMocks.restoreExisting,
+  testRestore: apiMocks.testRestore,
+  status: apiMocks.status,
+}));
 vi.mock("../../src/shell/backup/RestoreDialog", () => ({
   RestoreDialog: () => null,
 }));
@@ -43,6 +50,7 @@ function statusOf(over: Partial<BackupStatus>): BackupStatus {
     interval_hours: 6,
     retention_count: 7,
     is_due: false,
+    last_backup_portable: null,
     ...over,
   };
 }

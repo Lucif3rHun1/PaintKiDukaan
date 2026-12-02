@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Masked phrase, eye toggle and enabled Continue are clear."
+}

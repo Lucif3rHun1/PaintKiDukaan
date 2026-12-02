@@ -1,0 +1,12 @@
+{
+  "score": 88,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Customer account balance and document balance both use the label 'Balance due', although their values can legitimately differ"
+  ],
+  "suggestions": [
+    "Verify the two metrics and clarify account-versus-document labels if needed; preserve existing FBill ledger semantics"
+  ],
+  "reasoning": "Hierarchy is clear. Deduction concerns ambiguous labeling only, not a proven financial or arithmetic error."
+}

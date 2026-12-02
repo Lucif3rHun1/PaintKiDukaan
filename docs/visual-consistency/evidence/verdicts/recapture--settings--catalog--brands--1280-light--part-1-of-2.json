@@ -1,0 +1,18 @@
+{
+  "score": 72,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Count pill '2' on Locations overlaps 'Customer types' label (-6, provisional Obscura engine suspect)",
+    "Long brand names show mid-word gaps ('Birla Op…', 'Indi …Paints', 'Jens … Nicholson') (-4, provisional engine suspect)",
+    "Brands table ends near x≈1108 of ~1256 content width (-4, layout; unmeasured)",
+    "No visible active-tab indicator on 'Brands' (-4)"
+  ],
+  "suggestions": [
+    "Give the count pill its own gap or min-width",
+    "Fix name column min-width or wrap; keep full name reachable",
+    "Set the Brands table to full content width",
+    "Add a clear active-tab indicator (DESIGN.md §6 states)"
+  ],
+  "reasoning": "Baseline 90. This image is also the part-2 file (byte-identical); this is the top viewport only, not a bottom capture. Glyph spacing in Edit prefix/Deactivate not counted (engine). Supersedes 78 proposal and the invalid part-2 64."
+}

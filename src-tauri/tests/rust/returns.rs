@@ -4,7 +4,6 @@
 //! - SUM(customer_payments)`), so a refund must shrink the SALE — see the
 //! money model comment in `commands/sales/return_sale.rs`.
 
-
 use crate::common::*;
 use paintkiduakan_lib::commands::sales::{
     self, create_final_bill, create_sale_return, CreateSaleReturnLine, CreateSaleReturnPayload,
@@ -191,7 +190,11 @@ fn standalone_return_is_rejected_and_mints_no_stock() {
     let fx = setup();
     // sale_id <= 0 skipped the sale-exists check, the qty cap and the refund
     // cap while still writing a `return` stock movement.
-    let res = create_sale_return(&fx.db, OWNER_ID, ret(0, 0, 5.0, 10_000, vec![pay("cash", 50_000)]));
+    let res = create_sale_return(
+        &fx.db,
+        OWNER_ID,
+        ret(0, 0, 5.0, 10_000, vec![pay("cash", 50_000)]),
+    );
     assert!(matches!(
         res,
         Err(sales::ReturnError::StandaloneNotSupported)
@@ -199,7 +202,11 @@ fn standalone_return_is_rejected_and_mints_no_stock() {
     assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), PRELOADED_STOCK);
 
     // A line without a source sale item is rejected the same way.
-    let res = create_sale_return(&fx.db, OWNER_ID, ret(1, 0, 1.0, 10_000, vec![pay("cash", 10_000)]));
+    let res = create_sale_return(
+        &fx.db,
+        OWNER_ID,
+        ret(1, 0, 1.0, 10_000, vec![pay("cash", 10_000)]),
+    );
     assert!(matches!(
         res,
         Err(sales::ReturnError::StandaloneNotSupported)
@@ -319,12 +326,17 @@ fn ret_lines(
 /// turns into a hard abort on the next outward movement.
 fn assert_no_negative_bins(db: &Db) {
     let worst: f64 = db.with_raw(|c| {
-        c.query_row("SELECT COALESCE(MIN(qty), 0.0) FROM stock_balances", [], |r| {
-            r.get(0)
-        })
+        c.query_row(
+            "SELECT COALESCE(MIN(qty), 0.0) FROM stock_balances",
+            [],
+            |r| r.get(0),
+        )
         .expect("min balance")
     });
-    assert!(worst >= 0.0, "a bin went negative: min stock_balances.qty = {worst}");
+    assert!(
+        worst >= 0.0,
+        "a bin went negative: min stock_balances.qty = {worst}"
+    );
 }
 
 #[test]
@@ -368,10 +380,26 @@ fn two_items_sold_from_two_bins_are_each_returned_to_their_own_bin() {
     // Before the fix the unordered `LIMIT 1` sent BOTH items to one location:
     // that bin grew phantom stock of an item it never held, the other stayed
     // empty, and only the item totals looked right.
-    assert_eq!(stock_qty(&fx.db, x, godown), 10.0, "X must go back to the Godown");
-    assert_eq!(stock_qty(&fx.db, x, LOCATION_ID), 0.0, "X was never at the Counter");
-    assert_eq!(stock_qty(&fx.db, y, LOCATION_ID), 10.0, "Y must go back to the Counter");
-    assert_eq!(stock_qty(&fx.db, y, godown), 0.0, "Y was never in the Godown");
+    assert_eq!(
+        stock_qty(&fx.db, x, godown),
+        10.0,
+        "X must go back to the Godown"
+    );
+    assert_eq!(
+        stock_qty(&fx.db, x, LOCATION_ID),
+        0.0,
+        "X was never at the Counter"
+    );
+    assert_eq!(
+        stock_qty(&fx.db, y, LOCATION_ID),
+        10.0,
+        "Y must go back to the Counter"
+    );
+    assert_eq!(
+        stock_qty(&fx.db, y, godown),
+        0.0,
+        "Y was never in the Godown"
+    );
     assert_no_negative_bins(&fx.db);
 }
 
@@ -403,7 +431,11 @@ fn line_split_across_two_bins_is_fully_returned_to_both() {
     create_sale_return(
         &fx.db,
         OWNER_ID,
-        ret_lines(sale_id, vec![(items[0], 10.0, 10_000)], vec![pay("cash", 100_000)]),
+        ret_lines(
+            sale_id,
+            vec![(items[0], 10.0, 10_000)],
+            vec![pay("cash", 100_000)],
+        ),
     )
     .expect("full return");
 
@@ -439,7 +471,11 @@ fn repeated_partial_returns_refill_each_bin_exactly_once() {
     create_sale_return(
         &fx.db,
         OWNER_ID,
-        ret_lines(sale_id, vec![(line, 5.0, 10_000)], vec![pay("cash", 50_000)]),
+        ret_lines(
+            sale_id,
+            vec![(line, 5.0, 10_000)],
+            vec![pay("cash", 50_000)],
+        ),
     )
     .expect("first partial");
     assert_eq!(stock_qty(&fx.db, z, LOCATION_ID), 5.0);
@@ -451,10 +487,18 @@ fn repeated_partial_returns_refill_each_bin_exactly_once() {
     create_sale_return(
         &fx.db,
         OWNER_ID,
-        ret_lines(sale_id, vec![(line, 5.0, 10_000)], vec![pay("cash", 50_000)]),
+        ret_lines(
+            sale_id,
+            vec![(line, 5.0, 10_000)],
+            vec![pay("cash", 50_000)],
+        ),
     )
     .expect("second partial");
-    assert_eq!(stock_qty(&fx.db, z, LOCATION_ID), 6.0, "Counter back to pre-sale");
+    assert_eq!(
+        stock_qty(&fx.db, z, LOCATION_ID),
+        6.0,
+        "Counter back to pre-sale"
+    );
     assert_eq!(stock_qty(&fx.db, z, godown), 4.0, "Godown back to pre-sale");
     assert_no_negative_bins(&fx.db);
 }
@@ -496,13 +540,21 @@ fn return_against_a_sale_with_no_stock_movements_uses_the_fallback_bin() {
     create_sale_return(
         &fx.db,
         OWNER_ID,
-        ret_lines(sale_id, vec![(line, 2.0, 10_000)], vec![pay("cash", 20_000)]),
+        ret_lines(
+            sale_id,
+            vec![(line, 2.0, 10_000)],
+            vec![pay("cash", 20_000)],
+        ),
     )
     .expect("return must still succeed without a sale movement to reverse");
 
     // Fallback is `default_location` — the first active location by id.
     assert_eq!(stock_qty(&fx.db, orphan, LOCATION_ID), 2.0);
-    assert_eq!(stock_qty(&fx.db, orphan, godown), 3.0, "the untouched bin stays put");
+    assert_eq!(
+        stock_qty(&fx.db, orphan, godown),
+        3.0,
+        "the untouched bin stays put"
+    );
     assert_no_negative_bins(&fx.db);
 }
 
@@ -576,6 +628,9 @@ fn duplicate_lines_in_one_payload_cannot_return_the_same_units_twice() {
         })
         .expect("count returns")
     });
-    assert_eq!(return_rows, 0, "a rejected payload must write no return row");
+    assert_eq!(
+        return_rows, 0,
+        "a rejected payload must write no return row"
+    );
     assert_no_negative_bins(&fx.db);
 }

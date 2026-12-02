@@ -1,0 +1,15 @@
+{
+  "score": 78,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Title wraps beside back link (-4)",
+    "Closed/Matched pills tight (-4)",
+    "Top nav labels clipped (-4)"
+  ],
+  "suggestions": [
+    "Title on own line",
+    "Pill spacing"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Reconciliation card single column, variance Matched pill with text, Reopen day visible. Deductions -12."
+}

@@ -1,0 +1,12 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "'Unlock' label not centered (-4)."
+  ],
+  "suggestions": [
+    "As dark TOP."
+  ],
+  "reasoning": "Normalized from Designer raw 96 (baseline 100) to canonical 86 (baseline 90): deductions preserved, not re-scored. Verdict revise: pass requires score >= 90 and no measured AA failure. Fixture evidence only (real phase component, inert; not a live flow). Dark bottom shows full card. Same deduction as TOP."
+}

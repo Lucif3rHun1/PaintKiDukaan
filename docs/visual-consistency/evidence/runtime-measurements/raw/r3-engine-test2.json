@@ -1,0 +1,4 @@
+[
+ {"name":"engine-stretch-percent-test","url":"data:text/html,<body style='margin:0'><div style='display:flex;height:400px'><main id='m' style='display:flex;flex-direction:column;flex:1 1 0;min-height:0;overflow-y:auto;background:#eee'><div id='h' style='display:flex;flex-direction:column;height:100%'><div style='height:98px'>hdr</div><div id='s' style='flex:1 1 0;overflow:auto;border:1px solid #000'><div style='height:900px'>rows</div></div></div></main></div></body>","w":800,"h":600,"wait":800,
+  "eval":"(()=>JSON.stringify({main:document.getElementById('m').getBoundingClientRect().height,wrapper_h100pct:document.getElementById('h').getBoundingClientRect().height,scroller:document.getElementById('s').getBoundingClientRect().height,spec:'main 400, wrapper 400, scroller 302'}))()"}
+]

@@ -1,0 +1,12 @@
+{
+  "score": 84,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Close (X) control sits on the end of body text line ('…from search and'): body text runs under the close button"
+  ],
+  "suggestions": [
+    "Add right padding to dialog title/body row so text clears the close control; confirm in ConfirmDialog source before change"
+  ],
+  "reasoning": "Title, body wording (kept records) and Cancel/Archive hierarchy are clear. Overlap is the single visible defect; measured visually only."
+}

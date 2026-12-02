@@ -1,0 +1,14 @@
+{
+  "score": 82,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "'Learn' helper links ~24px text target (-4)",
+    "Top nav labels clipped (-4)"
+  ],
+  "suggestions": [
+    "44px link target",
+    "Nav fallback"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Status banner, Operations and Application cards single column, status clear. Deductions -8."
+}

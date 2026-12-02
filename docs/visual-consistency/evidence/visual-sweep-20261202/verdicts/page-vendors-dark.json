@@ -1,0 +1,9 @@
+{
+  "score": 95,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Vendors: payable summary, Test Paints Supplier row with Pay. Clean.",
+  "screenshot": "/tmp/pkb-vis/page-vendors-dark.png"
+}

@@ -1,0 +1,12 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "'Unlock' label not centered (-4)."
+  ],
+  "suggestions": [
+    "Center the Unlock label; confirm cause in DOM."
+  ],
+  "reasoning": "Normalized from Designer raw 96 (baseline 100) to canonical 86 (baseline 90): deductions preserved, not re-scored. Verdict revise: pass requires score >= 90 and no measured AA failure. Fixture evidence only (real phase component, inert; not a live flow). Dark card layout follows the lock-card category. Dark chip contrast unmeasured, not deducted; the dark Unlock label is low-contrast visually, unmeasured."
+}

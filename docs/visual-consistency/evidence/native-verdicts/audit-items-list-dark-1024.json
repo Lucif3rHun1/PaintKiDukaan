@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None confirmed. Horizontal scroll is contained (DataTable.tsx:72); STOCK column reachable, value visible"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Item, retail, stock and actions reachable at 1024. Prior 84 horizontal-scroll deduction withdrawn."
+}

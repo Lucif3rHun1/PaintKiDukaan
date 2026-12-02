@@ -1,0 +1,15 @@
+{
+  "score": 56,
+  "verdict": "revise",
+  "category_match": false,
+  "differences": [
+    "label clipped",
+    "kbd overlaps",
+    "inline form"
+  ],
+  "suggestions": [
+    "fix verified button width",
+    "do not mandate overlay without spec"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/vendors (in-page dialog). Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/vendors--new-dialog--1280-light.png. Later per-file review gives category_match false for this capture."
+}

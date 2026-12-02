@@ -43,6 +43,7 @@ pub mod settings;
 
 // Slice E — cross-cutting alerts feed
 pub mod alerts;
+pub mod analytics;
 
 // Slice F — self-update commands over tauri-plugin-updater
 pub mod updater;

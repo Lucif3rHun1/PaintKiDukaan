@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Bottom shows the full step and actions. Placeholder copy is a note only; a match indicator is optional."
+}

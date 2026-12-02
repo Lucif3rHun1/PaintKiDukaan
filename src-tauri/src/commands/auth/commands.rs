@@ -4,6 +4,7 @@
 //! thin orchestrators: validate inputs, call into `lockout`/`keystore`/`session`
 //! for the security policy, mutate `AppState`, and return spec-shaped JSON.
 
+use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 use tauri::{AppHandle, Manager, State};
 
@@ -19,71 +20,146 @@ use super::lockout::{
     clear_lockout, current_lockout_until, handle_lockout, max_failed_attempts,
     record_failed_attempt, set_deception_flag, validate_owner_pin, DECEPTION_THRESHOLD,
 };
-use super::types::{AppState, Bootstrap, Session, UnlockResult, User, now_unix};
+use super::types::{now_unix, AppState, Bootstrap, Session, UnlockResult, User};
 
 // ---------------------------------------------------------------------------
 // Bootstrap / wipe
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Startup journal gate (PLAN §7.5)
+// ---------------------------------------------------------------------------
+
+/// Reconcile a pending restore journal BEFORE the empty-proof in
+/// [`app_bootstrap`]. No journal file → proceed to normal classification.
+/// Any settled outcome (discard, rollback, completion, roll-forward) leaves
+/// live coherent → proceed. Torn/corrupt/hash-mismatch/uncertain → block
+/// with a recoverable error; every byte preserved, never normal bootstrap.
+pub(crate) fn reconcile_before_bootstrap(
+    db_path: &Path,
+    roots: &[PathBuf],
+) -> Result<(), AppError> {
+    use crate::backup_v2::journal::{journal_path_for, reconcile, Fx, Outcome};
+    let jp = journal_path_for(db_path);
+    if std::fs::symlink_metadata(&jp).is_err() {
+        return Ok(());
+    }
+    match reconcile(&jp, roots, &Fx::default()) {
+        Ok(Outcome::NoJournal) => Ok(()),
+        Ok(Outcome::FailClosed(e)) => {
+            log::error!("[BOOTSTRAP] restore journal fail-closed ({e}); all bytes preserved");
+            Err(AppError::Internal(
+                "startup blocked: an interrupted restore needs attention; nothing was changed"
+                    .into(),
+            ))
+        }
+        Ok(outcome) => {
+            log::warn!(
+                "[BOOTSTRAP] restore journal reconciled ({outcome:?}); continuing bootstrap"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            log::error!("[BOOTSTRAP] restore journal unreadable; all bytes preserved");
+            Err(AppError::Internal(format!(
+                "startup blocked: restore journal unreadable ({e}); nothing was changed"
+            )))
+        }
+    }
+}
+
 /// Returns the current bootstrap state of the app.
 ///
 /// ACL: `public` per commands.toml — intentionally unauthenticated (it is what
 /// the frontend calls to decide whether to show setup, unlock, or the app).
+///
+/// The runtime parameter is generic so the command can be exercised against a
+/// mock app in tests; the frontend contract is unchanged (no payload args).
 #[tauri::command(rename_all = "snake_case")]
-pub fn app_bootstrap(app: AppHandle, state: State<AppState>) -> Result<Bootstrap, AppError> {
+pub fn app_bootstrap<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: State<AppState>,
+) -> Result<Bootstrap, AppError> {
     let app_dir = app
         .path()
         .app_data_dir()
         .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
     let db_path = app_dir.join(crate::security::app_paths::db_name());
+
+    // PLAN §7.5: reconcile a pending restore journal BEFORE the empty-proof.
+    // A torn journal with no live DB must never read as "fresh install" —
+    // torn/uncertain blocks with a recoverable error, bytes preserved.
+    // Second root is the dirs authority (PLAN §6); missing/dup falls back
+    // to the app dir so containment still checks against one real root.
+    let second_root = dirs::data_local_dir()
+        .map(|d| d.join(crate::obs!("in.paintkiduakan.master")))
+        .filter(|p| p != &app_dir && p.exists())
+        .unwrap_or_else(|| app_dir.clone());
+    if let Err(e) = reconcile_before_bootstrap(&db_path, &[app_dir.clone(), second_root]) {
+        // Still record the path so recovery/unlock flows can resolve files;
+        // the error itself stops normal bootstrap.
+        *state
+            .db_path
+            .lock()
+            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? =
+            Some(db_path.clone());
+        return Err(e);
+    }
+
     let db_exists = db_path.exists();
 
     // Source of truth for first-launch is the ENCRYPTED DB, not the keystore.
-    // A stale keystore (from a crashed setup attempt) without a DB must NOT
-    // look "locked" — it should rerun setup, which wipes the sidecar first.
+    // A database on disk means there IS an install: it is either locked or
+    // unreadable, never "fresh".
     if !db_exists {
         return Ok(Bootstrap::FirstLaunch);
     }
 
     // DB exists. Verify the keystore holds a valid keywrap row.
     //
-    // Only auto-wipe when the keystore structurally has no keywrap row (e.g.
-    // setup crashed after creating the DB but before committing the row).
-    // DPAPI/keychain crypto failures must NOT trigger an auto-wipe — the DB
-    // is intact, only the OS-level envelope key is unavailable (stale keychain
-    // entry, OS reinstall, etc.). Wiping on a crypto error would silently
-    // destroy recoverable data every time the keychain drifts.
-
+    // A database whose keywrap row cannot be read is reported as a keystore
+    // error and NOTHING is deleted (F-01, interim fail-closed policy). The
+    // old code had a branch that wiped the whole family here — database,
+    // keystore, audit log and decoy — when the keystore had no keywrap row.
+    // That branch was unreachable (`keywrap::read` maps "no rows" to
+    // `AppError::NoKeywrap`, never to `Db(QueryReturnedNoRows)`), so the data
+    // survived by accident rather than by design. It is removed instead of
+    // kept: an unauthenticated, automatic delete of the shop's data is
+    // exactly what the policy forbids. A setup that crashed half-way now
+    // leaves the owner with their files and a keystore-error screen; clearing
+    // them is a deliberate, manual act.
+    //
     // ponytail: set db_path BEFORE keystore check so KeystoreError branch
     // still allows the "Try PIN Unlock" path to call unlock().
-    *state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db_path.clone());
+    *state
+        .db_path
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db_path.clone());
 
     if let Err(e) = read_keywrap_from_keystore(&db_path) {
-        let is_empty_keystore =
-            matches!(&e, AppError::Db(rusqlite::Error::QueryReturnedNoRows));
-        if is_empty_keystore {
-            log::warn!("[BOOTSTRAP] Stale state (no keywrap row); wiping for fresh setup");
-            crate::commands::recovery::wipe_existing_setup(&db_path)
-                .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
-            return Ok(Bootstrap::FirstLaunch);
-        } else {
-            log::warn!("[BOOTSTRAP] Keystore unreadable (data preserved): {e}");
-            return Ok(Bootstrap::KeystoreError {
-                reason: e.to_string(),
-            });
-        }
+        log::warn!("[BOOTSTRAP] Keystore unreadable (data preserved): {e}");
+        return Ok(Bootstrap::KeystoreError {
+            reason: e.to_string(),
+        });
     }
 
     // Load persisted lockout counter so it survives process restarts.
     match read_lockout_from_keystore(&db_path) {
         Ok(row) => {
-            *state.failed_attempts.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = row.failed_attempts as u32;
+            *state
+                .failed_attempts
+                .lock()
+                .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? =
+                row.failed_attempts as u32;
         }
         Err(AppError::Db(rusqlite::Error::QueryReturnedNoRows)) => {}
         Err(e) => return Err(e),
     }
 
-    let session = state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+    let session = state
+        .session
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
     match session.as_ref() {
         None => Ok(Bootstrap::Locked),
         Some(s) => Ok(Bootstrap::Unlocked {
@@ -95,27 +171,34 @@ pub fn app_bootstrap(app: AppHandle, state: State<AppState>) -> Result<Bootstrap
 }
 
 /// Explicit user-confirmed wipe called from the `keystore_error` recovery screen.
-/// Requires the user to actively choose this path — never triggered automatically.
 ///
-/// ACL note: commands.toml lists this as `owner`, but that is unsatisfiable
-/// here by construction — the command is only reachable *before* the DB is
-/// unlocked, and the body below hard-denies when a session exists. Calling
-/// `authorize("wipe_and_reset")` would make it permanently unreachable.
-/// The no-session guard is the enforcement.
+/// DISABLED by the interim fail-closed policy (owner-approved 2026-11-30).
+///
+/// The command used to delete the database, the keystore sidecar and the
+/// audit log with no credential at all (F-01): its only guard was "no session
+/// exists", which is exactly the state the lock screen and the keystore-error
+/// screen are in, so any script running in the webview could reach it. Until
+/// the reset requires a verified owner credential (PIN or recovery
+/// passphrase) and is backed by a snapshot, the command refuses and deletes
+/// nothing.
+///
+/// The command stays registered and its ACL row stays as it was, so the IPC
+/// contract does not change — the caller gets a stable public error instead.
+///
+/// The runtime parameter is generic so the command can be exercised against a
+/// mock app in tests; the frontend contract is unchanged (no payload args).
 #[tauri::command(rename_all = "snake_case")]
-pub fn wipe_and_reset(app: AppHandle, state: State<AppState>) -> Result<(), AppError> {
-    let session = state.session.lock().map_err(|e| AppError::Internal(e.to_string()))?;
-    if session.is_some() {
-        return Err(AppError::Forbidden("wipe_and_reset denied: active session".into()));
-    }
-    let app_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
-    let db_path = app_dir.join(crate::security::app_paths::db_name());
-    log::warn!("[WIPE_AND_RESET] User-confirmed explicit wipe");
-    crate::commands::recovery::wipe_existing_setup(&db_path)
-        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))
+pub fn wipe_and_reset<R: tauri::Runtime>(
+    _app: AppHandle<R>,
+    _state: State<AppState>,
+) -> Result<(), AppError> {
+    log::warn!(
+        "[WIPE_AND_RESET] refused: {}",
+        crate::security::destructive_policy::WIPE_RESET_UNAVAILABLE
+    );
+    Err(AppError::Forbidden(
+        crate::security::destructive_policy::WIPE_RESET_UNAVAILABLE.into(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -130,7 +213,10 @@ pub fn wipe_and_reset(app: AppHandle, state: State<AppState>) -> Result<(), AppE
 #[tauri::command(rename_all = "snake_case")]
 pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppError> {
     let db_path = {
-        let guard = state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+        let guard = state
+            .db_path
+            .lock()
+            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
         guard.clone().ok_or(AppError::NoDb)?
     };
 
@@ -152,18 +238,14 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
     // flag. Routing straight into the decoy once the flag was set made three
     // mistyped PINs a one-way door: the real row was never tried again, the
     // failure counter never advanced, and no lockout could expire to reset it.
-    let (wipe_enabled, wipe_timeout) = {
-        let settings = state.settings.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
-        let wipe_enabled = settings
-            .get("security.wipe_on_duress")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let wipe_timeout = settings
-            .get("security.wipe_timeout_minutes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1);
-        (wipe_enabled, wipe_timeout)
-    };
+    // Interim fail-closed policy (owner-approved 2026-11-30): the automatic
+    // duress wipe is disabled, so the persisted `security.wipe_on_duress` and
+    // `security.wipe_timeout_minutes` settings gate nothing and are NOT read
+    // here. F-33's display/persistence mismatch — the backend defaulting to
+    // "on" while the UI shows "off", and the value reverting to "on" after a
+    // restart — can therefore no longer arm a destructive path.
+    let wipe_enabled = false;
+    let wipe_timeout = 0u64;
 
     let decoy_db_path = crate::security::pde::decoy_db_path(&db_path);
     let result = crate::security::pin_entry::try_unlock(
@@ -182,7 +264,8 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
             } else {
                 db_path.clone()
             };
-            let db = db::Db::open(&opened_path, &unlock.dek).map_err(AppError::Db)?;
+            // Strict opener: unlock never creates, wipes, or re-keys.
+            let db = db::Db::open_existing(&opened_path, &unlock.dek).map_err(AppError::Db)?;
 
             let user = db.with_conn(|conn| {
                 let mut stmt = conn.prepare(
@@ -214,19 +297,33 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
                 hasher.update(db.dek());
                 hasher.finalize().into()
             };
-            if let Err(e) =
-                crate::obs::init_audit_log(opened_path.with_extension("al"), audit_key)
+            if let Err(e) = crate::obs::init_audit_log(opened_path.with_extension("al"), audit_key)
             {
                 log::warn!("[AUTH] audit log unavailable, events go to session log only: {e}");
             }
 
-            *state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db);
+            *state
+                .db
+                .lock()
+                .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db);
             crate::commands::settings::hydrate_settings_from_sql(
-                state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?.as_ref().ok_or(AppError::NotUnlocked)?,
+                state
+                    .db
+                    .lock()
+                    .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
+                    .as_ref()
+                    .ok_or(AppError::NotUnlocked)?,
                 &state.settings,
             );
-            *state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(user.clone());
-            *state.failed_attempts.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
+            *state
+                .session
+                .lock()
+                .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? =
+                Some(user.clone());
+            *state
+                .failed_attempts
+                .lock()
+                .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
             clear_lockout(&db_path, &state)?;
             state
                 .last_activity
@@ -259,7 +356,10 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
         }
         Err(e) => {
             let attempts = {
-                let mut failed = state.failed_attempts.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+                let mut failed = state
+                    .failed_attempts
+                    .lock()
+                    .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
                 *failed += 1;
                 *failed
             };
@@ -285,18 +385,40 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
 pub fn lock(state: State<AppState>) -> Result<(), AppError> {
     // Ponytail: require active session to lock — prevents unauthenticated DoS
     {
-        let guard = state.session.lock().map_err(|_| AppError::Internal("session mutex poisoned".into()))?;
-        guard.as_ref().ok_or(AppError::Forbidden("no active session".into()))?;
+        let guard = state
+            .session
+            .lock()
+            .map_err(|_| AppError::Internal("session mutex poisoned".into()))?;
+        guard
+            .as_ref()
+            .ok_or(AppError::Forbidden("no active session".into()))?;
     }
-    if let Some(ref p) = *state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? {
+    if let Some(ref p) = *state
+        .db_path
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
+    {
         let _ = set_deception_flag(p, false);
     }
     // The audit sink's key is derived from the DEK; it must not outlive the
     // unlocked session in memory. Flushes any buffered entries on the way out.
     crate::obs::close_audit_log();
-    *state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-    *state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-    *state.recovery_passphrase.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+    *state
+        .db
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+    *state
+        .session
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+    *state
+        .recovery_passphrase
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+    *state
+        .backup_passphrase
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
     Ok(())
 }
 
@@ -320,7 +442,10 @@ pub fn change_pin(
     old_pin: String,
     new_pin: String,
 ) -> Result<(), AppError> {
-    let session = state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+    let session = state
+        .session
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
     let session_ref = session.as_ref().ok_or(AppError::NotUnlocked)?;
     if session_ref.role != "owner" {
         return Err(AppError::Unauthorized("owner role required".into()));
@@ -336,7 +461,10 @@ pub fn change_pin(
         .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
         .clone()
         .ok_or(AppError::NoDb)?;
-    let db = state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
     let db = db.as_ref().ok_or(AppError::NotUnlocked)?;
 
     let dek = db.dek();
@@ -368,7 +496,10 @@ pub fn create_user(
 ) -> Result<User, AppError> {
     // Only the owner can create users.
     {
-        let session = state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+        let session = state
+            .session
+            .lock()
+            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
         let s = session.as_ref().ok_or(AppError::NotUnlocked)?;
         if s.role != "owner" {
             return Err(AppError::Unauthorized("owner role required".into()));
@@ -390,7 +521,10 @@ pub fn create_user(
         return Err(AppError::Crypto("user name cannot be empty".into()));
     }
 
-    let db = state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
     let db = db.as_ref().ok_or(AppError::NotUnlocked)?;
 
     // Generate per-user PIN salt and verifier.
@@ -437,14 +571,20 @@ pub fn create_user(
 #[tauri::command(rename_all = "snake_case")]
 pub fn list_users(state: State<AppState>) -> Result<Vec<User>, AppError> {
     {
-        let session = state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+        let session = state
+            .session
+            .lock()
+            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
         let s = session.as_ref().ok_or(AppError::NotUnlocked)?;
         if s.role != "owner" {
             return Err(AppError::Unauthorized("owner role required".into()));
         }
     }
 
-    let db = state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
     let db = db.as_ref().ok_or(AppError::NotUnlocked)?;
 
     let users = db.with_conn(|conn| {
@@ -467,12 +607,18 @@ pub fn list_users(state: State<AppState>) -> Result<Vec<User>, AppError> {
 #[tauri::command(rename_all = "snake_case")]
 pub fn logout_for_switch(state: State<AppState>) -> Result<Vec<User>, AppError> {
     {
-        let session = state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+        let session = state
+            .session
+            .lock()
+            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
         session.as_ref().ok_or(AppError::NotUnlocked)?;
     }
 
     let users = {
-        let db = state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+        let db = state
+            .db
+            .lock()
+            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
         let db = db.as_ref().ok_or(AppError::NotUnlocked)?;
         db.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -490,7 +636,10 @@ pub fn logout_for_switch(state: State<AppState>) -> Result<Vec<User>, AppError> 
         })?
     };
 
-    *state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+    *state
+        .session
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
     Ok(users)
 }
 
@@ -498,7 +647,10 @@ pub fn logout_for_switch(state: State<AppState>) -> Result<Vec<User>, AppError> 
 #[tauri::command(rename_all = "snake_case")]
 pub fn delete_user(state: State<AppState>, user_id: i64) -> Result<(), AppError> {
     {
-        let session = state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+        let session = state
+            .session
+            .lock()
+            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
         let s = session.as_ref().ok_or(AppError::NotUnlocked)?;
         if s.role != "owner" {
             return Err(AppError::Unauthorized("owner role required".into()));
@@ -510,7 +662,10 @@ pub fn delete_user(state: State<AppState>, user_id: i64) -> Result<(), AppError>
         }
     }
 
-    let db = state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
     let db = db.as_ref().ok_or(AppError::NotUnlocked)?;
 
     let affected = db
@@ -560,7 +715,10 @@ pub fn login_user(state: State<AppState>, name: String, pin: String) -> Result<S
         clear_lockout(&db_path, &state)?;
     }
 
-    let db = state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
     let db = db.as_ref().ok_or(AppError::NotUnlocked)?;
 
     // Look up user by name.
@@ -586,8 +744,8 @@ pub fn login_user(state: State<AppState>, name: String, pin: String) -> Result<S
             // takes the same time as a real login (~500ms Argon2id).
             let dummy_salt = kdf::random_salt();
             let params = kdf::KdfParams::PIN;
-            let mut dummy_kek =
-                kdf::derive_pin_kek(&pin, &dummy_salt, &params).map_err(|e| AppError::Crypto(e.to_string()))?;
+            let mut dummy_kek = kdf::derive_pin_kek(&pin, &dummy_salt, &params)
+                .map_err(|e| AppError::Crypto(e.to_string()))?;
             kdf::zeroize_key(&mut dummy_kek);
             return Err(AppError::WrongPin);
         }
@@ -604,7 +762,10 @@ pub fn login_user(state: State<AppState>, name: String, pin: String) -> Result<S
     if derived_verifier.ct_eq(&verifier).unwrap_u8() == 0 {
         // Record failed attempt and enforce lockout (CWE custom #9).
         let attempts = {
-            let mut failed = state.failed_attempts.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+            let mut failed = state
+                .failed_attempts
+                .lock()
+                .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
             *failed += 1;
             *failed
         };
@@ -624,8 +785,15 @@ pub fn login_user(state: State<AppState>, name: String, pin: String) -> Result<S
         role,
         is_active: true,
     };
-    *state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(authenticated_user.clone());
-    *state.failed_attempts.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
+    *state
+        .session
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? =
+        Some(authenticated_user.clone());
+    *state
+        .failed_attempts
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
     clear_lockout(&db_path, &state)?;
     // `last_activity` is process-global, not per-session: without this stamp a
     // user-switch after a quiet spell inherits the previous user's stale
@@ -640,7 +808,6 @@ pub fn login_user(state: State<AppState>, name: String, pin: String) -> Result<S
         locked: false,
     })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -705,5 +872,102 @@ mod tests {
             !read_deception_flag(&db_path).unwrap(),
             "a correct real PIN must clear the deception flag, not leave a one-way door"
         );
+    }
+
+    /// Regression (F-01): the bootstrap branch that wiped a database whose
+    /// keystore held no keywrap row was unreachable, because an empty
+    /// keystore reports `AppError::NoKeywrap` and never
+    /// `Db(QueryReturnedNoRows)`. The branch is gone; this pins the error
+    /// shape it used to match on so the two can never drift apart again —
+    /// and it is why the data survived "by accident" until now.
+    #[test]
+    fn an_empty_keystore_reports_no_keywrap_not_a_missing_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("paintkiduakan.db");
+
+        let err =
+            read_keywrap_from_keystore(&db_path).expect_err("an empty keystore has no keywrap row");
+        assert!(
+            matches!(err, AppError::NoKeywrap),
+            "an empty keystore must report NoKeywrap, got {err:?}"
+        );
+    }
+
+    fn gate_roots(base: &std::path::Path) -> [PathBuf; 2] {
+        let r0 = base.join("r0");
+        let r1 = base.join("r1");
+        std::fs::create_dir_all(&r0).unwrap();
+        std::fs::create_dir_all(&r1).unwrap();
+        [r0, r1]
+    }
+
+    /// PLAN §7.5 ordering: with no journal beside the DB the gate is a
+    /// no-op — the empty-proof below still classifies a missing DB as
+    /// first-launch and a present one as locked.
+    #[test]
+    fn startup_gate_no_journal_allows_normal_boot() {
+        let t = tempfile::tempdir().unwrap();
+        let roots = gate_roots(t.path());
+        // DB absent + no journal → proceed (FirstLaunch path untouched).
+        super::reconcile_before_bootstrap(&roots[0].join("live.db"), &roots).unwrap();
+        // DB present + no journal → proceed.
+        std::fs::write(roots[0].join("live.db"), b"shop-bytes").unwrap();
+        super::reconcile_before_bootstrap(&roots[0].join("live.db"), &roots).unwrap();
+    }
+
+    /// Torn journal blocks bootstrap and preserves every live byte — never
+    /// a silent fall-through to FirstLaunch, never a delete.
+    #[test]
+    fn startup_gate_torn_journal_blocks_and_preserves_live() {
+        use crate::backup_v2::journal::journal_path_for;
+        let t = tempfile::tempdir().unwrap();
+        let roots = gate_roots(t.path());
+        let db = roots[0].join("live.db");
+        std::fs::write(&db, b"shop-bytes").unwrap();
+        std::fs::write(journal_path_for(&db), b"{torn").unwrap();
+        let err = super::reconcile_before_bootstrap(&db, &roots).unwrap_err();
+        assert!(
+            matches!(err, AppError::Internal(_)),
+            "torn journal must block bootstrap with a recoverable error, got {err:?}"
+        );
+        assert_eq!(std::fs::read(&db).unwrap(), b"shop-bytes");
+        assert!(
+            journal_path_for(&db).exists(),
+            "journal preserved for forensics"
+        );
+    }
+
+    /// Prepared-but-untouched journal settles (owned stage discarded) and
+    /// bootstrap continues with the live DB intact.
+    #[test]
+    fn startup_gate_prepared_untouched_settles_and_continues() {
+        use crate::backup_v2::journal::{Fx, PrepareSpec, RestoreMode};
+        let t = tempfile::tempdir().unwrap();
+        let roots = gate_roots(t.path());
+        let live_db = roots[0].join("live.db");
+        let live_ks = roots[0].join("live.ks");
+        std::fs::write(&live_db, b"old-db-bytes").unwrap();
+        std::fs::write(&live_ks, b"old-ks-bytes").unwrap();
+        let stage_src = roots[1].join("incoming.db");
+        std::fs::write(&stage_src, b"new-db-bytes........").unwrap();
+        let sealed_src = roots[1].join("sealed.ks");
+        std::fs::write(&sealed_src, b"old-ks-bytes").unwrap();
+        let j = crate::backup_v2::journal::prepare(
+            PrepareSpec {
+                mode: RestoreMode::Existing,
+                generation: "550e8400-e29b-41d4-a716-446655440000".into(),
+                dest_db: live_db.clone(),
+                dest_keystore: live_ks.clone(),
+                dest_keystore_ext: None,
+                roots: [roots[0].clone(), roots[1].clone()],
+                stage_db_src: stage_src,
+                stage_keystore_src: Some(sealed_src),
+            },
+            &Fx::default(),
+        )
+        .unwrap();
+        super::reconcile_before_bootstrap(&live_db, &roots).unwrap();
+        assert_eq!(std::fs::read(&live_db).unwrap(), b"old-db-bytes");
+        assert!(!j.stage_dir.exists(), "owned stage discarded");
     }
 }

@@ -1,0 +1,13 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Stray small marks at option-tile top corners and card edge (provisional engine artifact) (-4)"
+  ],
+  "suggestions": [
+    "Verify edge marks in Tauri",
+    "Remove if real"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 1280 dark JSON. Baseline 90. Dark option selected with blue border, System and Light tiles readable. Deductions -4."
+}

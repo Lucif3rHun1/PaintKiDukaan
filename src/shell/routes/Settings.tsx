@@ -60,16 +60,16 @@ export function Settings({ updater }: { updater: UpdaterController }) {
     <div className="flex flex-col gap-4 lg:flex-row lg:gap-6">
       <nav aria-label="Settings" className="hidden w-[200px] shrink-0 self-start lg:sticky lg:top-0 lg:block">
         {GROUPS.map((group) => (
-          <div key={group} className="mb-3">
-            <p className="px-2 pb-1 text-xs font-medium text-muted-foreground">{GROUP_LABELS[group]}</p>
+          <div key={group} className="mb-4 last:mb-0">
+            <p className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">{GROUP_LABELS[group]}</p>
             {SETTINGS_PAGES.filter((page) => groupOf(page) === group).map((page) => (
               <a
                 key={page}
                 href={routes.settings(page)}
                 aria-current={page === current ? "page" : undefined}
                 className={cn(
-                  "block rounded-md px-2 py-1.5 text-sm text-foreground/80 hover:bg-muted hover:text-foreground",
-                  page === current && "bg-muted font-medium text-foreground",
+                  "block rounded-md px-2 py-1.5 text-sm text-foreground/80 outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40",
+                  page === current && "bg-surface-selected font-semibold text-foreground ring-1 ring-inset ring-primary/20 hover:bg-surface-selected",
                 )}
               >
                 {PAGES[page].title}
@@ -78,13 +78,15 @@ export function Settings({ updater }: { updater: UpdaterController }) {
           </div>
         ))}
       </nav>
-      <Select
-        aria-label="Settings page"
-        className="lg:hidden"
-        value={current}
-        onChange={(e) => setHash(routes.settings(e.target.value))}
-        options={SETTINGS_PAGES.map((page) => ({ value: page, label: `${GROUP_LABELS[groupOf(page)]} · ${PAGES[page].title}` }))}
-      />
+      <div className="lg:hidden">
+        <Select
+          aria-label="Settings page"
+          className="w-full"
+          value={current}
+          onChange={(e) => setHash(routes.settings(e.target.value))}
+          options={SETTINGS_PAGES.map((page) => ({ value: page, label: `${GROUP_LABELS[groupOf(page)]} · ${PAGES[page].title}` }))}
+        />
+      </div>
       <div className="min-w-0 flex-1 space-y-4">
         <PageHeader title={title} description={description} />
         <Component updater={updater} />

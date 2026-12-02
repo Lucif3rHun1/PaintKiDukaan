@@ -4,6 +4,7 @@
 //!   - `INV/DD-MM-YYYY/001` for invoices
 //!   - `QTN/DD-MM-YYYY/001` for quotations
 //!   - `RET/DD-MM-YYYY/001` for sales returns
+//!   - `HLD/DD-MM-YYYY/001` for parked (held) bills
 //!
 //! Daily counters are stored in `daily_counters(prefix, date, last_serial)` and
 //! the counter resets for each calendar day because the date is part of the
@@ -26,6 +27,7 @@ pub enum Kind {
     SaleQtn,
     SaleRet,
     SaleFbk,
+    SaleHld,
     Sku,
 }
 
@@ -36,6 +38,7 @@ impl Kind {
             Kind::SaleQtn => "sale_qtn",
             Kind::SaleRet => "sale_ret",
             Kind::SaleFbk => "sale_fbk",
+            Kind::SaleHld => "sale_hld",
             Kind::Sku => "sku",
         }
     }
@@ -46,6 +49,7 @@ impl Kind {
             Kind::SaleQtn => "QTN",
             Kind::SaleRet => "RET",
             Kind::SaleFbk => "FBL",
+            Kind::SaleHld => "HLD",
             Kind::Sku => "SKU",
         }
     }
@@ -84,7 +88,7 @@ pub fn mint_next_with_conn(c: &rusqlite::Connection, kind: Kind) -> anyhow::Resu
             )?;
             Ok(format_number_sku(next))
         }
-        Kind::SaleInv | Kind::SaleQtn | Kind::SaleRet => {
+        Kind::SaleInv | Kind::SaleQtn | Kind::SaleRet | Kind::SaleHld => {
             let date = today_ddmmyyyy();
             let next: i64 = c.query_row(
                 "INSERT INTO daily_counters(prefix,date,last_serial)
@@ -127,17 +131,16 @@ pub fn mint_next(db: &Db, kind: Kind) -> anyhow::Result<String> {
 /// internally for sales + day-close rows.
 pub fn mint_next_sale_no(db: &Db, kind: Kind) -> anyhow::Result<String> {
     match kind {
-        Kind::SaleInv | Kind::SaleQtn | Kind::SaleRet | Kind::SaleFbk => mint_next(db, kind),
+        Kind::SaleInv | Kind::SaleQtn | Kind::SaleRet | Kind::SaleFbk | Kind::SaleHld => {
+            mint_next(db, kind)
+        }
         Kind::Sku => anyhow::bail!("mint_next_sale_no called with Sku"),
     }
 }
 
-pub fn mint_next_sale_no_with_conn(
-    c: &rusqlite::Connection,
-    kind: Kind,
-) -> anyhow::Result<String> {
+pub fn mint_next_sale_no_with_conn(c: &rusqlite::Connection, kind: Kind) -> anyhow::Result<String> {
     match kind {
-        Kind::SaleInv | Kind::SaleQtn | Kind::SaleRet | Kind::SaleFbk => {
+        Kind::SaleInv | Kind::SaleQtn | Kind::SaleRet | Kind::SaleFbk | Kind::SaleHld => {
             mint_next_with_conn(c, kind)
         }
         Kind::Sku => anyhow::bail!("mint_next_sale_no_with_conn called with Sku"),
@@ -166,6 +169,7 @@ pub fn parse(no: &str) -> Option<(Kind, String, i64)> {
         "INV" => Kind::SaleInv,
         "QTN" => Kind::SaleQtn,
         "RET" => Kind::SaleRet,
+        "HLD" => Kind::SaleHld,
         _ => return None,
     };
     let seq: i64 = seq.parse().ok()?;
@@ -186,6 +190,7 @@ fn resolve_kind(raw: &str) -> AppResult<Kind> {
         "qtn" | "sale_qtn" | "QTN" => Ok(Kind::SaleQtn),
         "ret" | "sale_ret" | "RET" => Ok(Kind::SaleRet),
         "fbk" | "sale_fbk" | "FBK" => Ok(Kind::SaleFbk),
+        "hld" | "sale_hld" | "HLD" => Ok(Kind::SaleHld),
         _ => Err(AppError::Internal(format!(
             "unknown sequence kind: {}",
             raw

@@ -1,0 +1,9 @@
+{
+  "score": 96,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Appearance dark: System/Light/Dark cards with icons, Dark selected state clear, copy accurate.",
+  "screenshot": "/tmp/pkb-vis/settings-appearance-dark.png"
+}

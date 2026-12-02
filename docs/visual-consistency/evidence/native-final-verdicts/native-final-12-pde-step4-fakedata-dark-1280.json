@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Default 'Sunrise Paints' is product default, unedited"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Fake shop name field and Back/Continue hierarchy are clear; Safety settings below fold as expected."
+}

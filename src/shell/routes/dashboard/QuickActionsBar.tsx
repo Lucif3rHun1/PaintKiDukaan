@@ -29,6 +29,7 @@ export function QuickActionsBar({ role, dayCloseOverdue }: QuickActionsBarProps)
           <Button
             key={id}
             type="button"
+            size="sm"
             variant={index === 0 ? "default" : "outline"}
             icon={icon}
             shortcut={id === "new-sale" ? "F6" : undefined}

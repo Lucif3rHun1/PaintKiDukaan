@@ -19,6 +19,8 @@ import {
   Skeleton,
   recordLinkClass,
   type ColumnDef,
+  UnsavedChangesModal,
+  useUnsavedCloseGuard,
 } from "../../components/ui";
 import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { formatDateForDisplay } from "../../lib/date";
@@ -88,6 +90,13 @@ export function FormulaDetailsPage({ id, role }: { id: number; role: Role }) {
   const isOwner = role === "owner";
   const seesSales = role !== "stocker";
   const [editing, setEditing] = useState(false);
+  // The edit form has no restorable draft: close guard is Discard + Cancel only.
+  const editGuard = useUnsavedCloseGuard();
+  const closeEditing = () => {
+    editGuard.clearDirty();
+    setEditing(false);
+  };
+  const requestCloseEditing = () => editGuard.requestClose(closeEditing);
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
@@ -267,18 +276,26 @@ export function FormulaDetailsPage({ id, role }: { id: number; role: Role }) {
         <p className="text-sm text-muted-foreground">Sales history is visible to cashier and owner.</p>
       )}
 
-      <InlineDialog open={editing} onClose={() => setEditing(false)} title={`Edit ${formula.id_code}`} size="md">
+      <InlineDialog open={editing} onClose={requestCloseEditing} title={`Edit ${formula.id_code}`} size="md">
         {editing ? (
+          <div onChange={editGuard.markDirty}>
           <FormulaForm
             initial={formula}
-            onCancel={() => setEditing(false)}
+            onCancel={requestCloseEditing}
             onSaved={() => {
-              setEditing(false);
+              closeEditing();
               void invalidateFormulaViews(qc);
             }}
           />
+          </div>
         ) : null}
       </InlineDialog>
+
+      <UnsavedChangesModal
+        open={editGuard.guardOpen}
+        onDiscard={editGuard.discardAndClose}
+        onCancel={editGuard.keepEditing}
+      />
 
       <ConfirmDialog
         open={confirmArchive}

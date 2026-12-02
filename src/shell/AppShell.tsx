@@ -19,6 +19,7 @@ import { AlertBell } from "./components/AlertBell";
 import { roleCanAccessShellTarget } from "./access";
 import type { Role } from "../lib/security/state";
 import { ipc, type BackupStatus } from "./lib/ipc";
+import { loadString } from "./routes/settings/components/SettingsFields";
 import { useGlobalShortcuts } from "../lib/shortcuts/useGlobalShortcuts";
 import type { UpdaterController } from "./hooks/useUpdater";
 import { NAV, type NavEntry } from "./nav";
@@ -123,7 +124,7 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
   // (backup badge, AlertBell, desktop/mobile header visibility).
   const shopNameQuery = useQuery({
     queryKey: ["app", "shopName"],
-    queryFn: () => ipc.getSetting("shop_name"),
+    queryFn: () => loadString(ipc.getSetting, "shop_name"),
     refetchInterval: 60_000,
     enabled: role === "owner" || role === "cashier",
   });
@@ -205,7 +206,7 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
           ) : null}
         </div>
 
-        <nav className="mt-2 flex-1 space-y-0.5 overflow-y-auto overflow-x-hidden">
+        <nav aria-label="Primary" className="sidebar-scroll mt-2 flex-1 space-y-0.5 overflow-y-auto overflow-x-hidden">
           {visible.map((entry, index) => (
             <Fragment key={entry.id}>
               {entry.group && entry.group !== visible[index - 1]?.group ? (
@@ -227,7 +228,7 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Desktop top bar */}
-        <header className="hidden h-14 items-center justify-between gap-3 border-b border-border bg-surface-panel px-4 md:flex">
+        <header className="hidden h-14 items-center justify-between gap-3 border-b border-border bg-surface-panel px-4 text-foreground md:flex">
           <div className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground tracking-tight">
             {ownHeader ? null : <span className="truncate">{title}</span>}
             {route.tab !== "dashboard" ? <DraftBadge draft={pageBadge.draft} /> : null}
@@ -313,7 +314,12 @@ function NavShortcut({ entry, onNavigate }: { entry: NavEntry & { alt: string };
 
 function SidebarGroupLabel({ collapsed, children }: { collapsed: boolean; children: ReactNode }) {
   if (collapsed) return <div className="mx-2 my-2 h-px bg-sidebar-border" aria-hidden="true" />;
-  return <div className="mb-1 mt-3 px-2 text-xs text-sidebar-foreground/60">{children}</div>;
+  return (
+    <div className="mb-1 mt-3 flex items-center gap-2 px-2">
+      <span className="text-[11px] font-semibold uppercase tracking-wider text-sidebar-foreground/50">{children}</span>
+      <span className="h-px flex-1 bg-sidebar-border" aria-hidden="true" />
+    </div>
+  );
 }
 
 function SidebarLinkButton({
@@ -341,7 +347,7 @@ function SidebarLinkButton({
         "flex items-center gap-2 rounded-md text-sm outline-none transition-colors duration-fast focus-visible:ring-2 focus-visible:ring-sidebar-ring motion-reduce:transition-none",
         mobile ? "min-h-11 shrink-0 px-3 text-xs" : "h-9 w-full px-2",
         collapsed && "justify-center px-0",
-        active ? "bg-sidebar-primary text-sidebar-primary-foreground" : mobile ? "text-sidebar-foreground/60 hover:text-sidebar-foreground" : "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+        active ? "bg-sidebar-primary font-semibold text-sidebar-primary-foreground shadow-sm ring-1 ring-inset ring-white/15" : mobile ? "text-sidebar-foreground/60 hover:text-sidebar-foreground" : "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
       )}
       title={collapsed ? (shortcut ? `${entry.label} (${shortcut})` : entry.label) : undefined}
     >
@@ -470,7 +476,7 @@ function AccountMenu({ user, shopName, collapsed, onLock, onLogout }: { user: Ap
           else openMenu();
         }}
         className={cn(
-          "flex w-full items-center gap-2 rounded-lg border border-sidebar-border bg-sidebar-accent px-2 py-2 text-left transition-colors hover:bg-sidebar-accent/80",
+          "flex w-full items-center gap-2 rounded-lg border border-sidebar-border bg-sidebar-accent px-2 py-2 text-left outline-none transition-colors hover:bg-sidebar-accent/80 focus-visible:ring-2 focus-visible:ring-sidebar-ring",
           collapsed && "justify-center px-0",
         )}
       >
@@ -579,9 +585,9 @@ function MobileMoreMenu({ entries, activeId, onNavigate }: { entries: readonly N
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls="mobile-more-menu"
-        className="min-h-11 shrink-0 px-3 text-xs text-sidebar-foreground/60 hover:text-sidebar-foreground"
+        className="min-h-11 shrink-0 rounded-md px-3 text-xs text-sidebar-foreground/60 outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring"
       >
-        More ▾
+        More <span aria-hidden="true">▾</span>
       </button>
       {open && (
         <div id="mobile-more-menu" role="menu" className="absolute right-0 z-30 mt-1 w-44 rounded-lg border border-border bg-popover p-1 shadow-overlay">
@@ -595,8 +601,9 @@ function MobileMoreMenu({ entries, activeId, onNavigate }: { entries: readonly N
                 onNavigate(entry.href);
                 setOpen(false);
               }}
+              aria-current={entry.id === activeId ? "page" : undefined}
               className={cn(
-                "flex min-h-10 w-full items-center gap-2 rounded-md px-3 text-left text-sm",
+                "flex min-h-10 w-full items-center gap-2 rounded-md px-3 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                 entry.id === activeId ? "bg-primary text-primary-foreground" : "hover:bg-muted"
               )}
             >

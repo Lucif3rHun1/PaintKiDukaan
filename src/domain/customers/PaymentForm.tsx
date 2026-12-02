@@ -5,6 +5,7 @@ import { Alert, Button, DatePicker, Field, Money, MoneyInput, Radio, Skeleton } 
 import { extractError } from "../../lib/extractError";
 import { toast } from "../../lib/feedback/toast";
 import { formatRupeesFromPaise } from "../../lib/money";
+import { commitPendingMoneyEdit, hasRejectedMoneyEdit } from "../../lib/moneyEdit";
 import { invalidateCustomerViews, invalidateVendorViews } from "../../lib/query";
 import { useShortcut } from "../../lib/shortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
@@ -87,7 +88,11 @@ export function PaymentForm(props: Props) {
       if (due > 0) setAmount(due);
     },
   });
-  const save = () => formRef.current?.requestSubmit();
+  // The amount is still being typed: commit it before the submit reads it.
+  const save = () => {
+    commitPendingMoneyEdit(formRef.current);
+    formRef.current?.requestSubmit();
+  };
   useGlobalShortcuts({ onSave: save });
   // Global like Alt+F: the form lives in a dialog, where page-scope keys are off.
   useShortcut({ key: "F9", scope: "global", allowInInputs: true, description: "Save payment", onMatch: save });
@@ -96,6 +101,9 @@ export function PaymentForm(props: Props) {
     e.preventDefault();
     if (busy) return;
     setError(null);
+    // A rejected amount was never written through: saving it would write the
+    // previous amount instead of the one on screen.
+    if (hasRejectedMoneyEdit(formRef.current)) return;
     if (!(amount > 0)) {
       setError("Enter an amount above ₹0.");
       return;

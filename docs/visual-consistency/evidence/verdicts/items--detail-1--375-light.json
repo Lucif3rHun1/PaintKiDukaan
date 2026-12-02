@@ -1,0 +1,17 @@
+{
+  "score": 58,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Metric/info grid overlap: barcode panel covers 'Retail' metric card text (-12)",
+    "Info grid values truncated: 'Asian…', 'Shop …', '29 N…' (-10)",
+    "Stock ledger columns overflow (-6)",
+    "Top nav labels clipped (-4)"
+  ],
+  "suggestions": [
+    "Fix stacking so panels do not overlap; single-column info list",
+    "Ledger as card list at 375",
+    "Nav fallback"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Title and action row acceptable. Deductions -32."
+}

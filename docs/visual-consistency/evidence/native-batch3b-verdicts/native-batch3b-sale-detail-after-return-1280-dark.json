@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Paid INV001: subtotal ₹2,450.00, return ₹2,450.00, effective total ₹0.00, balance —. Legitimate financial state, not a money bug."
+}

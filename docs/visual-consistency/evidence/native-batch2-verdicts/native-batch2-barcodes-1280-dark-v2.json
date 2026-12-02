@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Summary wrap and panel scroll are legitimate"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Compose and empty print preview clear."
+}

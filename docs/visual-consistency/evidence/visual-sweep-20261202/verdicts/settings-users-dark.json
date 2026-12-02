@@ -1,0 +1,9 @@
+{
+  "score": 94,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Users: staff-account banner, Users(1) Owner table, add-user row with role select and 6-digit PIN. Aligned.",
+  "screenshot": "/tmp/pkb-vis/settings-users-dark.png"
+}

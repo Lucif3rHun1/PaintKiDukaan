@@ -1,0 +1,9 @@
+{
+  "score": 94,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Printers: 'No default printer' banner, Discover/Add printer F6, empty table state with guidance copy. Clean.",
+  "screenshot": "/tmp/pkb-vis/settings-printers-dark.png"
+}

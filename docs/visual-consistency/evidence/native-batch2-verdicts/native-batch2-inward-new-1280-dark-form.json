@@ -1,0 +1,12 @@
+{
+  "score": 87,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Vendor placeholder truncated 'phon'"
+  ],
+  "suggestions": [
+    "Shorten placeholder or widen Field"
+  ],
+  "reasoning": "Green accent is explicit domain intent (InwardPage.tsx:236), not deducted. Items panel and Save F9 correct."
+}

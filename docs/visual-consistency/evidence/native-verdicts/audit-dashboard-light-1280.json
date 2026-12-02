@@ -1,0 +1,14 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Lock icon in top-right header: raw PNG pixels 1.05 contrast vs white (non-text comparison; live computed colour not measured)",
+    "Chart cut at viewport bottom (scroll needed; expected)",
+    "KPI card hierarchy and semantic color (blue sales, green collected, red receivable) are clear"
+  ],
+  "suggestions": [
+    "Same header icon fix as capture 14"
+  ],
+  "reasoning": "Dashboard hierarchy is strong; header icon visibility is the defect."
+}

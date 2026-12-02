@@ -1,0 +1,15 @@
+{
+  "score": 76,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Items rows not rendered (provisional, verify) (-6)",
+    "'New item F6' key badge clipped (-4)",
+    "Top-bar 'New sale' button icon clipped (-4)"
+  ],
+  "suggestions": [
+    "Verify rows in Tauri",
+    "Badge padding"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 768 light JSON (tablet). Baseline 90. Rail, filter row and search fit one row. Deductions -14."
+}

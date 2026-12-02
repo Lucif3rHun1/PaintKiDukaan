@@ -17,7 +17,7 @@ import {
 import { useShortcut } from "../../lib/shortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
 import { ipc, type LogEntry } from "../lib/ipc";
-import { CID_PATTERN, groupProblems, type LogProblem } from "../lib/logs";
+import { CID_PATTERN, DEFAULT_LOG_FILTER, filterLogEntries, groupProblems, type LogProblem } from "../lib/logs";
 
 const LINES = 500;
 
@@ -37,6 +37,7 @@ export function AdminLogs() {
   const [tab, setTab] = useState<LogsTab | null>(null);
   const [level, setLevel] = useState("all");
   const [search, setSearch] = useState("");
+  const [showTxRoutine, setShowTxRoutine] = useState(DEFAULT_LOG_FILTER.showTxRoutine);
 
   const logs = useQuery({
     queryKey: ["adminLogs"],
@@ -50,10 +51,7 @@ export function AdminLogs() {
   const problems = groupProblems(entries);
   const levelCount = (lvl: string) => entries.filter((entry) => entry.level === lvl).length;
   const activeTab = tab ?? (problems.length > 0 ? "problems" : "all");
-  const needle = search.trim().toLowerCase();
-  const filtered = entries.filter(
-    (entry) => (level === "all" || entry.level === level) && (!needle || entry.message.toLowerCase().includes(needle)),
-  );
+  const filtered = filterLogEntries(entries, { showTxRoutine, level, search });
 
   function showAll(query: string, nextLevel = "all") {
     setSearch(query);
@@ -164,6 +162,15 @@ export function AdminLogs() {
                   className="w-36"
                   aria-label="Filter by log level"
                 />
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={showTxRoutine}
+                    onChange={(e) => setShowTxRoutine(e.target.checked)}
+                    className="size-4 accent-primary focus-visible:ring-2 focus-visible:ring-ring/40"
+                  />
+                  Show BEGIN/COMMIT lines
+                </label>
               </div>
               <DataTable
                 data={filtered}

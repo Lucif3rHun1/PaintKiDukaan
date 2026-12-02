@@ -1,0 +1,12 @@
+{
+  "score": 84,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Automatic (scheduled) target path breaks mid-token ('backu' / 'ps') in monospace value column (-6)"
+  ],
+  "suggestions": [
+    "Break the path at separators or truncate with the full path in title; keep the full path reachable"
+  ],
+  "reasoning": "Baseline 90 (DESIGN.md rubric). Page-bottom state genuine: Available targets card fully visible, no end clipping. One deduction (-6). Obscura render; WCAG unmeasured. Supersedes 94/pass proposal (baseline-100 rubric)."
+}

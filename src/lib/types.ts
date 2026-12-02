@@ -23,7 +23,7 @@ export type Role = "owner" | "cashier" | "stocker";
  * Which PIN was used to unlock the database.
  * - "real": normal owner PIN → full access to real data
  * - "decoy": decoy PIN → opens plausible fake dataset
- * - "duress": duress PIN → triggers silent wipe, then opens decoy dataset
+ * - "duress": duress PIN → opens the decoy shop; automatic deletion is disabled
  */
 export type PinRole = "real" | "decoy" | "duress";
 
@@ -60,6 +60,11 @@ export interface UnlockResult {
   user: { id: number; name: string; role: Role } | null;
   locked: boolean;
   pin_role: PinRole;
+  /**
+   * Legacy compatibility flag, retained for wire compatibility.
+   * Always false under the current interim policy: automatic deletion is
+   * disabled, so the duress PIN only opens the decoy shop.
+   */
   wipe_triggered: boolean;
 }
 

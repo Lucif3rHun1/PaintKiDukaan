@@ -1,0 +1,12 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "'By group' side panel clipped at right viewport edge with horizontal scrollbar at bottom (same pattern as batch-3 stock-report)"
+  ],
+  "suggestions": [
+    "Reflow or wrap side panel at 1280 using existing Reports layout; keep contained scroll"
+  ],
+  "reasoning": "Stock tab, filter chips, row status and item table are clear. Clipped side panel is the only visible defect."
+}

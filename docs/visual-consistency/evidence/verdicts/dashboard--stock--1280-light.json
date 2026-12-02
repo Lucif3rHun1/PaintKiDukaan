@@ -1,0 +1,12 @@
+{
+  "score": 74,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "repetitive equal metric wall"
+  ],
+  "suggestions": [
+    "review hierarchy not mandatory redesign"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/ (Inventory tab). Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/dashboard--stock--1280-light.png."
+}

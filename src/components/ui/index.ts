@@ -53,4 +53,5 @@ export { BarcodeThumb } from "./BarcodeThumb";
 export { DraftBadge } from "./DraftBadge";
 export { ShortcutOverlay, type ShortcutItem, type ShortcutGroup } from "./ShortcutOverlay";
 export { UnsavedChangesModal } from "./UnsavedChangesModal";
+export { useUnsavedCloseGuard } from "./useUnsavedCloseGuard";
 export { UpdateBanner } from "./UpdateBanner";

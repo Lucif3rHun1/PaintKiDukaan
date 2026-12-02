@@ -58,7 +58,11 @@ fn declared_type(c: &Connection, table: &str, col: &str) -> String {
 }
 
 fn ms(c: &Connection, table: &str, key: &str, col: &str) -> i64 {
-    let keycol = if table == "sale_units" { "code" } else { "label" };
+    let keycol = if table == "sale_units" {
+        "code"
+    } else {
+        "label"
+    };
     c.query_row(
         &format!("SELECT {col} FROM {table} WHERE {keycol} = ?1"),
         [key],

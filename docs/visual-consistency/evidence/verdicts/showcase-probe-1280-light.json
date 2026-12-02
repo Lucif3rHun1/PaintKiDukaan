@@ -1,0 +1,20 @@
+{
+  "score": 74,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Select 'Customer type' collapses to about 46px; wrapper src/components/ui/Select.tsx:21 is inline-flex with no width and the select className has no width class.",
+    "Search and Amount text sits high and tight to the top edge of the input box.",
+    "QtyInput number '2' renders top-left; src/components/ui/QtyInput.tsx:78 declares text-center, so source and capture disagree.",
+    "QtyInput and Select corners look bare relative to the other controls.",
+    "Chevron overlaps the 'Retail' text inside the Select.",
+    "Segmented 'Populated/Loading/Empty/Disabled' label text crowds the left edge of its first segment."
+  ],
+  "suggestions": [
+    "Measure Select wrapper, select and chevron boxes at 375 and 1280 before changing Select defaults.",
+    "Confirm input text line-height and padding against the existing .input recipe in src/index.css before any caller change.",
+    "Read computed style of the QtyInput input before patching QtyInput.",
+    "Re-capture at 375, 768 and 1280 in light and dark and record measured geometry."
+  ],
+  "reasoning": "PROVISIONAL Designer observation (category_match true as supplied by Designer), internal DESIGN.md consistency only, not a full-page score. Light theme, 1280x800, showcase route. Score below the 90 target gives verdict revise. Engine Obscura vs Tauri WebView difference unverified."
+}

@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Caret over counted zero not deducted; zero money is shared convention"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Date, backup notice, count field, reconciliation panel and Close Day F9 hierarchy clear."
+}

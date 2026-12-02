@@ -1,0 +1,14 @@
+{
+  "score": 82,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Connection IDs ('cid=…') wrap mid-token onto second line (-4)",
+    "Header 'New sale' button clipped (-4)"
+  ],
+  "suggestions": [
+    "Monospace ID without wrap; allow only at whitespace",
+    "Header button padding"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 1280 dark JSON. Baseline 90. Level pills (INFO, DEBUG, TRACE) use text plus colour, §8 met. Data state differs from light capture. Deductions -8."
+}

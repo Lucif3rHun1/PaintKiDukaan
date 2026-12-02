@@ -12,7 +12,6 @@
 //! command delegates to) so they exercise the real validation + SQL write
 //! path without needing a Tauri runtime.
 
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -78,9 +77,7 @@ fn nested_object_round_trips_through_in_memory_layer() {
     .expect("object write");
 
     let snapshot = read_hashmap(&settings);
-    let stored = snapshot
-        .get("label.printer_config_items")
-        .expect("present");
+    let stored = snapshot.get("label.printer_config_items").expect("present");
     assert_eq!(stored, &cfg, "object must round-trip identically");
     assert_eq!(stored["size"], "50x25");
     assert_eq!(stored["dpi"], 203);
@@ -162,5 +159,42 @@ fn correct_types_accepted_and_persist_through_sql_hydration() {
         snapshot.get("security.foo"),
         Some(&Value::Bool(true)),
         "runtime-only bool stays Value::Bool in memory"
+    );
+}
+
+#[test]
+fn quoted_write_lands_clean_in_sql_and_memory() {
+    // Regression: double-encoded writes (a JSON-stringified value stored
+    // literally, e.g. `"Acme Paints"`) must land stripped in both the
+    // in-memory HashMap and the SQL row, so a later hydrate reads clean.
+    let db = Db::open_in_memory().expect("open mem db");
+    let settings = empty_settings();
+    set_setting_impl(
+        Some(&db),
+        &mut settings.lock().unwrap_or_else(|e| e.into_inner()),
+        "shop_name",
+        Value::String("\"Acme Paints\"".into()),
+    )
+    .expect("quoted write accepted");
+    set_setting_impl(
+        Some(&db),
+        &mut settings.lock().unwrap_or_else(|e| e.into_inner()),
+        "phone",
+        Value::String("  '9876543210' ".into()),
+    )
+    .expect("quoted write accepted");
+
+    hydrate_settings_from_sql(&db, &settings);
+
+    let snapshot = read_hashmap(&settings);
+    assert_eq!(
+        snapshot.get("shop_name"),
+        Some(&Value::String("Acme Paints".into())),
+        "quoted shop_name must read back stripped"
+    );
+    assert_eq!(
+        snapshot.get("phone"),
+        Some(&Value::String("9876543210".into())),
+        "quoted + padded phone must read back stripped"
     );
 }

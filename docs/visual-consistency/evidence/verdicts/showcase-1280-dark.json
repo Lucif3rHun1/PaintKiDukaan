@@ -1,0 +1,15 @@
+{
+  "score": 72,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Input border contrast in dark theme looks low; not measured.",
+    "Invalid/error state contrast in dark theme not measured against DESIGN.md section 8 (WCAG AA).",
+    "Select collapse and input alignment issues from the light capture also appear (Select.tsx:21, QtyInput.tsx:78)."
+  ],
+  "suggestions": [
+    "Measure border and error contrast for input, select and QtyInput in dark theme at 1280 and 375 and record ratios.",
+    "Re-capture after the Select and input alignment checks are done."
+  ],
+  "reasoning": "PROVISIONAL Designer observation (category_match true as supplied by Designer), internal DESIGN.md consistency only, not a full-page score. Dark theme, 1280x800, showcase route. Score below the 90 target gives verdict revise. Engine difference unverified."
+}

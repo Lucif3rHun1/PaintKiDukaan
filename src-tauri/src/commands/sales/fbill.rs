@@ -1,12 +1,12 @@
 //! Fake-bill create + convert-to-fbill.
-use rusqlite::params;
-use rusqlite::OptionalExtension;
+use super::helpers::*;
 use crate::commands::auth::AppState;
 use crate::commands::sequences;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
-use super::helpers::*;
+use rusqlite::params;
+use rusqlite::OptionalExtension;
 
 /// Create a fake bill — identical to a final bill except NO stock deduction.
 /// Supports payments, customer, all fields. Not returnable. Re-open editable
@@ -72,8 +72,8 @@ pub fn create_fbill(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, SaleErr
     let payment_json = serde_json::to_string(&sale.payment_modes).unwrap_or_else(|_| "[]".into());
     let total = cart_total(&sale.lines, sale.bill_discount);
     let validity_days: Option<i64> = None; // fbills don't expire
-    let no = sequences::mint_next_sale_no(db, sequences::Kind::SaleFbk)
-        .map_err(SaleError::Other)?;
+    let no =
+        sequences::mint_next_sale_no(db, sequences::Kind::SaleFbk).map_err(SaleError::Other)?;
     let date = sale.date.unwrap_or_else(today);
 
     let id = db.with_conn_immediate(|c| -> Result<i64, SaleError> {
@@ -137,8 +137,8 @@ pub fn create_fbill(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, SaleErr
 /// new sale with `kind = 'fbill'`, copying customer, lines, totals, and
 /// payments. The source sale is left untouched — no stock reversal.
 pub fn convert_to_fbill(db: &Db, user_id: i64, source_id: i64) -> Result<i64, SaleError> {
-    let no = sequences::mint_next_sale_no(db, sequences::Kind::SaleFbk)
-        .map_err(SaleError::Other)?;
+    let no =
+        sequences::mint_next_sale_no(db, sequences::Kind::SaleFbk).map_err(SaleError::Other)?;
     let date = today();
 
     let id = db.with_conn_immediate(|c| -> Result<i64, SaleError> {
@@ -184,7 +184,19 @@ pub fn convert_to_fbill(db: &Db, user_id: i64, source_id: i64) -> Result<i64, Sa
                  paid_amount, payment_modes_json, user_id, created_by, converted_from_id)
              VALUES (?1,?2,?3,'fbill',?4,?5,?6,?7,?8,?9,?10,?11)
              RETURNING id",
-            params![no, customer_id, date, subtotal, bill_discount, total, paid_amount, payment_json, user_id, user_id, source_id],
+            params![
+                no,
+                customer_id,
+                date,
+                subtotal,
+                bill_discount,
+                total,
+                paid_amount,
+                payment_json,
+                user_id,
+                user_id,
+                source_id
+            ],
             |r| r.get(0),
         )?;
 
@@ -214,10 +226,7 @@ pub fn convert_to_fbill(db: &Db, user_id: i64, source_id: i64) -> Result<i64, Sa
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_convert_to_fbill(
-    state: tauri::State<'_, AppState>,
-    source_id: i64,
-) -> AppResult<i64> {
+pub fn cmd_convert_to_fbill(state: tauri::State<'_, AppState>, source_id: i64) -> AppResult<i64> {
     ipc_auth::authorize_err("cmd_convert_to_fbill", state.inner())?;
     let guard = state
         .db
@@ -231,4 +240,3 @@ pub fn cmd_convert_to_fbill(
     let user_id = session.as_ref().ok_or(AppError::NotUnlocked)?.id;
     convert_to_fbill(db, user_id, source_id).map_err(AppError::from)
 }
-

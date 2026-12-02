@@ -1,0 +1,9 @@
+{
+  "score": 95,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Owner PIN: Change Owner PIN and Recovery Password rows with Change/Set actions. Tidy.",
+  "screenshot": "/tmp/pkb-vis/settings-ownerpin-dark.png"
+}

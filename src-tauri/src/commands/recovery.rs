@@ -17,7 +17,49 @@ use crate::db::keywrap::{self, KeywrapRow, PinRole};
 use crate::error::AppError;
 use crate::security::ipc_auth;
 
+/// Recovery material and history that live beside the database.
+///
+/// Their presence WITHOUT a database means an interrupted, moved or migrated
+/// install — never a fresh machine. The first-launch setup refuses in that
+/// state instead of deleting them (F-04): the keystore holds the only key
+/// that can open the remaining data, and the audit log is the shop's
+/// history.
+///
+/// Both keystore names are checked: the runtime one
+/// (`keystore_path()` → `<db>.keystore`) and the migrated one
+/// (`app_paths::ks_ext()` → `<db>.<ks_ext>`). They disagree — see the
+/// remediation report — and an install can carry either.
+fn leftover_recovery_files(db_path: &Path) -> Vec<&'static str> {
+    let candidates: [(&'static str, PathBuf); 6] = [
+        ("keystore", db_path.with_extension("keystore")),
+        (
+            "keystore (migrated name)",
+            db_path.with_extension(crate::security::app_paths::ks_ext()),
+        ),
+        ("audit log", db_path.with_extension("al")),
+        ("write-ahead log", db_path.with_extension("db-wal")),
+        ("shared-memory index", db_path.with_extension("db-shm")),
+        // PLAN §7.5: a restore journal beside the DB means an interrupted
+        // generation — setup must refuse, never mint a fresh DB over it.
+        (
+            "restore journal",
+            crate::backup_v2::journal::journal_path_for(db_path),
+        ),
+    ];
+    candidates
+        .iter()
+        .filter(|(_, path)| path.exists())
+        .map(|(label, _)| *label)
+        .collect()
+}
+
 /// Wipe any leftover database files and sidecar before first-launch setup.
+///
+/// TEST-ONLY since the interim fail-closed policy (owner-approved
+/// 2026-11-30): the production code must not contain a routine that deletes
+/// the database, the keystore, the audit log or the decoy database. It stays
+/// here so the unit tests can clean their fixtures between runs.
+#[cfg(test)]
 pub(crate) fn wipe_existing_setup(db_path: &Path) -> std::io::Result<()> {
     let mut to_remove: Vec<PathBuf> = vec![
         db_path.to_path_buf(),
@@ -146,12 +188,10 @@ pub(crate) fn first_launch_setup_at_path(
 ) -> Result<Session, AppError> {
     log::info!("[SETUP] first_launch_setup_at_path called");
     // This command is `public` in commands.toml and unauthenticated by design —
-    // it mints the very first owner. Its first act is `wipe_existing_setup`, so
-    // without these two refusals anyone reaching the IPC (a stocker at the shop
+    // it mints the very first owner. It must never delete anything: without
+    // the two refusals below, anyone reaching the IPC (a stocker at the shop
     // machine, anyone at the lock screen) could destroy the DB *and* its
-    // keystore in one call and come back as owner. The stale-keystore case that
-    // legitimately needs the wipe is already handled by `app_bootstrap`, which
-    // removes the files before ever offering setup.
+    // keystore in one call and come back as owner.
     if db_path.exists() {
         return Err(AppError::Forbidden("setup already completed".into()));
     }
@@ -169,6 +209,24 @@ pub(crate) fn first_launch_setup_at_path(
     if passphrase.len() < 12 {
         return Err(AppError::Validation("recovery passphrase must be at least 12 characters".into()));
     }
+    // Fail closed on leftover recovery state (F-04). The old code wiped the
+    // database family here — including the keystore sidecar and the audit log
+    // — with only "the database file is absent" as the guard. An install whose
+    // database was moved, lost or never committed but whose keystore survived
+    // lost the only key that can open the remaining data. Nothing is deleted
+    // now: the setup refuses and leaves every file exactly where it is.
+    let leftovers = leftover_recovery_files(db_path);
+    if !leftovers.is_empty() {
+        log::error!(
+            "[SETUP] refused: leftover recovery files present ({}) — nothing was deleted",
+            leftovers.join(", ")
+        );
+        return Err(AppError::Conflict(format!(
+            "setup refused: leftover recovery files are present ({}). Nothing was deleted — \
+             recover from them or move them aside before setting up again.",
+            leftovers.join(", ")
+        )));
+    }
     log::info!(
         "[SETUP] pin len={}, passphrase len={}, shop={}",
         pin.len(),
@@ -177,8 +235,12 @@ pub(crate) fn first_launch_setup_at_path(
     );
     log::info!("[SETUP] DB path: {:?}", db_path);
 
-    // --- Wipe any leftover DB + sidecar from a previous attempt -----------
-    wipe_existing_setup(db_path)?;
+    // Strip one legacy quote layer (plus surrounding whitespace) so a
+    // double-encoded first-launch payload never seeds quoted shop rows.
+    let shop_name = crate::commands::settings::strip_surrounding_quotes(&shop_name);
+    let address = crate::commands::settings::strip_surrounding_quotes(&address);
+    let phone = crate::commands::settings::strip_surrounding_quotes(&phone);
+    let gstin = gstin.map(|g| crate::commands::settings::strip_surrounding_quotes(&g));
 
     // --- Generate crypto material ----------------------------------------
     log::info!("[SETUP] Generating crypto material...");
@@ -209,9 +271,11 @@ pub(crate) fn first_launch_setup_at_path(
     kdf::zeroize_key(&mut pin_kek);
     kdf::zeroize_key(&mut rec_kek);
 
-    // --- Open main encrypted DB and apply schema -------------------------
-    log::info!("[SETUP] Opening encrypted DB...");
-    let db = db::Db::open(db_path, &dek)?;
+    // --- Create the new encrypted DB and apply schema ----------------------
+    // Explicit creation: this path mints a fresh install, so it uses
+    // `create_new`, which refuses to overwrite anything already there.
+    log::info!("[SETUP] Creating encrypted DB...");
+    let db = db::Db::create_new(db_path, &dek)?;
     log::info!("[SETUP] DB opened OK, seeding data...");
 
     let ts = (now_unix() as i64) * 1000;
@@ -430,8 +494,9 @@ pub fn restore_from_recovery(
     keywrap::rewrap_pin(&mut row, &dek, &new_pin)?;
     write_keywrap_to_keystore(&db_path, &row)?;
 
-    // Open the main DB.
-    let db = db::Db::open(&db_path, &dek)?;
+    // Open the existing main DB. Strict opener: a present-but-unknown
+    // database is refused, never wiped or re-created.
+    let db = db::Db::open_existing(&db_path, &dek)?;
     *state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db_path.clone());
 
     let user = db.with_conn(|conn: &Connection| {
@@ -479,6 +544,28 @@ pub async fn cmd_pick_backup_file(state: State<'_, AppState>) -> Result<Option<S
 
 #[cfg(test)]
 mod tests {
+    //! Unit tests for the recovery slice.
+    //!
+    //! ISOLATION (mandatory): `first_launch_setup_end_to_end_keystore_persists`
+    //! drives the real `#[tauri::command] first_launch_setup`, which resolves
+    //! the app-data dir from `HOME` (`dirs::data_dir`) — and the test then
+    //! DELETES the database, keystore, audit log and decoy database it finds
+    //! there. Run against a real profile it destroys the shop's install, so
+    //! the test refuses to run unless `HOME` is a throwaway dir under the
+    //! system temp dir and the resolved app-data dir lives under it. It is
+    //! `#[ignore]`d, so the default `cargo test --lib` never reaches a
+    //! profile; CI runs it in the isolated-HOME step. Run it with:
+    //!
+    //! ```text
+    //! H=$(mktemp -d "${TMPDIR:-/tmp}/pkb-lib-home.XXXX")
+    //! HOME="$H" XDG_DATA_HOME="$H/.local/share" \
+    //!   cargo test --lib -- --ignored --test-threads=1
+    //! ```
+    //!
+    //! The keystore envelope key is sealed through the process-local store
+    //! that `security::dpapi_keystore` compiles in under `cfg(test)`, so no
+    //! test in this module touches the OS Keychain.
+
     use super::*;
     use crate::crypto::kdf::KdfParams;
     use crate::db::Db;
@@ -518,6 +605,44 @@ mod tests {
         }
         eprintln!("keyring cannot hold a secret on this build — skipping keystore test");
         false
+    }
+
+    /// Refuse to run unless the app-data dir sits inside an isolated sandbox.
+    ///
+    /// The end-to-end setup test below deletes whatever it finds in the
+    /// app-data dir, so the only place it may run is a throwaway `HOME` under
+    /// the system temp dir. Mirrors `tests/rust/destructive_policy.rs`:
+    /// `HOME` first (it decides where `dirs::data_dir` points), then the
+    /// resolved app-data dir (it must live under that `HOME` — on Windows
+    /// `%APPDATA%` ignores `HOME`, so the test refuses there instead of
+    /// wiping a profile).
+    fn assert_isolated_home(app_data: &Path) {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME must be set"));
+        let temp = std::env::temp_dir();
+        let home_canonical = home.canonicalize().unwrap_or_else(|e| {
+            panic!(
+                "HOME ({}) must exist and be readable: {e}; see module docs",
+                home.display()
+            )
+        });
+        let temp_canonical = temp.canonicalize().unwrap_or_else(|e| {
+            panic!(
+                "temp dir ({}) must exist and be readable: {e}; see module docs",
+                temp.display()
+            )
+        });
+        assert!(
+            home_canonical.starts_with(&temp_canonical),
+            "HOME ({}) must be an isolated dir under temp_dir ({}); see module docs",
+            home.display(),
+            temp.display()
+        );
+        assert!(
+            app_data.starts_with(&home),
+            "app data dir ({}) must live under the isolated HOME ({}); see module docs",
+            app_data.display(),
+            home.display()
+        );
     }
 
     /// Golden-value lock on the audit-sink derivation. `auth::commands::unlock`
@@ -622,7 +747,7 @@ mod tests {
         wipe_existing_setup(&db_path).expect("retry wipe");
 
         let dek = random_dek();
-        let db = Db::open(&db_path, &dek).expect("Db::open with real file + prod cipher");
+        let db = Db::create_new(&db_path, &dek).expect("Db::create_new with real file + prod cipher");
 
         let ts = (now_unix() as i64) * 1000;
         db.with_conn::<_, _, rusqlite::Error>(|conn| {
@@ -725,7 +850,7 @@ mod tests {
         wipe_existing_setup(&db_path).expect("initial wipe should succeed");
 
         let dek = random_dek();
-        let _db = Db::open(&db_path, &dek).expect("Db::open should succeed");
+        let _db = Db::create_new(&db_path, &dek).expect("Db::create_new should succeed");
 
         let pin = "123456";
         let passphrase = "correct horse battery staple";
@@ -777,16 +902,27 @@ mod tests {
     /// End-to-end first-launch setup invocation through the real Tauri
     /// command `first_launch_setup`, verifying that the keystore sidecar
     /// contains the keywrap row after the wizard completes.
+    ///
+    /// ISOLATION (mandatory): the command resolves the app-data dir from
+    /// `HOME` and this test wipes that dir before and after, so it refuses to
+    /// run outside a throwaway temp-dir `HOME` — see the module docs. It is
+    /// `#[ignore]`d so the default `cargo test --lib` never reaches a real
+    /// profile; CI runs it in the isolated-HOME step.
     #[test]
+    #[ignore = "isolated HOME required; see module docs"]
     fn first_launch_setup_end_to_end_keystore_persists() {
         if !keystore_usable() {
             return;
         }
         use tauri::Manager;
 
+        let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
+        // Production identifier, so the resolved app-data dir matches the
+        // shipped layout (same as `tests/rust/destructive_policy.rs`).
+        ctx.config_mut().identifier = "in.paintkiduakan.master".into();
         let app = tauri::test::mock_builder()
             .manage(AppState::default())
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .build(ctx)
             .expect("mock app should build");
 
         let state = app.state::<AppState>();
@@ -795,11 +931,14 @@ mod tests {
         // The command resolves the real app-data dir, which is shared across
         // runs — and setup now refuses to overwrite an existing DB, so a run
         // that died before its cleanup would poison every later run.
-        let app_db_path = handle
+        let app_dir = handle
             .path()
             .app_data_dir()
-            .expect("app data dir should resolve")
-            .join(crate::security::app_paths::db_name());
+            .expect("app data dir should resolve");
+        // Safety gate BEFORE the first deletion: the wipe below removes the
+        // database, keystore, audit log and decoy database it finds there.
+        assert_isolated_home(&app_dir);
+        let app_db_path = app_dir.join(crate::security::app_paths::db_name());
         wipe_existing_setup(&app_db_path).expect("stale setup from an earlier run must be wiped");
 
         let session = first_launch_setup(
@@ -1072,7 +1211,7 @@ mod tests {
     }
 
     /// Setup is a one-shot bootstrap, not an idempotent rebuild. Its first act
-    /// is `wipe_existing_setup`, so a re-runnable setup would be an
+    /// used to be `wipe_existing_setup`, so a re-runnable setup would be an
     /// unauthenticated "destroy the DB and come back as owner" IPC — it must
     /// refuse once a DB exists and leave that install untouched.
     #[test]
@@ -1123,6 +1262,153 @@ mod tests {
         assert!(
             keywrap::unwrap_with_pin(&row, &pin).is_ok(),
             "the original PIN must still unwrap the DEK"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regression (F-04): a first-launch setup that finds leftover recovery
+    /// files must REFUSE and leave every one of them in place. The old code
+    /// wiped the database family here — keystore sidecar and audit log
+    /// included — on a public, unauthenticated command, so an install whose
+    /// database was gone but whose keystore survived lost the only key that
+    /// can open the remaining data.
+    #[test]
+    fn setup_refuses_orphaned_recovery_files_without_deleting_them() {
+        let dir = unique_test_dir("setup-orphaned");
+        let db_path = dir.join("paintkiduakan.db");
+        let keystore = db_path.with_extension("keystore");
+        let audit = db_path.with_extension("al");
+
+        std::fs::write(&keystore, b"orphaned keystore bytes").unwrap();
+        std::fs::write(&audit, b"orphaned audit log bytes").unwrap();
+
+        let state = AppState::default();
+        let err = first_launch_setup_at_path(
+            &state,
+            &db_path,
+            "123456".to_string(),
+            "a-recovery-passphrase".to_string(),
+            "Shop".to_string(),
+            "Addr".to_string(),
+            "+919876543210".to_string(),
+            None,
+        )
+        .expect_err("setup must refuse when recovery files are left behind");
+
+        match err {
+            crate::AppError::Conflict(msg) => assert!(
+                msg.contains("leftover recovery files"),
+                "unexpected refusal message: {msg}"
+            ),
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        assert_eq!(
+            std::fs::read(&keystore).unwrap(),
+            b"orphaned keystore bytes",
+            "the orphaned keystore must not be deleted or rewritten"
+        );
+        assert_eq!(
+            std::fs::read(&audit).unwrap(),
+            b"orphaned audit log bytes",
+            "the orphaned audit log must not be deleted or rewritten"
+        );
+        assert!(
+            !db_path.exists(),
+            "a refused setup must not create a database"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PLAN §7.5: a restore journal beside the DB means an interrupted
+    /// generation — setup must refuse (never mint a fresh DB over it) and
+    /// leave the journal and everything else in place.
+    #[test]
+    fn setup_refuses_when_restore_journal_present() {
+        let dir = unique_test_dir("setup-journal");
+        let db_path = dir.join("paintkiduakan.db");
+        let journal =
+            crate::backup_v2::journal::journal_path_for(&db_path);
+        std::fs::write(&journal, b"{torn").unwrap();
+
+        let state = AppState::default();
+        let err = first_launch_setup_at_path(
+            &state,
+            &db_path,
+            "123456".to_string(),
+            "a-recovery-passphrase".to_string(),
+            "Shop".to_string(),
+            "Addr".to_string(),
+            "+919876543210".to_string(),
+            None,
+        )
+        .expect_err("setup must refuse when a restore journal is present");
+
+        match err {
+            crate::AppError::Conflict(msg) => assert!(
+                msg.contains("restore journal"),
+                "unexpected refusal message: {msg}"
+            ),
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        assert!(
+            !db_path.exists(),
+            "a refused setup must not create a database"
+        );
+        assert_eq!(
+            std::fs::read(&journal).unwrap(),
+            b"{torn",
+            "the journal must be preserved for forensics"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regression (F-04): the fail-closed refusal only applies when leftover
+    /// recovery files are present. An ordinary fresh setup on a clean
+    /// directory must still work end to end.
+    #[test]
+    fn setup_on_a_clean_directory_still_creates_the_install() {
+        let dir = unique_test_dir("setup-clean");
+        let db_path = dir.join("paintkiduakan.db");
+
+        let state = AppState::default();
+        // The keystore probe is deliberately not used here: it writes a fixed
+        // keychain id, so parallel tests race each other into skipping. The
+        // setup itself keys by its own path.
+        let session = match first_launch_setup_at_path(
+            &state,
+            &db_path,
+            "123456".to_string(),
+            "a-recovery-passphrase".to_string(),
+            "Shop".to_string(),
+            "Addr".to_string(),
+            "+919876543210".to_string(),
+            None,
+        ) {
+            Ok(session) => session,
+            Err(e) => {
+                // Sealing the keystore needs an OS keyring that hands the
+                // secret back. A headless box or a locked Keychain has none —
+                // an environment fact, not a regression.
+                assert!(
+                    e.to_string().contains("keyring"),
+                    "a clean directory must still set up: {e}"
+                );
+                eprintln!("keyring cannot hold a secret here — skipping");
+                std::fs::remove_dir_all(&dir).ok();
+                return;
+            }
+        };
+
+        assert!(!session.locked, "the fresh setup must leave the app unlocked");
+        assert!(db_path.exists(), "the database must be created");
+        assert!(
+            db_path.with_extension("keystore").exists(),
+            "the keystore sidecar must be created"
         );
 
         std::fs::remove_dir_all(&dir).ok();

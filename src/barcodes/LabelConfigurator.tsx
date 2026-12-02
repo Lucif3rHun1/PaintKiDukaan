@@ -66,7 +66,7 @@ export function LabelConfigurator({
 
   return (
     <Card depth="flat" className="space-y-3 bg-surface-sunken p-3">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between border-b border-border pb-2">
         <span className="text-xs font-semibold text-foreground">
           Label configurator
           <span className="ml-1.5 font-normal text-muted-foreground">{cellWmm} × {heightMm} mm</span>

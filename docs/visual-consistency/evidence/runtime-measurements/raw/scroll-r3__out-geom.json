@@ -1,0 +1,27 @@
+[
+  {
+    "name": "r3-brands-geom-bottom",
+    "file": "/private/var/folders/0z/w045n5q55416kc7_zpn172yw0000gn/T/opencode/scroll-r3/shots/r3-brands-geom-bottom.png",
+    "pre": "ok",
+    "eval": "{\"mainRect\":[56,800],\"scrollTop\":358,\"elementsInDom\":54,\"visibleInViewport\":42,\"firstEl\":[\"H1\",\"Catalog lists\",-274],\"lastEl\":[\"BUTTON\",\"Deactivate\",691],\"bodyTextTail\":\"generated barcodes (e.g. AP + ACE + 001 → APACE001). The next-sequence counter increments atomically each time a new item uses auto-generation under this brand.\"}",
+    "hash": "#/settings/catalog/catalog",
+    "theme": "light",
+    "len": 1566,
+    "text": "PaintKiDukaan Dashboard Alt+1 Counter Sales Alt+2 Returns Alt+9 Inward Alt+3 Day Close Parties Customers Alt+4 Vendors Alt+8 Stock Items Alt+7 Shade formulas Barcode labels Alt+0 Reports Reports Alt+5 Stock Outstanding Admin Settings Alt+6 Health Logs O Owner Owner \"LOCAL TEST SHOP\" · Owner New sale Ctrl+N Never backed up Backup status Never backed up Shop Shop info Catalog Catalog lists Hardware ",
+    "locked": false,
+    "sw": 1280,
+    "cw": 1280
+  },
+  {
+    "name": "r3-brands-geom-top",
+    "file": "/private/var/folders/0z/w045n5q55416kc7_zpn172yw0000gn/T/opencode/scroll-r3/shots/r3-brands-geom-top.png",
+    "eval": "{\"mainRect\":[56,800],\"scrollTop\":0,\"elementsInDom\":54,\"visibleInViewport\":36,\"firstEl\":[\"H1\",\"Catalog lists\",84],\"lastEl\":[\"BUTTON\",\"Deactivate\",1049],\"bodyTextTail\":\"generated barcodes (e.g. AP + ACE + 001 → APACE001). The next-sequence counter increments atomically each time a new item uses auto-generation under this brand.\"}",
+    "hash": "#/settings/catalog/catalog",
+    "theme": "light",
+    "len": 1566,
+    "text": "PaintKiDukaan Dashboard Alt+1 Counter Sales Alt+2 Returns Alt+9 Inward Alt+3 Day Close Parties Customers Alt+4 Vendors Alt+8 Stock Items Alt+7 Shade formulas Barcode labels Alt+0 Reports Reports Alt+5 Stock Outstanding Admin Settings Alt+6 Health Logs O Owner Owner \"LOCAL TEST SHOP\" · Owner New sale Ctrl+N Never backed up Backup status Never backed up Shop Shop info Catalog Catalog lists Hardware ",
+    "locked": false,
+    "sw": 1280,
+    "cw": 1280
+  }
+]

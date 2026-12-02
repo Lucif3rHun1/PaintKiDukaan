@@ -1,0 +1,4 @@
+[
+ {"name":"engine-percent-cases","url":"data:text/html,<body style='margin:0'><div id='a' style='height:400px'><div id='a1' style='height:100%'><div style='height:900px'>x</div></div></div><div style='display:flex;height:300px'><div id='b' style='flex:1 1 0;min-height:0'><div id='b1' style='height:100%'><div style='height:900px'>y</div></div></div></div><div style='display:flex;height:200px;align-items:stretch'><div id='c' style='flex:1'><div id='c1' style='height:100%'><div style='height:900px'>z</div></div></div></div></body>","w":800,"h":600,"wait":800,
+  "eval":"(()=>JSON.stringify({blockParent400_childPct:document.getElementById('a1').getBoundingClientRect().height,stretchedFlexParent300_childPct:document.getElementById('b1').getBoundingClientRect().height,stretchedFlexParent200_childPct_noMinH:document.getElementById('c1').getBoundingClientRect().height,spec:'400 / 300 / 200'}))()"}
+]

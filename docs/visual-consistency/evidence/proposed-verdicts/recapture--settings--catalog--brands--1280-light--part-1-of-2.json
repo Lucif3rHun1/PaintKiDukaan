@@ -1,0 +1,18 @@
+{
+  "score": 78,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Count badge '2' on Locations tab overlaps 'Customer types' label (-8).",
+    "Long brand names truncate: 'Birla Op…', 'Indi …Paints', 'Jens … Nicholson' (-6).",
+    "Brands table ends near x≈1108 of 1256px content width; does not fill the content width (-4).",
+    "Edit prefix and Deactivate buttons cramped in a narrow action column (-4)."
+  ],
+  "suggestions": [
+    "Give the tab count pill its own gap/min-width so it does not overlap the label.",
+    "Give the name column a min width or wrap; keep full name reachable.",
+    "Set the brands DataTable to full content width.",
+    "Give the action column room for both buttons with a clear gap."
+  ],
+  "reasoning": "PROVISIONAL, Obscura; DESIGN.md consistency only. Table rows, sidebar rail and typography are consistent. Score covers the top image only; bottom-of-page state is not captured (see Key finding 1). PROPOSAL ONLY, not canonical. Designer rubric baseline 100 (prior canonical rubric 90); visual-verdict skill denied, so DESIGN.md rubric used; marked UNACCEPTED, pending Verifier reconciliation. Source-file check: this image is byte-identical to part-2-of-2 (SHA-256 5585d903...f70); the score applies to this image only and is the top viewport."
+}

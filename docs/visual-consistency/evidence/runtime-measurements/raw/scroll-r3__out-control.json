@@ -1,0 +1,39 @@
+[
+  {
+    "name": "control-percent-stretched",
+    "file": "/private/var/folders/0z/w045n5q55416kc7_zpn172yw0000gn/T/opencode/scroll-r3/control-shots/control-percent-stretched.png",
+    "eval": "{\"a1\":400,\"b1\":900,\"c1\":900,\"expect\":{\"a1\":400,\"b1\":300,\"c1\":200}}",
+    "hash": "",
+    "theme": null,
+    "len": 5,
+    "text": "x y z",
+    "locked": false,
+    "sw": 800,
+    "cw": 800
+  },
+  {
+    "name": "control-scroll-paint-top",
+    "file": "/private/var/folders/0z/w045n5q55416kc7_zpn172yw0000gn/T/opencode/scroll-r3/control-shots/control-scroll-paint-top.png",
+    "eval": "{\"scrollTop\":0,\"clientH\":400,\"scrollH\":800}",
+    "hash": "",
+    "theme": null,
+    "len": 79,
+    "text": "top stripe (red) middle stripe (green) bottom stripe (blue) end stripe (yellow)",
+    "locked": false,
+    "sw": 800,
+    "cw": 800
+  },
+  {
+    "name": "control-scroll-paint-after",
+    "file": "/private/var/folders/0z/w045n5q55416kc7_zpn172yw0000gn/T/opencode/scroll-r3/control-shots/control-scroll-paint-after.png",
+    "pre": "scrollTop=400",
+    "eval": "{\"scrollTop\":400,\"clientH\":400,\"scrollH\":800}",
+    "hash": "",
+    "theme": null,
+    "len": 79,
+    "text": "top stripe (red) middle stripe (green) bottom stripe (blue) end stripe (yellow)",
+    "locked": false,
+    "sw": 800,
+    "cw": 800
+  }
+]

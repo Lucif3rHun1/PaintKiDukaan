@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Amber attention alert correct"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Status row, recovery password and targets clear."
+}

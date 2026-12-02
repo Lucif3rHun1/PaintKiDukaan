@@ -130,6 +130,36 @@ export const cmdUpdateApply = () => invoke<void>("cmd_update_apply");
 export const cmdCurrentTarget = () => invoke<string>("cmd_current_target");
 export const cmdQuitApp = () => invoke<void>("cmd_quit_app");
 
+/** Bounds for the safety-settings timeout slider; also the bounds a stored value must satisfy. */
+const SECURITY_POLICY_TIMEOUT_MIN = 1;
+const SECURITY_POLICY_TIMEOUT_MAX = 30;
+
+/**
+ * Fail-safe defaults for the safety policy: automatic deletion off, shortest valid
+ * delay, and the lock response (the backend's own absent-key fallback).
+ */
+const SECURITY_POLICY_DEFAULTS = {
+  wipe_on_duress: false,
+  wipe_timeout_minutes: 1,
+  hostile_response: "lock",
+} as const;
+
+/**
+ * Decode one stored setting value. The backend returns the JSON encoding of the
+ * stored value, or "" for an absent key. Absent, blank, or malformed input yields
+ * undefined so the caller can fall back to a safe default instead of coercing it.
+ */
+function decodeStoredValue(raw: string | null): unknown {
+  if (typeof raw !== "string") return undefined;
+  const text = raw.trim();
+  if (text === "") return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
 export const ipc = {
   appBootstrap: () => invoke<Bootstrap>("app_bootstrap"),
   wipeAndReset: () => invoke<void>("wipe_and_reset"),
@@ -193,15 +223,30 @@ export const ipc = {
     }),
 
   listBackupTargets: () => invoke<BackupTarget[]>("list_targets"),
-  backupNow: (passphrase: string) =>
-    invoke<BackupMetadata>("backup_now", { passphrase }),
+  backupNow: (passphrase: string, ownerPin: string) =>
+    invoke<BackupMetadata>("backup_now", { passphrase, owner_pin: ownerPin }),
   restore: (path: string, passphrase: string) =>
     invoke<void>("restore", { path, passphrase }),
   testRestore: (path: string, passphrase: string) =>
     invoke<TestRestoreResult>("test_restore", { path, passphrase }),
   backupStatus: () => invoke<BackupStatus>("backup_status"),
-  restoreIntoFirstLaunch: (envelopePath: string, passphrase: string) =>
-    invoke<void>("restore_into_first_launch", { path: envelopePath, passphrase }),
+  restoreIntoFirstLaunch: (envelopePath: string, passphrase: string, newPin?: string) =>
+    // `new_pin` is EXPECTED (lane B adds it to `restore_into_first_launch`
+    // for the fresh-install new-owner-PIN wrap, PLAN §4.1/D3). It is sent
+    // today so the call matches once B lands; the current backend refuses
+    // before reading it, so nothing is silently dropped on a success path.
+    invoke<void>("restore_into_first_launch", {
+      path: envelopePath,
+      passphrase,
+      ...(newPin === undefined ? null : { new_pin: newPin }),
+    }),
+  /**
+   * EXPECTED (lane B): counter-aware owner-PIN check for the
+   * existing-install restore (PLAN §4.1: `verify_owner_pin` shares the
+   * session lockout budget). Not yet registered on the backend — calls fail
+   * clearly until B lands, and the parent reconciles after both lanes.
+   */
+  verifyOwnerPin: (pin: string) => invoke<void>("verify_owner_pin", { pin }),
   pickBackupFile: () => invoke<string | null>("cmd_pick_backup_file"),
   discoverSystemPrinters: () => invoke<DiscoveredPrinter[]>("discover_system_printers"),
   printEscPosReceipt: (printerName: string, receiptData: Record<string, unknown>) =>
@@ -238,24 +283,65 @@ export const ipc = {
   scanTarget: () => invoke<string>("scan_target"),
 
   // Security policy (persisted via get_setting/set_setting)
+  //
+  // get_setting returns the JSON encoding of the stored value, or "" for an absent
+  // key, so every stored value arrives as text. Decode it strictly: absent,
+  // malformed, mistyped, or out-of-range values fall back to a safe default
+  // instead of being coerced (Boolean("false") was true, Number("") was 0).
+  //
+  // Release safety policy: automatic deletion is unavailable. The effective policy
+  // never arms wipe_on_duress and never reports the destructive "wipe" response,
+  // whatever a legacy stored value says. The backend enforces the same rule on its
+  // side; this only keeps the settings screen truthful.
   getSecurityPolicy: async (): Promise<SecurityPolicy> => {
-    const [wipeOnDuressRaw, wipeTimeoutRaw, hostileRaw] = await Promise.all([
-      ipc.getSetting("security.wipe_on_duress"),
+    // The stored deletion flag is not read: the effective policy never arms deletion,
+    // so a legacy stored "true" cannot leak into the UI or into a save.
+    const [wipeTimeoutRaw, hostileRaw] = await Promise.all([
       ipc.getSetting("security.wipe_timeout_minutes"),
       ipc.getSetting("security.hostile_response"),
     ]);
+    const timeout = decodeStoredValue(wipeTimeoutRaw);
+    const hostile = decodeStoredValue(hostileRaw);
     return {
-      wipe_on_duress: Boolean(wipeOnDuressRaw ?? true),
-      wipe_timeout_minutes: Number(wipeTimeoutRaw ?? 5),
-      hostile_response: hostileRaw === "warn" || hostileRaw === "wipe"
-        ? (hostileRaw as "warn" | "wipe")
-        : "lock",
+      wipe_on_duress: SECURITY_POLICY_DEFAULTS.wipe_on_duress,
+      wipe_timeout_minutes:
+        typeof timeout === "number" &&
+        Number.isInteger(timeout) &&
+        timeout >= SECURITY_POLICY_TIMEOUT_MIN &&
+        timeout <= SECURITY_POLICY_TIMEOUT_MAX
+          ? timeout
+          : SECURITY_POLICY_DEFAULTS.wipe_timeout_minutes,
+      hostile_response:
+        hostile === "warn" || hostile === "lock"
+          ? hostile
+          : SECURITY_POLICY_DEFAULTS.hostile_response,
     };
   },
-  updateSecurityPolicy: (policy: SecurityPolicy) =>
-    Promise.all([
-      ipc.setSetting("security.wipe_on_duress", policy.wipe_on_duress),
-      ipc.setSetting("security.wipe_timeout_minutes", policy.wipe_timeout_minutes),
+  updateSecurityPolicy: async (policy: SecurityPolicy): Promise<void> => {
+    // Reject invalid input instead of coercing it: this screen may not arm
+    // automatic deletion, may not pick the destructive response, and may not
+    // store a timeout outside the slider range.
+    if (policy.wipe_on_duress) {
+      throw new Error("Automatic deletion is unavailable in this release and cannot be enabled.");
+    }
+    if (policy.hostile_response !== "warn" && policy.hostile_response !== "lock") {
+      throw new Error('Emergency response must be "warn" or "lock"; the delete response is unavailable.');
+    }
+    const timeout = policy.wipe_timeout_minutes;
+    if (
+      !Number.isInteger(timeout) ||
+      timeout < SECURITY_POLICY_TIMEOUT_MIN ||
+      timeout > SECURITY_POLICY_TIMEOUT_MAX
+    ) {
+      throw new Error(
+        `Delete timeout must be a whole number between ${SECURITY_POLICY_TIMEOUT_MIN} and ${SECURITY_POLICY_TIMEOUT_MAX} minutes.`,
+      );
+    }
+    await Promise.all([
+      // Always false: the stored flag is disarmed even if an older release left it on.
+      ipc.setSetting("security.wipe_on_duress", false),
+      ipc.setSetting("security.wipe_timeout_minutes", timeout),
       ipc.setSetting("security.hostile_response", policy.hostile_response),
-    ]).then(() => {}),
+    ]);
+  },
 };

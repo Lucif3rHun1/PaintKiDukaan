@@ -1,0 +1,16 @@
+{
+  "score": 78,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Metric row spacing gap between metric cards.",
+    "Long name truncated in a card.",
+    "Content cut off at the bottom of the 1280x800 first viewport."
+  ],
+  "suggestions": [
+    "Measure metric card gaps against the shared spacing scale before any change.",
+    "Check truncation with a long-name fixture and decide between wrap and full name on hover or detail.",
+    "Confirm the cutoff with a scroll capture; do not treat the first viewport as the full page."
+  ],
+  "reasoning": "PROVISIONAL Designer review of a viewed capture; internal DESIGN.md consistency only; first viewport only (full-page unsupported); WCAG contrast unmeasured; engine (Obscura vs Tauri WebView) difference unverified. Low score is not acceptance of broken UI. Business tab, light theme, 1280x800. Scores the visible region only. Capture file: evidence/captures/dashboard--business--1280-light.png."
+}

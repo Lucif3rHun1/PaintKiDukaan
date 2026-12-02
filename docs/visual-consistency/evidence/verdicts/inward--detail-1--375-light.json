@@ -1,0 +1,17 @@
+{
+  "score": 56,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Items table squeezed: Item column wraps 5 lines; Qty and Cost sub-lines crowded (-20)",
+    "Print labels button under 44px (-4)",
+    "Sub-lines like 'Visual QA Carton × 12' crushed (-6)",
+    "Top nav labels clipped (-4)"
+  ],
+  "suggestions": [
+    "Item row as stacked card at 375",
+    "44px action buttons",
+    "Nav fallback"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Vendor card and totals stacking correct. Deductions -34."
+}

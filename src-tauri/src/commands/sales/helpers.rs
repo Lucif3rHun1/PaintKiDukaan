@@ -1,11 +1,11 @@
 //! Shared sales types, cart math, row mappers, and stock helpers.
+use crate::commands::_stock_movements::{insert_stock_movement, StockMovementKind};
+use crate::commands::customers;
+use crate::error::AppError;
 use chrono::{Local, NaiveDate};
 use rusqlite::params;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use crate::commands::_stock_movements::{insert_stock_movement, StockMovementKind};
-use crate::commands::customers;
-use crate::error::AppError;
 
 // -----------------------------------------------------------------------------
 // Public types (Tauri command arguments / return values).
@@ -18,7 +18,7 @@ pub struct Sale {
     pub customer_id: Option<i64>,
     pub customer_name: Option<String>,
     pub date: String,
-    pub status: String, // "quotation" | "final"
+    pub status: String, // "quotation" | "final" | "fbill" | "held"
     pub subtotal: i64,
     pub bill_discount: i64,
     pub total: i64,
@@ -43,7 +43,7 @@ pub struct Sale {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SaleItem {
-    pub id: i64, // sale_items primary key (for returns FK)
+    pub id: i64,      // sale_items primary key (for returns FK)
     pub kind: String, // "item" | "formula"
     pub item_id: Option<i64>,
     pub formula_id: Option<i64>,
@@ -127,11 +127,15 @@ pub enum SaleError {
     MustAcknowledgeFlag,
     #[error("quotation not found: {0}")]
     QuotationNotFound(i64),
+    #[error("held bill not found: {0}")]
+    HeldNotFound(i64),
+    #[error("only held bills can be resumed or discarded (sale {0} is {1})")]
+    NotAHeldBill(i64, String),
     #[error("only quotations can be converted (sale {0} is {1})")]
     NotAQuotation(i64, String),
     #[error("quotation {quotation_id} was already converted to bill #{sale_id}")]
     AlreadyConverted { quotation_id: i64, sale_id: i64 },
-    #[error("invalid kind: {0} (expected 'quotation', 'final', or 'fbill')")]
+    #[error("invalid kind: {0} (expected 'quotation', 'final', 'fbill', or 'held')")]
     InvalidKind(String),
     #[error("insufficient stock for item '{item_name}' (id={item_id}): available {available}, need {requested}")]
     InsufficientStock {
@@ -161,6 +165,8 @@ impl From<SaleError> for AppError {
             | SaleError::ModesSumMismatch { .. }
             | SaleError::MustAcknowledgeFlag
             | SaleError::QuotationNotFound(_)
+            | SaleError::HeldNotFound(_)
+            | SaleError::NotAHeldBill(_, _)
             | SaleError::NotAQuotation(_, _)
             | SaleError::AlreadyConverted { .. }
             | SaleError::InvalidKind(_) => AppError::Validation(e.to_string()),
@@ -193,7 +199,9 @@ pub fn line_value(line: &CartLine) -> i64 {
 }
 
 pub fn cart_subtotal(lines: &[CartLine]) -> i64 {
-    lines.iter().fold(0i64, |acc, l| acc.saturating_add(line_value(l)))
+    lines
+        .iter()
+        .fold(0i64, |acc, l| acc.saturating_add(line_value(l)))
 }
 
 pub fn cart_total(lines: &[CartLine], bill_discount: i64) -> i64 {
@@ -260,7 +268,9 @@ pub fn validate_payment_modes(modes: &[PaymentSplit]) -> Result<(), usize> {
 }
 
 pub fn modes_sum(modes: &[PaymentSplit]) -> i64 {
-    modes.iter().fold(0i64, |acc, m| acc.saturating_add(m.amount))
+    modes
+        .iter()
+        .fold(0i64, |acc, m| acc.saturating_add(m.amount))
 }
 
 /// Validate paid_amount against the credit rule. Returns Ok(()) or an error.
@@ -392,7 +402,6 @@ pub(crate) fn now_epoch_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-
 // -----------------------------------------------------------------------------
 // Stock deduction (item line or formula base item).
 // -----------------------------------------------------------------------------
@@ -406,7 +415,12 @@ pub struct StockLineRef<'a> {
 
 impl<'a> From<&'a CartLine> for StockLineRef<'a> {
     fn from(l: &'a CartLine) -> Self {
-        Self { kind: l.kind.as_str(), item_id: l.item_id, formula_id: l.formula_id, qty: l.qty }
+        Self {
+            kind: l.kind.as_str(),
+            item_id: l.item_id,
+            formula_id: l.formula_id,
+            qty: l.qty,
+        }
     }
 }
 
@@ -507,7 +521,8 @@ fn deduct_item_stock(
     let available: f64 = tx
         .query_row(
             "SELECT COALESCE(SUM(qty), 0.0) FROM stock_balances WHERE item_id = ?1",
-            params![item_id], |r| r.get(0),
+            params![item_id],
+            |r| r.get(0),
         )
         .unwrap_or(0.0);
     if available < requested {
@@ -517,14 +532,28 @@ fn deduct_item_stock(
                 params![item_id], |r| r.get(0),
             )
             .unwrap_or_else(|_| "unknown".into());
-        return Err(SaleError::InsufficientStock { item_id, item_name, available, requested });
+        return Err(SaleError::InsufficientStock {
+            item_id,
+            item_name,
+            available,
+            requested,
+        });
     }
     // One timestamp for the whole line: the split is a bookkeeping detail, not
     // several picks at different moments.
     let created_at = now_epoch_ms();
     for (location_id, qty) in plan_stock_picks(tx, item_id, requested, fallback_location)? {
-        insert_stock_movement(tx, item_id, location_id, -qty,
-            StockMovementKind::Sale, Some(sale_id), None, created_at, user_id)?;
+        insert_stock_movement(
+            tx,
+            item_id,
+            location_id,
+            -qty,
+            StockMovementKind::Sale,
+            Some(sale_id),
+            None,
+            created_at,
+            user_id,
+        )?;
     }
     Ok(())
 }
@@ -545,9 +574,11 @@ pub fn deduct_stock_for_line(
             // None — a NULL in an existing row raised InvalidColumnType and
             // failed the whole sale. Read the column as nullable, then flatten.
             let base_item_id: Option<i64> = tx
-                .query_row("SELECT base_item_id FROM formulas WHERE id = ?1", params![fid], |r| {
-                    r.get::<_, Option<i64>>(0)
-                })
+                .query_row(
+                    "SELECT base_item_id FROM formulas WHERE id = ?1",
+                    params![fid],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
                 .optional()?
                 .flatten();
             if let Some(base_id) = base_item_id {

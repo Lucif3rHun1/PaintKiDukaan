@@ -1,0 +1,72 @@
+{
+  "status": "DONE",
+  "fresh": {
+    "hash": "#/__security/first-launch",
+    "heads": [
+      "PaintKiDukaan",
+      "PaintKiDukaan"
+    ],
+    "tauriInternals": "undefined",
+    "tauriGlobal": "undefined"
+  },
+  "pathLen": 31,
+  "before": {
+    "heading": "Restore from backup",
+    "formFieldCount": 1,
+    "formFieldTypes": [
+      "password"
+    ],
+    "submitButtonCount": 0,
+    "submitButtonText": [],
+    "restoreFinalButtonPresent": false,
+    "activeElement": "BODY",
+    "tauriInternals": "undefined",
+    "tauriGlobal": "undefined"
+  },
+  "barrierInstalled": true,
+  "passLen": 31,
+  "atPass": {
+    "heading": "Restore from backup",
+    "formFieldCount": 1,
+    "formFieldTypes": [
+      "password"
+    ],
+    "submitButtonCount": 0,
+    "submitButtonText": [],
+    "restoreFinalButtonPresent": false,
+    "activeElement": "restorePassphrase",
+    "tauriInternals": "undefined",
+    "tauriGlobal": "undefined"
+  },
+  "enterSent": "keyDown+keyUp Enter via Input.dispatchKeyEvent",
+  "records": [
+    {
+      "eventTrusted": false,
+      "submitterTag": null,
+      "activeElementType": "INPUT:password",
+      "inputBlockingCount": 1,
+      "currentHeading": "Restore from backup",
+      "restoreFinalButtonPresent": false,
+      "phase": 1
+    }
+  ],
+  "after": {
+    "heading": "Restore from backup",
+    "formFieldCount": 1,
+    "formFieldTypes": [
+      "password"
+    ],
+    "submitButtonCount": 0,
+    "submitButtonText": [],
+    "restoreFinalButtonPresent": false,
+    "activeElement": "restorePassphrase",
+    "tauriInternals": "undefined",
+    "tauriGlobal": "undefined"
+  },
+  "network": [
+    [
+      "127.0.0.1:1420",
+      286
+    ]
+  ]
+}

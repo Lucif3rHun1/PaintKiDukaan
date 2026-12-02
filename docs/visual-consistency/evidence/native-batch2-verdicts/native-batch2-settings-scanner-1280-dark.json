@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. F9 save and F6 fire scan are distinct actions (HardwareSettings.tsx:313-314)"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Scanner fields, terminator and manual test clear."
+}

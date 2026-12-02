@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ElementType, ReactNode } from "react";
 import { Card } from "./Card";
 import { EmptyState } from "./EmptyState";
 import { LoadError } from "./LoadError";
@@ -32,7 +32,7 @@ export interface TopItemsCardProps {
   /** Header action slot (right-aligned in card header) */
   headerAction?: ReactNode;
   /** Empty state shown when items array is empty (after loading). `primary` is its action, e.g. a create link. */
-  emptyState?: { icon?: ReactNode; title: string; description?: string; primary?: ReactNode };
+  emptyState?: { icon?: ElementType<{ className?: string }> | ReactNode; title: string; description?: string; primary?: ReactNode };
   /** Query error. With no items: "Couldn't load" + Retry instead of the empty state. With cached items: a "Couldn't refresh" note. */
   error?: unknown;
   onRetry?: () => void;

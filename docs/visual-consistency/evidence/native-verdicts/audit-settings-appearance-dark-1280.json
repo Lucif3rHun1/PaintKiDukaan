@@ -1,0 +1,13 @@
+{
+  "score": 87,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Page H1 'Appearance' and card title 'Appearance' repeat",
+    "Selected System card border and tint are clear"
+  ],
+  "suggestions": [
+    "Remove card title or rename it to a section label"
+  ],
+  "reasoning": "Option cards are clear; heading duplication is the only issue."
+}

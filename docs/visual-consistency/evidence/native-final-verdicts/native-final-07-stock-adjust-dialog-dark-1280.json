@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Empty Qty and unset Reason are required-state values, not defects"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Location, Add/Remove/Set radio, Qty, Reason and Cancel/Save hierarchy clear; Godown 25 pcs context visible."
+}

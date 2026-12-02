@@ -22,6 +22,8 @@ export function MasterHealthPage() {
   const data = health.data;
   const overallVariant = data?.overall === "ok" ? "success" : data?.overall === "warn" ? "warning" : "danger";
   const overallLabel = data?.overall === "ok" ? "Healthy" : data?.overall === "warn" ? "Attention needed" : "Action required";
+  // The backend reports "unknown" when a probe cannot read the value; show that as a state, not a raw token.
+  const notDetected = (value: string) => (value.trim().toLowerCase() === "unknown" ? "Not detected" : value);
 
   return (
     <div className="space-y-3 text-sm">
@@ -69,7 +71,7 @@ export function MasterHealthPage() {
 
             <HealthSection title="Application">
               <Row k="Version" v={data.app.version} />
-              <Row k="Browser engine" v={data.app.webview2} />
+              <Row k="Browser engine" v={notDetected(data.app.webview2)} />
               <Row k="Database engine" v={data.app.sqlcipher} />
               <Row k="Last backup" v={data.app.last_backup} />
               <Row k="Last test restore" v={data.app.last_test_restore} />
@@ -77,7 +79,7 @@ export function MasterHealthPage() {
             </HealthSection>
 
             <HealthSection title="System">
-              <Row k="Drive protection (C:)" v={data.system.bitlocker_c_drive} />
+              <Row k="Drive protection (C:)" v={notDetected(data.system.bitlocker_c_drive)} />
               <Row k="Disk free (GB)" v={data.system.disk_free_gb?.toFixed(1) ?? "—"} />
               <Row k="Sleep prevented" v={data.system.sleep_prevented ? "yes" : "no"} />
               <Row k="Auto-lock policy" v={data.system.auto_lock_policy} />

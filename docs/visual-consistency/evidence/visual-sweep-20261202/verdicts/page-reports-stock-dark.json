@@ -1,0 +1,13 @@
+{
+  "score": 93,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "Group name truncated '(uncatego\u2026' in By group panel"
+  ],
+  "suggestions": [
+    "Widen group column or ellipse with tooltip"
+  ],
+  "reasoning": "Reports Stock tab: search, item row 25 pcs, totals. Matches nav-Stock view (shared route).",
+  "screenshot": "/tmp/pkb-vis/page-reports-stock-dark.png"
+}

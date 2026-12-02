@@ -6,10 +6,11 @@
 //! tests run against a real SQLCipher database with the production
 //! `schema_final` applied — see `common.rs` for the shared fixture.
 
-
 use crate::common::*;
 use paintkiduakan_lib::commands::item_ledger;
-use paintkiduakan_lib::commands::purchases::{self, create_inward, InwardLine, NewPurchase, PurchaseError};
+use paintkiduakan_lib::commands::purchases::{
+    self, create_inward, InwardLine, NewPurchase, PurchaseError,
+};
 
 // ---- cmd_create_inward (happy) -------------------------------------------
 
@@ -62,7 +63,9 @@ fn create_inward_with_vendor_inserts_purchase_lines_and_stock_movements() {
     // one `purchase` movement per line. (No sale movements yet on this
     // inventory because seed_initial_stock uses an opening-stock inward
     // whose movement kind is also `purchase` — see below.)
-    let moves = item_ledger::item_ledger(&fx.db, ITEM_RED_ID, None, true, 50, 0).expect("moves").rows;
+    let moves = item_ledger::item_ledger(&fx.db, ITEM_RED_ID, None, true, 50, 0)
+        .expect("moves")
+        .rows;
     let purchase_moves: i64 = moves
         .iter()
         .filter(|m| m.kind == "purchase")
@@ -365,14 +368,20 @@ fn record_vendor_payment_is_owner_only() {
     // The Tauri command body does `require_role(&user, &[Role::Owner])?`; the
     // gate helper rejects Cashier / Stocker at the role layer.
     let fx = setup();
-    let res_cashier =
-        paintkiduakan_lib::session::require_role(&fx.cashier, &[paintkiduakan_lib::session::Role::Owner]);
+    let res_cashier = paintkiduakan_lib::session::require_role(
+        &fx.cashier,
+        &[paintkiduakan_lib::session::Role::Owner],
+    );
     assert!(res_cashier.is_err());
-    let res_stocker =
-        paintkiduakan_lib::session::require_role(&fx.stocker, &[paintkiduakan_lib::session::Role::Owner]);
+    let res_stocker = paintkiduakan_lib::session::require_role(
+        &fx.stocker,
+        &[paintkiduakan_lib::session::Role::Owner],
+    );
     assert!(res_stocker.is_err());
-    let res_owner =
-        paintkiduakan_lib::session::require_role(&fx.owner, &[paintkiduakan_lib::session::Role::Owner]);
+    let res_owner = paintkiduakan_lib::session::require_role(
+        &fx.owner,
+        &[paintkiduakan_lib::session::Role::Owner],
+    );
     assert!(res_owner.is_ok());
 }
 

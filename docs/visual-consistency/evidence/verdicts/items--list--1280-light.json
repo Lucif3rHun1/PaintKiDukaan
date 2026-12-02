@@ -1,0 +1,14 @@
+{
+  "score": 52,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "ENGINE-ARTIFACT SUSPECT, not a confirmed app bug: the list body is empty although 1 item exists.",
+    "Select chevron is offset from the text baseline."
+  ],
+  "suggestions": [
+    "Verify list rendering with an allowed instrument before judging the empty body.",
+    "Measure select chevron offset against the shared Select recipe (Select.tsx)."
+  ],
+  "reasoning": "PROVISIONAL Designer review of a viewed capture; internal DESIGN.md consistency only; first viewport only (full-page unsupported); WCAG contrast unmeasured; engine (Obscura vs Tauri WebView) difference unverified. Low score is not acceptance of broken UI. Items list, light theme, 1280x800. Empty body is unverified and may be an engine artifact. Capture file: evidence/captures/items--list--1280-light.png."
+}

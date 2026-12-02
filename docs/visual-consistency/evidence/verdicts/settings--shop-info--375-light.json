@@ -1,0 +1,14 @@
+{
+  "score": 84,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Top nav labels clipped (-4)",
+    "Helper and banner text wraps 3 lines in warning card (-2)"
+  ],
+  "suggestions": [
+    "Nav fallback",
+    "Shorter banner copy"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Single column, full-width fields, scope selector at top match §5. Deductions -6."
+}

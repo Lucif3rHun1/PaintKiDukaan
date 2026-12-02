@@ -1,0 +1,19 @@
+[
+ {
+  "name": "r3-brands-wheel-bottom-wait6s-1280-light",
+  "url": "http://127.0.0.1:1420/#/settings/catalog/catalog?tab=brands",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "unlock": true,
+  "unlockWait": 6000,
+  "wheel": {
+   "x": 760,
+   "y": 600,
+   "deltaY": 3000,
+   "wait": 6000
+  },
+  "eval": "(()=>{const m=document.querySelector('main');const mr=m.getBoundingClientRect();const els=[...m.querySelectorAll('h1,h2,h3,button,label,input,table,tr,li,[role=row]')].filter(e=>e.getBoundingClientRect().height>0);const vis=els.filter(e=>{const r=e.getBoundingClientRect();return r.bottom>mr.top&&r.top<mr.bottom}).length;const first=els[0]?[els[0].tagName,(els[0].textContent||'').trim().slice(0,40),Math.round(els[0].getBoundingClientRect().top)]:null;const last=els.length?[els.at(-1).tagName,(els.at(-1).textContent||'').trim().slice(0,40),Math.round(els.at(-1).getBoundingClientRect().top)]:null;return JSON.stringify({mainRect:[Math.round(mr.top),Math.round(mr.bottom)],scrollTop:Math.round(m.scrollTop),elementsInDom:els.length,visibleInViewport:vis,firstEl:first,lastEl:last,bodyTextTail:(m.innerText||'').slice(-160)})})()"
+ }
+]

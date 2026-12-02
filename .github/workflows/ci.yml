@@ -74,6 +74,35 @@ jobs:
         run: cargo test --lib --tests
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
+      # The destructive-policy suite is #[ignore]d on purpose: every test in
+      # it refuses to run unless HOME points inside the system temp directory,
+      # so a real profile is never touched. The blocking step above skips
+      # them, so without this step the whole fail-closed policy would never be
+      # exercised in CI. The lib target is included for the same reason: the
+      # recovery end-to-end test drives the real first-launch command, which
+      # resolves the app-data dir from HOME and then wipes it, so it is
+      # #[ignore]d and refuses to run outside a temp-dir HOME. HOME moves; the
+      # toolchain and the cargo cache stay where they are (rustup looks for
+      # its toolchain under $HOME/.rustup).
+      - name: cargo test (isolated HOME - destructive-policy suite)
+        run: |
+          set -euo pipefail
+          # Capture the real toolchain and cargo cache BEFORE HOME moves:
+          # rustup resolves its toolchain under $HOME/.rustup, and bash applies
+          # the assignments left to right, so "${RUSTUP_HOME:-$HOME/.rustup}"
+          # inside the command would already see the sandboxed HOME.
+          ORIG_HOME="$HOME"
+          ORIG_RUSTUP_HOME="${RUSTUP_HOME:-$ORIG_HOME/.rustup}"
+          ORIG_CARGO_HOME="${CARGO_HOME:-$ORIG_HOME/.cargo}"
+          ISO_HOME="$(mktemp -d "${TMPDIR:-/tmp}/pkb-ci-home.XXXXXX")"
+          echo "isolated HOME: $ISO_HOME"
+          HOME="$ISO_HOME" \
+          RUSTUP_HOME="$ORIG_RUSTUP_HOME" \
+          CARGO_HOME="$ORIG_CARGO_HOME" \
+          XDG_DATA_HOME="$ISO_HOME/.local/share" \
+            cargo test --lib --test rust -- --ignored --test-threads=1
+        env:
+          TAURI_UPDATER_PUBKEY: "dGVzdA=="
       # poc_security is an audit PoC suite with INVERTED polarity: each test
       # asserts a vulnerability still reproduces, so a pass is bad news and a
       # failure means the finding was fixed. It is not a regression suite and

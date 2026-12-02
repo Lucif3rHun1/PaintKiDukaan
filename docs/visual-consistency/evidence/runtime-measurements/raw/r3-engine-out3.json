@@ -1,0 +1,14 @@
+[
+  {
+    "name": "engine-percent-cases",
+    "file": "r3-shots/engine-percent-cases.png",
+    "eval": "{\"blockParent400_childPct\":400,\"stretchedFlexParent300_childPct\":900,\"stretchedFlexParent200_childPct_noMinH\":900,\"spec\":\"400 / 300 / 200\"}",
+    "hash": "",
+    "theme": null,
+    "len": 5,
+    "text": "x y z",
+    "locked": false,
+    "sw": 800,
+    "cw": 800
+  }
+]

@@ -1,0 +1,12 @@
+{
+  "score": 88,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Customer name truncated 'Test Custome...' (polish, contained scroll)"
+  ],
+  "suggestions": [
+    "Flexible min-width on Customer column"
+  ],
+  "reasoning": "Financial columns Total, Paid, Balance visible."
+}

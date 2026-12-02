@@ -9,6 +9,12 @@ pub mod error;
 pub mod security;
 pub mod session;
 
+// Pure measurement math (exact rational arithmetic) — no DB, no commands.
+pub mod units;
+
+// Lane F — PKB2 pure byte codec (no callers until lane B activation).
+pub mod backup_v2;
+
 // Slice D — shell modules
 pub mod backup;
 pub mod hardening;
@@ -520,6 +526,11 @@ pub fn run() {
             commands::sales::cmd_sales_period_summary,
             commands::sales::cmd_sale_returns_period_summary,
             commands::sales::cmd_list_sale_payments,
+            commands::sales::cmd_park_sale,
+            commands::sales::cmd_list_held_bills,
+            commands::sales::cmd_get_held_bill,
+            commands::sales::cmd_convert_held_to_final,
+            commands::sales::cmd_delete_held_bill,
             commands::drafts::cmd_save_draft,
             commands::drafts::cmd_get_draft,
             commands::drafts::cmd_delete_draft,
@@ -559,6 +570,9 @@ pub fn run() {
             commands::reports::cmd_comparison_metrics,
             commands::reports::cmd_inventory_turnover,
             commands::reports::cmd_receivable_aging,
+            commands::analytics::cmd_customer_spend_ranking,
+            commands::analytics::cmd_category_mix,
+            commands::analytics::cmd_customer_history,
             // Sequences (Slice C)
             commands::sequences::cmd_mint_next_sale_no,
             commands::sequences::get_next_invoice_number,
@@ -579,6 +593,7 @@ pub fn run() {
             // Backup (Slice D)
             commands::backup::list_targets,
             commands::backup::backup_now,
+            commands::backup::verify_owner_pin,
             commands::backup::restore,
             commands::backup::restore_into_first_launch,
             commands::backup::test_restore,

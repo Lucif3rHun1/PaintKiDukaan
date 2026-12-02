@@ -1,0 +1,13 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Empty-state icon, copy and CTA are clear",
+    "Repeated 'New customer' CTA in header and empty state is acceptable"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Empty state matches shell pattern and uses EmptyState-style copy."
+}

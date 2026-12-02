@@ -76,6 +76,17 @@ describe("Shop settings state", () => {
     expect(await screen.findByDisplayValue("Paint House")).toBeInTheDocument();
   });
 
+  it("strips legacy JSON quotes when loading shop values", async () => {
+    getSetting.mockImplementation(async (key: string) => {
+      if (key === "shop_name") return '"Paint House"';
+      if (key === "address") return '"Main Road"';
+      return null;
+    });
+    render(<ShopInfoSettings />);
+    expect(await screen.findByDisplayValue("Paint House")).toBeInTheDocument();
+    expect(await screen.findByDisplayValue("Main Road")).toBeInTheDocument();
+  });
+
   it("stores the GSTIN uppercased", async () => {
     const user = userEvent.setup({ delay: null });
     render(<ShopInfoSettings />);

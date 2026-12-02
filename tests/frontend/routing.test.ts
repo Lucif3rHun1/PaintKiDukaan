@@ -15,6 +15,8 @@ const cases: ReadonlyArray<readonly [string, Route]> = [
   ["#/sales/new?restore=1", { tab: "sales", view: "new" }],
   ["#/sales/42", { tab: "sales", view: "detail", id: 42 }],
   ["#/sales/edit/42", { tab: "sales", view: "edit", id: 42 }],
+  ["#/sales/held", { tab: "sales", view: "held" }],
+  ["#/sales/held/42", { tab: "sales", view: "held-resume", id: 42 }],
   ["#/sales/return", { tab: "sales", view: "return-list" }],
   ["#/sales/return/new?preLink=42", { tab: "sales", view: "return-new" }],
   ["#/sales/return/new", { tab: "sales", view: "return-new" }],

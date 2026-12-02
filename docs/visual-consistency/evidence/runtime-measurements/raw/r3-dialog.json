@@ -1,0 +1,5 @@
+[
+ {"name":"r3-customers-payment-dialog-computed","url":"http://127.0.0.1:1420/#/customers/1","w":1280,"h":800,"theme":"light","wait":3500,"unlock":true,"unlockWait":6000,"allowLocked":false,
+  "pre":"(()=>{const els=[...document.querySelectorAll('button,[role=tab],a')].filter(x=>!x.closest('nav,aside')); const el=els.find(x=>x.textContent.trim().startsWith('Record payment')); if(!el) return 'NOT FOUND'; el.click(); return 'clicked'})()","postWait":2000,
+  "eval":"(()=>{const d=document.querySelector('dialog[open]');if(!d)return JSON.stringify({open:false,dialogs:document.querySelectorAll('dialog').length});const c=getComputedStyle(d);const b=getComputedStyle(d,'::backdrop');const r=d.getBoundingClientRect();return JSON.stringify({open:true,modal:d.matches(':modal'),rect:[Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)],position:c.position,top:c.top,transform:c.transform,margin:c.margin,inset:c.inset,backdropBg:b.backgroundColor,backdropDisplay:b.display,topLayer:d.matches(':modal')})})()"}
+]

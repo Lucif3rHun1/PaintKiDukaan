@@ -1,12 +1,12 @@
 //! Quotation create + convert-to-final.
-use rusqlite::params;
-use rusqlite::OptionalExtension;
+use super::helpers::*;
 use crate::commands::auth::AppState;
 use crate::commands::{customers, sequences};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
-use super::helpers::*;
+use rusqlite::params;
+use rusqlite::OptionalExtension;
 
 /// Create a quotation (no stock movements, no paid validation).
 pub fn create_quotation(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, SaleError> {
@@ -289,4 +289,3 @@ pub fn cmd_convert_quotation(
     let user_id = user.id;
     convert_quotation(db, user_id, req).map_err(AppError::from)
 }
-

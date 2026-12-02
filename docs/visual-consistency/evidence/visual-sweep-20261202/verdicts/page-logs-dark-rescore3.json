@@ -1,0 +1,1 @@
+{"score":95,"verdict":"pass","category_match":true,"differences":[],"suggestions":[],"reasoning":"Logs dark: header (Last 500 lines, 0 errors, 3 warnings) matches populated table and All entries tab; prior empty-table defect gone.","screenshot":"../page-logs-dark-rescore3.png"}

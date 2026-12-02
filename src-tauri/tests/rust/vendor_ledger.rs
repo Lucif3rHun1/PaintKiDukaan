@@ -2,7 +2,6 @@
 //!
 //! Covers `vendor_outstanding_impl` and `record_vendor_payment` flow.
 
-
 use crate::common::*;
 use paintkiduakan_lib::commands::vendor_ledger::vendor_outstanding_impl;
 

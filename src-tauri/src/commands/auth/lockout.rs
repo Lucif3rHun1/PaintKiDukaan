@@ -12,10 +12,8 @@ use chrono::{Duration, Utc};
 use crate::db::keywrap;
 use crate::error::AppError;
 
-use super::keystore::{
-    default_lockout_row, keystore_path, read_lockout_from_keystore, write_lockout_to_keystore,
-};
-use super::types::{AppState, Session, now_unix};
+use super::keystore::{default_lockout_row, read_lockout_from_keystore, write_lockout_to_keystore};
+use super::types::{now_unix, AppState, Session};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -77,7 +75,9 @@ pub(crate) fn max_failed_attempts(state: &AppState) -> u32 {
 /// Check whether the session has exceeded `SESSION_TIMEOUT_SECS` idle time.
 /// Returns `true` if the session should be auto-locked.
 pub(crate) fn is_session_expired(state: &AppState) -> bool {
-    let last = state.last_activity.load(std::sync::atomic::Ordering::Relaxed);
+    let last = state
+        .last_activity
+        .load(std::sync::atomic::Ordering::Relaxed);
     let now = now_unix();
     // last == 0 means activity was never recorded (before first unlock).
     last > 0 && now.saturating_sub(last) > SESSION_TIMEOUT_SECS
@@ -87,18 +87,45 @@ pub(crate) fn is_session_expired(state: &AppState) -> bool {
 /// Auto-locks if the session has been idle longer than `SESSION_TIMEOUT_SECS`.
 pub(crate) fn build_session(state: &AppState) -> Result<Session, AppError> {
     // Auto-lock on idle timeout: treat as if user called lock().
-    if is_session_expired(state) && state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?.is_some() {
+    if is_session_expired(state)
+        && state
+            .session
+            .lock()
+            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
+            .is_some()
+    {
         log::info!("[AUTH] session idle timeout (>{SESSION_TIMEOUT_SECS}s), auto-locking");
         // Same order as the explicit `lock()` command: the audit sink's key is
         // derived from the DEK, so it must not outlive the unlocked session in
         // memory. Idle auto-lock is a lock; it has to drop it too.
         crate::obs::close_audit_log();
-        *state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-        *state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-        *state.recovery_passphrase.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+        *state
+            .db
+            .lock()
+            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+        *state
+            .session
+            .lock()
+            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+        *state
+            .recovery_passphrase
+            .lock()
+            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+        *state
+            .backup_passphrase
+            .lock()
+            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
     }
-    let db_locked = state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?.is_none();
-    let user = state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?.clone();
+    let db_locked = state
+        .db
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
+        .is_none();
+    let user = state
+        .session
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
+        .clone();
     Ok(Session {
         user,
         locked: db_locked,
@@ -145,112 +172,42 @@ pub(crate) fn handle_lockout(state: &AppState, attempts: u32) -> Result<(), AppE
     let locked_until_unix = locked_until_dt.timestamp();
 
     // Always zeroize the decrypted DB handle and session on lockout.
-    *state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-    *state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+    *state
+        .db
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+    *state
+        .session
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
 
-    match action.as_str() {
-        "wipe" => {
-            // CWE-693: secure-delete the DB and keystore files — but only
-            // AFTER snapshotting the encrypted DB to a recovery envelope so
-            // the legitimate owner can restore via the recovery passphrase.
-            let keystore = keystore_path(&db_path);
-            if let Err(e) = backup_before_wipe(state, &db_path) {
-                log::error!("backup-before-wipe failed (continuing with wipe): {e}");
-            }
-            let _ = crate::security::anti_forensic::secure_delete(&db_path);
-            let _ = crate::security::anti_forensic::secure_delete(&keystore);
-            *state.recovery_passphrase.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-            *state.failed_attempts.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
-            *state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-            Err(AppError::Wiped)
-        }
-        _ => {
-            let row = keywrap::LockoutRow {
-                user_id: 1,
-                failed_attempts: attempts as i64,
-                locked_until: Some(locked_until_unix),
-                wipe_on_next_fail: false,
-                action,
-                base_minutes: lockout.base_minutes,
-                deception_mode: lockout.deception_mode,
-            };
-            write_lockout_to_keystore(&db_path, &row)?;
-            Err(AppError::LockedOut {
-                until: locked_until_unix as u64 * 1000,
-            })
-        }
-    }
-}
-
-/// Snapshot the live encrypted DB to a PKB1 envelope under the opaque snapshot
-/// directory BEFORE secure-delete fires in `handle_lockout`. Uses the
-/// in-memory recovery passphrase.
-///
-/// Returns `Ok` even on inner failure so callers can proceed with the wipe —
-/// log + continue. The function never panics and never propagates an
-/// error that would block the security-critical wipe.
-fn backup_before_wipe(state: &AppState, db_path: &Path) -> Result<(), AppError> {
-    use tempfile::NamedTempFile;
-
-    let passphrase = {
-        let guard = state.recovery_passphrase.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
-        match guard.clone() {
-            Some(p) if !p.is_empty() => p,
-            _ => {
-                log::error!("backup-before-wipe: no recovery passphrase on file; skipping");
-                return Ok(());
-            }
-        }
-    };
-
-    let app_dir = db_path
-        .parent()
-        .ok_or_else(|| AppError::Internal("db_path has no parent".into()))?;
-    let backup_dir = app_dir.join(crate::security::app_paths::snap_dir());
-    if let Err(e) = std::fs::create_dir_all(&backup_dir) {
+    // Interim fail-closed policy (owner-approved 2026-11-30): the destructive
+    // "wipe" lockout action is disabled. A sidecar row that still carries
+    // this legacy value must not be able to delete the database or the
+    // keystore because somebody typed the wrong PIN (F-18, F-19). The action
+    // is refused and the ordinary time-based lockout applies instead:
+    // nothing is deleted, no snapshot is taken, and the failure counter keeps
+    // counting towards the next window.
+    if action == "wipe" {
         log::error!(
-            "backup-before-wipe: mkdir {} failed: {e}",
-            backup_dir.display()
+            "[LOCKOUT] destructive 'wipe' action refused: {}",
+            crate::security::destructive_policy::LEGACY_WIPE_ACTION_REFUSED
         );
-        return Ok(());
     }
 
-    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
-    let envelope_path = backup_dir.join(format!("{}-{ts}.pkb1", crate::security::app_paths::snap_prefix()));
-
-    let temp_snapshot = match NamedTempFile::new() {
-        Ok(f) => f,
-        Err(e) => {
-            log::error!("backup-before-wipe: tempfile create failed: {e}");
-            return Ok(());
-        }
+    let row = keywrap::LockoutRow {
+        user_id: 1,
+        failed_attempts: attempts as i64,
+        locked_until: Some(locked_until_unix),
+        wipe_on_next_fail: false,
+        action,
+        base_minutes: lockout.base_minutes,
+        deception_mode: lockout.deception_mode,
     };
-    let temp_path = temp_snapshot.path().to_path_buf();
-
-    let dek: Option<[u8; 32]> = None;
-    if let Err(e) =
-        crate::backup::snapshot::snapshot_via_backup_api(db_path, dek.as_ref(), &temp_path)
-    {
-        log::error!("backup-before-wipe: snapshot_via_backup_api failed: {e}");
-        return Ok(());
-    }
-
-    match crate::backup::encrypt_snapshot(&temp_path, &envelope_path, &passphrase) {
-        Ok(metadata) => {
-            log::info!(
-                "backup-before-wipe: encrypted backup saved at {} ({} bytes)",
-                metadata.envelope_path,
-                metadata.size_bytes
-            );
-            *state.last_backup_unix_ms.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(metadata.created_at_unix_ms);
-        }
-        Err(e) => {
-            log::error!("backup-before-wipe: encrypt_snapshot failed: {e}");
-        }
-    }
-
-    drop(temp_snapshot);
-    Ok(())
+    write_lockout_to_keystore(&db_path, &row)?;
+    Err(AppError::LockedOut {
+        until: locked_until_unix as u64 * 1000,
+    })
 }
 
 /// If the sidecar lockouts table has a `locked_until` in the future, return it.
@@ -267,7 +224,10 @@ pub(crate) fn current_lockout_until(db_path: &Path) -> Result<Option<u64>, AppEr
 /// Also clears the deception flag — a successful owner unlock after
 /// exceeding the threshold means the owner is legitimately present.
 pub(crate) fn clear_lockout(db_path: &Path, state: &AppState) -> Result<(), AppError> {
-    *state.failed_attempts.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
+    *state
+        .failed_attempts
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
     set_deception_flag(db_path, false)?;
     super::keystore::clear_lockout_keystore(db_path)
 }
@@ -430,10 +390,16 @@ mod tests {
         use zeroize::Zeroizing;
 
         let state = super::super::types::AppState::default();
-        *state.recovery_passphrase.lock().unwrap_or_else(|e| e.into_inner()) =
+        *state
+            .recovery_passphrase
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
             Some(Zeroizing::new("toy-recovery-passphrase".to_string()));
 
-        let guard = state.recovery_passphrase.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = state
+            .recovery_passphrase
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let stored = guard.as_ref().unwrap();
         assert_eq!(
             type_name::<Zeroizing<String>>(),
@@ -442,8 +408,13 @@ mod tests {
         );
     }
 
+    /// Regression (interim fail-closed policy, owner-approved 2026-11-30): a
+    /// lockout row that carries the legacy destructive `wipe` action must not
+    /// be able to delete the database or the keystore because somebody typed
+    /// the wrong PIN. The action is refused; the ordinary time-based lockout
+    /// applies and both files survive byte-identical.
     #[test]
-    fn wipe_lockout_action_secure_deletes_files() {
+    fn wipe_lockout_action_deletes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("paintkiduakan.db");
 
@@ -451,6 +422,7 @@ mod tests {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             drop(conn);
         }
+        let db_bytes = std::fs::read(&db_path).unwrap();
 
         keystore_or_skip!(super::super::keystore::write_lockout_to_keystore(
             &db_path,
@@ -469,21 +441,25 @@ mod tests {
         *state.db_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(db_path.clone());
 
         let result = handle_lockout(&state, 5);
-        assert!(
-            matches!(result, Err(AppError::Wiped)),
-            "expected Wiped, got {:?}",
-            result
-        );
+        match result {
+            Err(AppError::LockedOut { .. }) => {}
+            other => panic!("expected a plain lockout, got {other:?}"),
+        }
 
         assert!(
-            !db_path.exists(),
-            "CWE-693: wipe action should secure-delete the main database file"
+            db_path.exists(),
+            "the wipe action must not delete the main database file"
+        );
+        assert_eq!(
+            std::fs::read(&db_path).unwrap(),
+            db_bytes,
+            "the wipe action must not modify the main database file"
         );
 
         let keystore = super::super::keystore::keystore_path(&db_path);
         assert!(
-            !keystore.exists(),
-            "CWE-693: wipe action should secure-delete the keystore file"
+            keystore.exists(),
+            "the wipe action must not delete the keystore file"
         );
     }
 
@@ -512,7 +488,10 @@ mod tests {
         );
 
         for n in 1..=DECEPTION_THRESHOLD {
-            let mut failed = state.failed_attempts.lock().unwrap_or_else(|e| e.into_inner());
+            let mut failed = state
+                .failed_attempts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *failed += 1;
             let attempts = *failed;
             drop(failed);
@@ -528,8 +507,12 @@ mod tests {
         );
     }
 
+    /// Regression (interim fail-closed policy): the disabled wipe action must
+    /// not take a snapshot either. A snapshot was the only thing standing
+    /// between the owner and an unrecoverable shop, and with the destructive
+    /// branch gone there is nothing to snapshot for.
     #[test]
-    fn test_wipe_action_snapshots_to_backup_first() {
+    fn test_wipe_action_takes_no_snapshot_and_deletes_nothing() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -546,6 +529,7 @@ mod tests {
             drop(conn);
         }
         assert!(db_path.exists());
+        let db_bytes = std::fs::read(&db_path).unwrap();
 
         keystore_or_skip!(super::super::keystore::write_lockout_to_keystore(
             &db_path,
@@ -562,33 +546,37 @@ mod tests {
 
         let state = super::super::types::AppState::default();
         *state.db_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(db_path.clone());
-        *state.recovery_passphrase.lock().unwrap_or_else(|e| e.into_inner()) = Some(zeroize::Zeroizing::new(
+        *state
+            .recovery_passphrase
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(zeroize::Zeroizing::new(
             "wipe-backup-test-passphrase".to_string(),
         ));
 
         let result = handle_lockout(&state, 5);
-        assert!(matches!(result, Err(AppError::Wiped)));
+        match result {
+            Err(AppError::LockedOut { .. }) => {}
+            other => panic!("expected a plain lockout, got {other:?}"),
+        }
 
-        assert!(!db_path.exists(), "CWE-693: wipe must remove live DB");
+        assert!(
+            db_path.exists(),
+            "the wipe action must not remove the live DB"
+        );
+        assert_eq!(
+            std::fs::read(&db_path).unwrap(),
+            db_bytes,
+            "the wipe action must not modify the live DB"
+        );
 
         let backup_dir = db_path
             .parent()
             .unwrap()
             .join(crate::security::app_paths::snap_dir());
         assert!(
-            backup_dir.exists(),
-            "backup-before-wipe must create snap dir at {}",
+            !backup_dir.exists(),
+            "the disabled wipe action must not create a snapshot directory at {}",
             backup_dir.display()
-        );
-        let pfx = crate::security::app_paths::snap_prefix();
-        let entries: Vec<_> = std::fs::read_dir(&backup_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(pfx))
-            .collect();
-        assert!(
-            !entries.is_empty(),
-            "at least one {pfx}-<ts>.pkb1 envelope must exist"
         );
     }
 }

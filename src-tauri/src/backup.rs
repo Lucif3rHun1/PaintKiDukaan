@@ -2,7 +2,14 @@
 //!
 //! Slice D owns the backup surface. The module is organised into small
 //! sub-modules so that the envelope format, KDF, chunked AEAD, snapshotting and
-//! restore paths can be tested independently.
+//! the test-restore path can be tested independently.
+//!
+//! There is deliberately NO live restore module here (F-03 of the security
+//! review): the only restore entry points are the `restore` /
+//! `restore_into_first_launch` commands, and both are disabled by the interim
+//! fail-closed policy until a verified, owner-bound restore design is
+//! approved. The v1 helper that swapped an envelope over the live database
+//! had no callers and no tests and was removed rather than left reachable.
 //!
 //! # PKB1 envelope layout
 //!
@@ -47,7 +54,6 @@ use zeroize::Zeroize;
 pub mod chunked;
 pub mod envelope;
 pub mod kdf;
-pub mod restore;
 pub mod scheduler;
 pub mod snapshot;
 
@@ -200,7 +206,7 @@ pub fn list_backup_targets() -> BackupResult<Vec<BackupTarget>> {
     let available = path.exists() && path.is_dir();
     let path = path.to_string_lossy().into_owned();
     Ok(vec![
-        // Keep `local-default` first: `do_backup` writes to the first
+        // Keep `local-default` first: creation writes to the first
         // available target.
         BackupTarget {
             id: "local-default".into(),

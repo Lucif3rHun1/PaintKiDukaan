@@ -33,4 +33,13 @@ describe("canDo", () => {
     expect(canDo(null, "list_items")).toBe(false);
     expect(canDo(undefined, "list_items")).toBe(false);
   });
+
+  it("denies a bare name missing its cmd_ prefix even for owner (fail-closed seam)", () => {
+    // ISSUE-02: op keys are the exact generated ACL names. A missing `cmd_`
+    // prefix is an unknown key, not an alias — it denies, never grants.
+    expect(canDo("owner", "cmd_list_day_close_paged")).toBe(true);
+    expect(canDo("owner", "list_day_close_paged")).toBe(false);
+    expect(canDo("owner", "cmd_create_sale")).toBe(true);
+    expect(canDo("owner", "create_sale")).toBe(false);
+  });
 });

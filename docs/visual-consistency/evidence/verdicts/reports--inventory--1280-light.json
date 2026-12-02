@@ -1,0 +1,14 @@
+{
+  "score": 52,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "group panel exceeds 1280",
+    "chip gap"
+  ],
+  "suggestions": [
+    "responsive stacking",
+    "chip gap"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/reports/inventory. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/reports--inventory--1280-light.png."
+}

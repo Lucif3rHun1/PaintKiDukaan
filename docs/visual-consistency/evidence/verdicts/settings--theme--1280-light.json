@@ -1,0 +1,13 @@
+{
+  "score": 76,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "minimal visual issue"
+  ],
+  "suggestions": [
+    "do not invent fix",
+    "retain reviewer score provisional"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/settings/system/theme. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/settings--theme--1280-light.png."
+}

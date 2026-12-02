@@ -1,0 +1,12 @@
+{
+  "score": 82,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "By brand and By customer type: headers and values truncated 'B...', 'T...', 'U...', 'R...'"
+  ],
+  "suggestions": [
+    "Min-width for name columns in DataTable"
+  ],
+  "reasoning": "Purple accent is explicit (ReportsPage.tsx:25), not deducted. Summary and payment table clear."
+}

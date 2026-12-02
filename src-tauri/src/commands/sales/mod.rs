@@ -17,6 +17,7 @@
 pub mod edit;
 pub mod fbill;
 pub mod final_sale;
+pub mod held;
 pub mod helpers;
 pub mod list;
 pub mod quotation;
@@ -26,6 +27,7 @@ pub mod return_sale;
 pub use edit::*;
 pub use fbill::*;
 pub use final_sale::*;
+pub use held::*;
 pub use helpers::*;
 pub use list::*;
 pub use quotation::*;
@@ -33,12 +35,13 @@ pub use return_sale::*;
 
 #[cfg(test)]
 mod tests {
-    use chrono::{NaiveDateTime, NaiveDate, TimeZone, Utc};
+    use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
     fn parse_test_ts(s: &str) -> i64 {
         if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
             Utc.from_utc_datetime(&dt).timestamp_millis()
         } else if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).timestamp_millis()
+            Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
+                .timestamp_millis()
         } else {
             0
         }
@@ -94,7 +97,10 @@ mod tests {
         let err = validate_paid(900, 1000, None).unwrap_err();
         assert!(matches!(
             err,
-            SaleError::WalkinMustPayFull { paid: 900, total: 1000 }
+            SaleError::WalkinMustPayFull {
+                paid: 900,
+                total: 1000
+            }
         ));
         assert!(validate_paid(1000, 1000, None).is_ok());
     }
@@ -124,7 +130,10 @@ mod tests {
         let err = validate_paid(2000, 1000, None).unwrap_err();
         assert!(matches!(
             err,
-            SaleError::PaidExceedsTotal { paid: 2000, total: 1000 }
+            SaleError::PaidExceedsTotal {
+                paid: 2000,
+                total: 1000
+            }
         ));
     }
 
@@ -133,8 +142,14 @@ mod tests {
     #[test]
     fn modes_sum_totals_the_splits() {
         let modes = vec![
-            PaymentSplit { mode: "cash".into(), amount: 500 },
-            PaymentSplit { mode: "upi".into(), amount: 500 },
+            PaymentSplit {
+                mode: "cash".into(),
+                amount: 500,
+            },
+            PaymentSplit {
+                mode: "upi".into(),
+                amount: 500,
+            },
         ];
         assert_eq!(modes_sum(&modes), 1000);
         assert_eq!(modes_sum(&[]), 0);
@@ -158,7 +173,10 @@ mod tests {
             date: None,
             customer_id: None,
             reason: None,
-            payment_modes: vec![PaymentSplit { mode: "cash".into(), amount: 0 }],
+            payment_modes: vec![PaymentSplit {
+                mode: "cash".into(),
+                amount: 0,
+            }],
             owner_pin: String::new(),
             lines: vec![],
         };
@@ -209,8 +227,14 @@ mod tests {
             customer_id: None,
             reason: None,
             payment_modes: vec![
-                PaymentSplit { mode: "cash".into(), amount: 100 },
-                PaymentSplit { mode: "upi".into(),  amount: 0   },
+                PaymentSplit {
+                    mode: "cash".into(),
+                    amount: 100,
+                },
+                PaymentSplit {
+                    mode: "upi".into(),
+                    amount: 0,
+                },
             ],
             owner_pin: String::new(),
             lines: vec![ret_line(10, 1.0, 100)],
@@ -243,13 +267,21 @@ mod tests {
             customer_id: None,
             paid_amount: 100,
             payment_modes: vec![
-                PaymentSplit { mode: "cash".into(), amount: 100 },
-                PaymentSplit { mode: "upi".into(),  amount: -10 },
+                PaymentSplit {
+                    mode: "cash".into(),
+                    amount: 100,
+                },
+                PaymentSplit {
+                    mode: "upi".into(),
+                    amount: -10,
+                },
             ],
         };
         let err = edit_fbill(&db, 1, payload).unwrap_err();
         // Surface as SaleError::Other("payment split 1: amount must be > 0").
-        assert!(matches!(err, SaleError::Other(ref m) if m.to_string().contains("payment split 1")));
+        assert!(
+            matches!(err, SaleError::Other(ref m) if m.to_string().contains("payment split 1"))
+        );
     }
 
     #[test]
@@ -260,7 +292,10 @@ mod tests {
             date: None,
             customer_id: None,
             reason: None,
-            payment_modes: vec![PaymentSplit { mode: "cash".into(), amount: 100 }],
+            payment_modes: vec![PaymentSplit {
+                mode: "cash".into(),
+                amount: 100,
+            }],
             owner_pin: String::new(),
             lines: vec![ret_line(1, 1.0, 100)],
         };
@@ -328,7 +363,10 @@ mod tests {
             date: None,
             customer_id: None,
             reason: None,
-            payment_modes: vec![PaymentSplit { mode: "cash".into(), amount: 10 }],
+            payment_modes: vec![PaymentSplit {
+                mode: "cash".into(),
+                amount: 10,
+            }],
             owner_pin: String::new(),
             lines: vec![ret_line(1, 2.0, 10)],
         };
@@ -378,12 +416,17 @@ mod tests {
             date: None,
             customer_id: None,
             reason: None,
-            payment_modes: vec![PaymentSplit { mode: "cash".into(), amount: 100 }],
+            payment_modes: vec![PaymentSplit {
+                mode: "cash".into(),
+                amount: 100,
+            }],
             owner_pin: String::new(),
             lines: vec![ret_line(999, 1.0, 100)],
         };
         let err = create_sale_return(&db, 1, payload).unwrap_err();
-        assert!(matches!(err, ReturnError::SaleItemMismatch(line_idx, 999, expected) if expected == 1 && line_idx == 0));
+        assert!(
+            matches!(err, ReturnError::SaleItemMismatch(line_idx, 999, expected) if expected == 1 && line_idx == 0)
+        );
     }
 
     #[test]
@@ -405,13 +448,18 @@ mod tests {
             date: None,
             customer_id: None,
             reason: None,
-            payment_modes: vec![PaymentSplit { mode: "cash".into(), amount: (qty * 10.0) as i64 }],
+            payment_modes: vec![PaymentSplit {
+                mode: "cash".into(),
+                amount: (qty * 10.0) as i64,
+            }],
             owner_pin: String::new(),
             lines: vec![ret_line(1, qty, 10)],
         };
         create_sale_return(&db, 1, make(7.0)).unwrap();
         let err = create_sale_return(&db, 1, make(5.0)).unwrap_err();
-        assert!(matches!(err, ReturnError::QtyExceedsSold { requested, already, sold, .. } if requested == 5.0 && already == 7.0 && sold == 10.0));
+        assert!(
+            matches!(err, ReturnError::QtyExceedsSold { requested, already, sold, .. } if requested == 5.0 && already == 7.0 && sold == 10.0)
+        );
     }
 
     fn ret_payload(refund_paise: i64, qty: f64, tender: i64) -> CreateSaleReturnPayload {
@@ -420,7 +468,10 @@ mod tests {
             date: None,
             customer_id: None,
             reason: None,
-            payment_modes: vec![PaymentSplit { mode: "cash".into(), amount: tender }],
+            payment_modes: vec![PaymentSplit {
+                mode: "cash".into(),
+                amount: tender,
+            }],
             owner_pin: String::new(),
             lines: vec![ret_line(1, qty, refund_paise)],
         }
@@ -447,7 +498,11 @@ mod tests {
         let err = create_sale_return(&db, 1, ret_payload(10_000, 10.0, 100_000)).unwrap_err();
         assert!(matches!(
             err,
-            ReturnError::RefundExceedsPrice { refund: 100_000, allowed: 50_000, .. }
+            ReturnError::RefundExceedsPrice {
+                refund: 100_000,
+                allowed: 50_000,
+                ..
+            }
         ));
         // The net per-unit price refunds exactly what was paid, and is accepted.
         create_sale_return(&db, 1, ret_payload(5_000, 10.0, 50_000)).unwrap();
@@ -495,13 +550,17 @@ mod tests {
         db.with_raw(|c| {
             c.execute(
                 "INSERT INTO locations (name, is_active, created_at, updated_at) \
-                 VALUES ('Godown', 1, 0, 0)", [],
-            ).unwrap();
+                 VALUES ('Godown', 1, 0, 0)",
+                [],
+            )
+            .unwrap();
             // Every unit sits in Godown (id 2); 'Main Shop' (id 1) is empty.
             c.execute(
                 "INSERT INTO stock_balances (item_id, location_id, qty, updated_at) \
-                 VALUES (1, 2, 100, 0)", [],
-            ).unwrap();
+                 VALUES (1, 2, 100, 0)",
+                [],
+            )
+            .unwrap();
         });
         create_final_bill(
             &db,
@@ -512,14 +571,21 @@ mod tests {
                 date: None,
                 bill_discount: 0,
                 paid_amount: 100_000,
-                payment_modes: vec![PaymentSplit { mode: "cash".into(), amount: 100_000 }],
+                payment_modes: vec![PaymentSplit {
+                    mode: "cash".into(),
+                    amount: 100_000,
+                }],
                 validity_days: None,
                 acknowledge_flag: false,
                 lines: vec![line(10.0, 10_000, 0)],
             },
         )
         .unwrap();
-        assert_eq!(item_stock(&db, 1), 0.0, "the empty bin must not go negative");
+        assert_eq!(
+            item_stock(&db, 1),
+            0.0,
+            "the empty bin must not go negative"
+        );
         assert_eq!(item_stock(&db, 2), 90.0);
     }
 
@@ -534,8 +600,10 @@ mod tests {
         db.with_raw(|c| {
             c.execute(
                 "INSERT INTO stock_balances (item_id, location_id, qty, updated_at) \
-                 VALUES (1, 1, 100, 0)", [],
-            ).unwrap();
+                 VALUES (1, 1, 100, 0)",
+                [],
+            )
+            .unwrap();
         });
         let q_id = create_quotation(
             &db,
@@ -556,7 +624,10 @@ mod tests {
         let req = || ConvertQuotation {
             quotation_id: q_id,
             paid_amount: 50_000,
-            payment_modes: vec![PaymentSplit { mode: "cash".into(), amount: 50_000 }],
+            payment_modes: vec![PaymentSplit {
+                mode: "cash".into(),
+                amount: 50_000,
+            }],
             acknowledge_flag: false,
         };
 
@@ -569,12 +640,19 @@ mod tests {
             )
             .unwrap()
         });
-        assert_eq!(tender, 50_000, "day close reads tenders from sale_payments only");
+        assert_eq!(
+            tender, 50_000,
+            "day close reads tenders from sale_payments only"
+        );
         assert_eq!(item_stock(&db, 0), 95.0);
 
         let err = convert_quotation(&db, 1, req()).unwrap_err();
         assert!(matches!(err, SaleError::AlreadyConverted { sale_id, .. } if sale_id == inv_id));
-        assert_eq!(item_stock(&db, 0), 95.0, "a refused convert must not deduct again");
+        assert_eq!(
+            item_stock(&db, 0),
+            95.0,
+            "a refused convert must not deduct again"
+        );
     }
 
     /// `convert_to_fbill` copies the whole money row by position — a
@@ -589,8 +667,10 @@ mod tests {
                 "INSERT INTO sales (no, status, date, subtotal, bill_discount, total, \
                                     paid_amount, payment_modes_json, user_id) \
                  VALUES ('INV-M', 'final', '2026-01-01', 500000, 50000, 450000, 450000, \
-                         '[{\"mode\":\"cash\",\"amount\":450000}]', 1)", [],
-            ).unwrap();
+                         '[{\"mode\":\"cash\",\"amount\":450000}]', 1)",
+                [],
+            )
+            .unwrap();
         });
         let new_id = convert_to_fbill(&db, 1, 1).unwrap();
         let money: (i64, i64, i64, i64) = db.with_raw(|c| {

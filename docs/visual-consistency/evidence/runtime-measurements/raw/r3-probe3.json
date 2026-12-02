@@ -1,0 +1,14 @@
+[
+  {
+    "name": "probe3-sales-ancestors",
+    "file": "r3-shots/probe3-sales-ancestors.png",
+    "eval": "DIV | surface-flat relative w-full overflow-auto rounded-lg border border-border | h=2 | disp=block | flex=1 1 0 | minH=0px | H=2px | maxH=none | ovf=auto\nDIV | flex min-h-0 flex-col gap-3 flex-1 | h=98 | disp=flex | flex= | minH=0px | H=98px | maxH=none | ovf=visible\nDIV | flex min-h-0 flex-1 flex-col gap-3 | h=199 | disp=flex | flex= | minH=0px | H=199px | maxH=none | ovf=visible\nDIV | flex h-full flex-col | h=199 | disp=flex | flex= | minH=auto | H=199px | maxH=none | ovf=visible\nMAIN | flex min-h-0 flex-1 flex-col overflow-y-auto bg-surface-canvas px-4 pb-4 pt-3 text-foregro | h=744 | disp=flex | flex= | minH=0px | H=744px | maxH=none | ovf=auto\nDIV | flex min-w-0 flex-1 flex-col overflow-hidden | h=800 | disp=flex | flex= | minH=auto | H=800px | maxH=none | ovf=hidden\nDIV | flex h-dvh min-h-0 overflow-hidden bg-sidebar text-sidebar-foreground | h=800 | disp=flex | flex= | minH=0px | H=800px | maxH=none | ovf=hidden",
+    "hash": "#/sales",
+    "theme": "light",
+    "len": 692,
+    "text": "PaintKiDukaan Dashboard Alt+1 Counter Sales Alt+2 Returns Alt+9 Inward Alt+3 Day Close Parties Customers Alt+4 Vendors Alt+8 Stock Items Alt+7 Shade formulas Barcode labels Alt+0 Reports Reports Alt+5 Stock Outstanding Admin Settings Alt+6 Health Logs O Owner Owner \"LOCAL TEST SHOP\" · Owner Never backed up Backup status Never backed up Sales 2 New sale F6 Bills, last 7 days: 2 · ₹1,800.00 · collec",
+    "locked": false,
+    "sw": 1280,
+    "cw": 1280
+  }
+]

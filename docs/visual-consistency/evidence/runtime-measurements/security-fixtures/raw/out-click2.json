@@ -1,0 +1,30 @@
+[
+  {
+    "name": "locked--1280-light--FOCUS-PIN-mouse-key",
+    "file": "/Users/lucif3rhun1/Windows/Files/Scripts/PaintKiDukaan/docs/visual-consistency/evidence/runtime-measurements/security-fixtures/locked--1280-light--FOCUS-PIN-mouse-key.png",
+    "click": "clicked 640,583",
+    "keyAfter": "Shift sent",
+    "eval": "{\"tag\":\"INPUT\",\"type\":\"password\",\"id\":\"pin\",\"active\":true,\"focusVisible\":false,\"borderColor\":\"rgb(226, 232, 240)\",\"outline\":\"solid rgba(0, 0, 0, 0) 2px\",\"boxShadow\":\"\"}",
+    "hash": "#/__security/locked",
+    "theme": "light",
+    "len": 443,
+    "text": "Dev audit fixture Fixture state, not a live security flow. Submits are inert: no Tauri IPC bridge is attached, so they fail with the real IPC error. Keystore error callbacks are no-ops. First launch Locked Restore from recovery Keystore error PaintKiDukaan Secure shop access Welcome back, Owner owner Account Owner owner Asha cashier Owner PIN Your PIN stays in memory only. Never stored in plain te",
+    "locked": false,
+    "sw": 1280,
+    "cw": 1280
+  },
+  {
+    "name": "locked--1280-dark--FOCUS-PIN-mouse-key",
+    "file": "/Users/lucif3rhun1/Windows/Files/Scripts/PaintKiDukaan/docs/visual-consistency/evidence/runtime-measurements/security-fixtures/locked--1280-dark--FOCUS-PIN-mouse-key.png",
+    "click": "clicked 640,583",
+    "keyAfter": "Shift sent",
+    "eval": "{\"tag\":\"INPUT\",\"type\":\"password\",\"id\":\"pin\",\"active\":true,\"focusVisible\":false,\"borderColor\":\"rgb(30, 41, 59)\",\"outline\":\"solid rgba(0, 0, 0, 0) 2px\",\"boxShadow\":\"\"}",
+    "hash": "#/__security/locked",
+    "theme": "dark",
+    "len": 443,
+    "text": "Dev audit fixture Fixture state, not a live security flow. Submits are inert: no Tauri IPC bridge is attached, so they fail with the real IPC error. Keystore error callbacks are no-ops. First launch Locked Restore from recovery Keystore error PaintKiDukaan Secure shop access Welcome back, Owner owner Account Owner owner Asha cashier Owner PIN Your PIN stays in memory only. Never stored in plain te",
+    "locked": false,
+    "sw": 1280,
+    "cw": 1280
+  }
+]

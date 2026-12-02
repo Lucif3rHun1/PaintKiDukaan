@@ -29,7 +29,7 @@ interface Party {
 function partyColumns(balance: "receivable" | "payable"): ColumnDef<Party>[] {
   return [
     { id: "name", header: "Name", flex: true, minWidth: "10rem", cell: (p) => <span className="truncate">{p.name}</span> },
-    { id: "phone", header: "Phone", width: "8rem", cell: (p) => <span className="text-muted-foreground">{p.phone ?? "—"}</span> },
+    { id: "phone", header: "Phone", width: "8rem", cell: (p) => <span className="text-muted-foreground">{p.phone ?? ""}</span> },
     { id: "balance", header: "Balance", width: "8rem", align: "right", cell: (p) => <Money paise={p.outstanding} balance={balance} /> },
   ];
 }

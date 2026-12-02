@@ -1,0 +1,12 @@
+{
+  "score": 88,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Bills table Customer column truncated 'Test Custome…' (same pattern as batch-1 sales-list); Status reached only by contained scroll"
+  ],
+  "suggestions": [
+    "Give Customer column flexible min-width"
+  ],
+  "reasoning": "Closed/Matched header, reconciliation card, Collected by mode and tabs are clear. Truncation is the only layout defect."
+}

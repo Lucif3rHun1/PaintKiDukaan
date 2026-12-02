@@ -1,0 +1,1 @@
+{"score":94,"verdict":"pass","category_match":true,"differences":[],"suggestions":[],"reasoning":"Logs light: header counts match populated table on default filter; light surfaces clean, sidebar dark by design.","screenshot":"../page-logs-light-rescore.png"}

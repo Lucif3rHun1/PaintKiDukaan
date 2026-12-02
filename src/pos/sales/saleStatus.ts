@@ -3,7 +3,7 @@
 
 import type { Sale } from "../types";
 
-export const KIND_LABEL: Record<Sale["status"], string> = { final: "Bill", fbill: "FBill", quotation: "Quotation" };
+export const KIND_LABEL: Record<Sale["status"], string> = { final: "Bill", fbill: "FBill", quotation: "Quotation", held: "Held" };
 
 export type SaleStatusVariant = "success" | "info" | "warning" | "danger" | "muted";
 
@@ -19,6 +19,7 @@ export interface SaleStatus {
  *
  * Rules:
  *  - "quotation"               → "Quotation" (info)
+ *  - "held"                    → "Held" (warning)
  *  - final + balance <= 0      → "Paid"         (success)
  *  - final + 0 < paid < total  → "Partial"      (warning)
  *  - final + paid === 0       → "Due"          (danger)
@@ -29,6 +30,9 @@ export function saleStatus(s: Pick<Sale, "status" | "total" | "effective_paid">)
   }
   if (s.status === "fbill") {
     return { text: "FBill", variant: "info" };
+  }
+  if (s.status === "held") {
+    return { text: "Held", variant: "warning" };
   }
   const balance = s.total - s.effective_paid;
   if (balance <= 0) {

@@ -1,0 +1,14 @@
+{
+  "score": 84,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Top nav labels clipped (-4)",
+    "Duplicate 'Appearance' heading (page title and section title) weakens §3 hierarchy (-2)"
+  ],
+  "suggestions": [
+    "Single heading or distinct section title",
+    "Nav fallback"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Option cards full width, 44px+ targets, selected state visible. Deductions -6."
+}

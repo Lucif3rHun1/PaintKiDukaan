@@ -1,0 +1,9 @@
+{
+  "score": 94,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Locations tab: Godown/Shop rows with Remove actions, sub-location hint copy, Add control aligned.",
+  "screenshot": "/tmp/pkb-vis/settings-catalog-locations-dark.png"
+}

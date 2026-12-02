@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "RET/30-11-2026/001 detail: Dues ₹2,450.00; zero-balance dash is legitimate."
+}

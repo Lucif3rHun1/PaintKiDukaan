@@ -7,8 +7,14 @@ import type { Draft, ListQuery, ListPage, SaleReturn } from "../domain/types";
 import type {
   BackupGate,
   CashSalesSummary,
+  CategoryMixRow,
   ComparisonMetricsReport,
+  ConvertHeldBill,
   ConvertQuotation,
+  CustomerHistoryLine,
+  CustomerSpendRow,
+  HeldBill,
+  HeldBillDetail,
   InventoryTurnoverReport,
   ReceivableAgingReport,
   DailySalesReport,
@@ -42,6 +48,17 @@ export const createSale = (req: NewSale): Promise<number> =>
   isTauri() ? tauriInvoke<number>("cmd_create_sale", { sale: req }) : Promise.resolve(0);
 export const convertQuotation = (req: ConvertQuotation): Promise<number> =>
   isTauri() ? tauriInvoke<number>("cmd_convert_quotation", { req }) : Promise.resolve(0);
+// ----- Held (parked) bills -----
+export const parkSale = (req: NewSale): Promise<number> =>
+  isTauri() ? tauriInvoke<number>("cmd_park_sale", { sale: req }) : Promise.resolve(0);
+export const listHeldBills = (): Promise<HeldBill[]> =>
+  isTauri() ? tauriInvoke<HeldBill[]>("cmd_list_held_bills", {}) : Promise.resolve([]);
+export const getHeldBill = (id: number): Promise<HeldBillDetail | null> =>
+  isTauri() ? tauriInvoke<HeldBillDetail | null>("cmd_get_held_bill", { id }) : Promise.resolve(null);
+export const convertHeldToFinal = (req: ConvertHeldBill): Promise<number> =>
+  isTauri() ? tauriInvoke<number>("cmd_convert_held_to_final", { req }) : Promise.resolve(0);
+export const deleteHeldBill = (id: number): Promise<void> =>
+  isTauri() ? tauriInvoke<void>("cmd_delete_held_bill", { id }) : Promise.resolve();
 export const convertToFbill = (sourceId: number): Promise<number> =>
   isTauri() ? tauriInvoke<number>("cmd_convert_to_fbill", { source_id: sourceId }) : Promise.resolve(0);
 export const getSale = (id: number): Promise<Sale | null> =>
@@ -117,6 +134,19 @@ export const topItemsSold = (fromDate?: string, toDate?: string, limit = 5): Pro
 export const topCustomers = (fromDate: string, toDate: string, limit = 5): Promise<TopCustomerRow[]> =>
   isTauri()
     ? tauriInvoke<TopCustomerRow[]>("cmd_top_customers", { from_date: fromDate, to_date: toDate, limit })
+    : Promise.resolve([]);
+// ----- Customer + category analytics (R31–R36, see analytics.rs) -----
+export const customerSpendRanking = (fromDate: string, toDate: string, limit = 25): Promise<CustomerSpendRow[]> =>
+  isTauri()
+    ? tauriInvoke<CustomerSpendRow[]>("cmd_customer_spend_ranking", { from_date: fromDate, to_date: toDate, limit })
+    : Promise.resolve([]);
+export const categoryMix = (fromDate: string, toDate: string): Promise<CategoryMixRow[]> =>
+  isTauri()
+    ? tauriInvoke<CategoryMixRow[]>("cmd_category_mix", { from_date: fromDate, to_date: toDate })
+    : Promise.resolve([]);
+export const customerHistory = (customerId: number, fromDate?: string, toDate?: string, limit = 100): Promise<CustomerHistoryLine[]> =>
+  isTauri()
+    ? tauriInvoke<CustomerHistoryLine[]>("cmd_customer_history", { customer_id: customerId, from_date: fromDate ?? null, to_date: toDate ?? null, limit })
     : Promise.resolve([]);
 export const topItemsPurchased = (fromDate?: string, toDate?: string, limit = 5): Promise<TopItemRow[]> =>
   isTauri()

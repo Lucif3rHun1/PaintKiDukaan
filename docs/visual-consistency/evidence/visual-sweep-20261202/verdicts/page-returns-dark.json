@@ -1,0 +1,13 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "RETURN id truncated 'RET/30-11-2026/0\u2026' \u2014 column too narrow for generated ids"
+  ],
+  "suggestions": [
+    "Widen RETURN column or shorten id format"
+  ],
+  "reasoning": "Returns: summary, search, 1 row with customer+phone, Dues, refund. Single truncation nit keeps it at 90.",
+  "screenshot": "/tmp/pkb-vis/page-returns-dark.png"
+}

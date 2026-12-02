@@ -1,0 +1,15 @@
+{
+  "score": 62,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Items table crushed: Qty Ret and Rate Disc columns wrap (-20)",
+    "Print and Return items buttons ~32px, under 44px (-4)",
+    "Top nav labels clipped (-4)"
+  ],
+  "suggestions": [
+    "Item card at 375",
+    "44px action buttons"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Returns and later-payment sections single column. Deductions -28."
+}

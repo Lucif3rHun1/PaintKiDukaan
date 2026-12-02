@@ -1,0 +1,9 @@
+{
+  "score": 95,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Catalog Brands tab: counts row, add-brand form, search, table with Edit prefix/Deactivate actions aligned.",
+  "screenshot": "/tmp/pkb-vis/settings-catalog-dark.png"
+}

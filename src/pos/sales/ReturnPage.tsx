@@ -22,7 +22,7 @@ import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { createSalesReturn } from "../../domain/ipc";
 import type { FormulaSearchHit } from "../../domain/types";
 import { getSale, saveDraft } from "../api";
-import { useAutosave, useDirtyForm } from "../hooks";
+import { useAutosave, useDirtyForm, setNavGuardActions } from "../hooks";
 import type { ItemSearchHit, PaymentMode, PaymentSplit, Sale, SaleItem } from "../types";
 import { computeLineValue } from "../../lib/cartMath";
 import { formatYyyymmdd } from "../../lib/date";
@@ -30,6 +30,7 @@ import { extractError } from "../../lib/extractError";
 import { toast } from "../../lib/feedback/toast";
 import { withLastQuery } from "../../lib/hooks/useHashQuery";
 import { formatRupeesFromPaise } from "../../lib/money";
+import { commitPendingMoneyEdit, hasRejectedMoneyEdit } from "../../lib/moneyEdit";
 import { setHash } from "../../lib/navigate";
 import {
   invalidateCustomerViews,
@@ -101,6 +102,19 @@ export default function ReturnPage() {
   const [showExitModal, setShowExitModal] = useState(false);
   const [confirmChange, setConfirmChange] = useState(false);
   const { markDirty, resetDirty } = useDirtyForm();
+  // The page owns every amount field: the refund rates and the tenders.
+  const pageRef = useRef<HTMLDivElement>(null);
+  // The shortcut commits the pending amount first, so the save has to read the
+  // state of the render that commit produced — not the closure it was made in.
+  const submitRef = useRef<() => void>(() => {});
+  // A pending shortcut save: the amount still being typed is committed, then
+  // the return is saved once the state has settled.
+  const [savePending, setSavePending] = useState(false);
+  // A tender that tracks the total follows it: SplitPayment refills it in an
+  // effect of its own, one render after the total changes. A shortcut saves in
+  // the render the amount is committed, so it waits one more render for that.
+  const [settleTick, setSettleTick] = useState(0);
+  const settlingRef = useRef(false);
 
   // The entry query is read once; drop it so a reload doesn't apply it again.
   useEffect(() => {
@@ -192,6 +206,23 @@ export default function ReturnPage() {
     else leave();
   }
 
+  // Save/discard cores shared by the page exit dialog and the app-wide nav guard.
+  async function persistReturnDraft() {
+    await saveDraft(DRAFT_KEY, JSON.stringify(draftData));
+    resetDirty();
+  }
+
+  async function discardReturnDraft() {
+    resetDirty();
+    await resetDraft();
+  }
+
+  // ponytail: no dep array — the guard always needs the latest lines closure.
+  useEffect(() => {
+    setNavGuardActions({ saveDraft: persistReturnDraft, discard: discardReturnDraft });
+    return () => setNavGuardActions(null);
+  });
+
   function setLine(item: SaleItem, patch: Partial<Line>) {
     setLines((prev) => upsertLine(prev, item, patch));
   }
@@ -230,6 +261,9 @@ export default function ReturnPage() {
 
   async function submit() {
     if (busy || blockReason !== null || !sale) return;
+    // A rejected amount was never written through: saving it would write the
+    // previous amount instead of the one on screen.
+    if (hasRejectedMoneyEdit(pageRef.current)) return;
     setBusy(true);
     setSaveError(null);
     try {
@@ -257,6 +291,25 @@ export default function ReturnPage() {
       setBusy(false);
     }
   }
+  submitRef.current = submit;
+
+  /** F9 / Ctrl+S: commit the amount still being typed, then save it. */
+  function saveFromShortcut() {
+    commitPendingMoneyEdit(pageRef.current);
+    setSavePending(true);
+  }
+
+  useEffect(() => {
+    if (!savePending) return;
+    if (!settlingRef.current) {
+      settlingRef.current = true;
+      setSettleTick((n) => n + 1);
+      return;
+    }
+    settlingRef.current = false;
+    setSavePending(false);
+    void submitRef.current();
+  }, [savePending, settleTick, splits, total]);
 
   useShortcut({
     key: "F2",
@@ -277,16 +330,16 @@ export default function ReturnPage() {
     description: "Refund tenders",
     onMatch: () => focusFirst("[data-payment-amount] input") || focusFirst("[data-payment-modes] button"),
   });
-  useShortcut({ key: "F9", allowInInputs: true, description: "Save return", onMatch: () => void submit() });
-  useGlobalShortcuts({ onSave: () => { if (!isModalOpen()) void submit(); } });
+  useShortcut({ key: "F9", allowInInputs: true, description: "Save return", onMatch: () => saveFromShortcut() });
+  useGlobalShortcuts({ onSave: () => { if (!isModalOpen()) saveFromShortcut(); } });
 
   return (
-    <div>
+    <div ref={pageRef}>
       <PageHeader back={{ label: "Returns", href: exitHref, onBack: requestExit }} title="New return" accent="red" />
 
       <div className="grid gap-4 p-4 xl:grid-cols-[minmax(0,2fr)_minmax(20rem,1fr)]">
         <div className="min-w-0 space-y-4">
-          <Card as="section" depth="flat" className="space-y-3 p-4">
+          <Card as="section" depth="flat" className="space-y-3 overflow-visible p-4">
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-semibold text-foreground">Bill</h2>
               <KbdHint keys="F3" />
@@ -340,7 +393,7 @@ export default function ReturnPage() {
           </Card>
 
           {sale ? (
-            <Card as="section" depth="flat" className="space-y-3 p-4">
+            <Card as="section" depth="flat" className="space-y-3 overflow-visible p-4">
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-foreground">Items on this bill</h2>
                 <KbdHint keys="F2" />
@@ -542,17 +595,12 @@ export default function ReturnPage() {
       <UnsavedChangesModal
         open={showExitModal}
         onSaveDraft={() => {
-          resetDirty();
           setShowExitModal(false);
-          void saveDraft(DRAFT_KEY, JSON.stringify(draftData))
-            .catch((e) => toast.error(extractError(e)))
-            .then(leave);
+          void persistReturnDraft().then(leave, (e: unknown) => toast.error(extractError(e)));
         }}
         onDiscard={() => {
-          resetDirty();
           setShowExitModal(false);
-          void resetDraft();
-          leave();
+          void discardReturnDraft().then(leave);
         }}
         onCancel={() => setShowExitModal(false)}
       />

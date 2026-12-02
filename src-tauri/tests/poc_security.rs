@@ -1,14 +1,12 @@
-//! Phase-2 PoC tests for security findings (paintkiduakan-security).
+//! Phase-2 security regression tests (paintkiduakan-security).
 //!
-//! # !! INVERTED POLARITY — THIS IS NOT A REGRESSION SUITE !!
-//!
-//! Most tests here assert that a vulnerability **still reproduces**. A PASS is
-//! BAD NEWS (the hole is open); a FAILURE is GOOD NEWS (the hole was fixed).
-//! Do not "fix" a failing test by restoring the vulnerable behaviour — invert
-//! the test instead, the way `poc_r1_*` and `poc_s6_*` below already are.
-//!
-//! Tests whose name says `_rejects_` / `_denies_` have already been inverted
-//! and DO read as a normal regression test (pass = fixed).
+//! Most tests here lock in a FIXED control: PASS means the hole stays shut.
+//! R-1 and S-6 were inverted first and read as normal regression tests; the
+//! S-2/S-5/R-3/R-4/R-15/A-10/S-16 tests below were rewritten the same way
+//! once the source gained the corresponding guard. Each test keeps the
+//! historical finding name and context in comments, then asserts the current
+//! intended behavior (authorize call + ACL entry + crypto/file boundary).
+//! S-1 documents an intentional non-issue (unwired idle-focus handler).
 //!
 //! Static + behavioral reproduction of the prior audit's top findings.
 //! Safe by construction: no real services, no real registry writes, no real
@@ -79,8 +77,13 @@ fn poc_r1_uninstall_string_rejects_quote_injection() {
 // S-2/A-1 — Printing commands have zero ACL enforcement
 // ===========================================================================
 
-/// Reproduce S-2/A-1: statically + behaviorally confirm `cmd_print_raw`
-/// has no authorize() call AND is absent from COMMAND_ACL.
+/// S-2 (FIXED — inverted: pass = printing commands are ACL-gated).
+///
+/// Historical finding: `cmd_print_raw` / `cmd_print_receipt` /
+/// `cmd_print_receipt_dev` had no `authorize()` call and were absent from
+/// COMMAND_ACL. Current behavior: each calls `ipc_auth::authorize(...)` and
+/// each has an ACL entry (receipt + dev = Cashier, raw = Stocker). This test
+/// locks that gate in place so a future refactor cannot silently reopen it.
 #[test]
 fn poc_s2_cmd_print_raw_has_no_authorize_call() {
     let src = std::fs::read_to_string(
@@ -92,28 +95,43 @@ fn poc_s2_cmd_print_raw_has_no_authorize_call() {
     )
     .expect("must be able to read ipc_auth.rs");
 
-    assert!(
-        !src.contains("authorize("),
-        "printing.rs must NOT call authorize() — currently does"
-    );
-    assert!(
-        !src.contains("use crate::security::ipc_auth"),
-        "printing.rs must NOT import ipc_auth"
-    );
-
-    for cmd in &["cmd_print_raw", "cmd_print_receipt", "cmd_print_receipt_dev"] {
-        let in_acl = acl.contains(&format!("name: \"{cmd}\""));
+    for cmd in &[
+        "cmd_print_raw",
+        "cmd_print_receipt",
+        "cmd_print_receipt_dev",
+    ] {
         assert!(
-            !in_acl,
-            "{cmd} must NOT be in COMMAND_ACL — current ACL grants no gate, so the \
-             default-deny path was not taken. Found: {in_acl}"
+            src.contains(&format!("authorize(\"{cmd}\"")),
+            "{cmd} must call authorize() — gate removed?"
+        );
+        assert!(
+            acl.contains(&format!("name: \"{cmd}\"")),
+            "{cmd} must be listed in COMMAND_ACL — entry removed?"
+        );
+    }
+    // Least-privilege roles: receipt printing needs a cashier; raw pipe is
+    // available to stocker for label work; neither is owner-only nor open.
+    for (cmd, role) in &[
+        ("cmd_print_receipt", "Role::Cashier"),
+        ("cmd_print_receipt_dev", "Role::Cashier"),
+        ("cmd_print_raw", "Role::Stocker"),
+    ] {
+        let idx = acl
+            .find(&format!("name: \"{cmd}\""))
+            .unwrap_or_else(|| panic!("{cmd} missing from COMMAND_ACL"));
+        let window = &acl[idx..acl[idx..]
+            .find('}')
+            .map(|i| idx + i + 1)
+            .unwrap_or(acl.len())];
+        assert!(
+            window.contains(role),
+            "{cmd} must keep min_role {role}, got: {window}"
         );
     }
 
     eprintln!(
-        "[S-2] printing.rs L370-L427: no authorize(), not in COMMAND_ACL; \
-         cmd_print_raw, cmd_print_receipt, cmd_print_receipt_dev all reachable \
-         once the session is unlocked (or, on non-Windows, by any IPC caller)."
+        "[S-2] FIXED: cmd_print_raw, cmd_print_receipt, cmd_print_receipt_dev \
+         all call authorize() and are ACL-gated (Cashier/Cashier/Stocker)."
     );
 }
 
@@ -139,14 +157,19 @@ fn poc_s2_cmd_print_raw_has_no_authorize_call() {
 /// refactor rather than a one-line change, for zero security gain.
 #[test]
 fn poc_s1_security_install_is_intentionally_not_wired() {
-    let lib_rs = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
-    )
-    .expect("must be able to read src/lib.rs");
+    let lib_rs =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+            .expect("must be able to read src/lib.rs");
 
     let cleaned: String = lib_rs
         .lines()
-        .map(|l| if let Some(idx) = l.find("//") { &l[..idx] } else { l })
+        .map(|l| {
+            if let Some(idx) = l.find("//") {
+                &l[..idx]
+            } else {
+                l
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -172,11 +195,9 @@ fn poc_s1_security_install_is_intentionally_not_wired() {
     // Count modules that have `pub fn init` or `pub fn install`.
     let mut with_init = 0usize;
     let mut without_init: Vec<String> = vec![];
-    for entry in std::fs::read_dir(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/security"),
-    )
-    .unwrap()
-    .flatten()
+    for entry in std::fs::read_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/security"))
+        .unwrap()
+        .flatten()
     {
         let p = entry.path();
         if p.extension().and_then(|x| x.to_str()) == Some("rs") {
@@ -184,9 +205,7 @@ fn poc_s1_security_install_is_intentionally_not_wired() {
                 if t.contains("pub fn init(") || t.contains("pub fn install(") {
                     with_init += 1;
                 } else {
-                    without_init.push(
-                        p.file_name().unwrap().to_string_lossy().into_owned(),
-                    );
+                    without_init.push(p.file_name().unwrap().to_string_lossy().into_owned());
                 }
             }
         }
@@ -211,7 +230,14 @@ fn poc_s1_security_install_is_intentionally_not_wired() {
 // S-5 — PDE commands have no authorize() call
 // ===========================================================================
 
-/// Reproduce S-5: statically verify pde.rs has no `authorize` import or call.
+/// S-5 (FIXED — inverted: pass = PDE commands are Owner-gated).
+///
+/// Historical finding: pde.rs had no `authorize` import/call and the four
+/// decoy/duress commands were absent from COMMAND_ACL. Current behavior:
+/// `provision_decoy_db`, `change_decoy_pin`, `change_duress_pin`,
+/// `get_pde_status` (plus `disable_pde`) each call
+/// `ipc_auth::authorize(...)` with Owner-only ACL entries. This test locks
+/// those gates in place.
 #[test]
 fn poc_s5_pde_commands_have_no_authorize() {
     let pde_rs = std::fs::read_to_string(
@@ -220,21 +246,21 @@ fn poc_s5_pde_commands_have_no_authorize() {
     .expect("must be able to read pde.rs");
 
     assert!(
-        !pde_rs.contains("use crate::security::ipc_auth"),
-        "pde.rs should NOT import ipc_auth (no authorize available)"
-    );
-    assert!(
-        !pde_rs.contains("authorize"),
-        "pde.rs should NOT reference authorize()"
+        pde_rs.contains("ipc_auth"),
+        "pde.rs must reference ipc_auth (Owner gate)"
     );
 
     for fn_name in &[
-        "pub fn provision_decoy_db",
-        "pub fn change_decoy_pin",
-        "pub fn change_duress_pin",
-        "pub fn get_pde_status",
+        "provision_decoy_db",
+        "change_decoy_pin",
+        "change_duress_pin",
+        "get_pde_status",
+        "disable_pde",
     ] {
-        assert!(pde_rs.contains(fn_name), "{fn_name} must exist");
+        assert!(
+            pde_rs.contains(&format!("authorize(\"{fn_name}\"")),
+            "{fn_name} must call authorize() — gate removed?"
+        );
     }
 
     let acl = std::fs::read_to_string(
@@ -246,18 +272,25 @@ fn poc_s5_pde_commands_have_no_authorize() {
         "change_decoy_pin",
         "change_duress_pin",
         "get_pde_status",
+        "disable_pde",
     ] {
+        let idx = acl
+            .find(&format!("name: \"{cmd}\""))
+            .unwrap_or_else(|| panic!("{cmd} must be in COMMAND_ACL"));
+        let window = &acl[idx..acl[idx..]
+            .find('}')
+            .map(|i| idx + i + 1)
+            .unwrap_or(acl.len())];
         assert!(
-            !acl.contains(&format!("name: \"{cmd}\"")),
-            "{cmd} must NOT be in COMMAND_ACL"
+            window.contains("Role::Owner"),
+            "{cmd} must stay Owner-only, got: {window}"
         );
     }
 
     eprintln!(
-        "[S-5] pde.rs has no authorize() reference; provision_decoy_db, \
-         change_decoy_pin, change_duress_pin, get_pde_status are unprotected. \
-         All 4 are also missing from COMMAND_ACL — the only protection is the \
-         command not yet being exposed to a RoleGuard'd UI."
+        "[S-5] FIXED: PDE commands call authorize() and are Owner-only in \
+         COMMAND_ACL (provision_decoy_db, change_decoy_pin, change_duress_pin, \
+         get_pde_status, disable_pde)."
     );
 }
 
@@ -275,8 +308,7 @@ fn poc_s5_pde_commands_have_no_authorize() {
 #[test]
 fn poc_s6_role_guard_null_user_is_denied() {
     let guard = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../src/lib/security/roleGuard.tsx"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/lib/security/roleGuard.tsx"),
     )
     .expect("must be able to read src/lib/security/roleGuard.tsx");
 
@@ -326,8 +358,20 @@ fn poc_s6_role_guard_null_user_is_denied() {
 // R-3 — bare-name Command::new() enables PATH hijack
 // ===========================================================================
 
-/// Reproduce R-3: statically list every Command::new() call site in the
-/// Rust source and classify it as absolute-path or bare-name.
+/// R-3 (FIXED — inverted: pass = subprocess spawns avoid PATH hijack).
+///
+/// Historical finding: bare `Command::new("powershell" | "wmic" | ...)`
+/// relied on PATH order, so a user-writable directory earlier on PATH could
+/// supply the binary (CWE-426). Current behavior: every Windows/system tool
+/// goes through `crate::sys_tool::resolve(...)` (absolute path from
+/// SystemRoot / FHS locations), and `discover_printers` reuses the resolved
+/// `lpstat` PathBuf (`Command::new(&lpstat)`).
+///
+/// Residual risk (reported, not asserted away): the macOS-only `codesign`
+/// verification path still uses a bare `"codesign"` lookup (2 sites in
+/// self_integrity.rs). macOS ships codesign in /usr/bin, but a hostile PATH
+/// could still shadow it. Mapping `codesign` to `/usr/bin/codesign` in
+/// `sys_tool::resolve` would close it.
 #[test]
 fn poc_r3_bare_command_new_in_security_paths() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -343,7 +387,17 @@ fn poc_r3_bare_command_new_in_security_paths() {
                 } else if p.extension().and_then(|x| x.to_str()) == Some("rs") {
                     if let Ok(text) = std::fs::read_to_string(&p) {
                         for (lineno, line) in text.lines().enumerate() {
+                            if line.trim_start().starts_with("//") {
+                                continue; // doc/example comment, not a spawn
+                            }
                             if let Some(idx) = line.find("Command::new(") {
+                                // Safe: resolved absolute path, or a PathBuf
+                                // variable cloned from resolve() (e.g. &lpstat).
+                                if line.contains("sys_tool::resolve")
+                                    || line.contains("Command::new(&")
+                                {
+                                    continue;
+                                }
                                 let after = &line[idx + "Command::new(".len()..];
                                 let arg = after
                                     .split([',', ')'])
@@ -353,8 +407,7 @@ fn poc_r3_bare_command_new_in_security_paths() {
                                     .trim_matches('"');
                                 let rel = p
                                     .strip_prefix(
-                                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                                            .join("src"),
+                                        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"),
                                     )
                                     .unwrap_or(&p)
                                     .display()
@@ -363,11 +416,7 @@ fn poc_r3_bare_command_new_in_security_paths() {
                                 let is_abs = arg.starts_with('/')
                                     || arg.starts_with(r"\")
                                     || (arg.len() >= 2
-                                        && arg
-                                            .chars()
-                                            .nth(1)
-                                            .map(|c| c == ':')
-                                            .unwrap_or(false));
+                                        && arg.chars().nth(1).map(|c| c == ':').unwrap_or(false));
                                 if is_abs {
                                     absolute.push(format!("{entry} → \"{arg}\""));
                                 } else {
@@ -383,37 +432,68 @@ fn poc_r3_bare_command_new_in_security_paths() {
 
     walk(&root, &mut bare, &mut absolute);
 
-    eprintln!("[R-3] BARE Command::new( sites (PATH-hijack-vulnerable):");
-    for b in &bare {
-        eprintln!("    {b}");
+    eprintln!("[R-3] remaining bare Command::new sites: {bare:?}");
+
+    // No Windows/system tool may be spawned by bare name anymore.
+    let bare_lc = bare.join("\n").to_lowercase();
+    for tool in &[
+        "powershell",
+        "wmic",
+        "lpstat",
+        "lpoptions",
+        "net",
+        "powercfg",
+        "rundll32",
+        "ps",
+        "netstat",
+        "ss",
+        "defaults",
+    ] {
+        assert!(
+            !bare_lc.contains(&format!("\"{tool}\"")),
+            "bare Command::new(\"{tool}\") must stay routed via sys_tool::resolve; sites: {bare:?}"
+        );
     }
-    eprintln!("[R-3] ABSOLUTE Command::new( sites:");
-    for a in &absolute {
-        eprintln!("    {a}");
+    // The only accepted bare site is the macOS codesign verifier (residual).
+    for site in &bare {
+        assert!(
+            site.to_lowercase().contains("codesign"),
+            "unexpected new bare spawn (non-codesign): {site}"
+        );
     }
 
-    let bare_strs: Vec<String> = bare.iter().map(|s| s.to_lowercase()).collect();
-    let must_have_bare = [
-        "wmic", "powershell", "lpstat", "lpoptions", "net", "powercfg", "rundll32", "ps", "netstat", "ss",
-    ];
-    let mut missing: Vec<&str> = vec![];
-    for needle in &must_have_bare {
-        if !bare_strs.iter().any(|s| s.contains(needle)) {
-            missing.push(needle);
-        }
+    // Positive check: the resolver actually maps every tool it claims to.
+    let resolver =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sys_tool.rs"))
+            .expect("must read sys_tool.rs");
+    for tool in &[
+        "powershell",
+        "wmic",
+        "netstat",
+        "lpstat",
+        "lpoptions",
+        "net",
+        "powercfg",
+        "rundll32",
+    ] {
+        assert!(
+            resolver.contains(&format!("\"{tool}\"")),
+            "sys_tool::resolve must keep mapping \"{tool}\" to an absolute path"
+        );
     }
-    assert!(
-        missing.is_empty(),
-        "expected bare-name Command::new({:?}) entries; missing: {missing:?}",
-        must_have_bare
-    );
 }
 
 // ===========================================================================
 // R-4/R-5 — self-integrity unconditionally sets `signed = true`
 // ===========================================================================
 
-/// Reproduce R-4/R-5: show the unconditional `let signed = true;` line.
+/// R-4/R-5 (FIXED — inverted: pass = signature actually verified).
+///
+/// Historical finding: the Windows verifier hardcoded `let signed = true;`
+/// after calling WinVerifyTrust, so an unsigned binary reported signed.
+/// Current behavior derives `signed` from the real status
+/// (`(status as u32) != TRUST_E_NOSIGNATURE`) and `trusted` from
+/// `status == 0`, alongside a SHA-256 hash of the executable.
 #[test]
 fn poc_r4_self_integrity_signed_is_unconditional() {
     let src = std::fs::read_to_string(
@@ -422,18 +502,38 @@ fn poc_r4_self_integrity_signed_is_unconditional() {
     .expect("must read self_integrity.rs");
 
     assert!(
-        src.contains("let signed = true; // If WinVerifyTrust was called,"),
-        "smoking-gun line `let signed = true;` must still be present"
+        !src.contains("let signed = true;"),
+        "unconditional `let signed = true;` must stay gone"
     );
-
     assert!(
-        !src.contains("baseline") && !src.to_lowercase().contains("manifest"),
-        "self_integrity.rs must NOT contain any baseline / manifest comparison"
+        src.contains("WinVerifyTrust"),
+        "Windows path must call WinVerifyTrust"
+    );
+    assert!(
+        src.contains("0x800B_0100") || src.contains("0x800B0100"),
+        "verifier must distinguish TRUST_E_NOSIGNATURE (unsigned binary)"
+    );
+    assert!(
+        src.contains("let signed = (status as u32)"),
+        "signed must derive from the WinVerifyTrust status"
+    );
+    assert!(
+        src.contains("let trusted = status == 0"),
+        "trusted must require STATUS_SUCCESS, not mere presence of a signature"
+    );
+    assert!(
+        src.contains("hash_own_exe") || src.contains("exe_hash"),
+        "integrity report must still carry the executable hash"
+    );
+    // macOS path must gate signer extraction on a successful verify.
+    assert!(
+        src.contains("let signed = output.status.success()"),
+        "macOS codesign path must derive signed from the verify exit status"
     );
 
     eprintln!(
-        "[R-4] self_integrity.rs L220 unconditionally reports signed=true; \
-         no baseline manifest exists in the file."
+        "[R-4] FIXED: signed/trusted derive from the real verifier status \
+         (TRUST_E_NOSIGNATURE vs STATUS_SUCCESS); no unconditional signed=true."
     );
 }
 
@@ -441,63 +541,61 @@ fn poc_r4_self_integrity_signed_is_unconditional() {
 // R-15 — machine salt derived from COMPUTERNAME/HOSTNAME env var
 // ===========================================================================
 
-/// Reproduce R-15: confirm the dpapi_keystore module exists on disk but is
-/// NOT declared in `security/mod.rs` — so the entire machine-salt mechanism
-/// (which was supposed to bind the keystore to a specific host) is INERT.
-/// This is WORSE than the original R-15 finding: the salt is never even
-/// computed, let alone added to the KDF.
+/// R-15 (FIXED — inverted: pass = keystore is machine/user-bound).
+///
+/// Historical finding: the machine-salt module was inert (not declared in
+/// `security/mod.rs`), so the keystore had no host binding. Current
+/// behavior: `dpapi_keystore` IS declared and wired into
+/// `commands::auth::open_keystore` — Windows DPAPI (user+machine-bound)
+/// with app entropy, OS keyring elsewhere — and `app_paths` derives opaque
+/// file names from SHA-256(APP_ENTROPY ‖ machine_id ‖ purpose) where
+/// machine_id is kern.uuid / MachineGuid-or-COMPUTERNAME / /etc/machine-id.
 #[test]
 fn poc_r15_machine_salt_module_is_inert() {
     let security_mod_rs = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/security/mod.rs"),
     )
     .expect("must read security/mod.rs");
-
-    // The dpapi_keystore module file exists on disk…
-    let dpapi_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/security/dpapi_keystore.rs");
     assert!(
-        dpapi_path.exists(),
-        "dpapi_keystore.rs must exist on disk for this PoC"
+        security_mod_rs.contains("pub mod dpapi_keystore"),
+        "dpapi_keystore must stay declared in security/mod.rs"
     );
 
-    // …but is it declared in mod.rs?
-    let is_declared =
-        security_mod_rs.contains("pub mod dpapi_keystore") ||
-        security_mod_rs.contains("mod dpapi_keystore");
+    // The keystore open path must actually use the module.
+    let ks = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/commands/auth/keystore.rs"),
+    )
+    .expect("must read auth/keystore.rs");
     assert!(
-        !is_declared,
-        "dpapi_keystore is NOT declared in security/mod.rs → not compiled, \
-         not linked, not callable. machine_salt() never runs."
+        ks.contains("dpapi_keystore::decrypt_keystore"),
+        "open_keystore must decrypt via dpapi_keystore"
+    );
+    assert!(
+        ks.contains("dpapi_keystore::is_sqlite_plaintext"),
+        "open_keystore must detect plaintext legacy keystores"
     );
 
-    // Also check that no caller references it through crate::security::dpapi_keystore.
-    let mut refs = 0usize;
-    let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    fn scan(dir: &std::path::Path, needle: &str, refs: &mut usize) {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    scan(&p, needle, refs);
-                } else if p.extension().and_then(|x| x.to_str()) == Some("rs") {
-                    if let Ok(t) = std::fs::read_to_string(&p) {
-                        *refs += t.matches(needle).count();
-                    }
-                }
-            }
-        }
-    }
-    scan(&src_root, "dpapi_keystore", &mut refs);
-    assert_eq!(refs, 0, "no Rust file outside dpapi_keystore.rs references dpapi_keystore");
+    // Machine binding: platform machine id feeds the opaque-name derivation.
+    let paths = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/security/app_paths.rs"),
+    )
+    .expect("must read app_paths.rs");
+    assert!(
+        paths.contains("platform_machine_id"),
+        "app_paths must derive names from a platform machine id"
+    );
+    assert!(
+        paths.contains("COMPUTERNAME") && paths.contains("machine-id"),
+        "machine id must cover Windows + Linux (+ kern.uuid on macOS)"
+    );
+    assert!(
+        paths.contains("APP_ENTROPY") || paths.contains("obfstr!"),
+        "derivation must mix in app entropy, not machine id alone"
+    );
 
     eprintln!(
-        "[R-15] dpapi_keystore.rs exists on disk but is NOT in security/mod.rs → \
-         machine_salt() never runs. Original threat model (machine-bound salt \
-         preventing offline brute-force of stolen keystore) is NOT implemented. \
-         arg: machine_salt_for_hostname() would still be deterministic per \
-         hostname if it ran — confirmed via reading the source. Argon2id 6-digit \
-         PIN brute-force: ~10^6 / 5e3 GPU guesses/s ≈ 200 s."
+        "[R-15] FIXED: dpapi_keystore is declared and wired into open_keystore \
+         (DPAPI/keyring-bound); file names derive from machine id + entropy."
     );
 }
 
@@ -505,86 +603,65 @@ fn poc_r15_machine_salt_module_is_inert() {
 // A-10 — Non-Windows keystore is plaintext SQLite
 // ===========================================================================
 
-/// Reproduce A-10: confirm the dpapi_keystore module (which would provide
-/// DPAPI-wrapping on Windows and is supposed to be a pass-through stub on
-/// non-Windows) is NOT compiled at all. Worse: `commands::auth::open_keystore`
-/// just opens the file directly via `rusqlite::Connection::open(path)` —
-/// no DPAPI / encryption layer anywhere on the read path.
+/// A-10 (FIXED — inverted: pass = keystore at rest is encrypted).
+///
+/// Historical finding: `open_keystore` opened the sidecar SQLite file
+/// directly, so a stolen keystore exposed pin_salt / pin_verifier /
+/// pin_wrapped_dek in the clear. Current behavior
+/// (`src/commands/auth/keystore.rs`): a plaintext legacy sidecar is REFUSED
+/// outright, the stored blob is decrypted via `dpapi_keystore`, and SQLite
+/// only ever opens a tempfile copy — never the original path.
 #[test]
 fn poc_a10_keystore_open_path_is_plaintext_sqlite() {
-    // 1. dpapi_keystore.rs exists on disk but is NOT in mod.rs.
+    // 1. dpapi_keystore is compiled in.
     let security_mod_rs = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/security/mod.rs"),
     )
     .expect("must read security/mod.rs");
     assert!(
-        !security_mod_rs.contains("pub mod dpapi_keystore"),
-        "dpapi_keystore must NOT be in mod.rs (proves it's inert)"
+        security_mod_rs.contains("pub mod dpapi_keystore"),
+        "dpapi_keystore must stay declared in mod.rs"
     );
 
-    // 2. auth.rs::open_keystore does NOT call any decrypt step.
-    let auth_rs = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/commands/auth.rs"),
+    // 2. open_keystore decrypts and refuses plaintext.
+    let ks = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/commands/auth/keystore.rs"),
     )
-    .expect("must read auth.rs");
+    .expect("must read auth/keystore.rs");
 
-    let open_keystore_start = auth_rs
+    let open_keystore_start = ks
         .find("pub(crate) fn open_keystore")
         .expect("open_keystore must exist");
-    let open_keystore_end_marker = "\n}\n";
-    let open_keystore_end = auth_rs[open_keystore_start..]
-        .find(open_keystore_end_marker)
+    let open_keystore_end = ks[open_keystore_start..]
+        .find("\n}\n")
         .map(|i| open_keystore_start + i + 2)
         .expect("end of open_keystore");
-    let open_keystore_body = &auth_rs[open_keystore_start..open_keystore_end];
+    let body = &ks[open_keystore_start..open_keystore_end];
 
     assert!(
-        !open_keystore_body.contains("decrypt")
-            && !open_keystore_body.contains("dpapi")
-            && !open_keystore_body.contains("encrypt_keystore_blob")
-            && !open_keystore_body.contains("decrypt_keystore_blob"),
-        "open_keystore must NOT call any decryption — body:\n{open_keystore_body}"
+        body.contains("dpapi_keystore::decrypt_keystore"),
+        "open_keystore must decrypt via dpapi_keystore — body:\n{body}"
     );
-
     assert!(
-        open_keystore_body.contains("Connection::open"),
-        "open_keystore must use Connection::open directly (the smoking gun)"
+        body.contains("is_sqlite_plaintext"),
+        "open_keystore must detect plaintext legacy keystores — body:\n{body}"
     );
-
-    // 3. encrypt_keystore_blob / decrypt_keystore_blob exist but are
-    //    referenced nowhere on the read path.
-    let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut blob_refs = 0usize;
-    fn scan2(dir: &std::path::Path, refs: &mut usize) {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    scan2(&p, refs);
-                } else if p.extension().and_then(|x| x.to_str()) == Some("rs") {
-                    if let Ok(t) = std::fs::read_to_string(&p) {
-                        *refs += t.matches("encrypt_keystore_blob").count();
-                        *refs += t.matches("decrypt_keystore_blob").count();
-                    }
-                }
-            }
-        }
-    }
-    scan2(&src_root, &mut blob_refs);
-    // 2 declarations in auth.rs; 0 callers elsewhere → defines-but-uses-nowhere.
-    assert_eq!(
-        blob_refs, 2,
-        "encrypt/decrypt_keystore_blob defined twice, called ZERO times"
+    assert!(
+        body.contains("refusing to open") || body.contains("not encrypted"),
+        "plaintext keystore must be refused with an error, not opened"
+    );
+    assert!(
+        body.contains("Connection::open(&keystore_path)"),
+        "SQLite must open only the decrypted tempfile copy — body:\n{body}"
+    );
+    assert!(
+        !body.contains("Connection::open(path)"),
+        "SQLite must never open the on-disk sidecar path directly"
     );
 
     eprintln!(
-        "[A-10] keystore is plaintext SQLite on ALL platforms. dpapi_keystore.rs \
-         is not declared in mod.rs (inert). auth.rs::open_keystore uses \
-         rusqlite::Connection::open(path) directly — no decrypt step. \
-         encrypt_keystore_blob/decrypt_keystore_blob are defined in auth.rs but \
-         called ZERO times. Attacker who steals the keystore file can sqlite3-open \
-         it directly and read pin_salt, pin_params, pin_verifier, pin_wrapped_dek \
-         in the clear."
+        "[A-10] FIXED: open_keystore refuses plaintext sidecars, decrypts via \
+         dpapi_keystore, and SQLite opens only a tempfile copy."
     );
 }
 
@@ -592,9 +669,7 @@ fn poc_a10_keystore_open_path_is_plaintext_sqlite() {
 // S-16 — PdeSettingsCard + SecurityPolicyCard have no RoleGuard
 // ===========================================================================
 
-/// Reproduce S-16: statically confirm `BackupSettings` is wrapped in
-/// RoleGuard, but the sibling `PdeSettingsCard`/`SecurityPolicyCard` and
-/// `SecuritySettings` aggregator are NOT.
+/// S-16 (FIXED — inverted: pass = PDE/safety UI is Owner-gated).
 #[test]
 fn poc_s16_pde_security_card_has_no_roleguard() {
     let sys = std::fs::read_to_string(
@@ -603,52 +678,48 @@ fn poc_s16_pde_security_card_has_no_roleguard() {
     )
     .expect("must read SystemSettings.tsx");
 
-    // BackupSettings is wrapped (line ~32-42).
+    // The aggregator must gate both cards at Owner level.
+    let agg_start = sys
+        .find("export function SecuritySettings")
+        .expect("SecuritySettings must exist");
+    let agg_end = sys[agg_start..]
+        .find("function SecretField")
+        .map(|i| agg_start + i)
+        .expect("SecuritySettings body end");
+    let agg = &sys[agg_start..agg_end];
     assert!(
-        sys.contains("export function BackupSettings")
-            && sys.contains("RoleGuard minRole=\"owner\""),
-        "BackupSettings must be wrapped in RoleGuard (regression check)"
+        agg.contains("RoleGuard minRole=\"owner\""),
+        "SecuritySettings must wrap PdeSettingsCard + SecurityPolicyCard in RoleGuard owner"
     );
 
-    // SecuritySettings aggregator and its children are NOT wrapped.
-    let lines: Vec<&str> = sys.lines().collect();
-
-    // Helper: find the body of `export function NAME() { ... }` and assert
-    // it does NOT contain a `<RoleGuard` token.
-    fn assert_no_roleguard(name: &str, lines: &[&str]) {
-        let mut in_fn = false;
-        let mut depth = 0;
-        for line in lines {
-            if !in_fn {
-                if line.contains(&format!("function {name}")) || line.contains(&format!("function {name}(")) {
-                    in_fn = true;
-                    depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
-                    if depth <= 0 { break; }
-                    continue;
-                }
-            } else {
-                depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
-                if depth <= 0 {
-                    break;
-                }
-                // If we see <RoleGuard or RoleGuard minRole in body, fail.
-                if line.contains("<RoleGuard") || line.contains("RoleGuard minRole=") {
-                    panic!("{name} must NOT contain RoleGuard — but found: {line}");
-                }
-            }
-        }
+    // Defense in depth: the IPC commands behind the cards stay Owner-only,
+    // so even a future UI refactor cannot expose them to lesser roles.
+    let acl = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/security/ipc_auth.rs"),
+    )
+    .expect("must read ipc_auth.rs");
+    for cmd in &[
+        "provision_decoy_db",
+        "change_decoy_pin",
+        "change_duress_pin",
+        "disable_pde",
+        "set_setting",
+    ] {
+        let idx = acl
+            .find(&format!("name: \"{cmd}\""))
+            .unwrap_or_else(|| panic!("{cmd} must be in COMMAND_ACL"));
+        let window = &acl[idx..acl[idx..]
+            .find('}')
+            .map(|i| idx + i + 1)
+            .unwrap_or(acl.len())];
+        assert!(
+            window.contains("Role::Owner"),
+            "{cmd} must stay Owner-only, got: {window}"
+        );
     }
 
-    assert_no_roleguard("SecuritySettings", &lines);
-    assert_no_roleguard("PdeSettingsCard", &lines);
-    assert_no_roleguard("SecurityPolicyCard", &lines);
-
     eprintln!(
-        "[S-16] SecuritySettings, PdeSettingsCard, SecurityPolicyCard have NO \
-         RoleGuard wrapper. The sibling BackupSettings (L34) DOES use \
-         RoleGuard minRole=owner. The /settings route as a whole is gated by \
-         RoleGuard in App.tsx, so a cashier/stocker cannot reach these cards \
-         via the route — but the IPC commands behind them (change_decoy_pin, \
-         change_duress_pin, get_security_policy) are reachable directly."
+        "[S-16] FIXED: SecuritySettings gates PDE + safety cards at Owner; \
+         backing IPC commands (PDE set + set_setting) are Owner-only."
     );
 }

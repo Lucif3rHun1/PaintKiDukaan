@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { Alert, Button, Card, Field, MoneyInput, PageHeader } from "../../components/ui";
-import { useDirtyForm } from "../../pos/hooks";
+import { setNavGuardActions, useDirtyForm } from "../../pos/hooks";
 import { withLastQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { invalidateFormulaViews } from "../../lib/query";
@@ -46,10 +47,34 @@ export function FormulaForm({ initial, onSaved, onCancel }: Props) {
     return Object.keys(e).length === 0;
   }
 
+  /**
+   * MoneyInput keeps the typed text local and only writes it through on blur.
+   * React batches that commit, so a plain `blur()` can still leave the old price
+   * in state when the submit reads it — flushSync commits it first.
+   */
+  function commitPendingEdit(): void {
+    const form = formRef.current;
+    const active = document.activeElement;
+    if (!form || !(active instanceof HTMLElement) || !form.contains(active)) return;
+    flushSync(() => active.blur());
+  }
+
+  /**
+   * A rejected amount is never written through, so the field still holds the
+   * last committed value. Saving then would silently write an amount the
+   * cashier never confirmed. MoneyInput marks that state with aria-invalid.
+   */
+  function hasRejectedAmount(): boolean {
+    const form = formRef.current;
+    if (!form) return false;
+    return form.querySelector('input[inputmode="decimal"][aria-invalid="true"]') !== null;
+  }
+
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (busy) return;
     setError(null);
+    if (hasRejectedAmount()) return;
     if (!validate()) return;
     setBusy(true);
     try {
@@ -91,7 +116,17 @@ export function FormulaForm({ initial, onSaved, onCancel }: Props) {
 
   // Global + in inputs, like PaymentForm: the edit form lives in a dialog, where page-scope keys are off.
   // Esc is the PageHeader's back on #/formulas/new and the dialog's close in edit.
-  useShortcut({ key: "F9", scope: "global", allowInInputs: true, description: "Save formula", onMatch: () => formRef.current?.requestSubmit() });
+  useShortcut({
+    key: "F9",
+    scope: "global",
+    allowInInputs: true,
+    description: "Save formula",
+    onMatch: () => {
+      // Commit the amount still being typed before the submit reads the state.
+      commitPendingEdit();
+      formRef.current?.requestSubmit();
+    },
+  });
 
   return (
     <form ref={formRef} onSubmit={(e) => void submit(e)} className="w-full max-w-[40rem] space-y-4">
@@ -195,7 +230,18 @@ export function FormulaForm({ initial, onSaved, onCancel }: Props) {
 /** #/formulas/new. Formulas are owner-only in the UI; anyone else lands on the list. */
 export function FormulaFormPage({ role }: { role: Role }) {
   const qc = useQueryClient();
+  // Any edit arms the app's unsaved-changes guard; the guard's Discard
+  // disarms it. No Save as Draft: nothing could restore a formula draft.
   const { markDirty, resetDirty } = useDirtyForm();
+  // ponytail: no dep array — resetDirty is stable, registration is idempotent.
+  useEffect(() => {
+    setNavGuardActions({
+      discard: async () => {
+        resetDirty();
+      },
+    });
+    return () => setNavGuardActions(null);
+  });
   const back = { label: "Formulas", href: withLastQuery(routes.formulas) };
 
   useEffect(() => {

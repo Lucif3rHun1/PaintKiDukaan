@@ -1,0 +1,15 @@
+{
+  "score": 50,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "cart overflows",
+    "Disc clipped",
+    "back label clipped"
+  ],
+  "suggestions": [
+    "contain table horizontal scroll",
+    "back label minwidth"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/sales/edit/:id. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/sales--edit-1--1280-light.png."
+}

@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Layout only. Source hardcodes overall healthy and ops 0 (F-34); this is not a visual penalty or health proof."
+}

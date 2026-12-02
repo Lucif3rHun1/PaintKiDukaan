@@ -1,0 +1,19 @@
+{
+  "score": 64,
+  "verdict": "revise",
+  "category_match": false,
+  "differences": [
+    "No scrim; page content visible around dialog (provisional, -8)",
+    "Dialog top-left at x≈264, not centred (provisional, included in -8)",
+    "Close X sits beside 'Balance due now', not at dialog top-right (provisional, -6)",
+    "'Record payment' label starts left of button edge; F9 badge crowds (-4)",
+    "Action row at 800px viewport bottom; dialog cut at fold (-4)",
+    "'Ledger'/'Notes' page text overlaps behind dialog top-left (provisional, -4)"
+  ],
+  "suggestions": [
+    "Confirm native dialog top-layer/backdrop in Tauri WebView before code change",
+    "Measure close button and label boxes; fix button overflow regardless of engine",
+    "Keep dialog internal scroll and actions visible (DESIGN §5)"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: IntegrityVerifier correction (authoritative; supersedes 58 and category_match true). Baseline 90. Deductions -26. Category false as rendered; source is overlay (showModal + backdrop), so cause is engine-suspect, not confirmed bug. Earlier 58 has no breakdown."
+}

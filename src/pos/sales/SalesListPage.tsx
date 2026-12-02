@@ -304,15 +304,17 @@ export function SalesListPage({ onCreate }: Props) {
                 </Button>
               ))}
             </div>
-            <Button
-              type="button"
-              size="sm"
-              variant={query.unpaid ? "secondary" : "outline"}
-              aria-pressed={query.unpaid === "1"}
-              onClick={() => setQuery({ unpaid: query.unpaid ? "" : "1" })}
-            >
-              Unpaid
-            </Button>
+            <div role="group" aria-label="Payment" className="inline-flex gap-0.5 rounded-md border border-border p-0.5">
+              <Button
+                type="button"
+                size="xs"
+                variant={query.unpaid ? "secondary" : "ghost"}
+                aria-pressed={query.unpaid === "1"}
+                onClick={() => setQuery({ unpaid: query.unpaid ? "" : "1" })}
+              >
+                Unpaid
+              </Button>
+            </div>
           </>
         }
         rowActions={rowActions}

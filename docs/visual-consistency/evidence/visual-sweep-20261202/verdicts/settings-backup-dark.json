@@ -1,0 +1,13 @@
+{
+  "score": 93,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "Long paused-scheduler warning wraps to 3 lines, fine"
+  ],
+  "suggestions": [
+    ""
+  ],
+  "reasoning": "Backup: status cards (Never/2 targets Ready), paused + attention banners, recovery-password and owner-PIN fields, Back up now/Restore buttons. No overlap.",
+  "screenshot": "/tmp/pkb-vis/settings-backup-dark.png"
+}

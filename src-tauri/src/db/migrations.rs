@@ -152,9 +152,7 @@ mod tests {
         for (table, col) in &tables_with_created_at {
             let col_type: String = conn
                 .query_row(
-                    &format!(
-                        "SELECT type FROM pragma_table_info('{table}') WHERE name = ?1"
-                    ),
+                    &format!("SELECT type FROM pragma_table_info('{table}') WHERE name = ?1"),
                     [col],
                     |r| r.get(0),
                 )
@@ -167,8 +165,13 @@ mod tests {
 
         // CREATE TABLE SQL must use epoch ms default and never localtime.
         for table in &[
-            "customers", "formulas", "sales", "sale_items",
-            "sale_units", "purchase_units", "item_purchase_packaging",
+            "customers",
+            "formulas",
+            "sales",
+            "sale_items",
+            "sale_units",
+            "purchase_units",
+            "item_purchase_packaging",
         ] {
             let sql: String = conn
                 .query_row(
@@ -227,5 +230,4 @@ mod tests {
             "delta between two calls ({delta}) should be < 1500ms"
         );
     }
-
 }

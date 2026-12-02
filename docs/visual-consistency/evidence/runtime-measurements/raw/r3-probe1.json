@@ -1,0 +1,23 @@
+[
+  {
+    "name": "probe-sales-list-unlock-1280-light",
+    "file": "r3-shots/probe-sales-list-unlock-1280-light.png",
+    "unlock": "unlocked",
+    "eval": {
+      "rows": 3,
+      "ariaRowcount": "2",
+      "dialogs": 2,
+      "scrollers": [
+        "NAV.mt-2 flex-1 space-y-0.5 overflow-y-auto overflow-x-hidden",
+        "DIV.surface-flat relative w-full overflow-auto rounded-lg border"
+      ]
+    },
+    "hash": "#/sales",
+    "theme": "light",
+    "len": 692,
+    "text": "PaintKiDukaan Dashboard Alt+1 Counter Sales Alt+2 Returns Alt+9 Inward Alt+3 Day Close Parties Customers Alt+4 Vendors Alt+8 Stock Items Alt+7 Shade formulas Barcode labels Alt+0 Reports Reports Alt+5 Stock Outstanding Admin Settings Alt+6 Health Logs O Owner Owner \"LOCAL TEST SHOP\" · Owner Never backed up Backup status Never backed up Sales 2 New sale F6 Bills, last 7 days: 2 · ₹1,800.00 · collec",
+    "locked": false,
+    "sw": 1280,
+    "cw": 1280
+  }
+]

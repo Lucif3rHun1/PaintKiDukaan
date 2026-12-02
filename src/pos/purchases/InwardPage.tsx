@@ -52,6 +52,7 @@ import { getPref, setPref } from "../../lib/storage";
 import { isAppError } from "../../lib/types";
 import { InwardDialogs, useInwardDialogs } from "./InwardDialogs";
 import { baseQty, lineTotalPaise, mrpChanged, toInwardLines, useInwardDraft } from "./useInwardDraft";
+import { setNavGuardActions } from "../hooks";
 
 type VendorOption = { kind: "none" } | { kind: "vendor"; vendor: Vendor } | { kind: "add" };
 
@@ -134,6 +135,24 @@ export default function InwardPage() {
     if (draft.isDirty) setShowExitModal(true);
     else leave();
   }
+
+  // Save/discard cores shared by the page exit dialog and the app-wide nav guard.
+  // Write now: leaving unmounts autosave and cancels its pending 2 s save.
+  async function persistInwardDraft() {
+    await draft.saveDraftNow();
+    draft.resetDirty();
+  }
+
+  async function discardInwardDraft() {
+    draft.resetDirty();
+    await draft.resetDraft();
+  }
+
+  // ponytail: no dep array — the guard always needs the latest lines closure.
+  useEffect(() => {
+    setNavGuardActions({ saveDraft: persistInwardDraft, discard: discardInwardDraft });
+    return () => setNavGuardActions(null);
+  });
 
   // The scanner is live on arrival; nothing waits on the loads above.
   useEffect(() => {
@@ -627,20 +646,11 @@ export default function InwardPage() {
         open={showExitModal}
         onSaveDraft={() => {
           setShowExitModal(false);
-          // Leave only once the draft is stored; a failed save keeps the lines here.
-          void draft.saveDraftNow().then(
-            () => {
-              draft.resetDirty();
-              leave();
-            },
-            (e: unknown) => toast.error(extractError(e)),
-          );
+          void persistInwardDraft().then(leave, (e: unknown) => toast.error(extractError(e)));
         }}
         onDiscard={() => {
-          draft.resetDirty();
           setShowExitModal(false);
-          void draft.resetDraft();
-          leave();
+          void discardInwardDraft().then(leave);
         }}
         onCancel={() => setShowExitModal(false)}
       />

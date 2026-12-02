@@ -1,0 +1,12 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Header 'New sale' button clipped (-4)"
+  ],
+  "suggestions": [
+    "Header button padding"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 1280 dark JSON. Baseline 90. Banner and card structure strong; dark success banner tinted, text-plus-icon. Deductions -4."
+}

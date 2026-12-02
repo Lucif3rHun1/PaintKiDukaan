@@ -1,0 +1,12 @@
+{
+  "score": 72,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "minimal issue"
+  ],
+  "suggestions": [
+    "no speculative change"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/settings/system/owner-security. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/settings--owner-security--1280-light.png."
+}

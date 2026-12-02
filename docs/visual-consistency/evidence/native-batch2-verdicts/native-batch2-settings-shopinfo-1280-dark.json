@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "F1 quoted values: data finding, excluded from score"
+  ],
+  "suggestions": [
+    "Resolve F1 via data check"
+  ],
+  "reasoning": "Labels, fields, Save hierarchy clean."
+}

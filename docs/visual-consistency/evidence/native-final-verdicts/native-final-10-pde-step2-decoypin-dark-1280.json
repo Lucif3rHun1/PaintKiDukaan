@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Masked PIN dots not scored"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Step 2 completion state, Fake PIN and Confirm fields and Back/Continue hierarchy are clear."
+}

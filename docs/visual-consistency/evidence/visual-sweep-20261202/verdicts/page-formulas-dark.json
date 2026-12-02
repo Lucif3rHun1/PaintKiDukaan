@@ -1,0 +1,9 @@
+{
+  "score": 95,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Shade formulas: filter chips, 9001 Visual QA formula row, Active badge. Clean.",
+  "screenshot": "/tmp/pkb-vis/page-formulas-dark.png"
+}

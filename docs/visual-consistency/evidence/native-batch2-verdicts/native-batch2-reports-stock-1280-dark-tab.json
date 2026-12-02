@@ -1,0 +1,12 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "By-group side panel clipped at right edge: 'Retail value as of no...' (financial text partly cut, scroll exists)"
+  ],
+  "suggestions": [
+    "Reflow side panel at 1280"
+  ],
+  "reasoning": "Tabs, filter and row status clear."
+}

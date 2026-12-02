@@ -1,0 +1,134 @@
+// CloseDayPage: day-close backup passphrase wiring (PLAN D1).
+// back_up sends the typed phrase; short phrase blocks before IPC;
+// skip/fresh send no phrase and stay explicit.
+import "@testing-library/jest-dom/vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+
+vi.mock("../../src/pos/api", () => ({
+  backupGateCheck: vi.fn(),
+  cashSalesFor: vi.fn(),
+  lastOpeningFor: vi.fn(),
+  triggerDayClose: vi.fn(),
+  listDayClosePaged: vi.fn(),
+  getDraft: vi.fn(),
+  saveDraft: vi.fn(),
+  deleteDraft: vi.fn(),
+}));
+
+import { CloseDayPage } from "../../src/pos/dayClose/CloseDayPage";
+import {
+  backupGateCheck,
+  cashSalesFor,
+  lastOpeningFor,
+  triggerDayClose,
+  listDayClosePaged,
+  getDraft,
+} from "../../src/pos/api";
+
+function wrapper() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  return ({ children }: { children: React.ReactNode }) => (
+    <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+  );
+}
+
+function countedInput() {
+  return within(screen.getByTestId("counted-cash")).getByRole("textbox");
+}
+
+function confirmDialog(): HTMLDialogElement | null {
+  return screen.queryByRole("dialog", { name: /confirm day close/i }) as HTMLDialogElement | null;
+}
+
+async function openConfirmWithCount(ue: ReturnType<typeof userEvent.setup>, amount: string) {
+  await ue.click(countedInput());
+  await ue.clear(countedInput());
+  await ue.type(countedInput(), amount);
+  await ue.tab();
+  await ue.click(screen.getByTestId("close-day"));
+  return waitFor(() => {
+    const el = confirmDialog();
+    expect(el?.open).toBe(true);
+    return el as HTMLDialogElement;
+  });
+}
+
+beforeEach(() => {
+  window.location.hash = "#/day-close/new?date=2020-01-15";
+  vi.mocked(triggerDayClose).mockClear();
+  vi.mocked(backupGateCheck).mockResolvedValue({
+    needs_prompt: true,
+    age_hours: 48,
+    reason: "stale",
+    last_backup_unix_ms: null,
+  } as never);
+  vi.mocked(cashSalesFor).mockResolvedValue({
+    cash_sales_paise: 100000,
+    cash_from_sales_paise: 100000,
+    khata_cash_paise: 0,
+    cash_refunds_paise: 0,
+    card_sales_paise: 0,
+    upi_sales_paise: 0,
+    total_sales_paise: 100000,
+  } as never);
+  vi.mocked(listDayClosePaged).mockResolvedValue({ rows: [], total: 0 } as never);
+  vi.mocked(getDraft).mockResolvedValue(null);
+  vi.mocked(lastOpeningFor).mockResolvedValue(10000);
+  vi.mocked(triggerDayClose).mockResolvedValue(7);
+});
+
+describe("CloseDayPage backup passphrase", () => {
+  it("back_up sends the typed phrase and never a silent skip", async () => {
+    const ue = userEvent.setup();
+    render(<CloseDayPage />, { wrapper: wrapper() });
+    await waitFor(() => expect(countedInput()).toBeEnabled());
+
+    const dialog = await openConfirmWithCount(ue, "100");
+    await ue.type(within(dialog).getByLabelText(/recovery password/i), "correct horse battery staple");
+    await ue.click(within(dialog).getByRole("button", { name: /back up & close/i }));
+
+    await waitFor(() =>
+      expect(triggerDayClose).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backup_decision: "back_up",
+          backup_passphrase: "correct horse battery staple",
+        }),
+      ),
+    );
+  });
+
+  it("short phrase blocks before IPC with an explicit error", async () => {
+    const ue = userEvent.setup();
+    render(<CloseDayPage />, { wrapper: wrapper() });
+    await waitFor(() => expect(countedInput()).toBeEnabled());
+
+    const dialog = await openConfirmWithCount(ue, "100");
+    await ue.type(within(dialog).getByLabelText(/recovery password/i), "short");
+    await ue.click(within(dialog).getByRole("button", { name: /back up & close/i }));
+
+    await waitFor(() =>
+      expect(within(dialog).getByRole("alert")).toHaveTextContent(/at least 12 characters/i),
+    );
+    expect(triggerDayClose).not.toHaveBeenCalled();
+  });
+
+  it("skip stays explicit and sends no phrase", async () => {
+    const ue = userEvent.setup();
+    render(<CloseDayPage />, { wrapper: wrapper() });
+    await waitFor(() => expect(countedInput()).toBeEnabled());
+
+    const dialog = await openConfirmWithCount(ue, "100");
+    await ue.click(within(dialog).getByRole("button", { name: /skip backup & close/i }));
+
+    await waitFor(() =>
+      expect(triggerDayClose).toHaveBeenCalledWith(
+        expect.objectContaining({ backup_decision: "skip" }),
+      ),
+    );
+    const sent = vi.mocked(triggerDayClose).mock.calls[0][0] as unknown as Record<string, unknown>;
+    expect(sent["backup_passphrase"]).toBeUndefined();
+  });
+});

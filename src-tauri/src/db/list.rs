@@ -110,7 +110,10 @@ where
 
     // Rows query (LIMIT/OFFSET applied).
     let mut stmt = conn.prepare(&rows_sql)?;
-    let rows_iter = stmt.query_map(params_from_iter(params.iter().map(|b| b.as_ref())), &mut row_mapper)?;
+    let rows_iter = stmt.query_map(
+        params_from_iter(params.iter().map(|b| b.as_ref())),
+        &mut row_mapper,
+    )?;
     let rows: rusqlite::Result<Vec<T>> = rows_iter.collect();
     let rows = rows?;
 

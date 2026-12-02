@@ -1,0 +1,9 @@
+{
+  "score": 94,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Categories tab: badge 0, empty-state 'No categories configured' centered, add form above table header.",
+  "screenshot": "/tmp/pkb-vis/settings-catalog-categories-dark.png"
+}

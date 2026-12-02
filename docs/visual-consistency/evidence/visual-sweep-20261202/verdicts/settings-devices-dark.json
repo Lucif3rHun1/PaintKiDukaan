@@ -1,0 +1,9 @@
+{
+  "score": 94,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Devices: trusted-device banner, empty state, add-device row. Copy accurate.",
+  "screenshot": "/tmp/pkb-vis/settings-devices-dark.png"
+}

@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Zero dues shown as plain text"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Two-panel layout clear; zero state is a value, not missing data."
+}

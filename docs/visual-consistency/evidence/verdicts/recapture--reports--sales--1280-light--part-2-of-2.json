@@ -1,0 +1,15 @@
+{
+  "score": 66,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Day table is populated (27 Nov and 29 Nov rows) with totals; rows render in this engine, unlike the items/sales lists.",
+    "'By brand' and 'By customer type' label cells truncate ('A …', 'R …', 'Br …').",
+    "Day table has an empty row gap below the last date before the totals row."
+  ],
+  "suggestions": [
+    "Give the By brand and By customer type tables more column width, or wrap labels.",
+    "Remove or collapse the empty row before the total."
+  ],
+  "reasoning": "PROVISIONAL recapture review, Obscura engine (not Tauri WebView), first viewport; internal DESIGN.md consistency only; WCAG unmeasured. Source: Recapture session. Populated report tables confirm DataTable renders in this engine. Truncation and an empty row are real layout issues."
+}

@@ -1,0 +1,12 @@
+{
+  "score": 56,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "picker top clipped"
+  ],
+  "suggestions": [
+    "contain card overflow"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/sales/return/new. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/returns--new--1280-light.png."
+}

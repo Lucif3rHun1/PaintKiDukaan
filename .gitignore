@@ -65,3 +65,8 @@ src-tauri/installer/
 # production Minisign private key (NEVER commit)
 minisign.key
 minisign.pub
+
+# Deepwork process state (local resume index)
+.slim/deepwork/
+# Archived unused drafts moved out of src/ compiler scope (reversible, local only)
+.slim/cleanup-archive/

@@ -1,0 +1,13 @@
+{
+  "score": 80,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Sale Unit select overlaps Units per pack input: select chevron sits at the left edge of the next field (about x 930 to 953)",
+    "Sticky bottom bar hierarchy is correct: Cancel, Save & print 20 labels, Save (F9)"
+  ],
+  "suggestions": [
+    "Fix grid gap so Sale Unit select ends before Units per pack starts"
+  ],
+  "reasoning": "Form sections and helper text are clear; field overlap is a layout defect."
+}

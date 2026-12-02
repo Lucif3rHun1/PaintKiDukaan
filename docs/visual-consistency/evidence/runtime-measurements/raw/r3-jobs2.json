@@ -1,0 +1,4 @@
+[
+ {"name":"probe2-sales-geometry","url":"http://127.0.0.1:1420/#/sales","w":1280,"h":800,"theme":"light","wait":3000,"unlock":true,"unlockWait":6000,"allowLocked":false,
+  "eval":"(()=>{const s=[...document.querySelectorAll('div')].find(d=>d.className&&String(d.className).includes('overflow-auto')&&String(d.className).includes('rounded-lg')&&String(d.className).includes('border'));if(!s)return 'no scroller';const r=s.getBoundingClientRect();const kids=[...s.querySelectorAll('[data-row-index]')];const inner=s.firstElementChild;return JSON.stringify({rect:[r.x,r.y,r.width,r.height],clientH:s.clientHeight,scrollH:s.scrollHeight,rowIdx:kids.map(k=>k.getAttribute('data-row-index')),innerStyle:inner&&inner.getAttribute('style'),innerChildren:inner?inner.children.length:-1,hasRO:typeof ResizeObserver,headerText:s.innerText.slice(0,160),rowDivs:s.querySelectorAll('[role=row]').length})})()"}
+]

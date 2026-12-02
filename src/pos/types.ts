@@ -75,6 +75,32 @@ export interface TopCustomerRow {
   bill_count: number;
 }
 
+// ---- Customer + category analytics (R31–R36) — mirrors analytics.rs ----
+export interface CustomerSpendRow {
+  customer_id: number | null;
+  name: string;
+  net_spend_paise: number;
+  bill_count: number;
+  last_purchase_date: string | null;
+  outstanding_paise: number;
+  khata_received_paise: number;
+}
+export interface CategoryMixRow {
+  category: string;
+  total_qty: number;
+  total_value: number;
+}
+export interface CustomerHistoryLine {
+  date: string;
+  sale_no: string;
+  item_name: string;
+  qty: number;
+  price_paise: number;
+  line_value_paise: number;
+  shade_note: string | null;
+  unit_type: string;
+}
+
 export interface CartLine {
   kind: "item" | "formula";
   item_id: number | null;
@@ -104,7 +130,7 @@ export interface SalePayment {
 
 export interface NewSale {
   customer_id: number | null;
-  kind: "quotation" | "final" | "fbill";
+  kind: "quotation" | "final" | "fbill" | "held";
   date?: string | null;
   bill_discount: number;
   paid_amount: number;
@@ -116,6 +142,13 @@ export interface NewSale {
 
 export interface ConvertQuotation {
   quotation_id: number;
+  paid_amount: number;
+  payment_modes: PaymentSplit[];
+  acknowledge_flag: boolean;
+}
+
+export interface ConvertHeldBill {
+  held_id: number;
   paid_amount: number;
   payment_modes: PaymentSplit[];
   acknowledge_flag: boolean;
@@ -209,6 +242,9 @@ export interface NewDayClose {
   counted_cash: number;
   notes?: string | null;
   backup_decision: "back_up" | "skip" | "fresh";
+  /** Typed BACKUP phrase sealing the pre-close archive. Sent only with
+   *  `back_up`; omitted otherwise. Never persisted, never logged. */
+  backup_passphrase?: string | null;
 }
 
 // ---- Reports ----

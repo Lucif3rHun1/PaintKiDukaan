@@ -560,7 +560,7 @@ CREATE TABLE sales (
   customer_id        INTEGER REFERENCES customers(id) ON DELETE NO ACTION,
   date               TEXT    NOT NULL DEFAULT '',
   status             TEXT    NOT NULL DEFAULT 'quotation'
-                       CHECK(status IN ('quotation','final','fbill')),
+                       CHECK(status IN ('quotation','final','fbill','held')),
   subtotal           INTEGER NOT NULL DEFAULT 0 CHECK(subtotal >= 0),
   bill_discount      INTEGER NOT NULL DEFAULT 0 CHECK(bill_discount >= 0),
   total              INTEGER NOT NULL DEFAULT 0 CHECK(total >= 0),
@@ -728,11 +728,15 @@ CREATE TABLE day_close (
   location_id         INTEGER NOT NULL REFERENCES locations(id) ON DELETE NO ACTION,
   user_id             INTEGER REFERENCES users(id) ON DELETE NO ACTION,  -- NULL = shop-level close
   opening_cash_paise  INTEGER NOT NULL DEFAULT 0 CHECK(opening_cash_paise >= 0),
-  cash_sales_paise    INTEGER NOT NULL DEFAULT 0 CHECK(cash_sales_paise >= 0),
+  -- No CHECK on the two computed nets: a day whose cash refunds exceed its
+  -- cash sales closes with a negative net (B6), and the closing formula
+  -- (opening + net + in - out) can go negative with it. Sign enforcement
+  -- lives in the app layer per the design axioms above.
+  cash_sales_paise    INTEGER NOT NULL DEFAULT 0,
   card_sales_paise    INTEGER NOT NULL DEFAULT 0 CHECK(card_sales_paise >= 0),
   upi_sales_paise     INTEGER NOT NULL DEFAULT 0 CHECK(upi_sales_paise >= 0),
   expenses_paise      INTEGER NOT NULL DEFAULT 0 CHECK(expenses_paise >= 0),
-  closing_cash_paise  INTEGER NOT NULL DEFAULT 0 CHECK(closing_cash_paise >= 0),
+  closing_cash_paise  INTEGER NOT NULL DEFAULT 0,
   actual_cash_paise   INTEGER,                    -- counted; NULL until counted
   variance_paise      INTEGER,                    -- actual_cash - closing_cash; can be negative
   note                TEXT,

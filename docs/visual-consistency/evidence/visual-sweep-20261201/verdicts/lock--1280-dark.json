@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "updater 'Failed to fetch' toasts are browser-context noise (no Tauri updater in plain Brave); not a product finding"
+  ],
+  "suggestions": [
+    "re-sweep in Tauri WebView to confirm zero toasts"
+  ],
+  "reasoning": "PROVISIONAL visual verdict, Peekaboo capture via Brave/Chromium at 127.0.0.1:1420, dark theme, 1280x819 first viewport, baseline DESIGN.md 90. Live lock screen: centered card, logo + 'Secure shop access', Owner PIN field with key icon and 6 dots, memory-only note, disabled Unlock, recovery link. No clipping or overflow. Route: #/."
+}

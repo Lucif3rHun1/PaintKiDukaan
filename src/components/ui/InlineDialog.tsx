@@ -121,7 +121,7 @@ export function InlineDialog({
       aria-describedby={description ? descriptionId : undefined}
       aria-label={ariaLabel}
       className={cn(
-        "surface-overlay rounded-xl border border-border p-0 text-foreground shadow-overlay transition-[opacity,transform] backdrop:bg-foreground/60 backdrop:transition-opacity backdrop:duration-normal backdrop:ease-standard motion-reduce:transition-none motion-reduce:opacity-100 motion-reduce:backdrop:transition-none motion-reduce:backdrop:opacity-100",
+        "surface-overlay rounded-xl border border-border p-0 text-foreground shadow-overlay transition-[opacity,transform] backdrop:bg-black/60 backdrop:transition-opacity backdrop:duration-normal backdrop:ease-standard motion-reduce:transition-none motion-reduce:opacity-100 motion-reduce:backdrop:transition-none motion-reduce:backdrop:opacity-100",
         isClosing
           ? "scale-[0.98] opacity-0 duration-fast ease-exit backdrop:opacity-0"
           : "scale-100 opacity-100 duration-normal ease-enter backdrop:opacity-100",

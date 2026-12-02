@@ -36,7 +36,13 @@ fn platform_machine_id() -> String {
     let mut buf = vec![0u8; 64];
     let mut len = buf.len();
     let ret = unsafe {
-        sysctlbyname(name.as_ptr(), buf.as_mut_ptr(), &mut len, std::ptr::null(), 0)
+        sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr(),
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
     };
     if ret != 0 {
         return String::new();
@@ -143,6 +149,19 @@ pub fn migrate_legacy_names(app_data_dir: &std::path::Path, log_dir: &std::path:
     if old_ks.exists() && !new_ks.exists() {
         if let Err(e) = std::fs::rename(&old_ks, &new_ks) {
             log::warn!("app_paths: keystore rename failed: {e}");
+        }
+    }
+
+    // Canonical keystore: the runtime reads `<db>.keystore` first and falls
+    // back to `<db>.<ks_ext>` read-only only when the canonical file is
+    // absent. Ensure the canonical file exists via the shared re-seal
+    // (decrypt under the old name, seal under the canonical one) — never a
+    // byte copy, since the seal is bound to the file's own path, and never an
+    // overwrite. Originals are always kept. Failures are logged, not fatal:
+    // reads fall back to the migrated file on their own.
+    if !new_db.with_extension("keystore").exists() && (new_ks.exists() || old_ks.exists()) {
+        if let Err(e) = crate::commands::auth::ensure_canonical_keystore(&new_db) {
+            log::warn!("app_paths: canonical keystore migration failed: {e}");
         }
     }
 

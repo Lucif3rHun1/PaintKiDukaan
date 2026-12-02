@@ -1,0 +1,13 @@
+{
+  "score": 62,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "badge overlap",
+    "active weak"
+  ],
+  "suggestions": [
+    "shared tabs"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/settings/catalog/catalog?tab=categories. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/settings--catalog--categories--1280-light.png."
+}

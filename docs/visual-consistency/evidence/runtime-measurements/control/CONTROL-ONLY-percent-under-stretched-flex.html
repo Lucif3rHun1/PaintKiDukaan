@@ -1,0 +1,9 @@
+<!-- CONTROL ONLY. Not product UI. Reproduces an Obscura layout difference for diagnosis. -->
+<!doctype html><html><body style="margin:0">
+<!-- case A: percentage child of block parent with explicit height (expect 400) -->
+<div id="a" style="height:400px"><div id="a1" style="height:100%"><div style="height:900px">x</div></div></div>
+<!-- case B: percentage child of a stretched flex item (expect 300) -->
+<div style="display:flex;height:300px"><div id="b" style="flex:1 1 0;min-height:0"><div id="b1" style="height:100%"><div style="height:900px">y</div></div></div></div>
+<!-- case C: stretched flex item (expect 200) -->
+<div style="display:flex;height:200px;align-items:stretch"><div id="c" style="flex:1"><div id="c1" style="height:100%"><div style="height:900px">z</div></div></div></div>
+</body></html>

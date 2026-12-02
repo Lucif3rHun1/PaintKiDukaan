@@ -166,9 +166,11 @@ fn old_schema_database_migrates_forward_without_losing_data() {
         assert_eq!((no.as_str(), total, paid), ("S-1", 50000, 50000));
 
         let (qty, line_price): (f64, i64) = c
-            .query_row("SELECT qty, price FROM sale_items WHERE sale_id = 1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT qty, price FROM sale_items WHERE sale_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .expect("sale line survived");
         assert_eq!((qty, line_price), (2.0, 25000));
 
@@ -182,7 +184,9 @@ fn old_schema_database_migrates_forward_without_losing_data() {
         assert_eq!((n_payments, sum), (2, 50000));
 
         let shop: String = c
-            .query_row("SELECT shop_name FROM settings WHERE id = 1", [], |r| r.get(0))
+            .query_row("SELECT shop_name FROM settings WHERE id = 1", [], |r| {
+                r.get(0)
+            })
             .expect("settings survived");
         assert_eq!(shop, "Paint Ki Dukaan");
 

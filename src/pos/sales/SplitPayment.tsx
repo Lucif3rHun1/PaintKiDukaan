@@ -101,8 +101,10 @@ export function SplitPayment({ total, splits, onChange, balanceTenderAvailable, 
     }
 
     const currentTotal = splits.reduce((sum, s) => sum + s.amount, 0);
-    if (currentTotal >= total && total > 0) return;
-
+    // Never block adding a second tender: when the first already covers the
+    // total the new row starts at 0, and the save guard ("set every payment
+    // above ₹0") forces the cashier to size both rows before saving. Editing
+    // the new row then refills the first via handleChange.
     pendingFocusIndex.current = splits.length;
     const remaining = Math.max(0, total - currentTotal);
     const amount = splits.length === 0 ? total : remaining;

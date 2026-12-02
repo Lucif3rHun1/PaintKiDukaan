@@ -1,14 +1,14 @@
 //! Final bill create + sale reads + create dispatcher.
-use rusqlite::params;
-use rusqlite::OptionalExtension;
+use super::fbill::create_fbill;
+use super::helpers::*;
+use super::quotation::create_quotation;
 use crate::commands::auth::AppState;
 use crate::commands::{customers, sequences};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
-use super::helpers::*;
-use super::fbill::create_fbill;
-use super::quotation::create_quotation;
+use rusqlite::params;
+use rusqlite::OptionalExtension;
 
 /// Create a final bill: validates credit rules, writes sale+items+stock_movements
 /// atomically. If anything fails the whole transaction rolls back.
@@ -186,10 +186,7 @@ pub fn get_by_no(db: &Db, no: &str) -> anyhow::Result<Option<Sale>> {
             None => return Ok(None),
         };
         let items = load_items(c, sale.id)?;
-        Ok(Some(Sale {
-            items,
-            ..sale
-        }))
+        Ok(Some(Sale { items, ..sale }))
     })
 }
 
@@ -216,12 +213,11 @@ pub fn cmd_create_sale(state: tauri::State<'_, AppState>, sale: NewSale) -> AppR
         "final" => create_final_bill(db, user_id, sale).map_err(AppError::from),
         "fbill" => create_fbill(db, user_id, sale).map_err(AppError::from),
         k => Err(AppError::Validation(format!(
-            "invalid kind: {} (expected 'quotation', 'final', or 'fbill')",
+            "invalid kind: {} (expected 'quotation', 'final', 'fbill', or 'held')",
             k
         ))),
     }
 }
-
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_get_sale(state: tauri::State<'_, AppState>, id: i64) -> AppResult<Option<Sale>> {
@@ -267,14 +263,24 @@ mod tests {
         let fbill_id = convert_to_fbill(&db, 1, 2).unwrap();
 
         let quotation = get(&db, 1).unwrap().unwrap();
-        assert_eq!((quotation.converted_to_id, quotation.converted_to_no.as_deref()), (Some(2), Some("INV-1")));
+        assert_eq!(
+            (
+                quotation.converted_to_id,
+                quotation.converted_to_no.as_deref()
+            ),
+            (Some(2), Some("INV-1"))
+        );
         let bill = get(&db, 2).unwrap().unwrap();
         assert_eq!(bill.converted_from_no.as_deref(), Some("QTN-1"));
         assert_eq!(bill.converted_to_id, Some(fbill_id));
         assert_eq!(bill.created_by_name.as_deref(), Some("Ramesh"));
         let fbill = get(&db, fbill_id).unwrap().unwrap();
         assert_eq!(
-            (fbill.converted_from_id, fbill.converted_from_no.as_deref(), fbill.converted_to_id),
+            (
+                fbill.converted_from_id,
+                fbill.converted_from_no.as_deref(),
+                fbill.converted_to_id
+            ),
             (Some(2), Some("INV-1"), None)
         );
     }

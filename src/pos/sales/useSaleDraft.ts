@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cartSubtotal, cartTotal, type CartMathLine } from "@/lib/cartMath";
 import { useAutosave, useDirtyForm } from "../hooks";
-import { getSale, saveDraft } from "../api";
+import { getHeldBill, getSale, saveDraft } from "../api";
 import { getCustomer } from "../../domain/ipc";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
@@ -85,12 +85,14 @@ export function saleBlockReason(s: {
   balance: number;
   hasCustomer: boolean;
   flaggedUnacknowledged: boolean;
+  splits?: readonly PaymentSplit[];
 }): string | null {
   if (s.lines.length === 0) return "Add at least one item";
   if (s.lines.every((l) => l.qty <= 0)) return "Add at least one item with qty above 0";
   if (s.kind === "fbill" && s.lines.some((l) => l.price <= 0)) return "Every FBill line needs a rate above ₹0";
   if (s.total <= 0) return "The total must be above ₹0";
   if (s.flaggedUnacknowledged) return "Acknowledge the flagged customer to save";
+  if (s.splits?.some((p) => p.amount <= 0)) return "Set every payment amount above ₹0 or remove it";
   if (s.kind !== "quotation" && !s.hasCustomer && s.balance > 0) return "Walk-in customers must pay in full";
   return null;
 }
@@ -98,9 +100,11 @@ export function saleBlockReason(s: {
 interface UseSaleDraftOptions {
   /** When set, hydrate the cart from an existing sale (edit mode). */
   editSaleId?: number;
+  /** When set, hydrate the cart from a held bill (resume). */
+  heldId?: number;
 }
 
-export function useSaleDraft({ editSaleId }: UseSaleDraftOptions) {
+export function useSaleDraft({ editSaleId, heldId }: UseSaleDraftOptions) {
   const [kind, setKind] = useState<SaleKind>("final");
   const [customer, setCustomer] = useState<Customer | null>(null);
   const [lines, setLines] = useState<CartLine[]>([]);
@@ -112,23 +116,26 @@ export function useSaleDraft({ editSaleId }: UseSaleDraftOptions) {
   const [lastUsedUnit, setLastUsedUnit] = useState("pcs");
 
   // ---- Edit mode hydration ----
-  const [editLoad, setEditLoad] = useState({ loading: editSaleId != null, error: null as string | null });
+  const [editLoad, setEditLoad] = useState({ loading: editSaleId != null || heldId != null, error: null as string | null });
   const [editAttempt, setEditAttempt] = useState(0);
   const retryEditLoad = useCallback(() => setEditAttempt((n) => n + 1), []);
   useEffect(() => {
-    if (!editSaleId) return;
+    if (!editSaleId && !heldId) return;
     let cancelled = false;
     setEditLoad({ loading: true, error: null });
     (async () => {
-      const sale = await getSale(editSaleId);
-      if (!sale) throw new Error(`Bill #${editSaleId} doesn't exist.`);
+      // A held bill has no payments yet and carries no FBill kind: it resumes as a final bill.
+      const source = heldId
+        ? await getHeldBill(heldId).then((h) => h && { customer_id: h.customer_id, items: h.lines, bill_discount: h.bill_discount, payment_modes: [] as PaymentSplit[], status: "final" })
+        : await getSale(editSaleId!).then((s) => s && { customer_id: s.customer_id, items: s.items, bill_discount: s.bill_discount, payment_modes: (s.payment_modes ?? []) as PaymentSplit[], status: s.status });
+      if (!source) throw new Error(`${heldId ? "Held bill" : "Bill"} #${heldId ?? editSaleId} doesn't exist.`);
       // Loaded before the cart shows: saving an FBill whose customer failed to
       // load would silently turn it into a walk-in bill.
-      const c = sale.customer_id ? await getCustomer(sale.customer_id) : null;
+      const c = source.customer_id ? await getCustomer(source.customer_id) : null;
       if (cancelled) return;
-      setKind(sale.status as SaleKind);
+      setKind(source.status as SaleKind);
       setLines(
-        sale.items.map((item) => ({
+        source.items.map((item) => ({
           kind: item.kind as "item" | "formula",
           item_id: item.item_id,
           formula_id: item.formula_id,
@@ -141,8 +148,8 @@ export function useSaleDraft({ editSaleId }: UseSaleDraftOptions) {
           shade_note: item.shade_note ?? null,
         })),
       );
-      setBillDiscount(sale.bill_discount);
-      setSplits((sale.payment_modes ?? []) as PaymentSplit[]);
+      setBillDiscount(source.bill_discount);
+      setSplits(source.payment_modes);
       if (c) {
         setCustomer(c);
         setWalkIn(false);
@@ -152,7 +159,7 @@ export function useSaleDraft({ editSaleId }: UseSaleDraftOptions) {
       if (!cancelled) setEditLoad({ loading: false, error: extractError(e) });
     });
     return () => { cancelled = true; };
-  }, [editSaleId, editAttempt]);
+  }, [editSaleId, heldId, editAttempt]);
 
   // ---- Autosave ----
   const draftData = useMemo(() => ({
@@ -170,11 +177,11 @@ export function useSaleDraft({ editSaleId }: UseSaleDraftOptions) {
   // `kind` and restore replays it, so keying on `kind` only meant that
   // switching Bill <-> Quotation re-keyed the autosave while the cart stayed
   // put -- persisting a Bill's cart under the quotation key.
-  // An FBill edit keeps no draft (nothing restores one) and its own key, so
-  // Update and Discard never delete the counter's parked "sale" cart.
-  const draftKey = editSaleId != null ? `sale-edit-${editSaleId}` : "sale";
+  // An FBill edit or a resumed held bill keeps no draft (nothing restores one) and its own key, so
+  // Update, Discard and Save never delete the counter's parked "sale" cart.
+  const draftKey = editSaleId != null ? `sale-edit-${editSaleId}` : heldId != null ? `sale-held-${heldId}` : "sale";
   const { draft, loading: draftLoading, status: draftStatus, resetDraft } =
-    useAutosave(draftKey, editSaleId != null ? null : draftData);
+    useAutosave(draftKey, editSaleId != null || heldId != null ? null : draftData);
 
   const restoringRef = useRef(false);
   useEffect(() => {
@@ -189,7 +196,7 @@ export function useSaleDraft({ editSaleId }: UseSaleDraftOptions) {
     if (!inHash.includes("restore=1") || !draft || draftLoading || lines.length > 0) return;
     draftRestored.current = true;
     restoringRef.current = true;
-    window.history.replaceState(null, "", window.location.pathname + "#" + inHash.split("?")[0]);
+    window.history.replaceState(null, "", window.location.pathname + inHash.split("?")[0]);
     try {
       const data = JSON.parse(draft.data_json);
       if (data.kind) setKind(data.kind);

@@ -1,12 +1,12 @@
 //! FBill re-open / edit.
-use rusqlite::params;
-use rusqlite::OptionalExtension;
-use serde::Deserialize;
+use super::helpers::*;
 use crate::commands::auth::AppState;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
-use super::helpers::*;
+use rusqlite::params;
+use rusqlite::OptionalExtension;
+use serde::Deserialize;
 
 /// Re-open and edit a fake bill. FBill is the only sale kind that allows
 /// post-creation edit: replace the line items and recompute totals.
@@ -167,4 +167,3 @@ pub fn cmd_edit_sale(
     let user_id = session.as_ref().ok_or(AppError::NotUnlocked)?.id;
     edit_fbill(db, user_id, payload).map_err(AppError::from)
 }
-

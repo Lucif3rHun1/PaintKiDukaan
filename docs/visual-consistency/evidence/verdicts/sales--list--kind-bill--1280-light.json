@@ -1,0 +1,14 @@
+{
+  "score": 55,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "rows absent",
+    "Bill clipped"
+  ],
+  "suggestions": [
+    "verify rows",
+    "fit chip"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/sales (list; kind is a query filter). Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/sales--list--kind-bill--1280-light.png."
+}

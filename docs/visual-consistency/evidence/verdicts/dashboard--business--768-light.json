@@ -1,0 +1,14 @@
+{
+  "score": 82,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Top-bar 'New sale' primary button icon clipped at left edge (-4)",
+    "'Close Day · Overdue' chip overflows its button border (-4)"
+  ],
+  "suggestions": [
+    "Button min-width and icon inset",
+    "Chip inside button padding"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 768 light JSON (tablet). Baseline 90. Rail nav matches §5 768–1023 compact chrome, quick actions single row, KPI 2×2 allowed. Deductions -8."
+}

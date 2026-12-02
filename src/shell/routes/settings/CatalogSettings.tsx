@@ -8,6 +8,8 @@ import { SkeletonRow } from "../../../components/ui/SkeletonRow";
 import { ipc } from "../../lib/ipc";
 import { BrandAdmin } from "../../../domain/items/BrandAdmin";
 import { CategoryAdmin } from "../../../domain/items/CategoryAdmin";
+import { listBrands } from "../../../domain/items/api";
+import { listCategories } from "../../../domain/categories/api";
 import { listCustomerTypes } from "../../../domain/customerTypes/api";
 import { listLocations, listSubLocations } from "../../../domain/locations/api";
 import type { Location, SaleUnit, PurchaseUnit } from "../../../domain/types";
@@ -35,6 +37,13 @@ const useCustomerTypes = () =>
     queryFn: () => listCustomerTypes(),
     select: (types) => types.map((t) => t.name),
   });
+// Counts for the tab pills. Units reuse the same include-inactive scope as the
+// tables below, so each pill matches the rows its tab shows.
+const useBrandsCount = () => useQuery({ queryKey: ["brands"], queryFn: () => listBrands() });
+const useCategoriesCount = () => useQuery({ queryKey: ["categories"], queryFn: () => listCategories() });
+const useSaleUnitsCount = () => useQuery({ queryKey: ["sale-units", "all"], queryFn: () => listSaleUnits(true) });
+const usePurchaseUnitsCount = () =>
+  useQuery({ queryKey: ["purchase-units", "all"], queryFn: () => listPurchaseUnits(true) });
 
 const CATALOG_TABS = ["brands", "categories", "units", "locations", "customer-types"] as const;
 type CatalogTab = (typeof CATALOG_TABS)[number];
@@ -45,6 +54,14 @@ export function CatalogSettings() {
   const tab: CatalogTab = (CATALOG_TABS as readonly string[]).includes(query.tab) ? (query.tab as CatalogTab) : "brands";
   const locations = useLocations();
   const customerTypes = useCustomerTypes();
+  const brands = useBrandsCount();
+  const categories = useCategoriesCount();
+  const saleUnits = useSaleUnitsCount();
+  const purchaseUnits = usePurchaseUnitsCount();
+  const unitsBadge =
+    saleUnits.data !== undefined && purchaseUnits.data !== undefined
+      ? saleUnits.data.length + purchaseUnits.data.length
+      : undefined;
   // Only the open tab is mounted, so F6 reaches that tab's add field and no other.
   useFocusShortcut({ key: "F6", selector: "#catalog-panel input[type=text]", description: "Add to this list" });
 
@@ -55,9 +72,9 @@ export function CatalogSettings() {
         value={tab}
         onChange={(next) => setQuery({ tab: next })}
         items={[
-          { id: "brands", label: "Brands" },
-          { id: "categories", label: "Categories" },
-          { id: "units", label: "Units" },
+          { id: "brands", label: "Brands", badge: brands.data?.length },
+          { id: "categories", label: "Categories", badge: categories.data?.length },
+          { id: "units", label: "Units", badge: unitsBadge },
           { id: "locations", label: "Locations", badge: locations.data?.length },
           { id: "customer-types", label: "Customer types", badge: customerTypes.data?.length },
         ]}
@@ -366,6 +383,7 @@ function SaleUnitsSettings() {
   const [units, setUnits] = useState<SaleUnit[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editLabel, setEditLabel] = useState("");
   const [editPrecision, setEditPrecision] = useState(0);
@@ -376,10 +394,10 @@ function SaleUnitsSettings() {
 
   const refresh = () => {
     setLoading(true);
-    setError(null);
+    setLoadError(null);
     listSaleUnits(true)
       .then((data) => setUnits(data ?? []))
-      .catch((e: unknown) => setError(extractError(e)))
+      .catch((e: unknown) => setLoadError(extractError(e)))
       .finally(() => setLoading(false));
   };
 
@@ -391,6 +409,7 @@ function SaleUnitsSettings() {
     if (!code || !label) return;
     setBusy(true);
     setError(null);
+    setLoadError(null);
     try {
       await createSaleUnit({ code, label, quantity_precision: newPrecision });
       setNewCode("");
@@ -590,7 +609,9 @@ function SaleUnitsSettings() {
             columns={columns}
             keyExtractor={(u) => u.id}
             loading={loading}
-            emptyState={<EmptyState title="No sale units" description="Add sale units above (e.g. unit, mtr, kg)." className="rounded-md border border-border py-8" />}
+            error={loadError}
+            onRetry={refresh}
+            emptyState={<EmptyState title="No sale units" description="Add sale units above (e.g. pcs, mtr, kg)." className="rounded-md border border-border py-8" />}
           />
         </div>
       </Section>
@@ -603,6 +624,7 @@ function PurchaseUnitsSettings() {
   const [units, setUnits] = useState<PurchaseUnit[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [newLabel, setNewLabel] = useState("");
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editLabel, setEditLabel] = useState("");
@@ -610,10 +632,10 @@ function PurchaseUnitsSettings() {
 
   const refresh = () => {
     setLoading(true);
-    setError(null);
+    setLoadError(null);
     listPurchaseUnits(true)
       .then((data) => setUnits(data ?? []))
-      .catch((e: unknown) => setError(extractError(e)))
+      .catch((e: unknown) => setLoadError(extractError(e)))
       .finally(() => setLoading(false));
   };
 
@@ -756,6 +778,8 @@ function PurchaseUnitsSettings() {
             columns={columns}
             keyExtractor={(u) => u.id}
             loading={loading}
+            error={loadError}
+            onRetry={refresh}
             emptyState={<EmptyState title="No purchase units" description="Add packaging labels used for inward stock." className="rounded-md border border-border py-8" />}
           />
         </div>

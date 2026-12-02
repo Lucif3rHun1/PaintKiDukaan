@@ -1,0 +1,15 @@
+{
+  "score": 88,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Header 'Customers' with count pill 1, 'New customer F6' action, summary line and filter chips render with consistent spacing.",
+    "Summary reads 'Customers 1' but the list area is empty below the search field (-12: DESIGN §6 requires data surfaces to prove populated state; not evidenced here).",
+    "Count-versus-empty-list mismatch is an Obscura engine gap (README §4 virtualized rows), not a confirmed app bug; no deduction taken."
+  ],
+  "suggestions": [
+    "Recapture in WebView with a populated customer row and confirm the list renders.",
+    "Confirm count-0 path uses the shared EmptyState; do not change source on this evidence alone."
+  ],
+  "reasoning": "PROVISIONAL, Obscura; first viewport. Post-unlock landing shell is valid. F6 badge clipping and top-aligned search placeholder attributed to Obscura metrics, not deducted. PROPOSAL ONLY, not canonical. Designer rubric baseline 100 (prior canonical rubric 90); visual-verdict skill denied, so DESIGN.md rubric used; marked UNACCEPTED, pending Verifier reconciliation. AMBIGUITY FLAG: the -12 empty-row deduction conflicts with the count-versus-empty-list note; no production engine is confirmed as cause. Left unresolved."
+}

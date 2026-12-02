@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { useCallback, useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
-import { extractError } from "../../lib/extractError";
+import { sanitizeBackupError } from "../../shell/backup/api";
 
 import {
   firstLaunchRestoreSchema,
@@ -58,6 +58,7 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
     register,
     control,
     setValue,
+    reset,
     formState: { errors },
     handleSubmit,
     trigger,
@@ -67,6 +68,8 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
     defaultValues: {
       envelopePath: "",
       passphrase: "",
+      newPin: "",
+      newPinConfirm: "",
     },
   });
 
@@ -100,10 +103,19 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
   }
 
   async function onSubmit(input: FirstLaunchRestoreInput) {
+    // The Confirm step is the only place restore runs. A premature submit at the
+    // passphrase step advances to Confirm instead of restoring.
+    if (step !== 2) {
+      if (step === 1) moveToStep(2);
+      return;
+    }
     setBackendError(null);
     setLoading(true);
     try {
-      await ipc.restoreIntoFirstLaunch(input.envelopePath.trim(), input.passphrase);
+      // Fresh install: there is no installed owner, so the artifact phrase
+      // plus a NEW owner PIN unlocks the copy. Never the owner-verified
+      // path — nothing installed could verify against.
+      await ipc.restoreIntoFirstLaunch(input.envelopePath.trim(), input.passphrase, input.newPin);
       const boot = await ipc.appBootstrap();
       const security = useSecurity.getState();
 
@@ -128,12 +140,20 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
         return;
       }
 
-      setBackendError(boot.kind === "error" ? boot.message : "Restore completed but app returned an unexpected state. Please restart.");
+      setBackendError(boot.kind === "error" ? sanitizeBackupError(boot.message) : "Restore completed but app returned an unexpected state. Please restart.");
       setLoading(false);
     } catch (error) {
-      setBackendError(extractError(error));
+      // Never leak the selected path: sanitize before display.
+      setBackendError(sanitizeBackupError(error));
       setLoading(false);
     }
+  }
+
+  function cancelRestore() {
+    // Drop typed secrets with the form; unmount drops the rest.
+    reset();
+    setBackendError(null);
+    onCancel();
   }
 
   return (
@@ -150,7 +170,7 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
                 Restore from backup
               </h1>
               <p className="mt-1 text-sm text-muted-foreground">
-                Bring back your shop data from a backup file.
+                Bring back your shop data from a v2 backup file.
               </p>
             </div>
             <img
@@ -159,6 +179,10 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
               className="h-12 w-12 rounded-xl"
             />
           </div>
+
+          <Alert variant="info" className="mb-6" title="V1 backups cannot be restored here">
+            V1 files are kept on disk but need a separate legacy path. Pick a v2 backup file.
+          </Alert>
 
           <div className="flex items-center justify-between px-2" aria-label="Restore progress">
             {STEPS.map((s, i) => {
@@ -229,7 +253,7 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
                   aria-label="Backup file path"
                   aria-invalid={Boolean(errors.envelopePath)}
                   autoComplete="off"
-                  placeholder="/abs/path/to/backup.pkb1"
+                  placeholder="/abs/path/to/backup.pkb2"
                   type="text"
                   {...register("envelopePath")}
                 />
@@ -245,7 +269,7 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
                 </Button>
               </div>
               <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                Absolute path to a backup file. E.g. /Users/me/backups/shop-2025-01-15.pkb1
+                Absolute path to a v2 backup file. E.g. /Users/me/backups/shop-2025-01-15.pkb2
               </p>
               {fieldError(errors.envelopePath?.message, { icon: FileWarning })}
             </div>
@@ -285,7 +309,9 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
               <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-3">
                 <p className="text-sm font-medium text-destructive">This will replace the starting shop data.</p>
                 <p className="mt-1 text-xs leading-5 text-destructive/80">
-                  PaintKiDukaan will restore the backup, then lock the app so you can unlock with the original PIN.
+                  This copy keeps the backup&apos;s recovery password. Set a new owner PIN to lock this device —
+                  the old owner PIN does not carry over, and non-owner accounts stay disabled until the owner
+                  resets passwords.
                 </p>
               </div>
               <div className="rounded-xl border border-border bg-background/60 p-3 text-sm">
@@ -294,6 +320,40 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
               </div>
               <div className="rounded-xl border border-border bg-background/60 p-3 text-sm text-foreground">
                 Password: {passphrase.length} characters
+              </div>
+              <div>
+                <label className={labelClass} htmlFor="newPin">
+                  New owner PIN *
+                </label>
+                <input
+                  id="newPin"
+                  className={inputClass}
+                  aria-label="New owner PIN"
+                  aria-invalid={Boolean(errors.newPin)}
+                  autoComplete="off"
+                  placeholder="6 digits"
+                  type="password"
+                  inputMode="numeric"
+                  {...register("newPin")}
+                />
+                {fieldError(errors.newPin?.message, { icon: FileWarning })}
+              </div>
+              <div>
+                <label className={labelClass} htmlFor="newPinConfirm">
+                  Confirm new owner PIN *
+                </label>
+                <input
+                  id="newPinConfirm"
+                  className={inputClass}
+                  aria-label="Confirm new owner PIN"
+                  aria-invalid={Boolean(errors.newPinConfirm)}
+                  autoComplete="off"
+                  placeholder="6 digits"
+                  type="password"
+                  inputMode="numeric"
+                  {...register("newPinConfirm")}
+                />
+                {fieldError(errors.newPinConfirm?.message, { icon: FileWarning })}
               </div>
             </div>
           ) : null}
@@ -354,7 +414,7 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
             variant="ghost"
             size="md"
             type="button"
-            onClick={onCancel}
+            onClick={cancelRestore}
             disabled={loading}
           >
             <X className="h-4 w-4" aria-hidden="true" />

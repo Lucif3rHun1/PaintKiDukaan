@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Backup-overdue banner is correct warning"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Empty state and CTA match shell pattern."
+}

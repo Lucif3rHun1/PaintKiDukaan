@@ -1,0 +1,14 @@
+{
+  "score": 74,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "actions tight",
+    "ledger absent"
+  ],
+  "suggestions": [
+    "8px gaps",
+    "verify ledger empty/rendering"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/customers/:id (in-page dialog where applicable). Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/customers--detail-1--1280-light.png."
+}

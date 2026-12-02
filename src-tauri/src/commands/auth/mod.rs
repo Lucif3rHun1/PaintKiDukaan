@@ -29,8 +29,10 @@ pub use keystore::{decrypt_keystore_blob, default_lockout_row, encrypt_keystore_
 // --- Keystore (crate-internal) ---
 #[allow(unused_imports)]
 pub(crate) use keystore::{
-    clear_lockout_keystore, keystore_path, open_keystore, read_keywrap_from_keystore,
-    read_lockout_from_keystore, write_keywrap_to_keystore, write_lockout_to_keystore,
+    clear_lockout_keystore, ensure_canonical_keystore, keystore_path, migrated_keystore_path,
+    open_keystore, open_keystore_for_db_read, open_keystore_for_db_write, open_keystore_read_only,
+    read_keywrap_from_keystore, read_lockout_from_keystore, resolve_keystore_path,
+    write_keywrap_to_keystore, write_lockout_to_keystore, KeystoreResolution,
 };
 
 // --- Time helper ---
@@ -46,45 +48,20 @@ pub use lockout::validate_owner_pin;
 // re-export them here to keep `commands::auth::app_bootstrap` invokable
 // from `lib.rs`'s `invoke_handler!`.
 pub use commands::{
-    __cmd__app_bootstrap,
-    __cmd__change_pin,
-    __cmd__create_user,
-    __cmd__delete_user,
-    __cmd__list_users,
-    __cmd__lock,
-    __cmd__login_user,
-    __cmd__logout_for_switch,
-    __cmd__touch_activity,
-    __cmd__unlock,
-    __cmd__wipe_and_reset,
-    __tauri_command_name_app_bootstrap,
-    __tauri_command_name_change_pin,
-    __tauri_command_name_create_user,
-    __tauri_command_name_delete_user,
-    __tauri_command_name_list_users,
-    __tauri_command_name_lock,
-    __tauri_command_name_login_user,
-    __tauri_command_name_logout_for_switch,
-    __tauri_command_name_touch_activity,
-    __tauri_command_name_unlock,
-    __tauri_command_name_wipe_and_reset,
-    app_bootstrap,
-    change_pin,
-    create_user,
-    delete_user,
-    list_users,
-    lock,
-    login_user,
-    logout_for_switch,
-    touch_activity,
-    unlock,
-    wipe_and_reset,
+    __cmd__app_bootstrap, __cmd__change_pin, __cmd__create_user, __cmd__delete_user,
+    __cmd__list_users, __cmd__lock, __cmd__login_user, __cmd__logout_for_switch,
+    __cmd__touch_activity, __cmd__unlock, __cmd__wipe_and_reset,
+    __tauri_command_name_app_bootstrap, __tauri_command_name_change_pin,
+    __tauri_command_name_create_user, __tauri_command_name_delete_user,
+    __tauri_command_name_list_users, __tauri_command_name_lock, __tauri_command_name_login_user,
+    __tauri_command_name_logout_for_switch, __tauri_command_name_touch_activity,
+    __tauri_command_name_unlock, __tauri_command_name_wipe_and_reset, app_bootstrap, change_pin,
+    create_user, delete_user, list_users, lock, login_user, logout_for_switch, touch_activity,
+    unlock, wipe_and_reset,
 };
 
 // `current_session` is defined in `session.rs` (it wraps `build_session`).
-pub use session::{
-    __cmd__current_session, __tauri_command_name_current_session, current_session,
-};
+pub use session::{__cmd__current_session, __tauri_command_name_current_session, current_session};
 
 // --- Public free functions used by middleware / cross-slice callers ---
 pub use session::{current_user, verify_owner_pin};

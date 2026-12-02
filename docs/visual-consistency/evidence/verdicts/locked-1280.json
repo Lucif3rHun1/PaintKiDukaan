@@ -1,0 +1,15 @@
+{
+  "score": 70,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Label and icon look misaligned; may be an engine artifact (Obscura vs Tauri WebView), unverified.",
+    "Raw bootstrap error text is shown; expected when the isolated dev bridge on port 1422 is not running (src-tauri/src/dev_bridge.rs:21)."
+  ],
+  "suggestions": [
+    "Capture locked with the dev bridge on 1422 running and stopped, same viewport and theme.",
+    "Measure label and icon boxes before deciding engine artifact versus layout bug.",
+    "Capture the same screen in the Tauri WebView before scoring."
+  ],
+  "reasoning": "PROVISIONAL Designer observation (category_match true as supplied by Designer), internal DESIGN.md consistency only, not a full-page or phase score. Theme not recorded. 1280x800, locked phase, single capture. Score below the 90 target gives verdict revise. Port 1422 confirmed by General from dev_bridge.rs; Vite 1420 and HMR 1421 are a separate dev server and not a contradiction."
+}

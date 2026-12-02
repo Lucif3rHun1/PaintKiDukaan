@@ -164,6 +164,12 @@ pub struct AppState {
     /// passphrase (portable) rather than the SQLCipher DEK (machine-bound).
     pub last_backup_portable: Mutex<Option<bool>>,
     pub recovery_passphrase: Mutex<Option<Zeroizing<String>>>,
+    /// RAM-only typed BACKUP phrase (D1: separate from the owner RECOVERY
+    /// secret — never copied into `recovery_passphrase`). Set by a successful
+    /// manual `backup_now` so the scheduler can seal later archives without a
+    /// fresh human phrase; cleared on Lock/restart. Backs status booleans only,
+    /// never exposed.
+    pub backup_passphrase: Mutex<Option<Zeroizing<String>>>,
     /// Timestamp of last successful test-restore (unix ms).
     pub last_test_restore_unix_ms: Mutex<Option<i64>>,
     /// audit(F8): Tray icon init outcome. Values: "uninitialized" | "ok" |
@@ -190,6 +196,7 @@ impl Default for AppState {
             last_backup_portable: Mutex::new(None),
             last_test_restore_unix_ms: Mutex::new(None),
             recovery_passphrase: Mutex::new(None),
+            backup_passphrase: Mutex::new(None),
             tray_status: Mutex::new("uninitialized"),
             updater: Arc::new(UpdateCoordinator::new()),
         }
@@ -205,11 +212,17 @@ impl Default for AppState {
 pub enum Bootstrap {
     FirstLaunch,
     Locked,
-    Unlocked { user_id: i64, user: String, role: String },
+    Unlocked {
+        user_id: i64,
+        user: String,
+        role: String,
+    },
     /// Keystore file exists but could not be decrypted (DPAPI/keychain mismatch).
     /// The DB is intact — do NOT auto-wipe. Let the user confirm an explicit wipe
     /// or restore from recovery. Serialises as { kind: "keystore_error", reason: "..." }.
-    KeystoreError { reason: String },
+    KeystoreError {
+        reason: String,
+    },
 }
 
 // ---------------------------------------------------------------------------

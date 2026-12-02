@@ -17,7 +17,7 @@
 //! }
 //! ```
 
-use crate::commands::auth::{AppState, now_unix};
+use crate::commands::auth::{now_unix, AppState};
 use crate::error::AppError;
 pub use crate::security::roles::Role;
 use std::sync::atomic::Ordering;
@@ -127,6 +127,10 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "backup_now",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "verify_owner_pin",
         min_role: Role::Owner,
     },
     CommandAcl {
@@ -517,6 +521,26 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         name: "cmd_list_sale_payments",
         min_role: Role::Cashier,
     },
+    CommandAcl {
+        name: "cmd_park_sale",
+        min_role: Role::Cashier,
+    },
+    CommandAcl {
+        name: "cmd_list_held_bills",
+        min_role: Role::Cashier,
+    },
+    CommandAcl {
+        name: "cmd_get_held_bill",
+        min_role: Role::Cashier,
+    },
+    CommandAcl {
+        name: "cmd_convert_held_to_final",
+        min_role: Role::Cashier,
+    },
+    CommandAcl {
+        name: "cmd_delete_held_bill",
+        min_role: Role::Cashier,
+    },
     // Purchases
     CommandAcl {
         name: "cmd_create_inward",
@@ -828,6 +852,18 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Cashier,
     },
     CommandAcl {
+        name: "cmd_customer_spend_ranking",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "cmd_category_mix",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "cmd_customer_history",
+        min_role: Role::Cashier,
+    },
+    CommandAcl {
         name: "cmd_read_session_logs",
         min_role: Role::Owner,
     },
@@ -886,9 +922,7 @@ pub fn authorize(cmd_name: &str, state: &AppState) -> Result<(), AppError> {
     let last = state.last_activity.load(Ordering::Relaxed);
     let now = now_unix();
     if last > 0 && now.saturating_sub(last) > SESSION_TIMEOUT_SECS {
-        log::warn!(
-            "authorize: session idle (>{SESSION_TIMEOUT_SECS}s), clearing"
-        );
+        log::warn!("authorize: session idle (>{SESSION_TIMEOUT_SECS}s), clearing");
         let mut session = state
             .session
             .lock()
@@ -977,7 +1011,7 @@ pub fn install<R: tauri::Runtime>(
 mod tests {
     use super::*;
     use crate::commands::auth::{BoundedSettings, User};
-    
+
     use std::sync::{Arc, Mutex};
 
     /// Build an `AppState` with the session set to `role` (or `None` for no session).
@@ -999,6 +1033,7 @@ mod tests {
             last_backup_unix_ms: Mutex::new(None),
             last_backup_portable: Mutex::new(None),
             recovery_passphrase: Mutex::new(None),
+            backup_passphrase: Mutex::new(None),
             last_test_restore_unix_ms: Mutex::new(None),
             tray_status: Mutex::new("uninitialized"),
             updater: Arc::new(crate::commands::updater::UpdateCoordinator::new()),
@@ -1011,8 +1046,8 @@ mod tests {
     fn acl_covers_all_commands() {
         assert_eq!(
             COMMAND_ACL.len(),
-            193,
-            "ACL has {} entries, expected 193",
+            202,
+            "ACL has {} entries, expected 202",
             COMMAND_ACL.len()
         );
     }
@@ -1114,8 +1149,16 @@ mod tests {
     fn only_the_owner_edits_formulas() {
         let cashier = make_state(Some("cashier"));
         let owner = make_state(Some("owner"));
-        for name in ["cmd_create_formula", "cmd_update_formula", "cmd_deactivate_formula", "cmd_reactivate_formula"] {
-            assert!(authorize(name, &cashier).is_err(), "cashier must not run '{name}'");
+        for name in [
+            "cmd_create_formula",
+            "cmd_update_formula",
+            "cmd_deactivate_formula",
+            "cmd_reactivate_formula",
+        ] {
+            assert!(
+                authorize(name, &cashier).is_err(),
+                "cashier must not run '{name}'"
+            );
             assert!(authorize(name, &owner).is_ok(), "owner should run '{name}'");
         }
     }
@@ -1266,15 +1309,23 @@ mod tests {
 
     #[test]
     fn authorize_err_keeps_the_denial_reason() {
-        let reason = |state: &AppState| authorize_err("create_user", state).unwrap_err().to_string();
-        assert_eq!(reason(&make_state(None)), "unauthorized: command 'create_user' denied: no session");
+        let reason =
+            |state: &AppState| authorize_err("create_user", state).unwrap_err().to_string();
+        assert_eq!(
+            reason(&make_state(None)),
+            "unauthorized: command 'create_user' denied: no session"
+        );
         assert_eq!(
             reason(&make_state(Some("cashier"))),
             "unauthorized: command 'create_user' denied: insufficient role"
         );
         let idle = make_state(Some("owner"));
-        idle.last_activity.store(now_unix() - SESSION_TIMEOUT_SECS - 1, Ordering::Relaxed);
-        assert_eq!(reason(&idle), "unauthorized: session expired due to inactivity");
+        idle.last_activity
+            .store(now_unix() - SESSION_TIMEOUT_SECS - 1, Ordering::Relaxed);
+        assert_eq!(
+            reason(&idle),
+            "unauthorized: session expired due to inactivity"
+        );
     }
 
     // -- Idle timeout ------------------------------------------------------
@@ -1347,8 +1398,8 @@ mod tests {
 
     #[test]
     fn rbac_command_acl_matches_check_acl() {
-        use std::collections::BTreeMap;
         use crate::security::acl_generated::CHECK_ACL;
+        use std::collections::BTreeMap;
 
         let hand: BTreeMap<&str, &str> = COMMAND_ACL
             .iter()
@@ -1371,17 +1422,23 @@ mod tests {
             }
         }
         for name in gen.keys() {
-            assert!(hand.contains_key(name), "'{name}' in commands.toml but missing from COMMAND_ACL");
+            assert!(
+                hand.contains_key(name),
+                "'{name}' in commands.toml but missing from COMMAND_ACL"
+            );
         }
     }
 
     #[test]
     fn rbac_check_acl_no_duplicate_names() {
-        use std::collections::HashSet;
         use crate::security::acl_generated::CHECK_ACL;
+        use std::collections::HashSet;
         let mut seen = HashSet::new();
         for (name, _) in CHECK_ACL {
-            assert!(seen.insert(*name), "duplicate command '{name}' in commands.toml");
+            assert!(
+                seen.insert(*name),
+                "duplicate command '{name}' in commands.toml"
+            );
         }
     }
 

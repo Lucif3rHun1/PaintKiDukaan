@@ -1,0 +1,5137 @@
+{
+  "generated_by": "contrast-audit.cjs (static, token-derived)",
+  "node": "v22.22.2",
+  "inputs": {
+    "css": "src/index.css",
+    "css_sha256": "e40cf9b1ac3fdd57688da003fbeb3e5473fb9a8f35e6272971074ba71eb58607"
+  },
+  "method": "Parse CSS custom properties from :root and [data-theme=\"dark\"]; composite declared alpha layers over opaque bases; WCAG 2.x contrast; gate per row status.",
+  "selfcheck": {
+    "pass": true,
+    "checks": [
+      {
+        "name": "black on white = 21:1",
+        "pass": true,
+        "detail": "21.000000"
+      },
+      {
+        "name": "identical colours = 1:1",
+        "pass": true,
+        "detail": "1.000000"
+      },
+      {
+        "name": "#767676 on white = 4.54:1 (published reference)",
+        "pass": true,
+        "detail": "4.5422"
+      },
+      {
+        "name": "#777777 on white = 4.48:1 (published reference, fails 4.5)",
+        "pass": true,
+        "detail": "4.4781"
+      },
+      {
+        "name": "hsl triple \"0 0% 100%\" = white",
+        "pass": true,
+        "detail": "255.00,255.00,255.00"
+      },
+      {
+        "name": "hsl(h s% l% / a) keeps alpha 0.5",
+        "pass": true,
+        "detail": "a=0.5"
+      },
+      {
+        "name": "rgba(0,0,0,0.5) over white = 127.5 grey",
+        "pass": true,
+        "detail": "127.5"
+      },
+      {
+        "name": "hex #fff parses to white",
+        "pass": true,
+        "detail": "undefined"
+      },
+      {
+        "name": "var(--page-blue) resolves through var(--primary) in light",
+        "pass": true,
+        "detail": "undefined"
+      },
+      {
+        "name": "unsupported colour function throws (not silently dropped)",
+        "pass": true,
+        "detail": "threw"
+      },
+      {
+        "name": "alpha outside 0..1 throws",
+        "pass": true,
+        "detail": "threw"
+      }
+    ]
+  },
+  "runtime": {
+    "status": "UNVERIFIED",
+    "renderedPairsMeasured": 0,
+    "reason": "No browser or WebView was run (assignment forbids browser control; General owns runtime). Every ratio here is computed from src/index.css token values. No computed-style or screenshot pixel was sampled."
+  },
+  "thresholds": {
+    "text": 4.5,
+    "nonText": 3,
+    "exempt": "inactive/disabled text (WCAG 1.4.3 exception)"
+  },
+  "assumptions": [
+    "Colour values are read from src/index.css only (:root and [data-theme=\"dark\"] blocks). Tailwind config maps tokens via hsl(var(--token)); equivalent.",
+    "Dark block inherits tokens it does not redeclare from :root (CSS cascade).",
+    "hsl(var(--token) / alpha) and token-level alpha (bg-X/NN, text-X/NN) are composited over the stated opaque base layer in sRGB, non-premultiplied, per CSS compositing for opaque backdrops.",
+    "WCAG 2.x relative luminance with sRGB linearisation threshold 0.04045.",
+    "Text thresholds: 4.5:1 for every text row (stricter than the 3:1 large-text tier).",
+    "Non-text thresholds: 3:1 only for rows that identify a control boundary or focus/invalid state (WCAG 1.4.11). Decorative edges and surface fills are informational.",
+    "Exempt: inactive (disabled) component text per WCAG 1.4.3.",
+    "Consumer counts are literal class occurrences in non-test src/**/*.ts(x); they show use anywhere, not on the specific surface a row names."
+  ],
+  "tokens": {
+    "light": {
+      "background": {
+        "raw": "0 0% 100%",
+        "resolved": "#ffffff"
+      },
+      "foreground": {
+        "raw": "222.2 84% 4.9%",
+        "resolved": "#020817"
+      },
+      "surface-canvas": {
+        "raw": "210 20% 98%",
+        "resolved": "#f9fafb"
+      },
+      "surface-panel": {
+        "raw": "0 0% 100%",
+        "resolved": "#ffffff"
+      },
+      "surface-sunken": {
+        "raw": "210 40% 96.1%",
+        "resolved": "#f1f5f9"
+      },
+      "surface-raised": {
+        "raw": "0 0% 100%",
+        "resolved": "#ffffff"
+      },
+      "surface-overlay": {
+        "raw": "0 0% 100%",
+        "resolved": "#ffffff"
+      },
+      "surface-selected": {
+        "raw": "221.2 83.2% 96%",
+        "resolved": "#ecf2fd"
+      },
+      "surface-risk": {
+        "raw": "0 84.2% 97%",
+        "resolved": "#fef1f1"
+      },
+      "card": {
+        "raw": "0 0% 100%",
+        "resolved": "#ffffff"
+      },
+      "popover": {
+        "raw": "0 0% 100%",
+        "resolved": "#ffffff"
+      },
+      "muted": {
+        "raw": "210 40% 96.1%",
+        "resolved": "#f1f5f9"
+      },
+      "muted-foreground": {
+        "raw": "215.4 16.3% 46.9%",
+        "resolved": "#64748b"
+      },
+      "primary": {
+        "raw": "221.2 83.2% 53.3%",
+        "resolved": "#2563eb"
+      },
+      "primary-foreground": {
+        "raw": "210 40% 98%",
+        "resolved": "#f8fafc"
+      },
+      "secondary": {
+        "raw": "210 40% 96.1%",
+        "resolved": "#f1f5f9"
+      },
+      "accent": {
+        "raw": "210 40% 96.1%",
+        "resolved": "#f1f5f9"
+      },
+      "border": {
+        "raw": "214.3 31.8% 91.4%",
+        "resolved": "#e2e8f0"
+      },
+      "input": {
+        "raw": "214.3 31.8% 91.4%",
+        "resolved": "#e2e8f0"
+      },
+      "ring": {
+        "raw": "221.2 83.2% 53.3%",
+        "resolved": "#2563eb"
+      },
+      "success": {
+        "raw": "142 71% 27%",
+        "resolved": "#147638"
+      },
+      "success-foreground": {
+        "raw": "210 40% 98%",
+        "resolved": "#f8fafc"
+      },
+      "warning": {
+        "raw": "38 82% 30%",
+        "resolved": "#8b5d0e"
+      },
+      "warning-foreground": {
+        "raw": "210 40% 98%",
+        "resolved": "#f8fafc"
+      },
+      "info": {
+        "raw": "199 80% 30%",
+        "resolved": "#0f638a"
+      },
+      "info-foreground": {
+        "raw": "210 40% 98%",
+        "resolved": "#f8fafc"
+      },
+      "destructive": {
+        "raw": "0 74% 40%",
+        "resolved": "#b11b1b"
+      },
+      "destructive-foreground": {
+        "raw": "210 40% 98%",
+        "resolved": "#f8fafc"
+      },
+      "sidebar": {
+        "raw": "222.2 47.4% 11.2%",
+        "resolved": "#0f172a"
+      },
+      "sidebar-foreground": {
+        "raw": "210 40% 98%",
+        "resolved": "#f8fafc"
+      },
+      "sidebar-primary": {
+        "raw": "217.2 91.2% 59.8%",
+        "resolved": "#3b82f6"
+      },
+      "sidebar-accent": {
+        "raw": "217.2 32.6% 17.5%",
+        "resolved": "#1e293b"
+      },
+      "sidebar-accent-foreground": {
+        "raw": "210 40% 98%",
+        "resolved": "#f8fafc"
+      },
+      "sidebar-primary-foreground": {
+        "raw": "210 40% 98%",
+        "resolved": "#f8fafc"
+      },
+      "surface-opacity": {
+        "raw": "0.95",
+        "resolved": "0.95"
+      }
+    },
+    "dark": {
+      "background": {
+        "raw": "222.2 84% 4.9%",
+        "resolved": "#020817"
+      },
+      "foreground": {
+        "raw": "210 40% 98%",
+        "resolved": "#f8fafc"
+      },
+      "surface-canvas": {
+        "raw": "222.2 84% 4.9%",
+        "resolved": "#020817"
+      },
+      "surface-panel": {
+        "raw": "222.2 84% 8%",
+        "resolved": "#030d26"
+      },
+      "surface-sunken": {
+        "raw": "217.2 32.6% 13.5%",
+        "resolved": "#17202e"
+      },
+      "surface-raised": {
+        "raw": "222.2 70% 10%",
+        "resolved": "#08122b"
+      },
+      "surface-overlay": {
+        "raw": "217.2 32.6% 12%",
+        "resolved": "#151c29"
+      },
+      "surface-selected": {
+        "raw": "217.2 91.2% 16%",
+        "resolved": "#04204e"
+      },
+      "surface-risk": {
+        "raw": "0 62.8% 14%",
+        "resolved": "#3a0d0d"
+      },
+      "card": {
+        "raw": "222.2 84% 8%",
+        "resolved": "#030d26"
+      },
+      "popover": {
+        "raw": "222.2 84% 4.9%",
+        "resolved": "#020817"
+      },
+      "muted": {
+        "raw": "217.2 32.6% 17.5%",
+        "resolved": "#1e293b"
+      },
+      "muted-foreground": {
+        "raw": "215 20.2% 65.1%",
+        "resolved": "#94a3b8"
+      },
+      "primary": {
+        "raw": "217.2 91.2% 59.8%",
+        "resolved": "#3b82f6"
+      },
+      "primary-foreground": {
+        "raw": "222.2 47.4% 11.2%",
+        "resolved": "#0f172a"
+      },
+      "secondary": {
+        "raw": "217.2 32.6% 17.5%",
+        "resolved": "#1e293b"
+      },
+      "accent": {
+        "raw": "217.2 32.6% 17.5%",
+        "resolved": "#1e293b"
+      },
+      "border": {
+        "raw": "217.2 32.6% 17.5%",
+        "resolved": "#1e293b"
+      },
+      "input": {
+        "raw": "217.2 32.6% 17.5%",
+        "resolved": "#1e293b"
+      },
+      "ring": {
+        "raw": "224.3 76.3% 48%",
+        "resolved": "#1d4ed8"
+      },
+      "success": {
+        "raw": "142 71% 45%",
+        "resolved": "#21c45d"
+      },
+      "success-foreground": {
+        "raw": "222.2 47.4% 11.2%",
+        "resolved": "#0f172a"
+      },
+      "warning": {
+        "raw": "38 92% 50%",
+        "resolved": "#f59f0a"
+      },
+      "warning-foreground": {
+        "raw": "20 30% 20%",
+        "resolved": "#422e24"
+      },
+      "info": {
+        "raw": "199 89% 48%",
+        "resolved": "#0da2e7"
+      },
+      "info-foreground": {
+        "raw": "222.2 47.4% 11.2%",
+        "resolved": "#0f172a"
+      },
+      "destructive": {
+        "raw": "0 84% 72%",
+        "resolved": "#f47c7c"
+      },
+      "destructive-foreground": {
+        "raw": "222.2 47.4% 11.2%",
+        "resolved": "#0f172a"
+      },
+      "sidebar": {
+        "raw": "222.2 84% 4.9%",
+        "resolved": "#020817"
+      },
+      "sidebar-foreground": {
+        "raw": "210 40% 98%",
+        "resolved": "#f8fafc"
+      },
+      "sidebar-primary": {
+        "raw": "217.2 91.2% 59.8%",
+        "resolved": "#3b82f6"
+      },
+      "sidebar-accent": {
+        "raw": "217.2 32.6% 17.5%",
+        "resolved": "#1e293b"
+      },
+      "sidebar-accent-foreground": {
+        "raw": "210 40% 98%",
+        "resolved": "#f8fafc"
+      },
+      "sidebar-primary-foreground": {
+        "raw": "222.2 47.4% 11.2%",
+        "resolved": "#0f172a"
+      },
+      "surface-opacity": {
+        "raw": "0.95",
+        "resolved": "0.95"
+      }
+    }
+  },
+  "summary": {
+    "light": {
+      "gatedTotal": 69,
+      "gatedPass": 63,
+      "gatedFail": [
+        "TXT-17",
+        "MUT-04",
+        "MUT-06",
+        "TNT-destructive-20-SNK",
+        "NTX-INP-BG",
+        "NTX-INP-PNL"
+      ]
+    },
+    "dark": {
+      "gatedTotal": 68,
+      "gatedPass": 65,
+      "gatedFail": [
+        "NTX-INP-BG",
+        "NTX-INP-PNL",
+        "NTX-FOC-RING"
+      ]
+    }
+  },
+  "pairs": [
+    {
+      "id": "TXT-01",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "foreground on background",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#ffffff",
+      "ratio": 19.9874,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-foreground"
+        ],
+        "fileCount": 83,
+        "sample": [
+          "src/App.tsx",
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "body text on page background (html, body, .input)"
+    },
+    {
+      "id": "TXT-01",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "foreground on background",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#020817",
+      "ratio": 19.0859,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-foreground"
+        ],
+        "fileCount": 83,
+        "sample": [
+          "src/App.tsx",
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "body text on page background (html, body, .input)"
+    },
+    {
+      "id": "TXT-02",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "foreground on surface-panel",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#ffffff",
+      "ratio": 19.9874,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-surface-panel",
+          "surface-flat"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/DataList.tsx",
+          "src/components/ui/DataTable.tsx",
+          "src/components/ui/Skeleton.tsx"
+        ]
+      },
+      "note": "panel and card text; Alert default"
+    },
+    {
+      "id": "TXT-02",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "foreground on surface-panel",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#030d26",
+      "ratio": 18.3735,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-surface-panel",
+          "surface-flat"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/DataList.tsx",
+          "src/components/ui/DataTable.tsx",
+          "src/components/ui/Skeleton.tsx"
+        ]
+      },
+      "note": "panel and card text; Alert default"
+    },
+    {
+      "id": "TXT-03",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "foreground on surface-canvas",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-canvas"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#f9fafb",
+      "ratio": 19.1092,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-surface-canvas"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/dev/PrimitiveShowcase.tsx",
+          "src/lib/security/firstLaunch.tsx",
+          "src/lib/security/firstLaunchRestore.tsx",
+          "src/lib/security/lockScreen.tsx"
+        ]
+      },
+      "note": "app canvas"
+    },
+    {
+      "id": "TXT-03",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "foreground on surface-canvas",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-canvas"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#020817",
+      "ratio": 19.0859,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-surface-canvas"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/dev/PrimitiveShowcase.tsx",
+          "src/lib/security/firstLaunch.tsx",
+          "src/lib/security/firstLaunchRestore.tsx",
+          "src/lib/security/lockScreen.tsx"
+        ]
+      },
+      "note": "app canvas"
+    },
+    {
+      "id": "TXT-04",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "foreground on surface-sunken",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-sunken"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#f1f5f9",
+      "ratio": 18.254,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "surface-sunken",
+          "bg-surface-sunken"
+        ],
+        "fileCount": 19,
+        "sample": [
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/ui/EmptyState.tsx",
+          "src/components/ui/Skeleton.tsx",
+          "src/components/ui/SkeletonRow.tsx"
+        ]
+      },
+      "note": "sunken wells"
+    },
+    {
+      "id": "TXT-04",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "foreground on surface-sunken",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-sunken"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#17202e",
+      "ratio": 15.672,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "surface-sunken",
+          "bg-surface-sunken"
+        ],
+        "fileCount": 19,
+        "sample": [
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/ui/EmptyState.tsx",
+          "src/components/ui/Skeleton.tsx",
+          "src/components/ui/SkeletonRow.tsx"
+        ]
+      },
+      "note": "sunken wells"
+    },
+    {
+      "id": "TXT-05",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "foreground on surface-raised",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-raised"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#ffffff",
+      "ratio": 19.9874,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "surface-raised",
+          "bg-surface-raised"
+        ],
+        "fileCount": 15,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/lib/security/firstLaunch.tsx",
+          "src/lib/security/firstLaunchRestore.tsx",
+          "src/lib/security/lockScreen.tsx"
+        ]
+      },
+      "note": "raised surfaces"
+    },
+    {
+      "id": "TXT-05",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "foreground on surface-raised",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-raised"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#08122b",
+      "ratio": 17.6932,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "surface-raised",
+          "bg-surface-raised"
+        ],
+        "fileCount": 15,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/lib/security/firstLaunch.tsx",
+          "src/lib/security/firstLaunchRestore.tsx",
+          "src/lib/security/lockScreen.tsx"
+        ]
+      },
+      "note": "raised surfaces"
+    },
+    {
+      "id": "TXT-06",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "foreground on surface-overlay",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-overlay"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#ffffff",
+      "ratio": 19.9874,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "surface-overlay",
+          "bg-surface-overlay"
+        ],
+        "fileCount": 6,
+        "sample": [
+          "src/components/ui/ActionMenu.tsx",
+          "src/components/ui/Combobox.tsx",
+          "src/components/ui/InlineDialog.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "InlineDialog body"
+    },
+    {
+      "id": "TXT-06",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "foreground on surface-overlay",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-overlay"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#151c29",
+      "ratio": 16.2957,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "surface-overlay",
+          "bg-surface-overlay"
+        ],
+        "fileCount": 6,
+        "sample": [
+          "src/components/ui/ActionMenu.tsx",
+          "src/components/ui/Combobox.tsx",
+          "src/components/ui/InlineDialog.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "InlineDialog body"
+    },
+    {
+      "id": "TXT-07",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "foreground on surface-selected",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-selected"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#ecf2fd",
+      "ratio": 17.7568,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-surface-selected"
+        ],
+        "fileCount": 2,
+        "sample": [
+          "src/lib/security/firstLaunch.tsx",
+          "src/shell/routes/settings/ThemeSettings.tsx"
+        ]
+      },
+      "note": "selected state"
+    },
+    {
+      "id": "TXT-07",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "foreground on surface-selected",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-selected"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#04204e",
+      "ratio": 15.193,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-surface-selected"
+        ],
+        "fileCount": 2,
+        "sample": [
+          "src/lib/security/firstLaunch.tsx",
+          "src/shell/routes/settings/ThemeSettings.tsx"
+        ]
+      },
+      "note": "selected state"
+    },
+    {
+      "id": "TXT-08",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "foreground on surface-risk",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-risk"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#fef1f1",
+      "ratio": 18.1283,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-surface-risk"
+        ],
+        "fileCount": 1,
+        "sample": [
+          "src/components/ui/Alert.tsx"
+        ]
+      },
+      "note": "Alert destructive description"
+    },
+    {
+      "id": "TXT-08",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "foreground on surface-risk",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-risk"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#3a0d0d",
+      "ratio": 16.099,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-surface-risk"
+        ],
+        "fileCount": 1,
+        "sample": [
+          "src/components/ui/Alert.tsx"
+        ]
+      },
+      "note": "Alert destructive description"
+    },
+    {
+      "id": "TXT-09",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "popover-foreground on popover",
+      "fgLayers": [
+        "popover-foreground"
+      ],
+      "bgLayers": [
+        "popover"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#ffffff",
+      "ratio": 19.9874,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-popover"
+        ],
+        "fileCount": 3,
+        "sample": [
+          "src/components/ui/DatePicker.tsx",
+          "src/components/ui/DownloadMenu.tsx",
+          "src/shell/AppShell.tsx"
+        ]
+      },
+      "note": "DownloadMenu, DatePicker"
+    },
+    {
+      "id": "TXT-09",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "popover-foreground on popover",
+      "fgLayers": [
+        "popover-foreground"
+      ],
+      "bgLayers": [
+        "popover"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#020817",
+      "ratio": 19.0859,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-popover"
+        ],
+        "fileCount": 3,
+        "sample": [
+          "src/components/ui/DatePicker.tsx",
+          "src/components/ui/DownloadMenu.tsx",
+          "src/shell/AppShell.tsx"
+        ]
+      },
+      "note": "DownloadMenu, DatePicker"
+    },
+    {
+      "id": "TXT-10",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "card-foreground on card",
+      "fgLayers": [
+        "card-foreground"
+      ],
+      "bgLayers": [
+        "card"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#ffffff",
+      "ratio": 19.9874,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-card"
+        ],
+        "fileCount": 12,
+        "sample": [
+          "src/App.tsx",
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/AppErrorBoundary.tsx"
+        ]
+      },
+      "note": "card surface"
+    },
+    {
+      "id": "TXT-10",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "card-foreground on card",
+      "fgLayers": [
+        "card-foreground"
+      ],
+      "bgLayers": [
+        "card"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#030d26",
+      "ratio": 18.3735,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-card"
+        ],
+        "fileCount": 12,
+        "sample": [
+          "src/App.tsx",
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/AppErrorBoundary.tsx"
+        ]
+      },
+      "note": "card surface"
+    },
+    {
+      "id": "TXT-11",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "secondary-foreground on secondary",
+      "fgLayers": [
+        "secondary-foreground"
+      ],
+      "bgLayers": [
+        "secondary"
+      ],
+      "fgHex": "#0f172a",
+      "bgHex": "#f1f5f9",
+      "ratio": 16.2958,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-secondary"
+        ],
+        "fileCount": 2,
+        "sample": [
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx"
+        ]
+      },
+      "note": "Button secondary"
+    },
+    {
+      "id": "TXT-11",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "secondary-foreground on secondary",
+      "fgLayers": [
+        "secondary-foreground"
+      ],
+      "bgLayers": [
+        "secondary"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#1e293b",
+      "ratio": 13.9452,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-secondary"
+        ],
+        "fileCount": 2,
+        "sample": [
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx"
+        ]
+      },
+      "note": "Button secondary"
+    },
+    {
+      "id": "TXT-12",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "accent-foreground on accent",
+      "fgLayers": [
+        "accent-foreground"
+      ],
+      "bgLayers": [
+        "accent"
+      ],
+      "fgHex": "#0f172a",
+      "bgHex": "#f1f5f9",
+      "ratio": 16.2958,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-accent"
+        ],
+        "fileCount": 2,
+        "sample": [
+          "src/components/ui/AppErrorBoundary.tsx",
+          "src/components/ui/DatePicker.tsx"
+        ]
+      },
+      "note": "DatePicker hover"
+    },
+    {
+      "id": "TXT-12",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "accent-foreground on accent",
+      "fgLayers": [
+        "accent-foreground"
+      ],
+      "bgLayers": [
+        "accent"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#1e293b",
+      "ratio": 13.9452,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-accent"
+        ],
+        "fileCount": 2,
+        "sample": [
+          "src/components/ui/AppErrorBoundary.tsx",
+          "src/components/ui/DatePicker.tsx"
+        ]
+      },
+      "note": "DatePicker hover"
+    },
+    {
+      "id": "TXT-13",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "primary-foreground on primary",
+      "fgLayers": [
+        "primary-foreground"
+      ],
+      "bgLayers": [
+        "primary"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#2563eb",
+      "ratio": 4.9397,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-primary"
+        ],
+        "fileCount": 18,
+        "sample": [
+          "src/components/ui/AppErrorBoundary.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx",
+          "src/components/ui/DatePicker.tsx"
+        ]
+      },
+      "note": "Button default, Badge default"
+    },
+    {
+      "id": "TXT-13",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "primary-foreground on primary",
+      "fgLayers": [
+        "primary-foreground"
+      ],
+      "bgLayers": [
+        "primary"
+      ],
+      "fgHex": "#0f172a",
+      "bgHex": "#3b82f6",
+      "ratio": 4.8536,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-primary"
+        ],
+        "fileCount": 18,
+        "sample": [
+          "src/components/ui/AppErrorBoundary.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx",
+          "src/components/ui/DatePicker.tsx"
+        ]
+      },
+      "note": "Button default, Badge default"
+    },
+    {
+      "id": "TXT-14",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "foreground on muted",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "muted"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#f1f5f9",
+      "ratio": 18.254,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-muted"
+        ],
+        "fileCount": 41,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/ActionMenu.tsx"
+        ]
+      },
+      "note": "text on muted fill"
+    },
+    {
+      "id": "TXT-14",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "foreground on muted",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "muted"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#1e293b",
+      "ratio": 13.9452,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-muted"
+        ],
+        "fileCount": 41,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/ActionMenu.tsx"
+        ]
+      },
+      "note": "text on muted fill"
+    },
+    {
+      "id": "TXT-15",
+      "theme": "light",
+      "group": "Chrome",
+      "label": "sidebar-foreground on sidebar",
+      "fgLayers": [
+        "sidebar-foreground"
+      ],
+      "bgLayers": [
+        "sidebar"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#0f172a",
+      "ratio": 17.0385,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-sidebar"
+        ],
+        "fileCount": 2,
+        "sample": [
+          "src/lib/security/firstLaunch.tsx",
+          "src/shell/AppShell.tsx"
+        ]
+      },
+      "note": "sidebar (dark in both themes)"
+    },
+    {
+      "id": "TXT-15",
+      "theme": "dark",
+      "group": "Chrome",
+      "label": "sidebar-foreground on sidebar",
+      "fgLayers": [
+        "sidebar-foreground"
+      ],
+      "bgLayers": [
+        "sidebar"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#020817",
+      "ratio": 19.0859,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-sidebar"
+        ],
+        "fileCount": 2,
+        "sample": [
+          "src/lib/security/firstLaunch.tsx",
+          "src/shell/AppShell.tsx"
+        ]
+      },
+      "note": "sidebar (dark in both themes)"
+    },
+    {
+      "id": "TXT-16",
+      "theme": "light",
+      "group": "Chrome",
+      "label": "sidebar-accent-foreground on sidebar-accent",
+      "fgLayers": [
+        "sidebar-accent-foreground"
+      ],
+      "bgLayers": [
+        "sidebar-accent"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#1e293b",
+      "ratio": 13.9452,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-sidebar-accent"
+        ],
+        "fileCount": 2,
+        "sample": [
+          "src/lib/security/firstLaunch.tsx",
+          "src/shell/AppShell.tsx"
+        ]
+      },
+      "note": "sidebar active row"
+    },
+    {
+      "id": "TXT-16",
+      "theme": "dark",
+      "group": "Chrome",
+      "label": "sidebar-accent-foreground on sidebar-accent",
+      "fgLayers": [
+        "sidebar-accent-foreground"
+      ],
+      "bgLayers": [
+        "sidebar-accent"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#1e293b",
+      "ratio": 13.9452,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-sidebar-accent"
+        ],
+        "fileCount": 2,
+        "sample": [
+          "src/lib/security/firstLaunch.tsx",
+          "src/shell/AppShell.tsx"
+        ]
+      },
+      "note": "sidebar active row"
+    },
+    {
+      "id": "TXT-17",
+      "theme": "light",
+      "group": "Chrome",
+      "label": "sidebar-primary-foreground on sidebar-primary",
+      "fgLayers": [
+        "sidebar-primary-foreground"
+      ],
+      "bgLayers": [
+        "sidebar-primary"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#3b82f6",
+      "ratio": 3.5105,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "FAIL",
+      "consumers": {
+        "classes": [
+          "bg-sidebar-primary"
+        ],
+        "fileCount": 1,
+        "sample": [
+          "src/shell/AppShell.tsx"
+        ]
+      },
+      "note": "sidebar primary item"
+    },
+    {
+      "id": "TXT-17",
+      "theme": "dark",
+      "group": "Chrome",
+      "label": "sidebar-primary-foreground on sidebar-primary",
+      "fgLayers": [
+        "sidebar-primary-foreground"
+      ],
+      "bgLayers": [
+        "sidebar-primary"
+      ],
+      "fgHex": "#0f172a",
+      "bgHex": "#3b82f6",
+      "ratio": 4.8536,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-sidebar-primary"
+        ],
+        "fileCount": 1,
+        "sample": [
+          "src/shell/AppShell.tsx"
+        ]
+      },
+      "note": "sidebar primary item"
+    },
+    {
+      "id": "TXT-18",
+      "theme": "light",
+      "group": "Primary text",
+      "label": "primary on background",
+      "fgLayers": [
+        "primary"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#2563eb",
+      "bgHex": "#ffffff",
+      "ratio": 5.173,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-primary"
+        ],
+        "fileCount": 34,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/AppErrorBoundary.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx"
+        ]
+      },
+      "note": "link variants (Button link, Badge link)"
+    },
+    {
+      "id": "TXT-18",
+      "theme": "dark",
+      "group": "Primary text",
+      "label": "primary on background",
+      "fgLayers": [
+        "primary"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#3b82f6",
+      "bgHex": "#020817",
+      "ratio": 5.4369,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-primary"
+        ],
+        "fileCount": 34,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/AppErrorBoundary.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx"
+        ]
+      },
+      "note": "link variants (Button link, Badge link)"
+    },
+    {
+      "id": "MUT-01",
+      "theme": "light",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on background",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#64748b",
+      "bgHex": "#ffffff",
+      "ratio": 4.7528,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-muted-foreground"
+        ],
+        "fileCount": 104,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "helper text on page background"
+    },
+    {
+      "id": "MUT-01",
+      "theme": "dark",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on background",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#94a3b8",
+      "bgHex": "#020817",
+      "ratio": 7.7962,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-muted-foreground"
+        ],
+        "fileCount": 104,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "helper text on page background"
+    },
+    {
+      "id": "MUT-02",
+      "theme": "light",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on surface-panel",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#64748b",
+      "bgHex": "#ffffff",
+      "ratio": 4.7528,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-muted-foreground"
+        ],
+        "fileCount": 104,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "card description, Money muted tone"
+    },
+    {
+      "id": "MUT-02",
+      "theme": "dark",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on surface-panel",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#94a3b8",
+      "bgHex": "#030d26",
+      "ratio": 7.5052,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-muted-foreground"
+        ],
+        "fileCount": 104,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "card description, Money muted tone"
+    },
+    {
+      "id": "MUT-03",
+      "theme": "light",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on surface-canvas",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "surface-canvas"
+      ],
+      "fgHex": "#64748b",
+      "bgHex": "#f9fafb",
+      "ratio": 4.5439,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-muted-foreground"
+        ],
+        "fileCount": 104,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "canvas helper text"
+    },
+    {
+      "id": "MUT-03",
+      "theme": "dark",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on surface-canvas",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "surface-canvas"
+      ],
+      "fgHex": "#94a3b8",
+      "bgHex": "#020817",
+      "ratio": 7.7962,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-muted-foreground"
+        ],
+        "fileCount": 104,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "canvas helper text"
+    },
+    {
+      "id": "MUT-04",
+      "theme": "light",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on surface-sunken",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "surface-sunken"
+      ],
+      "fgHex": "#64748b",
+      "bgHex": "#f1f5f9",
+      "ratio": 4.3406,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "FAIL",
+      "consumers": {
+        "classes": [
+          "text-muted-foreground"
+        ],
+        "fileCount": 104,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "sunken wells, ShortcutsHint"
+    },
+    {
+      "id": "MUT-04",
+      "theme": "dark",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on surface-sunken",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "surface-sunken"
+      ],
+      "fgHex": "#94a3b8",
+      "bgHex": "#17202e",
+      "ratio": 6.4017,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-muted-foreground"
+        ],
+        "fileCount": 104,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "sunken wells, ShortcutsHint"
+    },
+    {
+      "id": "MUT-05",
+      "theme": "light",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on surface-overlay",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "surface-overlay"
+      ],
+      "fgHex": "#64748b",
+      "bgHex": "#ffffff",
+      "ratio": 4.7528,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-muted-foreground"
+        ],
+        "fileCount": 104,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "dialog and overlay description"
+    },
+    {
+      "id": "MUT-05",
+      "theme": "dark",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on surface-overlay",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "surface-overlay"
+      ],
+      "fgHex": "#94a3b8",
+      "bgHex": "#151c29",
+      "ratio": 6.6565,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-muted-foreground"
+        ],
+        "fileCount": 104,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "dialog and overlay description"
+    },
+    {
+      "id": "MUT-06",
+      "theme": "light",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on muted",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "muted"
+      ],
+      "fgHex": "#64748b",
+      "bgHex": "#f1f5f9",
+      "ratio": 4.3406,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "FAIL",
+      "consumers": {
+        "classes": [
+          "bg-muted"
+        ],
+        "fileCount": 41,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/ActionMenu.tsx"
+        ]
+      },
+      "note": "Tabs list, Badge neutral, kbd"
+    },
+    {
+      "id": "MUT-06",
+      "theme": "dark",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on muted",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "muted"
+      ],
+      "fgHex": "#94a3b8",
+      "bgHex": "#1e293b",
+      "ratio": 5.6963,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-muted"
+        ],
+        "fileCount": 41,
+        "sample": [
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/ActionMenu.tsx"
+        ]
+      },
+      "note": "Tabs list, Badge neutral, kbd"
+    },
+    {
+      "id": "MUT-07",
+      "theme": "light",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on popover",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "popover"
+      ],
+      "fgHex": "#64748b",
+      "bgHex": "#ffffff",
+      "ratio": 4.7528,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-popover"
+        ],
+        "fileCount": 3,
+        "sample": [
+          "src/components/ui/DatePicker.tsx",
+          "src/components/ui/DownloadMenu.tsx",
+          "src/shell/AppShell.tsx"
+        ]
+      },
+      "note": "popover helper text"
+    },
+    {
+      "id": "MUT-07",
+      "theme": "dark",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on popover",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "popover"
+      ],
+      "fgHex": "#94a3b8",
+      "bgHex": "#020817",
+      "ratio": 7.7962,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-popover"
+        ],
+        "fileCount": 3,
+        "sample": [
+          "src/components/ui/DatePicker.tsx",
+          "src/components/ui/DownloadMenu.tsx",
+          "src/shell/AppShell.tsx"
+        ]
+      },
+      "note": "popover helper text"
+    },
+    {
+      "id": "MUT-08",
+      "theme": "light",
+      "group": "Placeholder",
+      "label": "muted-foreground on background",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#64748b",
+      "bgHex": "#ffffff",
+      "ratio": 4.7528,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "placeholder:text-muted-foreground"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/ui/MoneyInput.tsx",
+          "src/domain/items/BrandAdmin.tsx",
+          "src/domain/items/CategoryAdmin.tsx",
+          "src/lib/security/firstLaunch.tsx"
+        ]
+      },
+      "note": "input placeholder (.input); placeholder text is text"
+    },
+    {
+      "id": "MUT-08",
+      "theme": "dark",
+      "group": "Placeholder",
+      "label": "muted-foreground on background",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#94a3b8",
+      "bgHex": "#020817",
+      "ratio": 7.7962,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "placeholder:text-muted-foreground"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/ui/MoneyInput.tsx",
+          "src/domain/items/BrandAdmin.tsx",
+          "src/domain/items/CategoryAdmin.tsx",
+          "src/lib/security/firstLaunch.tsx"
+        ]
+      },
+      "note": "input placeholder (.input); placeholder text is text"
+    },
+    {
+      "id": "MUT-09",
+      "theme": "light",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on surface-panel + muted@0.4",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "muted@0.4"
+      ],
+      "fgHex": "#64748b",
+      "bgHex": "#f9fbfd",
+      "ratio": 4.585,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-muted/40"
+        ],
+        "fileCount": 5,
+        "sample": [
+          "src/components/ui/DataList.tsx",
+          "src/components/ui/LedgerTable.tsx",
+          "src/components/ui/TrendChartCard.tsx",
+          "src/domain/formulas/FormulaForm.tsx"
+        ]
+      },
+      "note": "DataList column header cell"
+    },
+    {
+      "id": "MUT-09",
+      "theme": "dark",
+      "group": "Muted and helper text",
+      "label": "muted-foreground on surface-panel + muted@0.4",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "muted@0.4"
+      ],
+      "fgHex": "#94a3b8",
+      "bgHex": "#0e192e",
+      "ratio": 6.8642,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-muted/40"
+        ],
+        "fileCount": 5,
+        "sample": [
+          "src/components/ui/DataList.tsx",
+          "src/components/ui/LedgerTable.tsx",
+          "src/components/ui/TrendChartCard.tsx",
+          "src/domain/formulas/FormulaForm.tsx"
+        ]
+      },
+      "note": "DataList column header cell"
+    },
+    {
+      "id": "MUT-10",
+      "theme": "light",
+      "group": "Muted and helper text",
+      "label": "foreground@0.6 on muted",
+      "fgLayers": [
+        "foreground@0.6"
+      ],
+      "bgLayers": [
+        "muted"
+      ],
+      "fgHex": "#626771",
+      "bgHex": "#f1f5f9",
+      "ratio": 5.1919,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-foreground/60"
+        ],
+        "fileCount": 1,
+        "sample": [
+          "src/components/ui/Tabs.tsx"
+        ]
+      },
+      "note": "Tabs inactive; dark uses text-muted-foreground instead"
+    },
+    {
+      "id": "STA-success-BG",
+      "theme": "light",
+      "group": "Status text",
+      "label": "success on background",
+      "fgLayers": [
+        "success"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#147638",
+      "bgHex": "#ffffff",
+      "ratio": 5.7295,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-success"
+        ],
+        "fileCount": 15,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "success text on page background (Money tone, Toaster icon, TrendChartCard)"
+    },
+    {
+      "id": "STA-success-BG",
+      "theme": "dark",
+      "group": "Status text",
+      "label": "success on background",
+      "fgLayers": [
+        "success"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#21c45d",
+      "bgHex": "#020817",
+      "ratio": 8.6991,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-success"
+        ],
+        "fileCount": 15,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "success text on page background (Money tone, Toaster icon, TrendChartCard)"
+    },
+    {
+      "id": "STA-success-PNL",
+      "theme": "light",
+      "group": "Status text",
+      "label": "success on surface-panel",
+      "fgLayers": [
+        "success"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#147638",
+      "bgHex": "#ffffff",
+      "ratio": 5.7295,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-success"
+        ],
+        "fileCount": 15,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "success text on panel"
+    },
+    {
+      "id": "STA-success-PNL",
+      "theme": "dark",
+      "group": "Status text",
+      "label": "success on surface-panel",
+      "fgLayers": [
+        "success"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#21c45d",
+      "bgHex": "#030d26",
+      "ratio": 8.3743,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-success"
+        ],
+        "fileCount": 15,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "success text on panel"
+    },
+    {
+      "id": "STA-success-SNK",
+      "theme": "light",
+      "group": "Status text",
+      "label": "success on surface-sunken",
+      "fgLayers": [
+        "success"
+      ],
+      "bgLayers": [
+        "surface-sunken"
+      ],
+      "fgHex": "#147638",
+      "bgHex": "#f1f5f9",
+      "ratio": 5.2326,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-success"
+        ],
+        "fileCount": 15,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "success text on sunken"
+    },
+    {
+      "id": "STA-success-SNK",
+      "theme": "dark",
+      "group": "Status text",
+      "label": "success on surface-sunken",
+      "fgLayers": [
+        "success"
+      ],
+      "bgLayers": [
+        "surface-sunken"
+      ],
+      "fgHex": "#21c45d",
+      "bgHex": "#17202e",
+      "ratio": 7.1431,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-success"
+        ],
+        "fileCount": 15,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "success text on sunken"
+    },
+    {
+      "id": "TNT-success-PNL",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "success on surface-panel + success@0.1",
+      "fgLayers": [
+        "success"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "success@0.1"
+      ],
+      "fgHex": "#147638",
+      "bgHex": "#e7f1eb",
+      "ratio": 4.9736,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-success/10",
+          "border-success/30"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "success text on its own /10 tint over panel (Badge, Alert, StockStatusBadge)"
+    },
+    {
+      "id": "TNT-success-PNL",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "success on surface-panel + success@0.1",
+      "fgLayers": [
+        "success"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "success@0.1"
+      ],
+      "fgHex": "#21c45d",
+      "bgHex": "#06202b",
+      "ratio": 7.3318,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-success/10",
+          "border-success/30"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "success text on its own /10 tint over panel (Badge, Alert, StockStatusBadge)"
+    },
+    {
+      "id": "TNT-success-SNK",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "success on surface-sunken + success@0.1",
+      "fgLayers": [
+        "success"
+      ],
+      "bgLayers": [
+        "surface-sunken",
+        "success@0.1"
+      ],
+      "fgHex": "#147638",
+      "bgHex": "#dbe8e6",
+      "ratio": 4.5643,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-success/10"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "success text on its own /10 tint over sunken"
+    },
+    {
+      "id": "TNT-success-SNK",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "success on surface-sunken + success@0.1",
+      "fgLayers": [
+        "success"
+      ],
+      "bgLayers": [
+        "surface-sunken",
+        "success@0.1"
+      ],
+      "fgHex": "#21c45d",
+      "bgHex": "#183032",
+      "ratio": 6.0455,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-success/10"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "success text on its own /10 tint over sunken"
+    },
+    {
+      "id": "TNT-success-POP",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "success on popover + success@0.1",
+      "fgLayers": [
+        "success"
+      ],
+      "bgLayers": [
+        "popover",
+        "success@0.1"
+      ],
+      "fgHex": "#147638",
+      "bgHex": "#e7f1eb",
+      "ratio": 4.9736,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-success/10"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "success text on its own /10 tint over popover"
+    },
+    {
+      "id": "TNT-success-POP",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "success on popover + success@0.1",
+      "fgLayers": [
+        "success"
+      ],
+      "bgLayers": [
+        "popover",
+        "success@0.1"
+      ],
+      "fgHex": "#21c45d",
+      "bgHex": "#051b1e",
+      "ratio": 7.73,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-success/10"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "success text on its own /10 tint over popover"
+    },
+    {
+      "id": "SOL-success",
+      "theme": "light",
+      "group": "Solid status chip",
+      "label": "success-foreground on success",
+      "fgLayers": [
+        "success-foreground"
+      ],
+      "bgLayers": [
+        "success"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#147638",
+      "ratio": 5.4711,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-success",
+          "text-success-foreground"
+        ],
+        "fileCount": 12,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "success-foreground on solid success fill (AlertBell count, setup chips)"
+    },
+    {
+      "id": "SOL-success",
+      "theme": "dark",
+      "group": "Solid status chip",
+      "label": "success-foreground on success",
+      "fgLayers": [
+        "success-foreground"
+      ],
+      "bgLayers": [
+        "success"
+      ],
+      "fgHex": "#0f172a",
+      "bgHex": "#21c45d",
+      "ratio": 7.7659,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-success",
+          "text-success-foreground"
+        ],
+        "fileCount": 12,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "success-foreground on solid success fill (AlertBell count, setup chips)"
+    },
+    {
+      "id": "ALT-success",
+      "theme": "light",
+      "group": "Alert description",
+      "label": "foreground on surface-panel + success@0.1",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "success@0.1"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#e7f1eb",
+      "ratio": 17.3504,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-success/10"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "Alert success: description text-foreground on bg-success/10"
+    },
+    {
+      "id": "ALT-success",
+      "theme": "dark",
+      "group": "Alert description",
+      "label": "foreground on surface-panel + success@0.1",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "success@0.1"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#06202b",
+      "ratio": 16.0861,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-success/10"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "Alert success: description text-foreground on bg-success/10"
+    },
+    {
+      "id": "STA-warning-BG",
+      "theme": "light",
+      "group": "Status text",
+      "label": "warning on background",
+      "fgLayers": [
+        "warning"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#8b5d0e",
+      "bgHex": "#ffffff",
+      "ratio": 5.7038,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-warning"
+        ],
+        "fileCount": 13,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "warning text on page background (Money tone, Toaster icon, TrendChartCard)"
+    },
+    {
+      "id": "STA-warning-BG",
+      "theme": "dark",
+      "group": "Status text",
+      "label": "warning on background",
+      "fgLayers": [
+        "warning"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#f59f0a",
+      "bgHex": "#020817",
+      "ratio": 9.3502,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-warning"
+        ],
+        "fileCount": 13,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "warning text on page background (Money tone, Toaster icon, TrendChartCard)"
+    },
+    {
+      "id": "STA-warning-PNL",
+      "theme": "light",
+      "group": "Status text",
+      "label": "warning on surface-panel",
+      "fgLayers": [
+        "warning"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#8b5d0e",
+      "bgHex": "#ffffff",
+      "ratio": 5.7038,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-warning"
+        ],
+        "fileCount": 13,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "warning text on panel"
+    },
+    {
+      "id": "STA-warning-PNL",
+      "theme": "dark",
+      "group": "Status text",
+      "label": "warning on surface-panel",
+      "fgLayers": [
+        "warning"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#f59f0a",
+      "bgHex": "#030d26",
+      "ratio": 9.0012,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-warning"
+        ],
+        "fileCount": 13,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "warning text on panel"
+    },
+    {
+      "id": "STA-warning-SNK",
+      "theme": "light",
+      "group": "Status text",
+      "label": "warning on surface-sunken",
+      "fgLayers": [
+        "warning"
+      ],
+      "bgLayers": [
+        "surface-sunken"
+      ],
+      "fgHex": "#8b5d0e",
+      "bgHex": "#f1f5f9",
+      "ratio": 5.2092,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-warning"
+        ],
+        "fileCount": 13,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "warning text on sunken"
+    },
+    {
+      "id": "STA-warning-SNK",
+      "theme": "dark",
+      "group": "Status text",
+      "label": "warning on surface-sunken",
+      "fgLayers": [
+        "warning"
+      ],
+      "bgLayers": [
+        "surface-sunken"
+      ],
+      "fgHex": "#f59f0a",
+      "bgHex": "#17202e",
+      "ratio": 7.6777,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-warning"
+        ],
+        "fileCount": 13,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "warning text on sunken"
+    },
+    {
+      "id": "TNT-warning-PNL",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "warning on surface-panel + warning@0.1",
+      "fgLayers": [
+        "warning"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "warning@0.1"
+      ],
+      "fgHex": "#8b5d0e",
+      "bgHex": "#f3efe7",
+      "ratio": 4.9717,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-warning/10",
+          "border-warning/30"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "warning text on its own /10 tint over panel (Badge, Alert, StockStatusBadge)"
+    },
+    {
+      "id": "TNT-warning-PNL",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "warning on surface-panel + warning@0.1",
+      "fgLayers": [
+        "warning"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "warning@0.1"
+      ],
+      "fgHex": "#f59f0a",
+      "bgHex": "#1b1c23",
+      "ratio": 7.9381,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-warning/10",
+          "border-warning/30"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "warning text on its own /10 tint over panel (Badge, Alert, StockStatusBadge)"
+    },
+    {
+      "id": "TNT-warning-SNK",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "warning on surface-sunken + warning@0.1",
+      "fgLayers": [
+        "warning"
+      ],
+      "bgLayers": [
+        "surface-sunken",
+        "warning@0.1"
+      ],
+      "fgHex": "#8b5d0e",
+      "bgHex": "#e7e6e2",
+      "ratio": 4.5608,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-warning/10"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "warning text on its own /10 tint over sunken"
+    },
+    {
+      "id": "TNT-warning-SNK",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "warning on surface-sunken + warning@0.1",
+      "fgLayers": [
+        "warning"
+      ],
+      "bgLayers": [
+        "surface-sunken",
+        "warning@0.1"
+      ],
+      "fgHex": "#f59f0a",
+      "bgHex": "#2d2c2a",
+      "ratio": 6.4903,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-warning/10"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "warning text on its own /10 tint over sunken"
+    },
+    {
+      "id": "TNT-warning-POP",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "warning on popover + warning@0.1",
+      "fgLayers": [
+        "warning"
+      ],
+      "bgLayers": [
+        "popover",
+        "warning@0.1"
+      ],
+      "fgHex": "#8b5d0e",
+      "bgHex": "#f3efe7",
+      "ratio": 4.9717,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-warning/10"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "warning text on its own /10 tint over popover"
+    },
+    {
+      "id": "TNT-warning-POP",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "warning on popover + warning@0.1",
+      "fgLayers": [
+        "warning"
+      ],
+      "bgLayers": [
+        "popover",
+        "warning@0.1"
+      ],
+      "fgHex": "#f59f0a",
+      "bgHex": "#1a1716",
+      "ratio": 8.3194,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-warning/10"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "warning text on its own /10 tint over popover"
+    },
+    {
+      "id": "SOL-warning",
+      "theme": "light",
+      "group": "Solid status chip",
+      "label": "warning-foreground on warning",
+      "fgLayers": [
+        "warning-foreground"
+      ],
+      "bgLayers": [
+        "warning"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#8b5d0e",
+      "ratio": 5.4466,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-warning",
+          "text-warning-foreground"
+        ],
+        "fileCount": 10,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "warning-foreground on solid warning fill (AlertBell count, setup chips)"
+    },
+    {
+      "id": "SOL-warning",
+      "theme": "dark",
+      "group": "Solid status chip",
+      "label": "warning-foreground on warning",
+      "fgLayers": [
+        "warning-foreground"
+      ],
+      "bgLayers": [
+        "warning"
+      ],
+      "fgHex": "#422e24",
+      "bgHex": "#f59f0a",
+      "ratio": 5.9608,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-warning",
+          "text-warning-foreground"
+        ],
+        "fileCount": 10,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/ItemSearchInput.tsx"
+        ]
+      },
+      "note": "warning-foreground on solid warning fill (AlertBell count, setup chips)"
+    },
+    {
+      "id": "ALT-warning",
+      "theme": "light",
+      "group": "Alert description",
+      "label": "foreground on surface-panel + warning@0.1",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "warning@0.1"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#f3efe7",
+      "ratio": 17.4217,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-warning/10"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "Alert warning: description text-foreground on bg-warning/10"
+    },
+    {
+      "id": "ALT-warning",
+      "theme": "dark",
+      "group": "Alert description",
+      "label": "foreground on surface-panel + warning@0.1",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "warning@0.1"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#1b1c23",
+      "ratio": 16.2035,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-warning/10"
+        ],
+        "fileCount": 9,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx"
+        ]
+      },
+      "note": "Alert warning: description text-foreground on bg-warning/10"
+    },
+    {
+      "id": "STA-info-BG",
+      "theme": "light",
+      "group": "Status text",
+      "label": "info on background",
+      "fgLayers": [
+        "info"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#0f638a",
+      "bgHex": "#ffffff",
+      "ratio": 6.6277,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-info"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info text on page background (Money tone, Toaster icon, TrendChartCard)"
+    },
+    {
+      "id": "STA-info-BG",
+      "theme": "dark",
+      "group": "Status text",
+      "label": "info on background",
+      "fgLayers": [
+        "info"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#0da2e7",
+      "bgHex": "#020817",
+      "ratio": 7.0126,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-info"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info text on page background (Money tone, Toaster icon, TrendChartCard)"
+    },
+    {
+      "id": "STA-info-PNL",
+      "theme": "light",
+      "group": "Status text",
+      "label": "info on surface-panel",
+      "fgLayers": [
+        "info"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#0f638a",
+      "bgHex": "#ffffff",
+      "ratio": 6.6277,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-info"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info text on panel"
+    },
+    {
+      "id": "STA-info-PNL",
+      "theme": "dark",
+      "group": "Status text",
+      "label": "info on surface-panel",
+      "fgLayers": [
+        "info"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#0da2e7",
+      "bgHex": "#030d26",
+      "ratio": 6.7508,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-info"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info text on panel"
+    },
+    {
+      "id": "STA-info-SNK",
+      "theme": "light",
+      "group": "Status text",
+      "label": "info on surface-sunken",
+      "fgLayers": [
+        "info"
+      ],
+      "bgLayers": [
+        "surface-sunken"
+      ],
+      "fgHex": "#0f638a",
+      "bgHex": "#f1f5f9",
+      "ratio": 6.0529,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-info"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info text on sunken"
+    },
+    {
+      "id": "STA-info-SNK",
+      "theme": "dark",
+      "group": "Status text",
+      "label": "info on surface-sunken",
+      "fgLayers": [
+        "info"
+      ],
+      "bgLayers": [
+        "surface-sunken"
+      ],
+      "fgHex": "#0da2e7",
+      "bgHex": "#17202e",
+      "ratio": 5.7583,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-info"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info text on sunken"
+    },
+    {
+      "id": "TNT-info-PNL",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "info on surface-panel + info@0.1",
+      "fgLayers": [
+        "info"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "info@0.1"
+      ],
+      "fgHex": "#0f638a",
+      "bgHex": "#e7eff3",
+      "ratio": 5.709,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-info/10",
+          "border-info/30"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info text on its own /10 tint over panel (Badge, Alert, StockStatusBadge)"
+    },
+    {
+      "id": "TNT-info-PNL",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "info on surface-panel + info@0.1",
+      "fgLayers": [
+        "info"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "info@0.1"
+      ],
+      "fgHex": "#0da2e7",
+      "bgHex": "#041c39",
+      "ratio": 5.9726,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-info/10",
+          "border-info/30"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info text on its own /10 tint over panel (Badge, Alert, StockStatusBadge)"
+    },
+    {
+      "id": "TNT-info-SNK",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "info on surface-sunken + info@0.1",
+      "fgLayers": [
+        "info"
+      ],
+      "bgLayers": [
+        "surface-sunken",
+        "info@0.1"
+      ],
+      "fgHex": "#0f638a",
+      "bgHex": "#dae6ee",
+      "ratio": 5.2384,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-info/10"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info text on its own /10 tint over sunken"
+    },
+    {
+      "id": "TNT-info-SNK",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "info on surface-sunken + info@0.1",
+      "fgLayers": [
+        "info"
+      ],
+      "bgLayers": [
+        "surface-sunken",
+        "info@0.1"
+      ],
+      "fgHex": "#0da2e7",
+      "bgHex": "#162d40",
+      "ratio": 4.9737,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-info/10"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info text on its own /10 tint over sunken"
+    },
+    {
+      "id": "TNT-info-POP",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "info on popover + info@0.1",
+      "fgLayers": [
+        "info"
+      ],
+      "bgLayers": [
+        "popover",
+        "info@0.1"
+      ],
+      "fgHex": "#0f638a",
+      "bgHex": "#e7eff3",
+      "ratio": 5.709,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-info/10"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info text on its own /10 tint over popover"
+    },
+    {
+      "id": "TNT-info-POP",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "info on popover + info@0.1",
+      "fgLayers": [
+        "info"
+      ],
+      "bgLayers": [
+        "popover",
+        "info@0.1"
+      ],
+      "fgHex": "#0da2e7",
+      "bgHex": "#03182c",
+      "ratio": 6.3089,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-info/10"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info text on its own /10 tint over popover"
+    },
+    {
+      "id": "SOL-info",
+      "theme": "light",
+      "group": "Solid status chip",
+      "label": "info-foreground on info",
+      "fgLayers": [
+        "info-foreground"
+      ],
+      "bgLayers": [
+        "info"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#0f638a",
+      "ratio": 6.3287,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-info",
+          "text-info-foreground"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info-foreground on solid info fill (AlertBell count, setup chips)"
+    },
+    {
+      "id": "SOL-info",
+      "theme": "dark",
+      "group": "Solid status chip",
+      "label": "info-foreground on info",
+      "fgLayers": [
+        "info-foreground"
+      ],
+      "bgLayers": [
+        "info"
+      ],
+      "fgHex": "#0f172a",
+      "bgHex": "#0da2e7",
+      "ratio": 6.2603,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-info",
+          "text-info-foreground"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "info-foreground on solid info fill (AlertBell count, setup chips)"
+    },
+    {
+      "id": "ALT-info",
+      "theme": "light",
+      "group": "Alert description",
+      "label": "foreground on surface-panel + info@0.1",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "info@0.1"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#e7eff3",
+      "ratio": 17.2168,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-info/10"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "Alert info: description text-foreground on bg-info/10"
+    },
+    {
+      "id": "ALT-info",
+      "theme": "dark",
+      "group": "Alert description",
+      "label": "foreground on surface-panel + info@0.1",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "info@0.1"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#041c39",
+      "ratio": 16.2553,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-info/10"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/MetricCard.tsx",
+          "src/components/ui/Toaster.tsx"
+        ]
+      },
+      "note": "Alert info: description text-foreground on bg-info/10"
+    },
+    {
+      "id": "STA-destructive-BG",
+      "theme": "light",
+      "group": "Status text",
+      "label": "destructive on background",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#b11b1b",
+      "bgHex": "#ffffff",
+      "ratio": 6.8886,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-destructive"
+        ],
+        "fileCount": 43,
+        "sample": [
+          "src/App.tsx",
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "destructive text on page background (Money tone, Toaster icon, TrendChartCard)"
+    },
+    {
+      "id": "STA-destructive-BG",
+      "theme": "dark",
+      "group": "Status text",
+      "label": "destructive on background",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#f47c7c",
+      "bgHex": "#020817",
+      "ratio": 7.5998,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-destructive"
+        ],
+        "fileCount": 43,
+        "sample": [
+          "src/App.tsx",
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "destructive text on page background (Money tone, Toaster icon, TrendChartCard)"
+    },
+    {
+      "id": "STA-destructive-PNL",
+      "theme": "light",
+      "group": "Status text",
+      "label": "destructive on surface-panel",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#b11b1b",
+      "bgHex": "#ffffff",
+      "ratio": 6.8886,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-destructive"
+        ],
+        "fileCount": 43,
+        "sample": [
+          "src/App.tsx",
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "destructive text on panel"
+    },
+    {
+      "id": "STA-destructive-PNL",
+      "theme": "dark",
+      "group": "Status text",
+      "label": "destructive on surface-panel",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#f47c7c",
+      "bgHex": "#030d26",
+      "ratio": 7.3161,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-destructive"
+        ],
+        "fileCount": 43,
+        "sample": [
+          "src/App.tsx",
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "destructive text on panel"
+    },
+    {
+      "id": "STA-destructive-SNK",
+      "theme": "light",
+      "group": "Status text",
+      "label": "destructive on surface-sunken",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-sunken"
+      ],
+      "fgHex": "#b11b1b",
+      "bgHex": "#f1f5f9",
+      "ratio": 6.2912,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-destructive"
+        ],
+        "fileCount": 43,
+        "sample": [
+          "src/App.tsx",
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "destructive text on sunken"
+    },
+    {
+      "id": "STA-destructive-SNK",
+      "theme": "dark",
+      "group": "Status text",
+      "label": "destructive on surface-sunken",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-sunken"
+      ],
+      "fgHex": "#f47c7c",
+      "bgHex": "#17202e",
+      "ratio": 6.2404,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "text-destructive"
+        ],
+        "fileCount": 43,
+        "sample": [
+          "src/App.tsx",
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/ItemPicker.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "destructive text on sunken"
+    },
+    {
+      "id": "TNT-destructive-PNL",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "destructive on surface-panel + destructive@0.1",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "destructive@0.1"
+      ],
+      "fgHex": "#b11b1b",
+      "bgHex": "#f7e8e8",
+      "ratio": 5.803,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-destructive/10",
+          "border-destructive/30"
+        ],
+        "fileCount": 19,
+        "sample": [
+          "src/App.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/ActionMenu.tsx",
+          "src/components/ui/Alert.tsx"
+        ]
+      },
+      "note": "destructive text on its own /10 tint over panel (Badge, Alert, StockStatusBadge)"
+    },
+    {
+      "id": "TNT-destructive-PNL",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "destructive on surface-panel + destructive@0.1",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "destructive@0.1"
+      ],
+      "fgHex": "#f47c7c",
+      "bgHex": "#1b182e",
+      "ratio": 6.537,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-destructive/10",
+          "border-destructive/30"
+        ],
+        "fileCount": 19,
+        "sample": [
+          "src/App.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/ActionMenu.tsx",
+          "src/components/ui/Alert.tsx"
+        ]
+      },
+      "note": "destructive text on its own /10 tint over panel (Badge, Alert, StockStatusBadge)"
+    },
+    {
+      "id": "TNT-destructive-SNK",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "destructive on surface-sunken + destructive@0.1",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-sunken",
+        "destructive@0.1"
+      ],
+      "fgHex": "#b11b1b",
+      "bgHex": "#ebdfe3",
+      "ratio": 5.3161,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-destructive/10"
+        ],
+        "fileCount": 17,
+        "sample": [
+          "src/App.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/ActionMenu.tsx",
+          "src/components/ui/Badge.tsx"
+        ]
+      },
+      "note": "destructive text on its own /10 tint over sunken"
+    },
+    {
+      "id": "TNT-destructive-SNK",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "destructive on surface-sunken + destructive@0.1",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-sunken",
+        "destructive@0.1"
+      ],
+      "fgHex": "#f47c7c",
+      "bgHex": "#2d2935",
+      "ratio": 5.3916,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-destructive/10"
+        ],
+        "fileCount": 17,
+        "sample": [
+          "src/App.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/ActionMenu.tsx",
+          "src/components/ui/Badge.tsx"
+        ]
+      },
+      "note": "destructive text on its own /10 tint over sunken"
+    },
+    {
+      "id": "TNT-destructive-POP",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "destructive on popover + destructive@0.1",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "popover",
+        "destructive@0.1"
+      ],
+      "fgHex": "#b11b1b",
+      "bgHex": "#f7e8e8",
+      "ratio": 5.803,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-destructive/10"
+        ],
+        "fileCount": 17,
+        "sample": [
+          "src/App.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/ActionMenu.tsx",
+          "src/components/ui/Badge.tsx"
+        ]
+      },
+      "note": "destructive text on its own /10 tint over popover"
+    },
+    {
+      "id": "TNT-destructive-POP",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/10)",
+      "label": "destructive on popover + destructive@0.1",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "popover",
+        "destructive@0.1"
+      ],
+      "fgHex": "#f47c7c",
+      "bgHex": "#1a1421",
+      "ratio": 6.8553,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-destructive/10"
+        ],
+        "fileCount": 17,
+        "sample": [
+          "src/App.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/ActionMenu.tsx",
+          "src/components/ui/Badge.tsx"
+        ]
+      },
+      "note": "destructive text on its own /10 tint over popover"
+    },
+    {
+      "id": "SOL-destructive",
+      "theme": "light",
+      "group": "Solid status chip",
+      "label": "destructive-foreground on destructive",
+      "fgLayers": [
+        "destructive-foreground"
+      ],
+      "bgLayers": [
+        "destructive"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#b11b1b",
+      "ratio": 6.5779,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-destructive",
+          "text-destructive-foreground"
+        ],
+        "fileCount": 19,
+        "sample": [
+          "src/App.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/ActionMenu.tsx",
+          "src/components/ui/AppErrorBoundary.tsx"
+        ]
+      },
+      "note": "destructive-foreground on solid destructive fill (AlertBell count, setup chips)"
+    },
+    {
+      "id": "SOL-destructive",
+      "theme": "dark",
+      "group": "Solid status chip",
+      "label": "destructive-foreground on destructive",
+      "fgLayers": [
+        "destructive-foreground"
+      ],
+      "bgLayers": [
+        "destructive"
+      ],
+      "fgHex": "#0f172a",
+      "bgHex": "#f47c7c",
+      "ratio": 6.7846,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-destructive",
+          "text-destructive-foreground"
+        ],
+        "fileCount": 19,
+        "sample": [
+          "src/App.tsx",
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/ActionMenu.tsx",
+          "src/components/ui/AppErrorBoundary.tsx"
+        ]
+      },
+      "note": "destructive-foreground on solid destructive fill (AlertBell count, setup chips)"
+    },
+    {
+      "id": "TNT-destructive-20-PNL",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/20)",
+      "label": "destructive on surface-panel + destructive@0.2",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "destructive@0.2"
+      ],
+      "fgHex": "#b11b1b",
+      "bgHex": "#efd1d1",
+      "ratio": 4.8421,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-destructive/20"
+        ],
+        "fileCount": 3,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx"
+        ]
+      },
+      "note": "Badge dark and Button dark destructive tint over panel"
+    },
+    {
+      "id": "TNT-destructive-20-PNL",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/20)",
+      "label": "destructive on surface-panel + destructive@0.2",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-panel",
+        "destructive@0.2"
+      ],
+      "fgHex": "#f47c7c",
+      "bgHex": "#332337",
+      "ratio": 5.533,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-destructive/20"
+        ],
+        "fileCount": 3,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx"
+        ]
+      },
+      "note": "Badge dark and Button dark destructive tint over panel"
+    },
+    {
+      "id": "TNT-destructive-20-SNK",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/20)",
+      "label": "destructive on surface-sunken + destructive@0.2",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-sunken",
+        "destructive@0.2"
+      ],
+      "fgHex": "#b11b1b",
+      "bgHex": "#e4c9cd",
+      "ratio": 4.4529,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "FAIL",
+      "consumers": {
+        "classes": [
+          "bg-destructive/20"
+        ],
+        "fileCount": 3,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx"
+        ]
+      },
+      "note": "Badge dark tint over sunken"
+    },
+    {
+      "id": "TNT-destructive-20-SNK",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/20)",
+      "label": "destructive on surface-sunken + destructive@0.2",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-sunken",
+        "destructive@0.2"
+      ],
+      "fgHex": "#f47c7c",
+      "bgHex": "#43323d",
+      "ratio": 4.5198,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-destructive/20"
+        ],
+        "fileCount": 3,
+        "sample": [
+          "src/components/SpreadsheetImportDialog.tsx",
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx"
+        ]
+      },
+      "note": "Badge dark tint over sunken"
+    },
+    {
+      "id": "RSK-destructive",
+      "theme": "light",
+      "group": "Status tint (text on bg-X/20)",
+      "label": "destructive on surface-risk",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-risk"
+      ],
+      "fgHex": "#b11b1b",
+      "bgHex": "#fef1f1",
+      "ratio": 6.2479,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-surface-risk"
+        ],
+        "fileCount": 1,
+        "sample": [
+          "src/components/ui/Alert.tsx"
+        ]
+      },
+      "note": "Alert destructive title text on risk surface"
+    },
+    {
+      "id": "RSK-destructive",
+      "theme": "dark",
+      "group": "Status tint (text on bg-X/20)",
+      "label": "destructive on surface-risk",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "surface-risk"
+      ],
+      "fgHex": "#f47c7c",
+      "bgHex": "#3a0d0d",
+      "ratio": 6.4105,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "bg-surface-risk"
+        ],
+        "fileCount": 1,
+        "sample": [
+          "src/components/ui/Alert.tsx"
+        ]
+      },
+      "note": "Alert destructive title text on risk surface"
+    },
+    {
+      "id": "TRN-01",
+      "theme": "light",
+      "group": "Translucent surface",
+      "label": "foreground on surface-canvas + background@$surface-opacity",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-canvas",
+        "background@$surface-opacity"
+      ],
+      "fgHex": "#020817",
+      "bgHex": "#ffffff",
+      "ratio": 19.9429,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "surface-translucent"
+        ],
+        "fileCount": 3,
+        "sample": [
+          "src/components/ui/DataList.tsx",
+          "src/pos/purchases/InwardPage.tsx",
+          "src/pos/sales/ReturnPage.tsx"
+        ]
+      },
+      "note": "text on translucent background; backdrop assumed surface-canvas (blurred content not modelled)"
+    },
+    {
+      "id": "TRN-01",
+      "theme": "dark",
+      "group": "Translucent surface",
+      "label": "foreground on surface-canvas + background@$surface-opacity",
+      "fgLayers": [
+        "foreground"
+      ],
+      "bgLayers": [
+        "surface-canvas",
+        "background@$surface-opacity"
+      ],
+      "fgHex": "#f8fafc",
+      "bgHex": "#020817",
+      "ratio": 19.0859,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "surface-translucent"
+        ],
+        "fileCount": 3,
+        "sample": [
+          "src/components/ui/DataList.tsx",
+          "src/pos/purchases/InwardPage.tsx",
+          "src/pos/sales/ReturnPage.tsx"
+        ]
+      },
+      "note": "text on translucent background; backdrop assumed surface-canvas (blurred content not modelled)"
+    },
+    {
+      "id": "TRN-02",
+      "theme": "light",
+      "group": "Translucent surface",
+      "label": "muted-foreground on surface-canvas + background@$surface-opacity",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "surface-canvas",
+        "background@$surface-opacity"
+      ],
+      "fgHex": "#64748b",
+      "bgHex": "#ffffff",
+      "ratio": 4.7422,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "surface-translucent"
+        ],
+        "fileCount": 3,
+        "sample": [
+          "src/components/ui/DataList.tsx",
+          "src/pos/purchases/InwardPage.tsx",
+          "src/pos/sales/ReturnPage.tsx"
+        ]
+      },
+      "note": "DataList sticky header on translucent background; backdrop assumed surface-canvas"
+    },
+    {
+      "id": "TRN-02",
+      "theme": "dark",
+      "group": "Translucent surface",
+      "label": "muted-foreground on surface-canvas + background@$surface-opacity",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "surface-canvas",
+        "background@$surface-opacity"
+      ],
+      "fgHex": "#94a3b8",
+      "bgHex": "#020817",
+      "ratio": 7.7962,
+      "threshold": 4.5,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "surface-translucent"
+        ],
+        "fileCount": 3,
+        "sample": [
+          "src/components/ui/DataList.tsx",
+          "src/pos/purchases/InwardPage.tsx",
+          "src/pos/sales/ReturnPage.tsx"
+        ]
+      },
+      "note": "DataList sticky header on translucent background; backdrop assumed surface-canvas"
+    },
+    {
+      "id": "NTX-INP-BG",
+      "theme": "light",
+      "group": "Non-text: input boundary",
+      "label": "input on background",
+      "fgLayers": [
+        "input"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#e2e8f0",
+      "bgHex": "#ffffff",
+      "ratio": 1.2319,
+      "threshold": 3,
+      "status": "gated",
+      "result": "FAIL",
+      "consumers": {
+        "classes": [
+          "border-input"
+        ],
+        "fileCount": 10,
+        "sample": [
+          "src/components/ui/Button.tsx",
+          "src/components/ui/SearchInput.tsx",
+          "src/components/ui/Select.tsx",
+          "src/components/ui/Tabs.tsx"
+        ]
+      },
+      "note": ".input border: sole boundary of text field on page background"
+    },
+    {
+      "id": "NTX-INP-BG",
+      "theme": "dark",
+      "group": "Non-text: input boundary",
+      "label": "input on background",
+      "fgLayers": [
+        "input"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#1e293b",
+      "bgHex": "#020817",
+      "ratio": 1.3686,
+      "threshold": 3,
+      "status": "gated",
+      "result": "FAIL",
+      "consumers": {
+        "classes": [
+          "border-input"
+        ],
+        "fileCount": 10,
+        "sample": [
+          "src/components/ui/Button.tsx",
+          "src/components/ui/SearchInput.tsx",
+          "src/components/ui/Select.tsx",
+          "src/components/ui/Tabs.tsx"
+        ]
+      },
+      "note": ".input border: sole boundary of text field on page background"
+    },
+    {
+      "id": "NTX-INP-PNL",
+      "theme": "light",
+      "group": "Non-text: input boundary",
+      "label": "input on surface-panel",
+      "fgLayers": [
+        "input"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#e2e8f0",
+      "bgHex": "#ffffff",
+      "ratio": 1.2319,
+      "threshold": 3,
+      "status": "gated",
+      "result": "FAIL",
+      "consumers": {
+        "classes": [
+          "border-input"
+        ],
+        "fileCount": 10,
+        "sample": [
+          "src/components/ui/Button.tsx",
+          "src/components/ui/SearchInput.tsx",
+          "src/components/ui/Select.tsx",
+          "src/components/ui/Tabs.tsx"
+        ]
+      },
+      "note": ".input border inside panels"
+    },
+    {
+      "id": "NTX-INP-PNL",
+      "theme": "dark",
+      "group": "Non-text: input boundary",
+      "label": "input on surface-panel",
+      "fgLayers": [
+        "input"
+      ],
+      "bgLayers": [
+        "surface-panel"
+      ],
+      "fgHex": "#1e293b",
+      "bgHex": "#030d26",
+      "ratio": 1.3175,
+      "threshold": 3,
+      "status": "gated",
+      "result": "FAIL",
+      "consumers": {
+        "classes": [
+          "border-input"
+        ],
+        "fileCount": 10,
+        "sample": [
+          "src/components/ui/Button.tsx",
+          "src/components/ui/SearchInput.tsx",
+          "src/components/ui/Select.tsx",
+          "src/components/ui/Tabs.tsx"
+        ]
+      },
+      "note": ".input border inside panels"
+    },
+    {
+      "id": "NTX-FOC-BORDER",
+      "theme": "light",
+      "group": "Non-text: focus",
+      "label": "primary on background",
+      "fgLayers": [
+        "primary"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#2563eb",
+      "bgHex": "#ffffff",
+      "ratio": 5.173,
+      "threshold": 3,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "focus:border-primary"
+        ],
+        "fileCount": 6,
+        "sample": [
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/ui/MoneyInput.tsx",
+          "src/components/ui/QtyInput.tsx",
+          "src/domain/customerTypes/ManageTypes.tsx"
+        ]
+      },
+      "note": ".input focus border (primary focus state)"
+    },
+    {
+      "id": "NTX-FOC-BORDER",
+      "theme": "dark",
+      "group": "Non-text: focus",
+      "label": "primary on background",
+      "fgLayers": [
+        "primary"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#3b82f6",
+      "bgHex": "#020817",
+      "ratio": 5.4369,
+      "threshold": 3,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "focus:border-primary"
+        ],
+        "fileCount": 6,
+        "sample": [
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/ui/MoneyInput.tsx",
+          "src/components/ui/QtyInput.tsx",
+          "src/domain/customerTypes/ManageTypes.tsx"
+        ]
+      },
+      "note": ".input focus border (primary focus state)"
+    },
+    {
+      "id": "NTX-FOC-RING",
+      "theme": "light",
+      "group": "Non-text: focus",
+      "label": "ring on background",
+      "fgLayers": [
+        "ring"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#2563eb",
+      "bgHex": "#ffffff",
+      "ratio": 5.173,
+      "threshold": 3,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "focus-visible:border-ring"
+        ],
+        "fileCount": 11,
+        "sample": [
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx",
+          "src/components/ui/SearchInput.tsx",
+          "src/components/ui/Select.tsx"
+        ]
+      },
+      "note": "Button, Badge, Search focus border"
+    },
+    {
+      "id": "NTX-FOC-RING",
+      "theme": "dark",
+      "group": "Non-text: focus",
+      "label": "ring on background",
+      "fgLayers": [
+        "ring"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#1d4ed8",
+      "bgHex": "#020817",
+      "ratio": 2.9773,
+      "threshold": 3,
+      "status": "gated",
+      "result": "FAIL",
+      "consumers": {
+        "classes": [
+          "focus-visible:border-ring"
+        ],
+        "fileCount": 11,
+        "sample": [
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx",
+          "src/components/ui/SearchInput.tsx",
+          "src/components/ui/Select.tsx"
+        ]
+      },
+      "note": "Button, Badge, Search focus border"
+    },
+    {
+      "id": "NTX-FOC-HALO-20",
+      "theme": "light",
+      "group": "Non-text: focus halo (not gated alone)",
+      "label": "ring@0.2 on background",
+      "fgLayers": [
+        "ring@0.2"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#d3e0fb",
+      "bgHex": "#ffffff",
+      "ratio": 1.328,
+      "threshold": 3,
+      "status": "informational",
+      "result": "FAIL (not gated)",
+      "consumers": {
+        "classes": [
+          "focus:ring-ring/20"
+        ],
+        "fileCount": 0,
+        "sample": []
+      },
+      "note": ".input focus halo; NTX-FOC-BORDER carries the focus state"
+    },
+    {
+      "id": "NTX-FOC-HALO-20",
+      "theme": "dark",
+      "group": "Non-text: focus halo (not gated alone)",
+      "label": "ring@0.2 on background",
+      "fgLayers": [
+        "ring@0.2"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#07163e",
+      "bgHex": "#020817",
+      "ratio": 1.1365,
+      "threshold": 3,
+      "status": "informational",
+      "result": "FAIL (not gated)",
+      "consumers": {
+        "classes": [
+          "focus:ring-ring/20"
+        ],
+        "fileCount": 0,
+        "sample": []
+      },
+      "note": ".input focus halo; NTX-FOC-BORDER carries the focus state"
+    },
+    {
+      "id": "NTX-FOC-HALO-40",
+      "theme": "light",
+      "group": "Non-text: focus halo (not gated alone)",
+      "label": "ring@0.4 on background",
+      "fgLayers": [
+        "ring@0.4"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#a8c1f7",
+      "bgHex": "#ffffff",
+      "ratio": 1.8116,
+      "threshold": 3,
+      "status": "informational",
+      "result": "FAIL (not gated)",
+      "consumers": {
+        "classes": [
+          "focus-visible:ring-ring/40"
+        ],
+        "fileCount": 19,
+        "sample": [
+          "src/components/ui/ActionMenu.tsx",
+          "src/components/ui/Button.tsx",
+          "src/components/ui/DataList.tsx",
+          "src/components/ui/InlineDialog.tsx"
+        ]
+      },
+      "note": "Button and Search focus halo; NTX-FOC-RING carries the focus border"
+    },
+    {
+      "id": "NTX-FOC-HALO-40",
+      "theme": "dark",
+      "group": "Non-text: focus halo (not gated alone)",
+      "label": "ring@0.4 on background",
+      "fgLayers": [
+        "ring@0.4"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#0d2464",
+      "bgHex": "#020817",
+      "ratio": 1.3846,
+      "threshold": 3,
+      "status": "informational",
+      "result": "FAIL (not gated)",
+      "consumers": {
+        "classes": [
+          "focus-visible:ring-ring/40"
+        ],
+        "fileCount": 19,
+        "sample": [
+          "src/components/ui/ActionMenu.tsx",
+          "src/components/ui/Button.tsx",
+          "src/components/ui/DataList.tsx",
+          "src/components/ui/InlineDialog.tsx"
+        ]
+      },
+      "note": "Button and Search focus halo; NTX-FOC-RING carries the focus border"
+    },
+    {
+      "id": "NTX-INV-LIGHT",
+      "theme": "light",
+      "group": "Non-text: invalid boundary",
+      "label": "destructive on background",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#b11b1b",
+      "bgHex": "#ffffff",
+      "ratio": 6.8886,
+      "threshold": 3,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "aria-invalid:border-destructive"
+        ],
+        "fileCount": 4,
+        "sample": [
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx",
+          "src/components/ui/SearchInput.tsx",
+          "src/components/ui/Select.tsx"
+        ]
+      },
+      "note": "invalid .input border, all themes"
+    },
+    {
+      "id": "NTX-INV-LIGHT",
+      "theme": "dark",
+      "group": "Non-text: invalid boundary",
+      "label": "destructive on background",
+      "fgLayers": [
+        "destructive"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#f47c7c",
+      "bgHex": "#020817",
+      "ratio": 7.5998,
+      "threshold": 3,
+      "status": "gated",
+      "result": "PASS",
+      "consumers": {
+        "classes": [
+          "aria-invalid:border-destructive"
+        ],
+        "fileCount": 4,
+        "sample": [
+          "src/components/ui/Badge.tsx",
+          "src/components/ui/Button.tsx",
+          "src/components/ui/SearchInput.tsx",
+          "src/components/ui/Select.tsx"
+        ]
+      },
+      "note": "invalid .input border, all themes"
+    },
+    {
+      "id": "NTX-INV-DARK-50",
+      "theme": "dark",
+      "group": "Non-text: invalid boundary (not gated alone)",
+      "label": "destructive@0.5 on background",
+      "fgLayers": [
+        "destructive@0.5"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#7b4249",
+      "bgHex": "#020817",
+      "ratio": 2.5828,
+      "threshold": 3,
+      "status": "informational",
+      "result": "FAIL (not gated)",
+      "consumers": {
+        "classes": [
+          "dark:aria-invalid:border-destructive/50"
+        ],
+        "fileCount": 1,
+        "sample": [
+          "src/components/ui/Button.tsx"
+        ]
+      },
+      "note": "Button dark invalid border; error text also required"
+    },
+    {
+      "id": "NTX-DEC-EDGE",
+      "theme": "light",
+      "group": "Decorative (not gated)",
+      "label": "border on background",
+      "fgLayers": [
+        "border"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#e2e8f0",
+      "bgHex": "#ffffff",
+      "ratio": 1.2319,
+      "threshold": 3,
+      "status": "informational",
+      "result": "FAIL (not gated)",
+      "consumers": {
+        "classes": [
+          "border-border"
+        ],
+        "fileCount": 70,
+        "sample": [
+          "src/App.tsx",
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "card and section hairline edge; decorative per DESIGN section 9 intent"
+    },
+    {
+      "id": "NTX-DEC-EDGE",
+      "theme": "dark",
+      "group": "Decorative (not gated)",
+      "label": "border on background",
+      "fgLayers": [
+        "border"
+      ],
+      "bgLayers": [
+        "background"
+      ],
+      "fgHex": "#1e293b",
+      "bgHex": "#020817",
+      "ratio": 1.3686,
+      "threshold": 3,
+      "status": "informational",
+      "result": "FAIL (not gated)",
+      "consumers": {
+        "classes": [
+          "border-border"
+        ],
+        "fileCount": 70,
+        "sample": [
+          "src/App.tsx",
+          "src/barcodes/BulkLabelsPage.tsx",
+          "src/barcodes/LabelConfigurator.tsx",
+          "src/components/SpreadsheetImportDialog.tsx"
+        ]
+      },
+      "note": "card and section hairline edge; decorative per DESIGN section 9 intent"
+    },
+    {
+      "id": "NTX-DEC-SEP",
+      "theme": "light",
+      "group": "Decorative (not gated)",
+      "label": "surface-panel on surface-canvas",
+      "fgLayers": [
+        "surface-panel"
+      ],
+      "bgLayers": [
+        "surface-canvas"
+      ],
+      "fgHex": "#ffffff",
+      "bgHex": "#f9fafb",
+      "ratio": 1.046,
+      "threshold": 3,
+      "status": "informational",
+      "result": "FAIL (not gated)",
+      "consumers": {
+        "classes": [
+          "bg-surface-panel",
+          "surface-flat"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/DataList.tsx",
+          "src/components/ui/DataTable.tsx",
+          "src/components/ui/Skeleton.tsx"
+        ]
+      },
+      "note": "card fill against canvas; reported because verdicts asked for card-vs-canvas numbers"
+    },
+    {
+      "id": "NTX-DEC-SEP",
+      "theme": "dark",
+      "group": "Decorative (not gated)",
+      "label": "surface-panel on surface-canvas",
+      "fgLayers": [
+        "surface-panel"
+      ],
+      "bgLayers": [
+        "surface-canvas"
+      ],
+      "fgHex": "#030d26",
+      "bgHex": "#020817",
+      "ratio": 1.0388,
+      "threshold": 3,
+      "status": "informational",
+      "result": "FAIL (not gated)",
+      "consumers": {
+        "classes": [
+          "bg-surface-panel",
+          "surface-flat"
+        ],
+        "fileCount": 7,
+        "sample": [
+          "src/components/ui/Alert.tsx",
+          "src/components/ui/DataList.tsx",
+          "src/components/ui/DataTable.tsx",
+          "src/components/ui/Skeleton.tsx"
+        ]
+      },
+      "note": "card fill against canvas; reported because verdicts asked for card-vs-canvas numbers"
+    },
+    {
+      "id": "EXM-DIS-INP",
+      "theme": "light",
+      "group": "Exempt: disabled",
+      "label": "muted-foreground on muted",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "muted"
+      ],
+      "fgHex": "#64748b",
+      "bgHex": "#f1f5f9",
+      "ratio": 4.3406,
+      "threshold": 4.5,
+      "status": "exempt",
+      "result": "EXEMPT (value only)",
+      "consumers": {
+        "classes": [
+          "disabled:text-muted-foreground",
+          "disabled:bg-muted"
+        ],
+        "fileCount": 2,
+        "sample": [
+          "src/components/ui/MoneyInput.tsx",
+          "src/components/ui/Select.tsx"
+        ]
+      },
+      "note": "disabled input; inactive UI component is exempt from 1.4.3"
+    },
+    {
+      "id": "EXM-DIS-INP",
+      "theme": "dark",
+      "group": "Exempt: disabled",
+      "label": "muted-foreground on muted",
+      "fgLayers": [
+        "muted-foreground"
+      ],
+      "bgLayers": [
+        "muted"
+      ],
+      "fgHex": "#94a3b8",
+      "bgHex": "#1e293b",
+      "ratio": 5.6963,
+      "threshold": 4.5,
+      "status": "exempt",
+      "result": "EXEMPT (value only)",
+      "consumers": {
+        "classes": [
+          "disabled:text-muted-foreground",
+          "disabled:bg-muted"
+        ],
+        "fileCount": 2,
+        "sample": [
+          "src/components/ui/MoneyInput.tsx",
+          "src/components/ui/Select.tsx"
+        ]
+      },
+      "note": "disabled input; inactive UI component is exempt from 1.4.3"
+    }
+  ],
+  "designClaims": [
+    {
+      "theme": "light",
+      "id": "TNT-success-PNL",
+      "claimed": 4.97,
+      "recomputed": 4.9736,
+      "diff": 0.0036,
+      "agrees": true
+    },
+    {
+      "theme": "light",
+      "id": "TNT-success-SNK",
+      "claimed": 4.56,
+      "recomputed": 4.5643,
+      "diff": 0.0043,
+      "agrees": true
+    },
+    {
+      "theme": "light",
+      "id": "TNT-warning-PNL",
+      "claimed": 4.97,
+      "recomputed": 4.9717,
+      "diff": 0.0017,
+      "agrees": true
+    },
+    {
+      "theme": "light",
+      "id": "TNT-warning-SNK",
+      "claimed": 4.56,
+      "recomputed": 4.5608,
+      "diff": 0.0008,
+      "agrees": true
+    },
+    {
+      "theme": "light",
+      "id": "TNT-destructive-PNL",
+      "claimed": 5.8,
+      "recomputed": 5.803,
+      "diff": 0.003,
+      "agrees": true
+    },
+    {
+      "theme": "light",
+      "id": "TNT-destructive-SNK",
+      "claimed": 5.32,
+      "recomputed": 5.3161,
+      "diff": -0.0039,
+      "agrees": true
+    },
+    {
+      "theme": "light",
+      "id": "RSK-destructive",
+      "claimed": 6.25,
+      "recomputed": 6.2479,
+      "diff": -0.0021,
+      "agrees": true
+    },
+    {
+      "theme": "light",
+      "id": "TNT-info-PNL",
+      "claimed": 5.71,
+      "recomputed": 5.709,
+      "diff": -0.001,
+      "agrees": true
+    },
+    {
+      "theme": "light",
+      "id": "TNT-info-SNK",
+      "claimed": 5.24,
+      "recomputed": 5.2384,
+      "diff": -0.0016,
+      "agrees": true
+    },
+    {
+      "theme": "dark",
+      "id": "TNT-destructive-PNL",
+      "claimed": 6.54,
+      "recomputed": 6.537,
+      "diff": -0.003,
+      "agrees": true
+    },
+    {
+      "theme": "dark",
+      "id": "TNT-destructive-20-PNL",
+      "claimed": 5.53,
+      "recomputed": 5.533,
+      "diff": 0.003,
+      "agrees": true
+    },
+    {
+      "theme": "dark",
+      "id": "TNT-destructive-SNK",
+      "claimed": 5.39,
+      "recomputed": 5.3916,
+      "diff": 0.0016,
+      "agrees": true
+    },
+    {
+      "theme": "dark",
+      "id": "TNT-destructive-20-SNK",
+      "claimed": 4.52,
+      "recomputed": 4.5198,
+      "diff": -0.0002,
+      "agrees": true
+    },
+    {
+      "theme": "dark",
+      "id": "RSK-destructive",
+      "claimed": 6.41,
+      "recomputed": 6.4105,
+      "diff": 0.0005,
+      "agrees": true
+    },
+    {
+      "theme": "dark",
+      "id": "SOL-destructive",
+      "claimed": 6.78,
+      "recomputed": 6.7846,
+      "diff": 0.0046,
+      "agrees": true
+    },
+    {
+      "theme": "dark",
+      "id": "SOL-success",
+      "claimed": 7.77,
+      "recomputed": 7.7659,
+      "diff": -0.0041,
+      "agrees": true
+    },
+    {
+      "theme": "dark",
+      "id": "SOL-info",
+      "claimed": 6.26,
+      "recomputed": 6.2603,
+      "diff": 0.0003,
+      "agrees": true
+    }
+  ],
+  "notCovered": [
+    "Rendered computed styles in Tauri WebView or any browser (no runtime pairs captured).",
+    "Hover, active, aria-invalid and loading states beyond the rows listed; only the listed invalid-border states are computed.",
+    "Icon-only and non-text graphics (for example Toaster and status icons): only the text colour is measured, not icon 3:1.",
+    "Radio, Select trigger, Checkbox and Switch borders: not enumerated as separate rows; the input boundary (NTX-INP-*) is the only control-boundary row.",
+    "page-* tokens (page-blue, page-green, page-amber, page-purple, page-red, page-slate): no text consumer found (grep text-page- = 0 in src); not gated.",
+    "sidebar-border and bg-sidebar-ring: decorative chrome, not measured.",
+    "Dialog and modal scrim (bg-foreground/60, backdrop rgba(15,23,42,0.85)): scrim is not text and is exempt; not computed.",
+    "Opacity-reduced disabled Button (disabled:opacity-50) and whole-element opacity: not composited; EXM-DIS-INP covers the disabled input text only.",
+    "Large-text tier (3:1): not applied. Every text row uses the stricter 4.5:1 because app text is text-xs/text-sm (below 18.66px); no heading is credited with the large-text carve-out.",
+    "Translucent surfaces: the blur-through content behind surface-translucent (opacity 0.95) is not modelled; backdrop assumed surface-canvas.",
+    "Reduced-transparency media query (surface-opacity 1) not separately computed; it only removes translucency, so the opaque rows apply."
+  ]
+}

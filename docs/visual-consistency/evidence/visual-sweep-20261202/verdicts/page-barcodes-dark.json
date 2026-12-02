@@ -1,0 +1,9 @@
+{
+  "score": 94,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Barcode labels: compose/batch/preview/recent panels, CODE128 badge, no-default-printer hint. Empty states clean.",
+  "screenshot": "/tmp/pkb-vis/page-barcodes-dark.png"
+}

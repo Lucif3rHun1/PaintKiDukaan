@@ -1,0 +1,17 @@
+{
+  "score": 38,
+  "verdict": "fail",
+  "category_match": true,
+  "differences": [
+    "Message column overflows viewport; Level pill takes ~1/5 width; text cut ('[DB] COMM', 'tables=47') (-30)",
+    "Horizontal overflow violates §5 'no viewport horizontal scroll' (-12)",
+    "Top nav labels clipped (-4)",
+    "Entries wrap mid-token ('checking for…', 'iDukaan/rele…') (-6)"
+  ],
+  "suggestions": [
+    "Mobile log row layout: time and level on one line, message full width, wrapped and clamped to 2 lines, full text on tap",
+    "No horizontal overflow",
+    "Nav label fallback"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Core log readability broken at 375; §5 violated. Deductions total -52, scored 38 (fail). Light 1280 log state differs (blob line), so not directly comparable."
+}

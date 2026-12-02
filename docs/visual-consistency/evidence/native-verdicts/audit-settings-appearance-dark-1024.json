@@ -1,0 +1,13 @@
+{
+  "score": 88,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Icon rail collapses correctly; no clipping",
+    "Duplicate 'Appearance' heading as in capture 5"
+  ],
+  "suggestions": [
+    "Same as capture 5"
+  ],
+  "reasoning": "Responsive collapse at 1024 works; heading duplication carries over."
+}

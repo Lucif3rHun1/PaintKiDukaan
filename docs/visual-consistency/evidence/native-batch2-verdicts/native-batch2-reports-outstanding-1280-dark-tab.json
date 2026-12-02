@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Supplier ₹6,000 neutral, customer due red"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Two-panel layout and totals hierarchy clear."
+}

@@ -52,3 +52,18 @@ mod db_migrations_rebuild;
 
 #[path = "rust/items_stock_regressions.rs"]
 mod items_stock_regressions;
+
+#[path = "rust/backup_snapshot_canary.rs"]
+mod backup_snapshot_canary;
+
+#[path = "rust/backup_command_audit.rs"]
+mod backup_command_audit;
+
+#[path = "rust/rbac_gates.rs"]
+mod rbac_gates;
+
+#[path = "rust/day_close_multiday.rs"]
+mod day_close_multiday;
+
+#[path = "rust/destructive_policy.rs"]
+mod destructive_policy;

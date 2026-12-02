@@ -1,0 +1,4 @@
+[
+ {"name":"probe-sales-list-unlock-1280-light","url":"http://127.0.0.1:1420/#/sales","w":1280,"h":800,"theme":"light","wait":3000,"unlock":true,"unlockWait":6000,"allowLocked":false,
+  "eval":"(()=>({rows:document.querySelectorAll('tbody tr,[role=row]').length,ariaRowcount:document.querySelector('[aria-rowcount]')?.getAttribute('aria-rowcount')??null,dialogs:document.querySelectorAll('dialog').length,scrollers:[...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+20&&getComputedStyle(e).overflowY.match(/auto|scroll/)).map(e=>e.tagName+'.'+e.className.toString().slice(0,60)).slice(0,5)}))()"}
+]

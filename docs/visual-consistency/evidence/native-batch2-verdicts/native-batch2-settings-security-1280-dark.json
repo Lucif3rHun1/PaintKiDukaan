@@ -1,0 +1,12 @@
+{
+  "score": 87,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Timeout slider shows '0 min' between 'Min 1 min' and '30 min' (visible label contradiction, binding not verified here)"
+  ],
+  "suggestions": [
+    "Verify slider binding in source before visual change"
+  ],
+  "reasoning": "Card structure and Save placement clear. Setup PDE CTA is normal for inactive feature. Label contradiction is visual only, not a security claim."
+}

@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None confirmed. Chevron on settings nav withdrawn (hover/group state, not proven stray)"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Brands table, sticky header and bottom row content are coherent. Prior 88 deduction removed."
+}

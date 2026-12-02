@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. 'Interior Paints' is placeholder (CategoryAdmin.tsx:138), not saved value"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Add row sits directly above contextual empty text; no extra CTA needed."
+}

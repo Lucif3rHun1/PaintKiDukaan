@@ -1,0 +1,17 @@
+{
+  "score": 62,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Vendors rows not rendered (provisional, verify) (-6)",
+    "Filter chips ~28px high, below 44px target for interactive chips (-4)",
+    "Top nav labels clipped (-4)",
+    "New vendor button nested under title, not in action row (-4)"
+  ],
+  "suggestions": [
+    "Verify rows in Tauri",
+    "44px chip height",
+    "Nav fallback"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Deductions -18."
+}

@@ -1,0 +1,117 @@
+{
+  "artifact": "kdf-release-timing",
+  "category": "timing only; no native or live attack; no PIN guessing; no credential material",
+  "target_function": "paintkiduakan_lib::crypto::kdf::derive_pin_kek (production, unmodified)",
+  "source": "src-tauri/src/crypto/kdf.rs (Argon2id v0x13, output 32 bytes)",
+  "harness": {
+    "location": "/private/var/folders/0z/w045n5q55416kc7_zpn172yw0000gn/T/opencode/kdf-timing (temp crate, path dep on src-tauri, not committed)",
+    "profile": "cargo build --release (workspace profile.release: opt-level=3, lto=fat, codegen-units=1)",
+    "build_env": "TAURI_UPDATER_PUBKEY=bench-dummy-not-a-key (build.rs requires it; not a real key; no effect on KDF)",
+    "build_result": "Finished release in 57.62 s (warm dependency cache not reused; first attempt failed on missing env var, see notes)",
+    "run_command": "./target/release/kdf-timing"
+  },
+  "machine": {
+    "cpu": "Apple M1 Pro",
+    "arch": "arm64",
+    "logical_cpus": 8,
+    "memory_bytes": 17179869184,
+    "os": "macOS 27.2 (build 26B123)",
+    "rustc": "1.95.0 (59807616e 2026-04-14)",
+    "cargo": "1.95.0 (f2d3ce0bd 2026-03-21)"
+  },
+  "load_context": {
+    "uptime_at_run": "8:23, load averages 29.35 16.19 11.37 (9 users, 8 CPUs)",
+    "note": "Machine heavily loaded by concurrent work during run. Timings are inflated and not a clean baseline."
+  },
+  "inputs": {
+    "password_input": "bench-fixed-nonsecret-input (fixed fake string, not a PIN)",
+    "salt": "32 bytes of 0xA5 (fixed test salt)"
+  },
+  "params": {
+    "PIN": {
+      "m_cost_kib": 65536,
+      "t_cost": 3,
+      "p_cost": 1
+    },
+    "RECOVERY": {
+      "m_cost_kib": 262144,
+      "t_cost": 3,
+      "p_cost": 1
+    }
+  },
+  "measurement": {
+    "method": "std::time::Instant around one derive_pin_kek call; one untimed warmup call per parameter set; salt validation and Argon2 setup are inside the timed call",
+    "compile_time": "excluded",
+    "process_wall_time": "not measured separately"
+  },
+  "samples": {
+    "PIN": {
+      "count": 3,
+      "inside_kdf_us": [
+        91422,
+        89691,
+        111501
+      ],
+      "inside_kdf_ms": [
+        91.4,
+        89.7,
+        111.5
+      ]
+    },
+    "RECOVERY": {
+      "count": 1,
+      "inside_kdf_us": [
+        435113
+      ],
+      "inside_kdf_ms": [
+        435.1
+      ]
+    }
+  },
+  "self_checks": {
+    "derived_length_32_asserted": true,
+    "derived_length_32_assert_location": "harness time_one(): assert_eq!(k.len(), 32) for every timed sample",
+    "determinism_pin_same_input_same_output_printed": true,
+    "determinism_asserted_in_harness": false,
+    "determinism_print_location": "harness main(): println!(\"self-check determinism_pin={} len={}\", a == b, a.len())",
+    "key_bytes_printed": false
+  },
+  "caveats": [
+    "Apple M1 Pro, one machine, host under load avg ~29 on 8 CPUs. Not certified attacker hardware.",
+    "Single-thread measurement; no concurrent-load run performed.",
+    "Measured PIN derivation about 90-111 ms, below the ~0.5 s/row figure in kdf.rs doc comment. Doc comment not verified here.",
+    "Debug-profile figures in docs/security-audit/verification-matrix.md (about 3.2-3.5 s per derivation) are not representative of release.",
+    "No extrapolation to offline guess rates; this is a timing observation, not a forensic or attacker-cost estimate.",
+    "Existing test route (cargo test --release --lib crypto::kdf::tests::pin_kek_is_deterministic -- --exact) was not run; the temp-crate harness was chosen to get per-sample timings without editing tests/rust.rs or production visibility.",
+    "Determinism is PRINTED (value true), not asserted. Only the length check is asserted in the harness. This is not an assertion-backed coverage claim.",
+    "The number 6 in the Cargo/debug notes counts derivations (2 per debug run x 3 runs). It is not a key count and is unrelated to any visual count.",
+    "Two observations on one machine: original run under load 29.35 and independent run under load 8.98/13.18. Both inflated by concurrent work; neither is a clean baseline."
+  ],
+  "independent_observed_run": {
+    "status": "Observed by the Verifier (ses_dd6e51994ffedY3UkCiRxPX3pO) with the same release binary. Not re-run by the Docs writer. Recorded here as a second observation, not a replacement.",
+    "load_context": "host load averages 8.98 / 13.18 on 8 CPUs at run time (Verifier-reported)",
+    "inputs": {
+      "password_input": "bench-fixed-nonsecret-input (fixed fake string)",
+      "salt": "32 bytes of 0xA5"
+    },
+    "compile_excluded": true,
+    "samples": {
+      "PIN": {
+        "count": 3,
+        "inside_kdf_ms": [
+          96.3,
+          97.4,
+          100.2
+        ]
+      },
+      "RECOVERY": {
+        "count": 1,
+        "inside_kdf_ms": [
+          440.7
+        ]
+      }
+    },
+    "extrapolation": "none. No attacker cost, no guess rate, no offline extrapolation."
+  },
+  "original_run_note": "The original recorded run above (PIN 91.4/89.7/111.5 ms; RECOVERY 435.1 ms; load 29.35/16.19/11.37) is preserved unchanged."
+}

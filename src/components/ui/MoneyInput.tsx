@@ -62,7 +62,7 @@ export function MoneyInput({
       }
       setInvalid(false);
       onChange(0);
-      setDisplay("0.00");
+      setDisplay(zeroLabel != null ? "" : "0.00");
       return;
     }
 
@@ -97,7 +97,7 @@ export function MoneyInput({
           }}
           onFocus={() => {
             setFocused(true);
-            setDisplay(formatEditableValue(value));
+            setDisplay(value === 0 && zeroLabel != null ? "" : formatEditableValue(value));
           }}
           onBlur={() => {
             setFocused(false);

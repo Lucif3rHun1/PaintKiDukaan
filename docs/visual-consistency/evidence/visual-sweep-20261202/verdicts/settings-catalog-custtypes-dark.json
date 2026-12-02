@@ -1,0 +1,9 @@
+{
+  "score": 95,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Customer types tab: 4 rows (Contractor/Dealer/Painter/Retailer) with Remove, add box on top. Clean.",
+  "screenshot": "/tmp/pkb-vis/settings-catalog-custtypes-dark.png"
+}

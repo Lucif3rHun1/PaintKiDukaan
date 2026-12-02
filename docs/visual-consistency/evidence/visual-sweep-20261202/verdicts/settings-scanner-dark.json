@@ -1,0 +1,11 @@
+{
+  "score": 93,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "'Fire scan F6' reads dimmed until a barcode is typed (expected gate)"
+  ],
+  "suggestions": [],
+  "reasoning": "Scanner: behaviour fields (4/25/Enter), advanced disclosure, manual-test input. Layout consistent.",
+  "screenshot": "/tmp/pkb-vis/settings-scanner-dark.png"
+}

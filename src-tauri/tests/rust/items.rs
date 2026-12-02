@@ -29,14 +29,11 @@
 //! |                          |       |         |         | limit clamp, offset out of range    |
 //! | normalize_item_names     | ok    | reject  | reject  | —                                   |
 
-
 use std::collections::HashMap;
 
 use crate::common::*;
 use paintkiduakan_lib::commands::auth::{AppState, User as AuthUser};
-use paintkiduakan_lib::commands::items::{
-    self, Item, ItemFilter, ItemLookup, ItemUpdate, NewItem,
-};
+use paintkiduakan_lib::commands::items::{self, Item, ItemFilter, ItemLookup, ItemUpdate, NewItem};
 use paintkiduakan_lib::db::list::ListQuery;
 use paintkiduakan_lib::error::AppError;
 use paintkiduakan_lib::session::Role;
@@ -242,7 +239,10 @@ fn create_item_stocker_with_zero_prices_succeeds() {
     let app = app_with_role("stocker");
     let item = items::create_item(app.state::<AppState>(), sample_new_item(0, 0))
         .expect("stocker with cost=0, retail=0 should succeed");
-    assert_eq!(item.cost_paise, 0, "stocker sees zeroed cost on their own create");
+    assert_eq!(
+        item.cost_paise, 0,
+        "stocker sees zeroed cost on their own create"
+    );
     assert_eq!(item.retail_price_paise, 0);
 }
 
@@ -317,15 +317,18 @@ fn create_item_owner_with_zero_location_rejected_with_validation() {
 #[test]
 fn update_item_owner_partial_patch_preserves_is_active() {
     let app = app_with_role("owner");
-    let created = items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000))
-        .unwrap();
+    let created =
+        items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000)).unwrap();
     let patch = ItemUpdate {
         name: Some("Renamed Brush".into()),
         ..blank_update()
     };
     let res = items::update_item(app.state::<AppState>(), created.id, patch).unwrap();
     assert_eq!(res.name, "Renamed Brush");
-    assert!(res.is_active, "is_active preserved when patch.is_active is None");
+    assert!(
+        res.is_active,
+        "is_active preserved when patch.is_active is None"
+    );
     assert_eq!(res.cost_paise, 5_000, "owner sees unchanged cost");
 }
 
@@ -419,8 +422,8 @@ fn update_item_stocker_cannot_unarchive() {
 #[test]
 fn update_item_stocker_cannot_change_cost() {
     let app = app_with_role("owner");
-    let created = items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000))
-        .unwrap();
+    let created =
+        items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000)).unwrap();
     reauth(&app, "stocker");
     let res = items::update_item(
         app.state::<AppState>(),
@@ -436,8 +439,8 @@ fn update_item_stocker_cannot_change_cost() {
 #[test]
 fn update_item_stocker_cannot_change_retail() {
     let app = app_with_role("owner");
-    let created = items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000))
-        .unwrap();
+    let created =
+        items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000)).unwrap();
     reauth(&app, "stocker");
     let res = items::update_item(
         app.state::<AppState>(),
@@ -512,9 +515,11 @@ fn update_item_empty_patch_rejected_with_validation() {
 #[test]
 fn get_item_owner_returns_full_item_with_cost() {
     let app = app_with_role("owner");
-    let created = items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000))
+    let created =
+        items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000)).unwrap();
+    let res = items::get_item(app.state::<AppState>(), created.id)
+        .unwrap()
         .unwrap();
-    let res = items::get_item(app.state::<AppState>(), created.id).unwrap().unwrap();
     assert_eq!(res.cost_paise, 5_000, "owner must see cost");
     assert_eq!(res.retail_price_paise, 10_000);
     assert_eq!(res.name, "Test Brush");
@@ -524,10 +529,12 @@ fn get_item_owner_returns_full_item_with_cost() {
 #[test]
 fn get_item_cashier_has_cost_zeroed() {
     let app = app_with_role("owner");
-    let created = items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000))
-        .unwrap();
+    let created =
+        items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000)).unwrap();
     reauth(&app, "cashier");
-    let res = items::get_item(app.state::<AppState>(), created.id).unwrap().unwrap();
+    let res = items::get_item(app.state::<AppState>(), created.id)
+        .unwrap()
+        .unwrap();
     assert_eq!(res.cost_paise, 0, "cashier must not see cost");
     assert_eq!(
         res.retail_price_paise, 10_000,
@@ -538,10 +545,12 @@ fn get_item_cashier_has_cost_zeroed() {
 #[test]
 fn get_item_stocker_has_cost_zeroed() {
     let app = app_with_role("owner");
-    let created = items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000))
-        .unwrap();
+    let created =
+        items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000)).unwrap();
     reauth(&app, "stocker");
-    let res = items::get_item(app.state::<AppState>(), created.id).unwrap().unwrap();
+    let res = items::get_item(app.state::<AppState>(), created.id)
+        .unwrap()
+        .unwrap();
     assert_eq!(res.cost_paise, 0, "stocker must not see cost");
     assert_eq!(res.retail_price_paise, 10_000);
 }
@@ -565,10 +574,12 @@ fn get_item_unknown_id_returns_none_for_all_roles() {
 #[test]
 fn lookup_item_owner_returns_full_item_envelope() {
     let app = app_with_role("owner");
-    let created = items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000))
-        .unwrap();
+    let created =
+        items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000)).unwrap();
     let code = created.barcode.clone().expect("barcode set");
-    let res = items::lookup_item(app.state::<AppState>(), code).unwrap().expect("found");
+    let res = items::lookup_item(app.state::<AppState>(), code)
+        .unwrap()
+        .expect("found");
     match res {
         ItemLookup::Owner(inner) => {
             assert_eq!(inner.cost_paise, 5_000, "owner envelope carries cost");
@@ -581,11 +592,13 @@ fn lookup_item_owner_returns_full_item_envelope() {
 #[test]
 fn lookup_item_cashier_returns_limited_envelope_without_cost() {
     let app = app_with_role("owner");
-    let created = items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000))
-        .unwrap();
+    let created =
+        items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000)).unwrap();
     let code = created.barcode.clone().expect("barcode set");
     reauth(&app, "cashier");
-    let res = items::lookup_item(app.state::<AppState>(), code).unwrap().expect("found");
+    let res = items::lookup_item(app.state::<AppState>(), code)
+        .unwrap()
+        .expect("found");
     match res {
         ItemLookup::Cashier {
             id,
@@ -613,11 +626,13 @@ fn lookup_item_cashier_returns_limited_envelope_without_cost() {
 #[test]
 fn lookup_item_stocker_returns_qty_per_loc_envelope_without_prices() {
     let app = app_with_role("owner");
-    let created = items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000))
-        .unwrap();
+    let created =
+        items::create_item(app.state::<AppState>(), sample_new_item(5_000, 10_000)).unwrap();
     let code = created.barcode.clone().expect("barcode set");
     reauth(&app, "stocker");
-    let res = items::lookup_item(app.state::<AppState>(), code).unwrap().expect("found");
+    let res = items::lookup_item(app.state::<AppState>(), code)
+        .unwrap()
+        .expect("found");
     match res {
         ItemLookup::Stocker {
             id,
@@ -690,7 +705,10 @@ fn list_items_default_filter_excludes_archived() {
     .unwrap();
     let res = items::list_items(app.state::<AppState>(), ItemFilter::default()).unwrap();
     let ids: Vec<i64> = res.iter().map(|r| r.id).collect();
-    assert!(!ids.contains(&created.id), "default filter excludes archived");
+    assert!(
+        !ids.contains(&created.id),
+        "default filter excludes archived"
+    );
     for r in &res {
         assert!(r.is_active);
     }
@@ -964,8 +982,7 @@ fn normalize_item_names_owner_succeeds() {
     // writes from the same process; the value-pinned call is sufficient to
     // lock the ACL + command-body integration.
     let app = app_with_role("owner");
-    let res = items::normalize_item_names(app.state::<AppState>())
-        .expect("owner should normalize");
+    let res = items::normalize_item_names(app.state::<AppState>()).expect("owner should normalize");
     // res is NormalizeResult { updated: i64 }; the seeded names ("Red",
     // "Blue") are already title-case so updated may be 0 — that's fine.
     let _ = res.updated;
@@ -1004,7 +1021,7 @@ fn normalize_item_names_stocker_rejected() {
 
 #[test]
 fn acl_covers_every_items_command_at_expected_min_role() {
-    use paintkiduakan_lib::security::ipc_auth::{COMMAND_ACL, Role as AclRole};
+    use paintkiduakan_lib::security::ipc_auth::{Role as AclRole, COMMAND_ACL};
     let cases: &[(&str, AclRole)] = &[
         ("create_item", AclRole::Stocker),
         ("update_item", AclRole::Stocker),
@@ -1045,15 +1062,18 @@ fn create_item_owner_returned_item_preserves_cost() {
 fn create_item_stocker_returned_item_has_cost_zeroed() {
     let app = app_with_role("stocker");
     let item = items::create_item(app.state::<AppState>(), sample_new_item(0, 0)).unwrap();
-    assert_eq!(item.cost_paise, 0, "stocker see their own create with cost zeroed");
+    assert_eq!(
+        item.cost_paise, 0,
+        "stocker see their own create with cost zeroed"
+    );
     assert_eq!(item.retail_price_paise, 0);
 }
 
 #[test]
 fn update_item_owner_returned_item_preserves_cost() {
     let app = app_with_role("owner");
-    let created = items::create_item(app.state::<AppState>(), sample_new_item(1_234, 5_678))
-        .unwrap();
+    let created =
+        items::create_item(app.state::<AppState>(), sample_new_item(1_234, 5_678)).unwrap();
     let patched = items::update_item(
         app.state::<AppState>(),
         created.id,
@@ -1091,7 +1111,6 @@ fn to_title_case_normalizes_unit_casing() {
     assert_eq!(items::to_title_case("sqft tile"), "Sqft Tile");
 }
 
-
 #[test]
 fn list_paged_stock_state_filters_low_out_negative() {
     let app = app_with_role("owner");
@@ -1101,7 +1120,11 @@ fn list_paged_stock_state_filters_low_out_negative() {
         n.min_stock = Some(min);
         items::create_item(app.state::<AppState>(), n).unwrap().id
     };
-    let (low, out, neg) = (mk("8900000201", 5.0), mk("8900000202", 5.0), mk("8900000203", 0.0));
+    let (low, out, neg) = (
+        mk("8900000201", 5.0),
+        mk("8900000202", 5.0),
+        mk("8900000203", 0.0),
+    );
     app.state::<AppState>().db.lock().unwrap().as_ref().unwrap().with_raw(|c| {
         for (id, qty) in [(low, 2.0), (neg, -1.0)] {
             c.execute(
@@ -1115,7 +1138,8 @@ fn list_paged_stock_state_filters_low_out_negative() {
     reauth(&app, "stocker");
     let ids = |state: &str| {
         let mut q = blank_list_query();
-        q.filters.insert("stock_state".into(), serde_json::Value::from(state));
+        q.filters
+            .insert("stock_state".into(), serde_json::Value::from(state));
         q.sort_field = Some("current_qty".into());
         let res = items::cmd_list_items_paged(app.state::<AppState>(), q).unwrap();
         res.rows.iter().map(|r| r.id).collect::<Vec<_>>()
@@ -1145,14 +1169,30 @@ fn list_items_low_stock_only_matches_the_alert_rule() {
             .unwrap();
         }
     });
-    let f = ItemFilter { low_stock_only: true, ..Default::default() };
-    let mut ids: Vec<i64> = items::list_items(app.state::<AppState>(), f).unwrap().iter().map(|r| r.id).collect();
+    let f = ItemFilter {
+        low_stock_only: true,
+        ..Default::default()
+    };
+    let mut ids: Vec<i64> = items::list_items(app.state::<AppState>(), f)
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
     // A never-stocked item with a minimum needs reordering too.
-    assert!(ids.contains(&never) && ids.contains(&low) && !ids.contains(&fine), "{ids:?}");
+    assert!(
+        ids.contains(&never) && ids.contains(&low) && !ids.contains(&fine),
+        "{ids:?}"
+    );
     // The dashboard's "View all" (#/items?stock=reorder) lists the same items.
     let mut q = blank_list_query();
-    q.filters.insert("stock_state".into(), serde_json::Value::from("reorder"));
-    let mut paged: Vec<i64> = items::cmd_list_items_paged(app.state::<AppState>(), q).unwrap().rows.iter().map(|r| r.id).collect();
+    q.filters
+        .insert("stock_state".into(), serde_json::Value::from("reorder"));
+    let mut paged: Vec<i64> = items::cmd_list_items_paged(app.state::<AppState>(), q)
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r.id)
+        .collect();
     ids.sort_unstable();
     paged.sort_unstable();
     assert_eq!(paged, ids);
@@ -1160,8 +1200,12 @@ fn list_items_low_stock_only_matches_the_alert_rule() {
 
 #[test]
 fn update_null_clears_and_absent_keeps() {
-    let p: ItemUpdate = serde_json::from_str(r#"{"promo_price_paise":null,"position":null}"#).unwrap();
-    assert_eq!((p.promo_price_paise, p.position, p.category), (Some(None), Some(None), None));
+    let p: ItemUpdate =
+        serde_json::from_str(r#"{"promo_price_paise":null,"position":null}"#).unwrap();
+    assert_eq!(
+        (p.promo_price_paise, p.position, p.category),
+        (Some(None), Some(None), None)
+    );
     let p: ItemUpdate = serde_json::from_str(r#"{"label_line1":"Asian"}"#).unwrap();
     assert_eq!(p.label_line1, Some(Some("Asian".into())));
 

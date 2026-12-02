@@ -1,0 +1,16 @@
+{
+  "score": 72,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Placeholder text overlaps Scan control (-8)",
+    "Segmented labels 'Bill/FBill/Quotation' crowded (-6)",
+    "Top nav labels clipped (-4)"
+  ],
+  "suggestions": [
+    "Scan button outside input padding",
+    "Segmented control wraps to 2 rows at 375 or uses shorter labels",
+    "Nav fallback"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 375 light ordinal JSON, mapped by filename (IntegrityVerifier mapping); not re-viewed by IntegrityVerifier. Baseline 90. Cart empty state and customer card clear. Deductions -18."
+}

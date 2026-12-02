@@ -91,6 +91,13 @@ pub struct NewDayClose {
     pub counted_cash: i64,
     pub notes: Option<String>,
     pub backup_decision: String, // "back_up" | "skip" | "fresh"
+    /// Typed BACKUP phrase sealing the pre-close archive. `None`/missing
+    /// means the UI did not supply one: `back_up` then refuses with a stable
+    /// credential-needed error (never silently skips, never DEK-fallbacks).
+    /// `skip`/`fresh` ignore it. Added for the v2 contract; `#[serde(default)]`
+    /// keeps older payloads decoding while the UI catches up.
+    #[serde(default)]
+    pub backup_passphrase: Option<String>,
 }
 
 // -----------------------------------------------------------------------------
@@ -517,10 +524,7 @@ pub fn cmd_cash_sales_for(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_last_opening_for(
-    state: tauri::State<'_, AppState>,
-    date: String,
-) -> AppResult<i64> {
+pub fn cmd_last_opening_for(state: tauri::State<'_, AppState>, date: String) -> AppResult<i64> {
     ipc_auth::authorize_err("cmd_last_opening_for", state.inner())?;
     let guard = state
         .db
@@ -546,21 +550,54 @@ pub fn cmd_backup_gate_check(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_trigger_day_close<R: tauri::Runtime>(
+pub async fn cmd_trigger_day_close(
     state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle<R>,
     req: NewDayClose,
 ) -> AppResult<i64> {
     ipc_auth::authorize_err("cmd_trigger_day_close", state.inner())?;
 
-    // ponytail: do_backup first; does NOT touch state.db so safe before lock.
+    // The pre-close backup seals a portable PKB2 archive via the shared
+    // creation core — same owner-session witness gate as manual/scheduled
+    // jobs, same single permit, no db mutex awaited. NEVER silently skips
+    // and never falls back to a machine-bound key: without the typed phrase
+    // the close refuses with a stable credential-needed error. `skip` and
+    // `fresh` stay explicit operator decisions and are preserved as-is.
     if req.backup_decision == "back_up" {
-        let metadata = crate::commands::backup::do_backup(state.inner(), &app, None)
-            .map_err(|e| AppError::Internal(format!("backup before day close failed: {e}")))?;
-        // Persisting the timestamp is a separate call (see `backup_now`).
-        // Without it the gate reads NULL forever and reports "never backed up"
-        // every evening, however many day-close backups have succeeded.
-        crate::commands::backup::record_backup(state.inner(), metadata.created_at_unix_ms);
+        let phrase = req
+            .backup_passphrase
+            .clone()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                AppError::Validation("backup phrase required — enter it or choose Skip".into())
+            })?;
+        crate::backup_v2::validate_passphrase(&phrase).map_err(|_| {
+            AppError::Validation("backup phrase must be at least 12 characters".into())
+        })?;
+        let witness = {
+            let session = state
+                .session
+                .lock()
+                .map_err(|_| AppError::Internal("lock poisoned".into()))?;
+            match session.as_ref() {
+                Some(u) if u.is_active && u.role == "owner" => {
+                    crate::commands::backup::OwnerWitness { user_id: u.id }
+                }
+                _ => {
+                    return Err(AppError::Unauthorized(
+                        "command 'cmd_trigger_day_close' denied: owner session required".into(),
+                    ))
+                }
+            }
+        };
+        let phrase = zeroize::Zeroizing::new(phrase);
+        let cache = phrase.clone();
+        crate::commands::backup::create_using_authorized_owner(state.inner(), phrase, witness)
+            .await
+            .map_err(AppError::Internal)?;
+        // Same RAM cache rule as manual backup: own field, recovery untouched.
+        if let Ok(mut g) = state.backup_passphrase.lock() {
+            *g = Some(cache);
+        }
     }
 
     let guard = state
@@ -628,15 +665,19 @@ pub fn cmd_list_day_close_paged(
 fn list_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage<DayClose>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
-    let sort_field =
-        sanitize_sort(query.sort_field.as_deref(), DAY_CLOSE_SORT_WHITELIST, "day");
+    let sort_field = sanitize_sort(query.sort_field.as_deref(), DAY_CLOSE_SORT_WHITELIST, "day");
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
 
     db.with_raw(|c| {
         let mut wheres: Vec<&str> = vec!["reopened_at IS NULL"];
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
-        if let Some(q) = query.search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        if let Some(q) = query
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
             let like = format!("%{q}%");
             wheres.push("(note LIKE ? OR day LIKE ?)");
             params.push(Box::new(like.clone()));
@@ -948,6 +989,7 @@ mod tests {
                 counted_cash: 850, // exactly closing (500+300+50)
                 notes: Some("clean close".into()),
                 backup_decision: "fresh".into(),
+                backup_passphrase: None,
             },
         )
         .expect("day close");
@@ -973,6 +1015,7 @@ mod tests {
                 counted_cash: 0,
                 notes: None,
                 backup_decision: "fresh".into(),
+                backup_passphrase: None,
             },
         );
         assert!(matches!(res, Err(DayCloseError::AlreadyClosed { .. })));
@@ -998,6 +1041,7 @@ mod tests {
                 counted_cash: 3_800_000,
                 notes: Some("disputed count".into()),
                 backup_decision: "fresh".into(),
+                backup_passphrase: None,
             },
         )
         .expect("first close");
@@ -1009,7 +1053,9 @@ mod tests {
         assert!(admin_reopen(&db, first, 1, "recount").expect("reopen"));
 
         // The shortage is still on disk — the whole point of the finding.
-        let kept = get(&db, first).expect("get").expect("row survives the reopen");
+        let kept = get(&db, first)
+            .expect("get")
+            .expect("row survives the reopen");
         assert_eq!(kept.actual_cash_paise, 3_800_000);
         assert_eq!(kept.variance_paise, -400_000);
 
@@ -1024,6 +1070,7 @@ mod tests {
                 counted_cash: 4_200_000,
                 notes: Some("recounted".into()),
                 backup_decision: "fresh".into(),
+                backup_passphrase: None,
             },
         )
         .expect("re-close must not collide with the superseded row");
@@ -1079,6 +1126,7 @@ mod tests {
                 counted_cash: 0,
                 notes: None,
                 backup_decision: "fresh".into(),
+                backup_passphrase: None,
             },
         )
         .expect("close");
@@ -1131,6 +1179,7 @@ mod tests {
             counted_cash: 0,
             notes: None,
             backup_decision: "fresh".into(),
+            backup_passphrase: None,
         };
         assert!(matches!(
             trigger_day_close_shop(&db, req()),
@@ -1170,13 +1219,22 @@ mod tests {
 
         let all = list_paged(&db, &q(None, None)).expect("all");
         assert_eq!(all.total, 2, "superseded rows are not listed");
-        let legacy = all.rows.iter().find(|r| r.day == "2026-06-17").expect("legacy row");
+        let legacy = all
+            .rows
+            .iter()
+            .find(|r| r.day == "2026-06-17")
+            .expect("legacy row");
         assert_eq!((legacy.actual_cash_paise, legacy.variance_paise), (0, 0));
 
         let by_note = list_paged(&db, &q(Some("short"), None)).expect("note");
         assert_eq!(by_note.total, 1);
         assert_eq!(by_note.rows[0].day, "2026-06-18");
-        assert_eq!(list_paged(&db, &q(Some("2026-06"), None)).expect("month").total, 2);
+        assert_eq!(
+            list_paged(&db, &q(Some("2026-06"), None))
+                .expect("month")
+                .total,
+            2
+        );
 
         let day = list_paged(&db, &q(None, Some("2026-06-17"))).expect("day");
         assert_eq!(day.total, 1);

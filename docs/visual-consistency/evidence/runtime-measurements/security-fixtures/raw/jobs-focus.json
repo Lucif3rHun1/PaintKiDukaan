@@ -1,0 +1,26 @@
+[
+ {
+  "name": "locked--1280-light--FOCUS-PIN-real",
+  "url": "http://127.0.0.1:1420/#/__security/locked",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "allowLocked": true,
+  "pre": "(()=>{const i=document.querySelector('input[type=password],input[inputmode=numeric],input:not([type=radio]):not([type=checkbox]):not([type=hidden])');if(!i)return 'no PIN input';i.focus();return 'focused '+i.tagName+' type='+i.type+' name='+i.name+' active='+(document.activeElement===i)})()",
+  "postWait": 600,
+  "eval": "(()=>{const e=document.activeElement;const cs=getComputedStyle(e);return JSON.stringify({tag:e.tagName,type:e.type||null,id:e.id,name:e.name||null,cls:String(e.className).slice(0,160),borderColor:cs.borderTopColor,outline:cs.outlineStyle+' '+cs.outlineColor+' '+cs.outlineWidth,boxShadow:cs.boxShadow,bg:cs.backgroundColor})})()"
+ },
+ {
+  "name": "locked--1280-dark--FOCUS-PIN-real",
+  "url": "http://127.0.0.1:1420/#/__security/locked",
+  "w": 1280,
+  "h": 800,
+  "theme": "dark",
+  "wait": 3000,
+  "allowLocked": true,
+  "pre": "(()=>{const i=document.querySelector('input[type=password],input[inputmode=numeric],input:not([type=radio]):not([type=checkbox]):not([type=hidden])');if(!i)return 'no PIN input';i.focus();return 'focused '+i.tagName+' type='+i.type+' name='+i.name+' active='+(document.activeElement===i)})()",
+  "postWait": 600,
+  "eval": "(()=>{const e=document.activeElement;const cs=getComputedStyle(e);return JSON.stringify({tag:e.tagName,type:e.type||null,id:e.id,name:e.name||null,cls:String(e.className).slice(0,160),borderColor:cs.borderTopColor,outline:cs.outlineStyle+' '+cs.outlineColor+' '+cs.outlineWidth,boxShadow:cs.boxShadow,bg:cs.backgroundColor})})()"
+ }
+]

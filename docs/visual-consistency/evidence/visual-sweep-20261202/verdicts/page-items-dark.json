@@ -1,0 +1,9 @@
+{
+  "score": 95,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Items: filter chips, brand/category/active selects, TESE-002 row with cost/retail/min/stock pill. Clean.",
+  "screenshot": "/tmp/pkb-vis/page-items-dark.png"
+}

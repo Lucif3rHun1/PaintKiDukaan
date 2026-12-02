@@ -1,0 +1,9 @@
+{
+  "score": 94,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Reports Sales tab: metric strip, daily table, payment-modes/by-brand/by-customer panels. Aligned.",
+  "screenshot": "/tmp/pkb-vis/page-reports-dark.png"
+}

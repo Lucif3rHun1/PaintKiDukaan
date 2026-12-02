@@ -3,7 +3,7 @@
 // exactly what the barcode scanner needs to know, so the open state is a
 // single value rather than two flags.
 import { useState } from "react";
-import { InlineDialog } from "../../components/ui";
+import { InlineDialog, UnsavedChangesModal, useUnsavedCloseGuard } from "../../components/ui";
 import { ItemForm } from "../../domain/items/ItemForm";
 import { VendorForm } from "../../domain/vendors/VendorForm";
 import type { Item, Vendor } from "../../domain/types";
@@ -30,6 +30,9 @@ interface Props {
 }
 
 export function InwardDialogs({ open, onClose, vendorName, onVendorCreated, onItemCreated }: Props) {
+  // Guards the item dialog only — VendorForm is out of scope for this pass.
+  const guard = useUnsavedCloseGuard();
+  const requestClose = () => guard.requestClose(onClose);
   return (
     <>
       <InlineDialog
@@ -54,19 +57,28 @@ export function InwardDialogs({ open, onClose, vendorName, onVendorCreated, onIt
 
       <InlineDialog
         open={open === "item"}
-        onClose={onClose}
+        onClose={requestClose}
         title="New item"
         description="Add a SKU with full fields. The new item will be selected in the entry pad."
         size="lg"
       >
+        <div onChange={guard.markDirty}>
         <ItemForm
           onSaved={(it: Item) => {
+            guard.clearDirty();
             onClose();
             onItemCreated(it);
           }}
-          onCancel={onClose}
+          onCancel={requestClose}
         />
+        </div>
       </InlineDialog>
+
+      <UnsavedChangesModal
+        open={guard.guardOpen}
+        onDiscard={guard.discardAndClose}
+        onCancel={guard.keepEditing}
+      />
     </>
   );
 }

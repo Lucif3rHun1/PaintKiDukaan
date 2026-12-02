@@ -1,0 +1,12 @@
+{
+  "score": 88,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Provisional: File step label sits close to the option card and the Backup file path label sits close under the card; PNG glyph estimates only, not DOM bounds"
+  ],
+  "suggestions": [
+    "Measure element bounding boxes and the existing space-y gap in native build before any spacing change"
+  ],
+  "reasoning": "Structure, Browse and Continue are clear. Spacing finding is provisional; no guaranteed CSS fix."
+}

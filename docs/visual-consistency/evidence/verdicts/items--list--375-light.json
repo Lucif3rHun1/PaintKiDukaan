@@ -1,0 +1,16 @@
+{
+  "score": 62,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Top nav labels fragmented ('ashb…','i…','tet…') (-4)",
+    "Filter chips about 22px high, under 44px primary target (-4, estimated from image)",
+    "List body empty though 1 item exists (provisional engine suspect, not confirmed) (-20)"
+  ],
+  "suggestions": [
+    "Re-capture after nav label fallback; check Obscura font metrics",
+    "Measure chip height at 375; 44px for primary mobile actions",
+    "Verify rows in Tauri WebView with the 1-item fixture before judging body"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: IntegrityVerifier (authoritative correction). Baseline 90 (DESIGN §5, 375). Deductions -28; -20 is provisional, so score is provisional. Prior 50 has no reproducible breakdown and is superseded."
+}

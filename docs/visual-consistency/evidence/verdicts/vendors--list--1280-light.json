@@ -1,0 +1,14 @@
+{
+  "score": 60,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "rows absent",
+    "icon clipped"
+  ],
+  "suggestions": [
+    "verify rows",
+    "action padding"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/vendors. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/vendors--list--1280-light.png."
+}

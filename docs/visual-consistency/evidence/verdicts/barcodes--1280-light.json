@@ -1,0 +1,14 @@
+{
+  "score": 56,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "printer hint overflows",
+    "printicon overlaps",
+    "grey bar"
+  ],
+  "suggestions": [
+    "verify hint containment/icons"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/barcodes. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/barcodes--1280-light.png."
+}

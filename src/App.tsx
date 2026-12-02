@@ -2,9 +2,7 @@ import { ipc as shellIpc } from "./shell/lib/ipc";
 import { lock, logoutForSwitch as securityLogoutForSwitch, touchActivity } from "./lib/security/ipc";
 import { toast } from "./lib/feedback/toast";
 import { Button, EmptyState, PageHeader, SkeletonRow, Toaster } from "./components/ui";
-import { Alert } from "./components/ui/Alert";
 import logo from "./assets/logo-64.png";
-import { AlertTriangle } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -12,6 +10,7 @@ import { z } from "zod";
 
 /* ── Security UI ─────────────────────────────────────────── */
 import { FirstLaunch } from "./lib/security/firstLaunch";
+import { KeystoreError, wipeErrorMessage } from "./lib/security/keystoreError";
 import { LockScreen } from "./lib/security/lockScreen";
 import { RestoreFromRecovery } from "./lib/security/restoreFromRecovery";
 import { type Bootstrap, LOCKED_SESSION, type User, useSecurity } from "./lib/security/state";
@@ -25,7 +24,9 @@ import { routes } from "./lib/routes";
 import { roleCanAccessShellTarget } from "./shell/access";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { UnsavedChangesModal } from "./components/ui/UnsavedChangesModal";
-import { isAnyFormDirty } from "./pos/hooks";
+import { getNavGuardActions, isAnyFormDirty, resetAllFormsDirty } from "./pos/hooks";
+import { isModalOpen } from "./lib/shortcuts";
+import { extractError } from "./lib/extractError";
 import { setHash } from "./lib/navigate";
 import { useUpdater } from "./shell/hooks/useUpdater";
 
@@ -74,6 +75,9 @@ const VendorDetailPage = lazy(() =>
   import("./domain/vendors/VendorDetailPage").then((m) => ({ default: m.VendorDetailPage })),
 );
 const SalesPage = lazy(() => import("./pos/sales/SalesPage"));
+const HeldBillsPage = lazy(() =>
+  import("./pos/heldBills/HeldBillsPage").then((m) => ({ default: m.HeldBillsPage })),
+);
 const SalesListPage = lazy(() =>
   import("./pos/sales/SalesListPage").then((m) => ({ default: m.SalesListPage })),
 );
@@ -159,8 +163,6 @@ export default function App() {
   const [showNavGuard, setShowNavGuard] = useState(false);
   const [pendingNav, setPendingNav] = useState<string | null>(null);
   const [pendingQuit, setPendingQuit] = useState(false);
-  const [wipeConfirm, setWipeConfirm] = useState(false);
-  const [wipeLoading, setWipeLoading] = useState(false);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -245,6 +247,9 @@ export default function App() {
         // replace(), not setHash(): this undoes a navigation, so it must not
         // push an entry and eat the user's Back history.
         window.location.replace(prevHash.current);
+        // A page dialog is already asking: never stack a second overlay on it.
+        // Its Save/Discard resolves the dirty state; the user re-tries the nav.
+        if (isModalOpen()) return;
         setPendingNav(targetHash);
         setShowNavGuard(true);
         return;
@@ -342,6 +347,8 @@ export default function App() {
     // Already there (e.g. Ctrl+N on New sale): nothing to guard.
     if (target === window.location.hash) return;
     if (isAnyFormDirty()) {
+      // A page dialog is already asking: never stack the guard on top of it.
+      if (isModalOpen()) return;
       setPendingNav(target);
       setShowNavGuard(true);
       return;
@@ -357,18 +364,51 @@ export default function App() {
     setHashState(window.location.hash);
   }
 
+  /* The mounted dirty page owns its draft: the guard runs that page's
+     registered save/discard cores, then completes the pending nav or quit.
+     No save action (edits, master forms) means no Save button — Discard +
+     Cancel only. A failed save keeps the user on the page. */
+  const guardActions = showNavGuard ? getNavGuardActions() : null;
+
+  function proceedGuard() {
+    const nav = pendingNav;
+    const shouldQuit = pendingQuit;
+    setShowNavGuard(false);
+    setPendingNav(null);
+    setPendingQuit(false);
+    if (shouldQuit) void getCurrentWindow().close();
+    else if (nav) executeNav(nav);
+  }
+
+  async function handleGuardSave() {
+    try {
+      await guardActions?.saveDraft?.();
+    } catch (e) {
+      toast.error(extractError(e));
+      return;
+    }
+    proceedGuard();
+  }
+
+  async function handleGuardDiscard() {
+    try {
+      if (guardActions) await guardActions.discard();
+      else resetAllFormsDirty();
+    } catch (e) {
+      toast.error(extractError(e));
+      return;
+    }
+    proceedGuard();
+  }
+
   const doWipe = useCallback(async () => {
-    setWipeLoading(true);
     try {
       await shellIpc.wipeAndReset();
       setKeystoreErrorReason(null);
-      setWipeConfirm(false);
       setSession(LOCKED_SESSION);
       setPhase("first-launch");
     } catch (e) {
-      toast.error("Wipe failed: " + String(e));
-    } finally {
-      setWipeLoading(false);
+      toast.error("Wipe failed: " + wipeErrorMessage(e));
     }
   }, [setSession, setPhase, setKeystoreErrorReason]);
 
@@ -381,67 +421,14 @@ export default function App() {
         {phase === "locked" && <LockScreen />}
         {phase === "restore-recovery" && <RestoreFromRecovery />}
         {phase === "keystore-error" && (
-          <div className="flex min-h-screen items-center justify-center bg-background px-6 text-foreground">
-            <div className="w-full max-w-md space-y-5 rounded-xl border border-border bg-card p-8 shadow-overlay">
-              <div className="flex items-center gap-3">
-                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-destructive/10 text-destructive ring-1 ring-destructive/20">
-                  <AlertTriangle className="h-5 w-5" aria-hidden="true" />
-                </span>
-                <div>
-                  <p className="text-xs font-semibold uppercase tracking-wider text-destructive">Keystore error</p>
-                  <h2 className="mt-0.5 text-xl font-semibold tracking-tight text-foreground">Security Store Unavailable</h2>
-                </div>
-              </div>
-              <Alert variant="destructive" title="Action required">
-                {keystoreErrorReason}
-              </Alert>
-              <div className="space-y-2 pt-1">
-                <Button
-                  className="w-full"
-                  variant="secondary"
-                  onClick={() => {
-                    setKeystoreErrorReason(null);
-                    setPhase("locked");
-                  }}
-                >
-                  Try PIN Unlock
-                </Button>
-                {!wipeConfirm ? (
-                  <Button
-                    className="w-full"
-                    variant="danger"
-                    onClick={() => setWipeConfirm(true)}
-                  >
-                    Erase &amp; Start Fresh
-                  </Button>
-                ) : (
-                  <div className="space-y-2 rounded-xl border border-destructive/30 bg-destructive/5 p-3">
-                    <p className="text-xs leading-5 text-destructive">
-                      This will permanently erase all data. Click again to confirm.
-                    </p>
-                    <div className="flex gap-2">
-                      <Button
-                        className="flex-1"
-                        variant="secondary"
-                        onClick={() => setWipeConfirm(false)}
-                        disabled={wipeLoading}
-                      >
-                        Cancel
-                      </Button>
-                      <Button
-                        className="flex-1"
-                        variant="danger"
-                        loading={wipeLoading}
-                        onClick={doWipe}
-                      >
-                        Confirm Erase
-                      </Button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
+          <KeystoreError
+            reason={keystoreErrorReason}
+            onTryPin={() => {
+              setKeystoreErrorReason(null);
+              setPhase("locked");
+            }}
+            onWipe={doWipe}
+          />
         )}
       </>
     );
@@ -507,6 +494,27 @@ export default function App() {
               <Suspense fallback={<RouteFallback />}>
                 <div>
                   <ReturnDetailPage id={route.id} />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          {route.view === "held" ? (
+            <ErrorBoundary context="Sales — held bills">
+              <Suspense fallback={<RouteFallback />}>
+                <div className="flex h-full flex-col">
+                  <HeldBillsPage />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          {route.view === "held-resume" ? (
+            <ErrorBoundary context="Sales — resume held bill">
+              <Suspense fallback={<RouteFallback />}>
+                <div>
+                  <SalesPage
+                    user={{ id: user?.id ?? 0, name: user?.name ?? "Owner", role }}
+                    heldId={route.id}
+                  />
                 </div>
               </Suspense>
             </ErrorBoundary>
@@ -734,15 +742,8 @@ export default function App() {
 
       <UnsavedChangesModal
         open={showNavGuard}
-        onSaveDraft={() => {
-          const nav = pendingNav;
-          const shouldQuit = pendingQuit;
-          setShowNavGuard(false);
-          setPendingNav(null);
-          setPendingQuit(false);
-          if (shouldQuit) void getCurrentWindow().close();
-          if (nav) executeNav(nav);
-        }}
+        onSaveDraft={guardActions?.saveDraft ? () => void handleGuardSave() : undefined}
+        onDiscard={() => void handleGuardDiscard()}
         onCancel={() => {
           setShowNavGuard(false);
           setPendingNav(null);

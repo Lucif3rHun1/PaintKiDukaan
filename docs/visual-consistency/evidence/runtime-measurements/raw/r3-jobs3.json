@@ -1,0 +1,4 @@
+[
+ {"name":"probe3-sales-ancestors","url":"http://127.0.0.1:1420/#/sales","w":1280,"h":800,"theme":"light","wait":3000,"unlock":true,"unlockWait":6000,"allowLocked":false,
+  "eval":"(()=>{const s=[...document.querySelectorAll('div')].find(d=>d.className&&String(d.className).includes('overflow-auto')&&String(d.className).includes('rounded-lg')&&String(d.className).includes('border'));if(!s)return 'no scroller';const out=[];let e=s;for(let i=0;i<7&&e;i++){const c=getComputedStyle(e);const r=e.getBoundingClientRect();out.push([e.tagName,String(e.className).slice(0,90),'h='+Math.round(r.height),'disp='+c.display,'flex='+c.flex,'minH='+c.minHeight,'H='+c.height,'maxH='+c.maxHeight,'ovf='+c.overflowY].join(' | '));e=e.parentElement;}return out.join('\\n')})()"}
+]

@@ -1,0 +1,15 @@
+{
+  "score": 60,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Edit vendor dialog renders inline at top-left, overlapping the Ledger heading, not centered with a scrim.",
+    "Save button sits at the viewport bottom edge, partly clipped (Ctrl+S hint cut).",
+    "Opening balance and Phone fields show values with text top-aligned in the input box."
+  ],
+  "suggestions": [
+    "Confirm InlineDialog opens as a modal in WebView; if not, that is a real placement defect.",
+    "Keep dialog actions inside the viewport: scroll the dialog body and pin Save/Cancel."
+  ],
+  "reasoning": "PROVISIONAL recapture review, Obscura engine (not Tauri WebView), first viewport; internal DESIGN.md consistency only; WCAG unmeasured. Source: Recapture session. Form fields and labels are correct and populated. Placement and clipping need confirmation in WebView."
+}

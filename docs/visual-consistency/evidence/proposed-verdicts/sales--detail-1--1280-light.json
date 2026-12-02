@@ -1,0 +1,16 @@
+{
+  "score": 74,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Items table: item name 'Asian Paints · Visual Qa Emulsion 1 L' wraps across five lines in the narrow Item column (-12); same defect as recapture--sales--detail-1-actions-menu--1280-light.png (68).",
+    "Items table spans about 257px of a 540px card; about 280px of the card is empty on the right (-8).",
+    "Total ₹900.00 is set at body scale, not the 24/28 bold tabular metric/total scale in DESIGN.md §3 (-6)."
+  ],
+  "suggestions": [
+    "Give the Item column a min width so the name takes two lines at most; let the items table span the card width.",
+    "Set the Total value to the 24/28 bold tabular-nums metric scale.",
+    "Label clarity for the 'Cash ₹1,350.00' line is a proposal only; not a visual deduction and not a money finding."
+  ],
+  "reasoning": "PROVISIONAL, Obscura; DESIGN.md consistency only. Layout, header, status badge 'Paid' (text plus color) and returns/later-payments cards are consistent. No money arithmetic judged. Dark counterpart (56) not compared. PROPOSAL ONLY, not canonical. Designer rubric baseline 100 (prior canonical rubric 90); visual-verdict skill denied, so DESIGN.md rubric used; marked UNACCEPTED, pending Verifier reconciliation. Original cash line (Rs 1,350) and net returned/paid are expected values; no money defect is taken."
+}

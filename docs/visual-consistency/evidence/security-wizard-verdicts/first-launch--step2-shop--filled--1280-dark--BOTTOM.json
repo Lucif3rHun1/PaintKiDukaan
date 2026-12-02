@@ -1,0 +1,12 @@
+{
+  "score": 88,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Provisional: address textarea appears monospace in Obscura while other inputs are sans-serif; computed font-family not measured"
+  ],
+  "suggestions": [
+    "Compare computed font-family for #address and #shopName in native build before any change; no app CSS change from this capture alone"
+  ],
+  "reasoning": "Step order, stepper and actions are clear. Visible font mismatch is provisional; cause not established."
+}

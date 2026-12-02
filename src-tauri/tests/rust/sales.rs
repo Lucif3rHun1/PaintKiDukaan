@@ -6,14 +6,13 @@
 //! All tests run against a real SQLCipher database with the production
 //! `schema_final` applied — see `common.rs` for the shared fixture.
 
-
 use crate::common::*;
 use paintkiduakan_lib::commands::customer_ledger::{
     customer_ledger_impl, record_customer_payment_impl, RecordCustomerPayment,
 };
 use paintkiduakan_lib::commands::sales::{
-    self, create_final_bill, create_quotation, create_sale_return, ConvertQuotation, CreateSaleReturnLine,
-    CreateSaleReturnPayload, NewSale, PaymentSplit,
+    self, create_final_bill, create_quotation, create_sale_return, ConvertQuotation,
+    CreateSaleReturnLine, CreateSaleReturnPayload, NewSale, PaymentSplit,
 };
 use paintkiduakan_lib::error::AppError;
 
@@ -42,11 +41,17 @@ fn finalize_sale_walk_in_pays_full_in_paise() {
     assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), 99.0);
     assert_eq!(sale_status(&fx.db, sale_id), "final");
     assert_eq!(sale_total(&fx.db, sale_id), total);
-    assert_eq!(sale_payment_totals(&fx.db, sale_id), vec![("cash".into(), total)]);
+    assert_eq!(
+        sale_payment_totals(&fx.db, sale_id),
+        vec![("cash".into(), total)]
+    );
     // Walk-in sales use the global `daily_counters` `sale_number` sequence;
     // the first INV under that sequence is `INV/0001`.
     let no = sale_no(&fx.db, sale_id);
-    assert!(no.starts_with("INV/"), "sale number should be INV-prefixed, got {no}");
+    assert!(
+        no.starts_with("INV/"),
+        "sale number should be INV-prefixed, got {no}"
+    );
 }
 
 #[test]
@@ -70,7 +75,10 @@ fn finalize_sale_attached_customer_allows_partial_payment() {
     assert_eq!(sale_total(&fx.db, sale_id), total);
     assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), 98.0);
     // Walk-in credit side: outstanding is total - paid, in paise.
-    assert_eq!(customer_outstanding_in_db(&fx.db, CUSTOMER_ID), total - paid);
+    assert_eq!(
+        customer_outstanding_in_db(&fx.db, CUSTOMER_ID),
+        total - paid
+    );
 }
 
 #[test]
@@ -89,7 +97,10 @@ fn finalize_sale_walk_in_with_partial_pay_rejected_as_validation() {
             vec![item_line(ITEM_RED_ID, 1.0, RED_RETAIL)],
         ),
     );
-    assert!(matches!(res, Err(sales::SaleError::WalkinMustPayFull { .. })));
+    assert!(matches!(
+        res,
+        Err(sales::SaleError::WalkinMustPayFull { .. })
+    ));
     // Stock must not have moved.
     assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), 100.0);
 }
@@ -109,7 +120,10 @@ fn finalize_sale_insufficient_stock_rejected_with_validation_error() {
             vec![item_line(ITEM_RED_ID, 200.0, RED_RETAIL)],
         ),
     );
-    assert!(matches!(res, Err(sales::SaleError::InsufficientStock { .. })));
+    assert!(matches!(
+        res,
+        Err(sales::SaleError::InsufficientStock { .. })
+    ));
     // Stock must be unchanged on the failure path (transaction rolled back).
     assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), 100.0);
 }
@@ -129,7 +143,10 @@ fn finalize_sale_modes_sum_mismatch_rejected() {
             vec![item_line(ITEM_RED_ID, 2.0, RED_RETAIL)],
         ),
     );
-    assert!(matches!(res, Err(sales::SaleError::ModesSumMismatch { .. })));
+    assert!(matches!(
+        res,
+        Err(sales::SaleError::ModesSumMismatch { .. })
+    ));
 }
 
 // ============================================================================
@@ -400,16 +417,14 @@ fn void_sale_real_equivalent_create_sale_return_restores_stock() {
     // Stock gained exactly 1 unit back (return movement is +1).
     assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), 97.0);
     // Sale's paid_amount dropped by the cash-equivalent refund.
-    let new_paid: i64 = fx
-        .db
-        .with_raw(|c| {
-            c.query_row(
-                "SELECT paid_amount FROM sales WHERE id = ?1",
-                rusqlite::params![sale_id],
-                |r| r.get(0),
-            )
-            .unwrap()
-        });
+    let new_paid: i64 = fx.db.with_raw(|c| {
+        c.query_row(
+            "SELECT paid_amount FROM sales WHERE id = ?1",
+            rusqlite::params![sale_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
     assert_eq!(new_paid, total - RED_RETAIL);
 }
 

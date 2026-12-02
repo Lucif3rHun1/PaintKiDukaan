@@ -1,0 +1,13 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Empty cart shows 'Fully paid ₹0.00' in green: misleading for a zero total",
+    "Search dropdown single result, price right-aligned, clear"
+  ],
+  "suggestions": [
+    "Show neutral '—' or hide balance line when cart is empty and total is 0"
+  ],
+  "reasoning": "Search dropdown and empty state are clear; balance status copy is wrong."
+}

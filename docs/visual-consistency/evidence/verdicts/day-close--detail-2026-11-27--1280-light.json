@@ -1,0 +1,14 @@
+{
+  "score": 74,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "table below viewport",
+    "name truncated"
+  ],
+  "suggestions": [
+    "lower capture",
+    "column width"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/day-close/<day>. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/day-close--detail-2026-11-27--1280-light.png."
+}

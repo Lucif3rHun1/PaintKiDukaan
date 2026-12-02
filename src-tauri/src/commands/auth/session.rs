@@ -10,11 +10,10 @@ use crate::error::AppError;
 
 use super::keystore::read_keywrap_from_keystore;
 use super::lockout::{
-    clear_lockout, current_lockout_until, handle_lockout, max_failed_attempts,
-    read_deception_flag, record_failed_attempt, set_deception_flag, validate_owner_pin,
-    DECEPTION_THRESHOLD,
+    clear_lockout, current_lockout_until, handle_lockout, max_failed_attempts, read_deception_flag,
+    record_failed_attempt, set_deception_flag, validate_owner_pin, DECEPTION_THRESHOLD,
 };
-use super::types::{AppState, Session, User, now_unix};
+use super::types::{now_unix, AppState, Session, User};
 
 /// Return the current session (spec-shaped: `{ user, locked }`).
 ///
@@ -60,14 +59,20 @@ pub fn verify_owner_pin(state: &AppState, pin: &str) -> Result<(), AppError> {
     match keywrap::unwrap_with_pin(&row, pin) {
         Ok(_) => {
             // Success: reset failed attempts. (DEK from unwrap_with_pin not needed here)
-            *state.failed_attempts.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
+            *state
+                .failed_attempts
+                .lock()
+                .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
             clear_lockout(&db_path, state)?;
             Ok(())
         }
         Err(e) => {
             // Record failed attempt and enforce lockout / deception.
             let attempts = {
-                let mut failed = state.failed_attempts.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+                let mut failed = state
+                    .failed_attempts
+                    .lock()
+                    .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
                 *failed += 1;
                 *failed
             };
@@ -89,7 +94,10 @@ pub fn verify_owner_pin(state: &AppState, pin: &str) -> Result<(), AppError> {
 /// Slice B/C/D call this from axum middleware/extractors to enforce role gates.
 pub fn current_user(ctx: &AppHandle) -> Result<User, AppError> {
     let state = ctx.state::<AppState>();
-    let session = state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+    let session = state
+        .session
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
     session.clone().ok_or(AppError::NotUnlocked)
 }
 

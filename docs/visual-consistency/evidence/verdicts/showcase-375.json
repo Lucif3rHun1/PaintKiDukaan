@@ -1,0 +1,15 @@
+{
+  "score": 76,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Primary control target sizes not measured; DESIGN.md section 5 requires 44px primary targets at 375-767.",
+    "Select, QtyInput and input alignment issues seen at 1280 are expected here too; not individually recorded."
+  ],
+  "suggestions": [
+    "Record measured target sizes for primary controls at 375 in light theme.",
+    "Check horizontal overflow at 375 and repeat in dark theme.",
+    "Re-capture after the 1280 Select and input checks are done."
+  ],
+  "reasoning": "PROVISIONAL Designer observation (category_match true as supplied by Designer), internal DESIGN.md consistency only, not a full-page score. Light theme (explicitly identified by the Designer), 375x800, showcase route. Score below the 90 target gives verdict revise. Engine difference unverified."
+}

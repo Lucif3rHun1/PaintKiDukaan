@@ -1,14 +1,14 @@
 //! Sale returns (RET/...).
-use rusqlite::params;
-use rusqlite::OptionalExtension;
-use serde::{Deserialize, Serialize};
+use super::helpers::*;
 use crate::commands::_stock_movements::{insert_stock_movement, StockMovementKind};
 use crate::commands::auth::AppState;
 use crate::commands::sequences;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
-use super::helpers::*;
+use rusqlite::params;
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
 
 // -----------------------------------------------------------------------------
 // Sale returns (RET/...) — owner-PIN-gated, atomic.
@@ -102,7 +102,11 @@ pub enum ReturnError {
     #[error(
         "line {line}: refund {refund} exceeds the {allowed} actually charged for this line after discount"
     )]
-    RefundExceedsPrice { line: usize, refund: i64, allowed: i64 },
+    RefundExceedsPrice {
+        line: usize,
+        refund: i64,
+        allowed: i64,
+    },
     #[error("line {line}: '{unit_type}' items must be returned in whole units (got {qty})")]
     FractionalQty {
         line: usize,
@@ -193,8 +197,8 @@ pub fn create_sale_return(
     }
 
     // Mint return number BEFORE transaction to avoid reentrant mutex deadlock.
-    let no = sequences::mint_next_sale_no(db, sequences::Kind::SaleRet)
-        .map_err(ReturnError::Other)?;
+    let no =
+        sequences::mint_next_sale_no(db, sequences::Kind::SaleRet).map_err(ReturnError::Other)?;
     let logical_date = payload.date.unwrap_or_else(today);
 
     let new_id = db.with_conn_immediate(|c| -> Result<i64, ReturnError> {
@@ -274,8 +278,7 @@ pub fn create_sale_return(
             // line_discount`. Capping against the gross price let a discounted
             // line refund more than ever reached the drawer, so cap against the
             // line's NET value, pro-rated by the share being returned.
-            let net_line_value =
-                ((sold_qty * price as f64).round() as i64 - line_discount).max(0);
+            let net_line_value = ((sold_qty * price as f64).round() as i64 - line_discount).max(0);
             let refund_for_line = (l.qty * l.refund_paise as f64).round() as i64;
             let allowed = (net_line_value as f64 * (l.qty / sold_qty)).round() as i64;
             if refund_for_line > allowed {
@@ -619,7 +622,10 @@ pub(crate) fn return_header(r: &rusqlite::Row) -> rusqlite::Result<SaleReturn> {
 }
 
 /// Fills each return's refund tenders with one query.
-pub(crate) fn load_payment_modes(c: &rusqlite::Connection, returns: &mut [SaleReturn]) -> AppResult<()> {
+pub(crate) fn load_payment_modes(
+    c: &rusqlite::Connection,
+    returns: &mut [SaleReturn],
+) -> AppResult<()> {
     if returns.is_empty() {
         return Ok(());
     }
@@ -630,7 +636,13 @@ pub(crate) fn load_payment_modes(c: &rusqlite::Connection, returns: &mut [SaleRe
         vec!["?"; ids.len()].join(",")
     ))?;
     let rows = stmt.query_map(rusqlite::params_from_iter(&ids), |r| {
-        Ok((r.get::<_, i64>(0)?, PaymentSplit { mode: r.get(1)?, amount: r.get(2)? }))
+        Ok((
+            r.get::<_, i64>(0)?,
+            PaymentSplit {
+                mode: r.get(1)?,
+                amount: r.get(2)?,
+            },
+        ))
     })?;
     for row in rows {
         let (id, split) = row?;
@@ -671,7 +683,11 @@ fn load_lines(c: &rusqlite::Connection, ret: &mut SaleReturn) -> AppResult<()> {
 pub fn get_return(db: &Db, id: i64) -> AppResult<Option<SaleReturn>> {
     db.with_raw(|c| {
         let Some(mut ret) = c
-            .query_row(&format!("{RETURN_SELECT} WHERE sr.id = ?1"), params![id], return_header)
+            .query_row(
+                &format!("{RETURN_SELECT} WHERE sr.id = ?1"),
+                params![id],
+                return_header,
+            )
             .optional()?
         else {
             return Ok(None);
@@ -720,5 +736,3 @@ pub fn cmd_get_sale_return(
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     get_return(db, id)
 }
-
-

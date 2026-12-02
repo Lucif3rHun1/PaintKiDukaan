@@ -1,0 +1,122 @@
+[
+ {
+  "name": "r3-scroll-brands-top-1280-light",
+  "url": "http://127.0.0.1:1420/#/settings/catalog/catalog?tab=brands",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "unlock": true,
+  "unlockWait": 6000,
+  "eval": "(()=>{const L=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,70),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const de=document.documentElement;return JSON.stringify({scrollers:L,docScrollY:Math.round(window.scrollY),docClientH:de.clientHeight,docScrollH:de.scrollHeight,hash:location.hash})})()"
+ },
+ {
+  "name": "r3-scroll-brands-bottom-1280-light",
+  "url": "http://127.0.0.1:1420/#/settings/catalog/catalog?tab=brands",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "unlock": true,
+  "unlockWait": 6000,
+  "pre": "(()=>{const c=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0];if(!c)return 'no scroller: nothing to scroll';c.scrollTop=c.scrollHeight;return 'scrolled '+c.tagName+' to '+c.scrollTop})()",
+  "postWait": 1200,
+  "eval": "(()=>{const L=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,70),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const de=document.documentElement;return JSON.stringify({scrollers:L,docScrollY:Math.round(window.scrollY),docClientH:de.clientHeight,docScrollH:de.scrollHeight,hash:location.hash})})()"
+ },
+ {
+  "name": "r3-scroll-items-new-top-1280-light",
+  "url": "http://127.0.0.1:1420/#/items/new",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "unlock": true,
+  "unlockWait": 6000,
+  "eval": "(()=>{const L=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,70),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const de=document.documentElement;return JSON.stringify({scrollers:L,docScrollY:Math.round(window.scrollY),docClientH:de.clientHeight,docScrollH:de.scrollHeight,hash:location.hash})})()"
+ },
+ {
+  "name": "r3-scroll-items-new-bottom-1280-light",
+  "url": "http://127.0.0.1:1420/#/items/new",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "unlock": true,
+  "unlockWait": 6000,
+  "pre": "(()=>{const c=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0];if(!c)return 'no scroller: nothing to scroll';c.scrollTop=c.scrollHeight;return 'scrolled '+c.tagName+' to '+c.scrollTop})()",
+  "postWait": 1200,
+  "eval": "(()=>{const L=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,70),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const de=document.documentElement;return JSON.stringify({scrollers:L,docScrollY:Math.round(window.scrollY),docClientH:de.clientHeight,docScrollH:de.scrollHeight,hash:location.hash})})()"
+ },
+ {
+  "name": "r3-scroll-formula-new-top-1280-light",
+  "url": "http://127.0.0.1:1420/#/formulas/new",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "unlock": true,
+  "unlockWait": 6000,
+  "eval": "(()=>{const L=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,70),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const de=document.documentElement;return JSON.stringify({scrollers:L,docScrollY:Math.round(window.scrollY),docClientH:de.clientHeight,docScrollH:de.scrollHeight,hash:location.hash})})()"
+ },
+ {
+  "name": "r3-scroll-formula-new-bottom-1280-light",
+  "url": "http://127.0.0.1:1420/#/formulas/new",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "unlock": true,
+  "unlockWait": 6000,
+  "pre": "(()=>{const c=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0];if(!c)return 'no scroller: nothing to scroll';c.scrollTop=c.scrollHeight;return 'scrolled '+c.tagName+' to '+c.scrollTop})()",
+  "postWait": 1200,
+  "eval": "(()=>{const L=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,70),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const de=document.documentElement;return JSON.stringify({scrollers:L,docScrollY:Math.round(window.scrollY),docClientH:de.clientHeight,docScrollH:de.scrollHeight,hash:location.hash})})()"
+ },
+ {
+  "name": "r3-scroll-settings-backup-top-1280-light",
+  "url": "http://127.0.0.1:1420/#/settings/system/backup",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "unlock": true,
+  "unlockWait": 6000,
+  "eval": "(()=>{const L=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,70),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const de=document.documentElement;return JSON.stringify({scrollers:L,docScrollY:Math.round(window.scrollY),docClientH:de.clientHeight,docScrollH:de.scrollHeight,hash:location.hash})})()"
+ },
+ {
+  "name": "r3-scroll-settings-backup-bottom-1280-light",
+  "url": "http://127.0.0.1:1420/#/settings/system/backup",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "unlock": true,
+  "unlockWait": 6000,
+  "pre": "(()=>{const c=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0];if(!c)return 'no scroller: nothing to scroll';c.scrollTop=c.scrollHeight;return 'scrolled '+c.tagName+' to '+c.scrollTop})()",
+  "postWait": 1200,
+  "eval": "(()=>{const L=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,70),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const de=document.documentElement;return JSON.stringify({scrollers:L,docScrollY:Math.round(window.scrollY),docClientH:de.clientHeight,docScrollH:de.scrollHeight,hash:location.hash})})()"
+ },
+ {
+  "name": "r3-scroll-reports-sales-top-1280-light",
+  "url": "http://127.0.0.1:1420/#/reports/sales",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "unlock": true,
+  "unlockWait": 6000,
+  "eval": "(()=>{const L=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,70),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const de=document.documentElement;return JSON.stringify({scrollers:L,docScrollY:Math.round(window.scrollY),docClientH:de.clientHeight,docScrollH:de.scrollHeight,hash:location.hash})})()"
+ },
+ {
+  "name": "r3-scroll-reports-sales-bottom-1280-light",
+  "url": "http://127.0.0.1:1420/#/reports/sales",
+  "w": 1280,
+  "h": 800,
+  "theme": "light",
+  "wait": 3000,
+  "unlock": true,
+  "unlockWait": 6000,
+  "pre": "(()=>{const c=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0];if(!c)return 'no scroller: nothing to scroll';c.scrollTop=c.scrollHeight;return 'scrolled '+c.tagName+' to '+c.scrollTop})()",
+  "postWait": 1200,
+  "eval": "(()=>{const L=[...document.querySelectorAll('*')].filter(e=>/(auto|scroll)/.test(getComputedStyle(e).overflowY)&&e.scrollHeight>e.clientHeight+2).map(e=>({tag:e.tagName,cls:String(e.className).slice(0,70),scrollTop:Math.round(e.scrollTop),clientHeight:e.clientHeight,scrollHeight:e.scrollHeight}));const de=document.documentElement;return JSON.stringify({scrollers:L,docScrollY:Math.round(window.scrollY),docClientH:de.clientHeight,docScrollH:de.scrollHeight,hash:location.hash})})()"
+ }
+]

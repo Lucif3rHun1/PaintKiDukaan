@@ -1,0 +1,11 @@
+{
+  "score": 93,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "Nav Stock renders the same Reports > Stock view (duplicate route, not a defect)"
+  ],
+  "suggestions": [],
+  "reasoning": "Identical content to Reports Stock tab via REPORTS > Stock nav. Consistent, no divergence.",
+  "screenshot": "/tmp/pkb-vis/page-stock-dark.png"
+}

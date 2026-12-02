@@ -1,0 +1,9 @@
+{
+  "score": 94,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Shop info dark: labelled inputs, GSTIN helper text, Save Ctrl+S. Section nav highlight correct. Matches earlier capture.",
+  "screenshot": "/tmp/pkb-vis/settings-shop-info-dark.png"
+}

@@ -1,21 +1,43 @@
 import { useEffect, useState } from "react";
 import { Clock3, DatabaseBackup, HardDrive } from "lucide-react";
 
-import { backupNow, listTargets, status } from "./api";
+import {
+  RECOVERY_PASSPHRASE_MIN_LENGTH,
+  backupNow,
+  clearRamPassphrase,
+  describePassphraseProblem,
+  hasRamPassphrase,
+  isMissingCredentialError,
+  listTargets,
+  sanitizeBackupError,
+  status,
+} from "./api";
 import type { BackupStatus, BackupTarget } from "../lib/ipc";
 import { RestoreDialog } from "./RestoreDialog";
-import { extractError } from "../../lib/extractError";
+import { useSecurity } from "../../lib/security/state";
 import { toast } from "../../lib/feedback/toast";
 import { Alert, Badge, Button, Card, LoadError, Skeleton } from "../../components/ui";
 
+/**
+ * Backup panel (PLAN §1 D1).
+ *
+ * The recovery password lives in RAM only: after lock or restart nothing
+ * is held and scheduled backups show visibly PAUSED — never a silent
+ * success. A backup taken here holds the typed password in RAM; locking
+ * drops it. Missing credentials name the two honest exits: type the
+ * password, or record an explicit Skip at day close.
+ */
 export function BackupPanel() {
   const [targets, setTargets] = useState<BackupTarget[]>([]);
   const [st, setSt] = useState<BackupStatus | null>(null);
   const [passphrase, setPassphrase] = useState("");
+  const [ownerPin, setOwnerPin] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [missingCredential, setMissingCredential] = useState(false);
   const [loadError, setLoadError] = useState<unknown>(null);
   const [restoreOpen, setRestoreOpen] = useState(false);
+  const [ramHeld, setRamHeld] = useState(() => hasRamPassphrase());
 
   const refresh = () => {
     setLoadError(null);
@@ -29,24 +51,49 @@ export function BackupPanel() {
 
   useEffect(refresh, []);
 
+  // D1 lifecycle, frontend memory only: lock drops the RAM credential and
+  // the typed field, so the panel asks again instead of reusing a secret
+  // it no longer holds. Restart clears module state by itself.
+  useEffect(
+    () =>
+      useSecurity.subscribe((s) => {
+        if (s.phase !== "unlocked" || s.session.locked) {
+          clearRamPassphrase();
+          setRamHeld(false);
+          setPassphrase("");
+          setOwnerPin("");
+        }
+      }),
+    [],
+  );
+
   const onBackup = async () => {
-    if (passphrase.length < 8) {
-      setError("Password must be at least 8 characters");
+    const problem = describePassphraseProblem(passphrase);
+    if (problem) {
+      setError(problem);
+      setMissingCredential(false);
       return;
     }
-    if (!/[a-zA-Z]/.test(passphrase) || !/[0-9]/.test(passphrase)) {
-      setError("Password must contain at least one letter and one number");
+    if (!/^\d{6}$/.test(ownerPin)) {
+      setError("Enter your 6-digit owner PIN — wrong attempts count against lockout, like unlock.");
+      setMissingCredential(false);
       return;
     }
     setBusy(true);
     setError(null);
+    setMissingCredential(false);
     try {
-      await backupNow(passphrase);
+      await backupNow(passphrase, ownerPin);
       setPassphrase("");
+      setOwnerPin("");
+      setRamHeld(hasRamPassphrase());
       toast.success("Backup created");
       refresh();
     } catch (e) {
-      setError(extractError(e));
+      // Never claim success: the toast above runs only on resolve.
+      // Never leak the selected path: sanitize before display.
+      setError(sanitizeBackupError(e));
+      setMissingCredential(isMissingCredentialError(e));
     } finally {
       setBusy(false);
     }
@@ -121,6 +168,13 @@ export function BackupPanel() {
         <LoadError compact error={loadError} title="Couldn't refresh backup status" onRetry={refresh} />
       ) : null}
 
+      {st && !ramHeld ? (
+        <Alert variant="warning" title="Scheduled backups paused">
+          Waiting for the owner and the recovery password in memory. Type the recovery password below and back up now —
+          nothing runs silently while paused.
+        </Alert>
+      ) : null}
+
       {!st ? null : st.is_due || targets.length === 0 ? (
         <Alert variant="warning" title="Backup protection needs attention">
           {targets.length === 0
@@ -145,8 +199,27 @@ export function BackupPanel() {
               onChange={(e) => setPassphrase(e.target.value)}
               className="input"
               placeholder="Used to protect this backup"
+              autoComplete="off"
             />
-            <span className="mt-1 block text-xs text-muted-foreground">At least 8 characters with a letter and number.</span>
+            <span className="mt-1 block text-xs text-muted-foreground">
+              At least {RECOVERY_PASSPHRASE_MIN_LENGTH} characters. Kept in memory only — never stored, never logged.
+            </span>
+          </label>
+          <label className="block">
+            <span className="mb-1 block font-medium text-foreground">Current owner PIN</span>
+            <input
+              type="password"
+              value={ownerPin}
+              onChange={(e) => setOwnerPin(e.target.value)}
+              className="input"
+              placeholder="Owner PIN for this backup"
+              autoComplete="off"
+              inputMode="numeric"
+              aria-describedby="owner-pin-hint"
+            />
+            <span id="owner-pin-hint" className="mt-1 block text-xs text-muted-foreground">
+              Verified on every backup — wrong attempts count against lockout, like unlock.
+            </span>
           </label>
           <div className="flex flex-wrap gap-2">
             <Button type="button" loading={busy} onClick={onBackup} icon={DatabaseBackup}>
@@ -156,7 +229,16 @@ export function BackupPanel() {
               Restore from file…
             </Button>
           </div>
-          {error ? <Alert variant="destructive" title="Backup action failed">{error}</Alert> : null}
+          {error ? (
+            <Alert variant="destructive" title="Backup action failed">
+              {error}
+              {missingCredential ? (
+                <span className="mt-1 block">
+                  Type the recovery password above and try again, or record an explicit Skip at day close.
+                </span>
+              ) : null}
+            </Alert>
+          ) : null}
         </Card.Body>
       </Card>
 

@@ -1,0 +1,13 @@
+{
+  "score": 60,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "table collapsed",
+    "wrapped text"
+  ],
+  "suggestions": [
+    "table fullwidth verify engine first"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/sales/:id. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/sales--detail-2--1280-light.png."
+}

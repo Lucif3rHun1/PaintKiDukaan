@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Discard in red destructive tone matches consequence"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Cancel and Discard hierarchy clear; guard states unsaved work without saving."
+}

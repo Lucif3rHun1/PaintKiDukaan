@@ -1,0 +1,12 @@
+{
+  "score": 80,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Cart table overflows its card: Stock/Rate/Amount columns cut at right with inner horizontal scrollbar; Amount not visible inside cart"
+  ],
+  "suggestions": [
+    "Fit cart table to card width (shrink Item column or hide Stock below threshold) in the existing POS cart component; keep Totals panel as the visible money source"
+  ],
+  "reasoning": "Edit header, Update FBill F9 and totals panel are clear. Cart overflow is the defect."
+}

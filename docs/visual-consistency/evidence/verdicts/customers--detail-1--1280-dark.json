@@ -1,0 +1,14 @@
+{
+  "score": 80,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Ledger rows not rendered (provisional, verify) (-6)",
+    "Action cluster Edit/New sale/Record payment tight, 'Record payment F7' badge clipped (-4)"
+  ],
+  "suggestions": [
+    "Verify ledger rows in Tauri",
+    "Action gap 8px"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 1280 dark JSON. Baseline 90. Dark token surfaces and KPI colours (blue billed, green received) follow §1 semantic use. Contrast of muted grey text not measured. Deductions -10."
+}

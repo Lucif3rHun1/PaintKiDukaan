@@ -92,6 +92,111 @@ fn day_close_rebuild_keeps_the_cash_columns() {
     });
 }
 
+/// M-INLINE-047 dropped the `cash_sales_paise >= 0` / `closing_cash_paise >= 0`
+/// CHECKs: a day whose cash refunds exceed its cash sales closes with a
+/// negative net (B6), and the old CHECK aborted that close. The aged fixture
+/// carries the pre-fix DDL plus one live row; after `Db::open` the row
+/// survives and a negative-net close inserts.
+#[test]
+fn day_close_negative_net_survives_upgrade_and_inserts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shop.db");
+
+    {
+        let c = seeded(&path);
+        // Age back to the pre-fix DDL: same 21 columns, both CHECKs re-added.
+        c.execute_batch(
+            "CREATE TABLE day_close_old (
+               id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+               day                 TEXT    NOT NULL,
+               location_id         INTEGER NOT NULL REFERENCES locations(id) ON DELETE NO ACTION,
+               user_id             INTEGER REFERENCES users(id) ON DELETE NO ACTION,
+               opening_cash_paise  INTEGER NOT NULL DEFAULT 0 CHECK(opening_cash_paise >= 0),
+               cash_sales_paise    INTEGER NOT NULL DEFAULT 0 CHECK(cash_sales_paise >= 0),
+               card_sales_paise    INTEGER NOT NULL DEFAULT 0 CHECK(card_sales_paise >= 0),
+               upi_sales_paise     INTEGER NOT NULL DEFAULT 0 CHECK(upi_sales_paise >= 0),
+               expenses_paise      INTEGER NOT NULL DEFAULT 0 CHECK(expenses_paise >= 0),
+               closing_cash_paise  INTEGER NOT NULL DEFAULT 0 CHECK(closing_cash_paise >= 0),
+               actual_cash_paise   INTEGER,
+               variance_paise      INTEGER,
+               note                TEXT,
+               created_at          INTEGER NOT NULL,
+               updated_at          INTEGER NOT NULL,
+               created_by          INTEGER REFERENCES users(id) ON DELETE NO ACTION,
+               updated_by          INTEGER REFERENCES users(id) ON DELETE NO ACTION,
+               cash_in_paise       INTEGER NOT NULL DEFAULT 0,
+               cash_out_paise      INTEGER NOT NULL DEFAULT 0,
+               reopened_at         INTEGER,
+               reopened_by         INTEGER REFERENCES users(id) ON DELETE NO ACTION
+             );
+             INSERT INTO day_close_old
+                 (id, day, location_id, user_id, opening_cash_paise,
+                  cash_sales_paise, card_sales_paise, upi_sales_paise,
+                  expenses_paise, closing_cash_paise, actual_cash_paise,
+                  variance_paise, note, created_at, updated_at,
+                  created_by, updated_by, cash_in_paise, cash_out_paise,
+                  reopened_at, reopened_by)
+                 SELECT id, day, location_id, user_id, opening_cash_paise,
+                        cash_sales_paise, card_sales_paise, upi_sales_paise,
+                        expenses_paise, closing_cash_paise, actual_cash_paise,
+                        variance_paise, note, created_at, updated_at,
+                        created_by, updated_by, cash_in_paise, cash_out_paise,
+                        reopened_at, reopened_by
+                 FROM day_close;
+             DROP TABLE day_close;
+             ALTER TABLE day_close_old RENAME TO day_close;
+             CREATE INDEX idx_day_close_location_day ON day_close(location_id, day DESC);
+             CREATE INDEX idx_day_close_user_id ON day_close(user_id);
+             CREATE UNIQUE INDEX day_close_shop_uniq ON day_close(day, location_id) WHERE user_id IS NULL AND reopened_at IS NULL;
+             CREATE UNIQUE INDEX day_close_user_uniq ON day_close(day, location_id, user_id) WHERE user_id IS NOT NULL AND reopened_at IS NULL;
+             CREATE INDEX idx_day_close_day ON day_close(day DESC);",
+        )
+        .expect("un-apply M-INLINE-047");
+        c.execute_batch(
+            "INSERT INTO day_close (day, location_id, user_id, opening_cash_paise,
+                                    cash_sales_paise, closing_cash_paise,
+                                    created_at, updated_at,
+                                    cash_in_paise, cash_out_paise)
+               VALUES ('2026-07-10', 1, NULL, 100000, 50000, 150000, 1, 1, 0, 0);",
+        )
+        .expect("seed day_close");
+    }
+
+    let db = Db::open(&path, &DEK).expect("Db::open must apply M-INLINE-047");
+
+    db.with_raw(|c| {
+        let ddl: String = c
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='day_close'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("day_close ddl");
+        assert!(
+            !ddl.contains("CHECK(cash_sales_paise >= 0)"),
+            "M-INLINE-047 must drop the old net-cash CHECK"
+        );
+        let closing: i64 = c
+            .query_row(
+                "SELECT closing_cash_paise FROM day_close WHERE day = '2026-07-10'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("day_close row survived");
+        assert_eq!(closing, 150000);
+        // A refund-only day: negative net cash must now insert.
+        c.execute(
+            "INSERT INTO day_close (day, location_id, user_id, opening_cash_paise,
+                                    cash_sales_paise, closing_cash_paise,
+                                    created_at, updated_at,
+                                    cash_in_paise, cash_out_paise)
+             VALUES ('2026-07-11', 1, NULL, 100000, -30000, 70000, 2, 2, 0, 0)",
+            [],
+        )
+        .expect("negative net-cash close must insert after upgrade");
+    });
+}
+
 /// `alert_roles` / `alert_reads` held `ON DELETE NO ACTION`, so the retention
 /// GC's `DELETE FROM alerts` raised FOREIGN KEY constraint failed and rolled
 /// back the whole alert refresh it runs inside.

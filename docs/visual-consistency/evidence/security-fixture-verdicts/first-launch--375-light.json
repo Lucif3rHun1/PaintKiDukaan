@@ -1,0 +1,12 @@
+{
+  "score": 86,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Step labels 'Inventory' and 'Emergency' crowd and truncate ('Emerge …') at 375 (-4)."
+  ],
+  "suggestions": [
+    "Confirm in WebView; if reproduced, shorten or wrap step labels at 375 (DESIGN §5, no UI text below 12px)."
+  ],
+  "reasoning": "Normalized from Designer raw 96 (baseline 100) to canonical 86 (baseline 90): deductions preserved, not re-scored. Verdict revise: pass requires score >= 90 and no measured AA failure. Fixture evidence only (real phase component, inert; not a live flow). Mobile layout otherwise follows single-column rule. Step-label truncation is visible text, deducted; engine font metrics not ruled out."
+}

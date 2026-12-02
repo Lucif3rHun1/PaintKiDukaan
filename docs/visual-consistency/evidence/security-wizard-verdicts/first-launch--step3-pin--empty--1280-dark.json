@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Stepper, PIN fields, helper text and disabled Continue are clear. Masked 123456 placeholder copy is a note only, not a defect. A match indicator is optional, not required."
+}

@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Purchases ₹0 is capture state"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "KPI cards and semantic colors consistent."
+}

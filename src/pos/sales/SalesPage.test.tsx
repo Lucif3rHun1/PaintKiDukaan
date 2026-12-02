@@ -6,6 +6,9 @@ import type { CartLine, Sale } from "../types";
 
 const api = vi.hoisted(() => ({
   createSale: vi.fn(),
+  parkSale: vi.fn(),
+  deleteHeldBill: vi.fn(),
+  getHeldBill: vi.fn(),
   getSale: vi.fn(),
   saveDraft: vi.fn(),
   getDraft: vi.fn(),
@@ -158,6 +161,23 @@ describe("SalesPage", () => {
     expect(alert).toHaveTextContent("Not enough stock for Apex White");
     expect(screen.getByLabelText(/qty of/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /save bill/i })).toBeEnabled();
+  });
+
+  it("holds the cart as a held bill and clears it for the next customer", async () => {
+    api.parkSale.mockResolvedValue(9);
+    renderPage();
+    await addItemByKeyboard();
+
+    fireEvent.click(screen.getByRole("button", { name: /^hold/i }));
+    await waitFor(() => expect(api.parkSale).toHaveBeenCalledTimes(1));
+    expect(api.parkSale.mock.calls[0][0]).toMatchObject({
+      kind: "held",
+      paid_amount: 0,
+      payment_modes: [],
+      lines: [expect.objectContaining({ item_id: 11, qty: 1, price: 50000 })],
+    });
+    expect(await screen.findByText("Cart is empty")).toBeInTheDocument();
+    expect(api.createSale).not.toHaveBeenCalled();
   });
 
   it("Esc asks first, and Discard deletes the saved draft", async () => {

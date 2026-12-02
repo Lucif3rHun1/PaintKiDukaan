@@ -1,0 +1,15 @@
+[
+  {
+    "name": "r3-scroll-settings-backup-bottom-MAIN-1280-light",
+    "file": "/private/var/folders/0z/w045n5q55416kc7_zpn172yw0000gn/T/opencode/scroll-r3/shots/r3-scroll-settings-backup-bottom-MAIN-1280-light.png",
+    "pre": "scrolled MAIN to 30",
+    "eval": "{\"scrollers\":[{\"tag\":\"NAV\",\"cls\":\"mt-2 flex-1 space-y-0.5 overflow-y-auto overflow-x-hidden\",\"scrollTop\":0,\"clientHeight\":657,\"scrollHeight\":696},{\"tag\":\"MAIN\",\"cls\":\"flex min-h-0 flex-1 flex-col overflow-y-auto bg-surface-canvas px-4 pb\",\"scrollTop\":30,\"clientHeight\":744,\"scrollHeight\":774}],\"docScrollY\":0,\"docClientH\":800,\"docScrollH\":800,\"hash\":\"#/settings/system/backup\"}",
+    "hash": "#/settings/system/backup",
+    "theme": "light",
+    "len": 1204,
+    "text": "PaintKiDukaan Dashboard Alt+1 Counter Sales Alt+2 Returns Alt+9 Inward Alt+3 Day Close Parties Customers Alt+4 Vendors Alt+8 Stock Items Alt+7 Shade formulas Barcode labels Alt+0 Reports Reports Alt+5 Stock Outstanding Admin Settings Alt+6 Health Logs O Owner Owner \"LOCAL TEST SHOP\" · Owner New sale Ctrl+N Never backed up Backup status Never backed up Shop Shop info Catalog Catalog lists Hardware ",
+    "locked": false,
+    "sw": 1280,
+    "cw": 1280
+  }
+]

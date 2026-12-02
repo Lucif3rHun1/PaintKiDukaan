@@ -16,6 +16,34 @@ pub mod migrations;
 /// [`Db::run_inline_migrations`].
 pub(crate) const SCHEMA_FINAL: &str = include_str!("schema_final.sql");
 
+/// Identity of the one schema this binary knows how to open.
+///
+/// This is the seed of the PKB2 `schema_id` registry (`docs/backup-recovery/PLAN.md`
+/// §2): future schema generations register here as additional known IDs.
+/// Today exactly one ID is known. A database that does not carry the current
+/// baseline marker is NOT guessed, migrated, or wiped — [`Db::open`] and
+/// [`Db::open_existing`] refuse it with a stable error and leave every byte
+/// in place.
+pub const SCHEMA_ID_CURRENT: &str = "schema_final/v1";
+
+/// Return `true` for a schema ID this binary knows how to open.
+///
+/// Only [`SCHEMA_ID_CURRENT`] today. A future generation adds its ID here
+/// when its migrations land — never by inferring an unknown file.
+pub fn is_supported_schema_id(id: &str) -> bool {
+    id == SCHEMA_ID_CURRENT
+}
+
+/// Stable refusal when the file at `path` exists but carries no known schema
+/// baseline. The database — and its `-wal`/`-shm` siblings — are left
+/// untouched. Free of paths and SQL text: it crosses the IPC boundary inside
+/// `AppError::Db`, whose user message is generic.
+fn unknown_schema_error() -> rusqlite::Error {
+    rusqlite::Error::InvalidParameterName(
+        "unknown or unsupported database schema; database left untouched".into(),
+    )
+}
+
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -48,24 +76,135 @@ pub struct Db {
 }
 
 impl Db {
-    /// Open (or create) a SQLCipher database at `path`, encrypted with `dek`.
+    /// Open a SQLCipher database at `path`, encrypted with `dek`.
+    ///
+    /// Legacy convenience: when the file does NOT exist it behaves like
+    /// [`Db::create_new`]; when it exists it behaves like
+    /// [`Db::open_existing`]. It NEVER wipes, overwrites, or re-keys an
+    /// existing file — a non-empty database without the known schema baseline
+    /// is refused with a stable error and left byte-identical.
+    ///
+    /// New production code should call the explicit pair instead: `create_new`
+    /// on the first-launch path, `open_existing` everywhere else.
     ///
     /// PRAGMAs are applied in order:
     ///   1. `key`                — set the encryption key
     ///   2. `cipher_compatibility=4` — SQLCipher 4 compat
-    ///   3. `cipher_page_size=4096`  — before any schema work
-    ///   4. Schema bootstrap: every DB gets the complete final schema.
-    ///      Fresh DBs apply it directly; existing DBs are wiped first.
+    ///   3. `cipher_page_size=4096`  — before any schema reads
+    ///   4. Schema bootstrap: fresh (not-yet-existing) DBs apply the final
+    ///      schema directly; existing DBs must carry the baseline marker or
+    ///      they are refused — never wiped.
     ///   5. `journal_mode=WAL`
     ///   6. `busy_timeout=5000`
     ///   7. `foreign_keys=ON`
     pub fn open(path: &Path, dek: &[u8; 32]) -> Result<Self, rusqlite::Error> {
+        let existed = path.exists();
         let conn = Connection::open(path)?;
 
-        // -- Key material --------------------------------------------------
+        Self::apply_key_and_cipher(&conn, dek)?;
+
+        if Self::is_fresh_database(&conn)? {
+            if !existed {
+                // The file did not exist before this call created it: there is
+                // no data to destroy, so schema-apply here is creation.
+                Self::finish_new_database(&conn)?;
+            } else {
+                // A file that exists but holds no tables is a torn creation or
+                // a placed file — not a new install. Fail closed; the file is
+                // left exactly as it was.
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "database file exists but holds no schema; refusing to initialize — \
+                     move it aside or delete it explicitly, then set up again"
+                        .into(),
+                ));
+            }
+        } else if !Self::has_final_schema(&conn)? {
+            // Non-empty database without the known baseline: unknown, foreign,
+            // or corrupt. Refuse with a stable error. Every byte stays —
+            // including `-wal`/`-shm` — and nothing is copied aside either.
+            return Err(unknown_schema_error());
+        } else {
+            Self::finish_known_database(&conn)?;
+        }
+
+        Self::apply_runtime_pragmas(&conn)?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+            dek: Zeroizing::new(*dek),
+        })
+    }
+
+    /// Create a brand-new database at `path` and apply the schema.
+    ///
+    /// The explicit new-install path: first-launch setup and the decoy
+    /// provisioner call this, and the future v2 staged restore will stage
+    /// through it. It refuses when `path` already holds data — overwriting an
+    /// existing database is never creation.
+    pub fn create_new(path: &Path, dek: &[u8; 32]) -> Result<Self, rusqlite::Error> {
+        if path.exists() && std::fs::metadata(path).map(|m| m.len()).unwrap_or(1) > 0 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "refusing to create a new database over an existing file".into(),
+            ));
+        }
+        let conn = Connection::open(path)?;
+        Self::apply_key_and_cipher(&conn, dek)?;
+        // A concurrent creator may have won the race between the check and the
+        // open: only an empty database may be initialized here.
+        if !Self::is_fresh_database(&conn)? {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "refusing to create a new database over an existing file".into(),
+            ));
+        }
+        Self::finish_new_database(&conn)?;
+        Self::apply_runtime_pragmas(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            dek: Zeroizing::new(*dek),
+        })
+    }
+
+    /// Open a pre-existing database at `path`.
+    ///
+    /// The strict opener every existing-install path uses — unlock, recovery
+    /// unlock, and the future v2 staged restore. It refuses a missing or empty
+    /// file (that is creation — see [`Db::create_new`]) and it refuses a
+    /// non-empty file without the known schema baseline. Unknown restored
+    /// bytes must NEVER be fed through the legacy convenience opener; they
+    /// come here and fail closed.
+    pub fn open_existing(path: &Path, dek: &[u8; 32]) -> Result<Self, rusqlite::Error> {
+        if !path.exists() {
+            return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
+        }
+        let conn = Connection::open(path)?;
+        Self::apply_key_and_cipher(&conn, dek)?;
+        if Self::is_fresh_database(&conn)? {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "database file holds no schema; refusing to initialize an existing path — \
+                 create it explicitly instead"
+                    .into(),
+            ));
+        }
+        if !Self::has_final_schema(&conn)? {
+            return Err(unknown_schema_error());
+        }
+        Self::finish_known_database(&conn)?;
+        Self::apply_runtime_pragmas(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            dek: Zeroizing::new(*dek),
+        })
+    }
+
+    /// Apply the SQLCipher key and cipher settings. Reads nothing and writes
+    /// nothing — safe to run before the schema decision.
+    fn apply_key_and_cipher(conn: &Connection, dek: &[u8; 32]) -> Result<(), rusqlite::Error> {
         // Both the hex and the PRAGMA text hold the full DEK; `Zeroizing`
         // scrubs them on drop so no copy is left in freed heap (and from
-        // there in swap or a core dump).
+        // there in swap or a core dump). The `x'...'` blob literal MUST be
+        // closed: without the trailing quote SQLCipher falls back to a
+        // KDF-derived key instead of the raw DEK, and nothing encrypted with
+        // the raw key will open again.
         let key_hex = Zeroizing::new(hex::encode(dek));
         let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", key_hex.as_str()));
         conn.execute_batch(pragma.as_str())?;
@@ -75,25 +214,33 @@ impl Db {
             "PRAGMA cipher_compatibility = 4;\
              PRAGMA cipher_page_size = 4096;",
         )?;
+        Ok(())
+    }
 
-        // -- Schema bootstrap ---------------------------------------------
-        // Hard cutover: fresh DBs apply the final schema directly. Existing DBs
-        // that do not yet have the `_schema_final_applied` marker are wiped and
-        // re-bootstrapped from scratch exactly once.
-        if Self::is_fresh_database(&conn)? {
-            conn.execute_batch(SCHEMA_FINAL)?;
-        } else if !Self::has_final_schema(&conn)? {
-            Self::backup_before_wipe(&conn, path)?;
-            Self::wipe_schema(&conn)?;
-            conn.execute_batch(SCHEMA_FINAL)?;
-        }
+    /// Bootstrap a proven-empty database: final schema, baseline marker,
+    /// inline migrations, integrity check.
+    fn finish_new_database(conn: &Connection) -> Result<(), rusqlite::Error> {
+        conn.execute_batch(SCHEMA_FINAL)?;
+        Self::finish_known_database(conn)
+    }
+
+    /// Bring a database that carries the known baseline marker up to date:
+    /// marker table, integrity check, inline migrations.
+    fn finish_known_database(conn: &Connection) -> Result<(), rusqlite::Error> {
         // Marker table so tooling can recognise a schema_final-bootstrapped DB.
         conn.execute_batch("CREATE TABLE IF NOT EXISTS _schema_final_applied (dummy INTEGER)")?;
         conn.execute_batch("ANALYZE;")?;
 
-        Self::run_inline_migrations(&conn)?;
+        Self::run_inline_migrations(conn)?;
+        Ok(())
+    }
 
-        // -- Performance / safety (AFTER schema, outside txn) ------------
+    /// Performance / safety PRAGMAs (AFTER schema, outside txn).
+    ///
+    /// These run only once the database is known-good. A refused database
+    /// never gets this far, so `journal_mode = WAL` can never conjure
+    /// `-wal`/`-shm` siblings next to a file we just refused.
+    fn apply_runtime_pragmas(conn: &Connection) -> Result<(), rusqlite::Error> {
         // `synchronous = FULL` (not NORMAL): in WAL mode NORMAL skips the
         // fsync at COMMIT, so a mains cut on an Indian shop floor loses every
         // bill committed since the last checkpoint. Same reason the keystore
@@ -109,11 +256,7 @@ impl Db {
               PRAGMA auto_vacuum = INCREMENTAL;\
               PRAGMA secure_delete = OFF;",
         )?;
-
-        Ok(Self {
-            conn: Mutex::new(conn),
-            dek: Zeroizing::new(*dek),
-        })
+        Ok(())
     }
 
     /// Apply every inline (`M-INLINE-NNN`) migration to `conn`.
@@ -128,9 +271,9 @@ impl Db {
     /// opens its database again.
     fn run_inline_migrations(conn: &Connection) -> rusqlite::Result<()> {
         // -- Inline migrations for marker-DBs --------------------------------
-        // Marker-DBs skipped the wipe-and-rebootstrap above, so they keep
-        // their old column constraints. Apply targeted ALTERs here. Each
-        // migration must be idempotent (safe to re-run on already-migrated DBs).
+        // Marker-DBs keep their old column constraints, so targeted ALTERs
+        // bring them forward. Each migration must be idempotent (safe to
+        // re-run on already-migrated DBs).
         //
         // M-INLINE-001: make purchases.vendor_id nullable so opening-stock
         // entries can omit a vendor.
@@ -508,9 +651,7 @@ impl Db {
                 )
                 .unwrap_or(false);
             if !has_date {
-                conn.execute_batch(
-                    "ALTER TABLE sale_returns ADD COLUMN date TEXT;",
-                )?;
+                conn.execute_batch("ALTER TABLE sale_returns ADD COLUMN date TEXT;")?;
             }
             // Backfill from the epoch-ms `created_at`. Unconditional because
             // the original ALTER shipped without it: rows added before this
@@ -534,9 +675,7 @@ impl Db {
                 )
                 .unwrap_or(false);
             if !has_shade_note {
-                conn.execute_batch(
-                    "ALTER TABLE sale_return_lines ADD COLUMN shade_note TEXT;",
-                )?;
+                conn.execute_batch("ALTER TABLE sale_return_lines ADD COLUMN shade_note TEXT;")?;
             }
         }
 
@@ -551,9 +690,7 @@ impl Db {
                 )
                 .unwrap_or(false);
             if !has_notes {
-                conn.execute_batch(
-                    "ALTER TABLE vendors ADD COLUMN notes TEXT;",
-                )?;
+                conn.execute_batch("ALTER TABLE vendors ADD COLUMN notes TEXT;")?;
             }
         }
 
@@ -613,7 +750,66 @@ impl Db {
                         customer_id        INTEGER REFERENCES customers(id) ON DELETE NO ACTION,
                         date               TEXT    NOT NULL DEFAULT '',
                         status             TEXT    NOT NULL DEFAULT 'quotation'
-                                             CHECK(status IN ('quotation','final','fbill')),
+                                             CHECK(status IN ('quotation','final','fbill','held')),
+                        subtotal           INTEGER NOT NULL DEFAULT 0,
+                        bill_discount      INTEGER NOT NULL DEFAULT 0,
+                        total              INTEGER NOT NULL DEFAULT 0,
+                        paid_amount        INTEGER NOT NULL DEFAULT 0,
+                        payment_modes_json TEXT    NOT NULL DEFAULT '[]',
+                        validity_days      INTEGER,
+                        converted_from_id  INTEGER REFERENCES sales(id) ON DELETE NO ACTION,
+                        user_id            INTEGER NOT NULL REFERENCES users(id) ON DELETE NO ACTION,
+                        created_at         TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
+                        updated_at         TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
+                        created_by         INTEGER REFERENCES users(id) ON DELETE NO ACTION,
+                        updated_by         INTEGER REFERENCES users(id) ON DELETE NO ACTION
+                     );
+                     INSERT INTO sales_new
+                         (id, no, customer_id, date, status, subtotal, bill_discount,
+                          total, paid_amount, payment_modes_json, validity_days,
+                          converted_from_id, user_id, created_at, updated_at,
+                          created_by, updated_by)
+                         SELECT id, no, customer_id, date, status, subtotal, bill_discount,
+                                total, paid_amount, payment_modes_json, validity_days,
+                                converted_from_id, user_id, created_at, updated_at,
+                                created_by, updated_by
+                         FROM sales;
+                     DROP TABLE IF EXISTS sales;
+                     ALTER TABLE sales_new RENAME TO sales;
+                     CREATE INDEX IF NOT EXISTS idx_sales_user_created ON sales(user_id, created_at DESC);
+                     CREATE INDEX IF NOT EXISTS idx_sales_customer_created ON sales(customer_id, created_at DESC) WHERE customer_id IS NOT NULL;
+                     CREATE INDEX IF NOT EXISTS idx_sales_status ON sales(status);
+                     CREATE INDEX IF NOT EXISTS idx_sales_kind_created ON sales(status, created_at DESC);
+                     PRAGMA foreign_keys = ON;",
+                )?;
+            }
+        }
+
+        // M-INLINE-019: Recreate sales table to add 'held' to the CHECK
+        // constraint (parked bills). Same recreate pattern as M-INLINE-015.
+        // Rollback limit: SQLite cannot drop a CHECK value in place, so a
+        // downgrade keeps accepting 'held' rows until the table is rebuilt
+        // again; deletes still work, so no stranded data.
+        {
+            let has_held_clause: bool = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='sales'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap_or_default()
+                .contains("'held'");
+            if !has_held_clause {
+                conn.execute_batch("DROP TABLE IF EXISTS sales_new;")?;
+                conn.execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     CREATE TABLE sales_new (
+                        id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                        no                 TEXT    NOT NULL UNIQUE,
+                        customer_id        INTEGER REFERENCES customers(id) ON DELETE NO ACTION,
+                        date               TEXT    NOT NULL DEFAULT '',
+                        status             TEXT    NOT NULL DEFAULT 'quotation'
+                                             CHECK(status IN ('quotation','final','fbill','held')),
                         subtotal           INTEGER NOT NULL DEFAULT 0,
                         bill_discount      INTEGER NOT NULL DEFAULT 0,
                         total              INTEGER NOT NULL DEFAULT 0,
@@ -1056,9 +1252,7 @@ impl Db {
                     .map(|s| s.contains("COLLATE NOCASE"))
                     .unwrap_or(false);
                 if !already_nocase {
-                    conn.execute_batch(&format!(
-                        "DROP INDEX IF EXISTS {idx_name}; {create_sql};"
-                    ))?;
+                    conn.execute_batch(&format!("DROP INDEX IF EXISTS {idx_name}; {create_sql};"))?;
                 }
             }
 
@@ -1406,7 +1600,9 @@ impl Db {
                 |r| r.get(0),
             )?;
             if !has {
-                conn.execute_batch(&format!("ALTER TABLE purchase_items ADD COLUMN {col} {ty};"))?;
+                conn.execute_batch(&format!(
+                    "ALTER TABLE purchase_items ADD COLUMN {col} {ty};"
+                ))?;
             }
         }
 
@@ -1437,6 +1633,93 @@ impl Db {
                 CREATE INDEX IF NOT EXISTS idx_drafts_user ON drafts(user_id);",
             )?;
         }
+
+        // M-INLINE-047: let `day_close` store a negative net cash day.
+        //
+        // A cash refund is attributed to the return day (B6), so a day with
+        // refunds and no sales has net cash < 0, and the closing formula
+        // (opening + net + in - out) can go negative with it. The old
+        // CHECKs (`cash_sales_paise >= 0`, `closing_cash_paise >= 0`) aborted
+        // that day's close with a constraint violation. The design axioms in
+        // `schema_final.sql` put sign enforcement in the app layer, and the
+        // app layer deliberately produces these negatives, so the CHECKs go.
+        // Kept: opening/cash_in/cash_out are operator inputs validated by
+        // `trigger_day_close_shop`, and card/upi/expenses are never reduced
+        // by a refund (only mode='cash' returns touch the net).
+        //
+        // Guarded rebuild: only DBs bootstrapped from the pre-fix schema (or
+        // upgraded installs that never ran M-INLINE-027, whose rebuild
+        // already dropped every CHECK) carry the old CHECK. Explicit column
+        // list, never SELECT * (see 6878bdf). Indexes recreated to match
+        // `schema_final.sql` §I1 plus the §N18 day index.
+        {
+            let day_close_sql: String = conn
+                .query_row(
+                    "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='day_close'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            if day_close_sql.contains("CHECK(cash_sales_paise >= 0)") {
+                conn.execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     CREATE TABLE day_close_new (
+                       id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                       day                 TEXT    NOT NULL,
+                       location_id         INTEGER NOT NULL REFERENCES locations(id) ON DELETE NO ACTION,
+                       user_id             INTEGER REFERENCES users(id) ON DELETE NO ACTION,
+                       opening_cash_paise  INTEGER NOT NULL DEFAULT 0 CHECK(opening_cash_paise >= 0),
+                       cash_sales_paise    INTEGER NOT NULL DEFAULT 0,
+                       card_sales_paise    INTEGER NOT NULL DEFAULT 0 CHECK(card_sales_paise >= 0),
+                       upi_sales_paise     INTEGER NOT NULL DEFAULT 0 CHECK(upi_sales_paise >= 0),
+                       expenses_paise      INTEGER NOT NULL DEFAULT 0 CHECK(expenses_paise >= 0),
+                       closing_cash_paise  INTEGER NOT NULL DEFAULT 0,
+                       actual_cash_paise   INTEGER,
+                       variance_paise      INTEGER,
+                       note                TEXT,
+                       created_at          INTEGER NOT NULL,
+                       updated_at          INTEGER NOT NULL,
+                       created_by          INTEGER REFERENCES users(id) ON DELETE NO ACTION,
+                       updated_by          INTEGER REFERENCES users(id) ON DELETE NO ACTION,
+                       cash_in_paise       INTEGER NOT NULL DEFAULT 0,
+                       cash_out_paise      INTEGER NOT NULL DEFAULT 0,
+                       reopened_at         INTEGER,
+                       reopened_by         INTEGER REFERENCES users(id) ON DELETE NO ACTION
+                     );
+                     INSERT INTO day_close_new
+                         (id, day, location_id, user_id, opening_cash_paise,
+                          cash_sales_paise, card_sales_paise, upi_sales_paise,
+                          expenses_paise, closing_cash_paise, actual_cash_paise,
+                          variance_paise, note, created_at, updated_at,
+                          created_by, updated_by, cash_in_paise, cash_out_paise,
+                          reopened_at, reopened_by)
+                         SELECT id, day, location_id, user_id, opening_cash_paise,
+                                cash_sales_paise, card_sales_paise, upi_sales_paise,
+                                expenses_paise, closing_cash_paise, actual_cash_paise,
+                                variance_paise, note, created_at, updated_at,
+                                created_by, updated_by, cash_in_paise, cash_out_paise,
+                                reopened_at, reopened_by
+                         FROM day_close;
+                     DROP TABLE day_close;
+                     ALTER TABLE day_close_new RENAME TO day_close;
+                     CREATE INDEX IF NOT EXISTS idx_day_close_location_day ON day_close(location_id, day DESC);
+                     CREATE INDEX IF NOT EXISTS idx_day_close_user_id ON day_close(user_id);
+                     CREATE UNIQUE INDEX IF NOT EXISTS day_close_shop_uniq ON day_close(day, location_id) WHERE user_id IS NULL AND reopened_at IS NULL;
+                     CREATE UNIQUE INDEX IF NOT EXISTS day_close_user_uniq ON day_close(day, location_id, user_id) WHERE user_id IS NOT NULL AND reopened_at IS NULL;
+                     CREATE INDEX IF NOT EXISTS idx_day_close_day ON day_close(day DESC);
+                     PRAGMA foreign_keys = ON;",
+                )?;
+            }
+        }
+
+        // M-INLINE-048: strip one legacy surrounding-quote layer from
+        // the shop-identity TEXT columns (shop_name, address, phone,
+        // gstin). Rows were quoted by double-encoded writes (a
+        // JSON-stringified value stored literally). Unconditional and
+        // idempotent: clean rows compare equal and are never rewritten.
+        // Rollback limit: un-strip is impossible — the quotes are gone.
+        // Harmless, since surrounding quotes are never intentional here.
+        crate::commands::settings::strip_legacy_quotes_from_settings(conn)?;
 
         // M-INLINE-044: `stock_balances.qty` must never be driven below zero.
         //
@@ -1515,8 +1798,9 @@ impl Db {
     }
 
     /// Return `true` when the database was bootstrapped with `schema_final.sql`
-    /// (indicated by the `_schema_final_applied` marker table).  Such databases
-    /// already have the final schema and must not be wiped again.
+    /// (indicated by the `_schema_final_applied` marker table). Such databases
+    /// take the normal open path. A database without the marker is never
+    /// wiped, migrated, or guessed — it is refused with a stable error.
     fn has_final_schema(conn: &Connection) -> Result<bool, rusqlite::Error> {
         conn.query_row(
             "SELECT COUNT(*) > 0 FROM sqlite_master \
@@ -1524,38 +1808,6 @@ impl Db {
             [],
             |r| r.get(0),
         )
-    }
-
-    /// Copy the database file aside before `wipe_schema` destroys every user
-    /// table. The file on disk is SQLCipher-encrypted — the key only ever
-    /// exists as a `PRAGMA key` on an open connection, never inside the file —
-    /// so the copy is safe to leave next to the original. A failed copy aborts
-    /// the wipe: losing a shop's whole ledger silently is worse than not
-    /// starting.
-    fn backup_before_wipe(conn: &Connection, path: &Path) -> Result<(), rusqlite::Error> {
-        // Fold any WAL content into the main file so the copy is complete.
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        let epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let mut bak = path.as_os_str().to_owned();
-        bak.push(format!(".pre-wipe-{epoch}.bak"));
-        let bak = std::path::PathBuf::from(bak);
-        if let Err(e) = std::fs::copy(path, &bak) {
-            log::error!(
-                "[DB] pre-wipe backup FAILED ({} -> {}): {e} — refusing to wipe",
-                path.display(),
-                bak.display()
-            );
-            return Err(rusqlite::Error::InvalidPath(bak));
-        }
-        log::error!(
-            "[DB] `_schema_final_applied` marker missing — wiping all user tables. \
-             Encrypted pre-wipe backup written to {}",
-            bak.display()
-        );
-        Ok(())
     }
 
     /// M-INLINE-039: convert the legacy `TEXT` timestamp columns to `INTEGER`
@@ -1637,7 +1889,7 @@ impl Db {
                      no TEXT NOT NULL UNIQUE,\
                      customer_id INTEGER REFERENCES customers(id) ON DELETE NO ACTION,\
                      date TEXT NOT NULL DEFAULT '',\
-                     status TEXT NOT NULL DEFAULT 'quotation' CHECK(status IN ('quotation','final','fbill')),\
+                     status TEXT NOT NULL DEFAULT 'quotation' CHECK(status IN ('quotation','final','fbill','held')),\
                      subtotal INTEGER NOT NULL DEFAULT 0,\
                      bill_discount INTEGER NOT NULL DEFAULT 0,\
                      total INTEGER NOT NULL DEFAULT 0,\
@@ -1817,51 +2069,20 @@ impl Db {
         Ok(())
     }
 
-    /// Drop every user-created table so `SCHEMA_FINAL` can be applied cleanly.
-    /// Foreign keys are disabled during the drop to avoid dependency-order
-    /// problems; they are re-enabled before the schema is re-created.
-    fn wipe_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
-        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
-        let tables: Vec<String> = conn
-            .prepare(
-                "SELECT name FROM sqlite_master \
-                 WHERE type='table' \
-                   AND name NOT LIKE 'sqlite_%' \
-                   AND name != '_schema_final_applied' \
-                 ORDER BY name",
-            )?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for tbl in tables {
-            let safe = tbl.replace('"', "\"\"");
-            conn.execute(&format!("DROP TABLE IF EXISTS \"{safe}\""), [])?;
-        }
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        Ok(())
-    }
-
     /// Open an in-memory SQLCipher database for unit tests.
     /// Ponytail: no cfg gate — integration tests in src-tauri/tests/ are a
     /// separate crate where cfg(test) is never set. Method is never called
     /// from production code, so harmless to expose.
+    ///
+    /// This is the explicit-new in-memory initializer: an in-memory database
+    /// is always empty, so it always takes the creation path. There is no
+    /// wipe branch — there is nothing pre-existing to wipe.
     pub fn open_in_memory() -> Result<Self, rusqlite::Error> {
         let conn = Connection::open_in_memory()?;
         let dek = [0x42u8; 32];
-        let key_hex = Zeroizing::new(hex::encode(dek));
-        let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", key_hex.as_str()));
-        conn.execute_batch(pragma.as_str())?;
-        conn.execute_batch(
-            "PRAGMA cipher_compatibility = 4;\
-             PRAGMA cipher_page_size = 4096;",
-        )?;
-        if Self::is_fresh_database(&conn)? {
-            conn.execute_batch(SCHEMA_FINAL)?;
-        } else if !Self::has_final_schema(&conn)? {
-            Self::wipe_schema(&conn)?;
-            conn.execute_batch(SCHEMA_FINAL)?;
-        }
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS _schema_final_applied (dummy INTEGER)")?;
-        Self::run_inline_migrations(&conn)?;
+        Self::apply_key_and_cipher(&conn, &dek)?;
+        debug_assert!(Self::is_fresh_database(&conn)?);
+        Self::finish_new_database(&conn)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;\
              PRAGMA busy_timeout = 5000;\
@@ -2108,5 +2329,153 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// Fail-closed core (B0, backup-recovery plan §5): a non-empty database
+    /// without the known schema baseline is REFUSED, never wiped. Every byte
+    /// — the file and its `-wal`/`-shm` siblings — survives, and no `.bak`,
+    /// `.prev` or `.pre-wipe` file is created next to it.
+    #[test]
+    fn unknown_nonempty_schema_is_refused_and_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mystery.db");
+        let dek = [0x11u8; 32];
+
+        // A keyed database with real tables but no baseline marker: the shape
+        // an unknown, foreign or corrupt install has.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let key_hex = hex::encode(dek);
+            conn.execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))
+                .unwrap();
+            conn.execute_batch(
+                "PRAGMA cipher_compatibility = 4;\
+                 PRAGMA cipher_page_size = 4096;",
+            )
+            .unwrap();
+            // Sanity: the key took — a wrong key must fail, the right key
+            // must read.
+            assert!(conn
+                .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .is_ok());
+            // The file itself must NOT be plaintext SQLite: if the key never
+            // took, this fixture proves nothing.
+            drop(conn);
+            let head = std::fs::read(&path).unwrap();
+            assert!(
+                !head.starts_with(b"SQLite format 3\0"),
+                "fixture must be SQLCipher-encrypted, not plaintext"
+            );
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let key_hex = hex::encode(dek);
+            conn.execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))
+                .unwrap();
+            conn.execute_batch(
+                "PRAGMA cipher_compatibility = 4;\
+                 PRAGMA cipher_page_size = 4096;",
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ledger (id INTEGER PRIMARY KEY, note TEXT);\
+                 INSERT INTO ledger (note) VALUES ('shop ledger 2019-2024');",
+            )
+            .unwrap();
+            // Leave WAL siblings behind so the test proves they survive too.
+            conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+            conn.execute_batch("INSERT INTO ledger (note) VALUES ('uncheckpointed');")
+                .unwrap();
+        }
+        let before: Vec<(std::path::PathBuf, Vec<u8>)> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| {
+                let p = e.unwrap().path();
+                (p.clone(), std::fs::read(&p).unwrap())
+            })
+            .collect();
+        assert!(!before.is_empty());
+
+        let err = Db::open(&path, &dek).expect_err("unknown schema must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unknown or unsupported database schema"),
+            "stable refusal, got: {msg}"
+        );
+
+        let after: Vec<(std::path::PathBuf, Vec<u8>)> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| {
+                let p = e.unwrap().path();
+                (p.clone(), std::fs::read(&p).unwrap())
+            })
+            .collect();
+        assert_eq!(before, after, "every byte must survive the refusal");
+
+        // Same verdict through the strict opener the staged restore will use.
+        let err = Db::open_existing(&path, &dek).expect_err("open_existing must refuse too");
+        assert!(
+            err.to_string()
+                .contains("unknown or unsupported database schema"),
+            "got: {err}"
+        );
+        let again: Vec<(std::path::PathBuf, Vec<u8>)> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| {
+                let p = e.unwrap().path();
+                (p.clone(), std::fs::read(&p).unwrap())
+            })
+            .collect();
+        assert_eq!(before, again);
+    }
+
+    /// A file that exists but holds no tables is not a new install: it is a
+    /// torn creation or a placed file. Both openers fail closed on it.
+    #[test]
+    fn preexisting_empty_file_is_refused_not_initialized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.db");
+        std::fs::write(&path, b"").unwrap();
+        let dek = [0x22u8; 32];
+
+        assert!(Db::open(&path, &dek).is_err());
+        assert!(Db::open_existing(&path, &dek).is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap().len(),
+            0,
+            "the empty file must be left alone"
+        );
+    }
+
+    /// The explicit creation path still works: absent file in, marked schema
+    /// out. `open` on an absent path keeps its legacy creation behavior.
+    #[test]
+    fn create_new_and_open_on_absent_path_bootstrap_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let dek = [0x33u8; 32];
+
+        let fresh = dir.path().join("fresh.db");
+        Db::create_new(&fresh, &dek).expect("create_new on an absent path");
+        assert!(Db::open_existing(&fresh, &dek).is_ok());
+        assert!(Db::open(&fresh, &dek).is_ok());
+
+        let legacy = dir.path().join("legacy-open.db");
+        Db::open(&legacy, &dek).expect("open on an absent path still creates");
+        assert!(Db::open_existing(&legacy, &dek).is_ok());
+    }
+
+    /// `create_new` never overwrites: a file with data in it is refused and
+    /// preserved, even when the key is right.
+    #[test]
+    fn create_new_refuses_over_nonempty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shop.db");
+        let dek = [0x44u8; 32];
+        Db::create_new(&path, &dek).expect("first creation");
+        let before = std::fs::read(&path).unwrap();
+
+        let err = Db::create_new(&path, &dek).expect_err("second creation must refuse");
+        assert!(err.to_string().contains("refusing to create"), "got: {err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

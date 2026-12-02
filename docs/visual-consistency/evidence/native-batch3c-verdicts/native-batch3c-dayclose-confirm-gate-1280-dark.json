@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Skip backup & close is a visible normal option; not a security judgment"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Primary Back up & close, secondary Skip, tertiary Cancel; reconciliation summary readable in dialog."
+}

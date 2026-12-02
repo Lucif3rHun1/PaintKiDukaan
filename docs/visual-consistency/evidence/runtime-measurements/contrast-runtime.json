@@ -1,0 +1,348 @@
+{
+ "generated_by": "Obscura runtime, cap2.mjs (Designer CDP harness), sample.js (own, in contrast-r3/)",
+ "surface": "http://127.0.0.1:1420/#/sales, 1280x800, unlocked local test DB",
+ "engine": "Obscura (NOT Tauri WebView; no alternate engine)",
+ "method": "getComputedStyle per element; bg = ancestor backgrounds alpha-composited over white (root); fg alpha x ancestor opacity composited over bg; WCAG 2.x luminance; text threshold 4.5, non-text 3.0",
+ "runs": {
+  "light": {
+   "theme": "light",
+   "url": "#/sales",
+   "muted": {
+    "selector": ".text-muted-foreground",
+    "name": "MUT (text-muted-foreground)",
+    "count": 6,
+    "samples": [
+     {
+      "text": "\"LOCAL TEST SHOP\" \u00b7 Owner",
+      "cls": "truncate font-normal text-muted-foreground",
+      "fg": "rgb(100,116,139)",
+      "fgRaw": "rgb(100, 116, 139)",
+      "bg": "rgb(255,255,255)",
+      "opacity": 1,
+      "ratio": 4.759,
+      "threshold": 4.5,
+      "pass": true,
+      "visible": true
+     },
+     {
+      "text": "2",
+      "cls": "group/badge inline-flex shrink-0 items-center justify-center gap-1 overflow-hidd",
+      "fg": "rgb(100,116,139)",
+      "fgRaw": "rgb(100, 116, 139)",
+      "bg": "rgb(241,245,249)",
+      "opacity": 1,
+      "ratio": 4.344,
+      "threshold": 4.5,
+      "pass": false,
+      "visible": true
+     },
+     {
+      "text": "Bill",
+      "cls": "group/badge inline-flex shrink-0 items-center justify-center gap-1 overflow-hidd",
+      "fg": "rgb(100,116,139)",
+      "fgRaw": "rgb(100, 116, 139)",
+      "bg": "rgb(241,245,249)",
+      "opacity": 1,
+      "ratio": 4.344,
+      "threshold": 4.5,
+      "pass": false,
+      "visible": true
+     },
+     {
+      "text": "\u2014",
+      "cls": "tabular-nums text-muted-foreground",
+      "fg": "rgb(100,116,139)",
+      "fgRaw": "rgb(100, 116, 139)",
+      "bg": "rgb(255,255,255)",
+      "opacity": 1,
+      "ratio": 4.759,
+      "threshold": 4.5,
+      "pass": true,
+      "visible": true
+     }
+    ]
+   },
+   "sidebarPrimary": {
+    "selector": "[class*=\"bg-sidebar-primary\"]",
+    "name": "TXT-17 (sidebar-primary)",
+    "count": 1,
+    "samples": [
+     {
+      "text": "O",
+      "cls": "flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-sidebar-primary ",
+      "fg": "rgb(248,250,252)",
+      "fgRaw": "rgb(248, 250, 252)",
+      "bg": "rgb(59,130,246)",
+      "opacity": 1,
+      "ratio": 3.515,
+      "threshold": 4.5,
+      "pass": false,
+      "visible": true
+     }
+    ]
+   },
+   "destructiveTint20": {
+    "selector": "[class*=\"bg-destructive/20\"]",
+    "name": "TNT-destructive-20 (bg-destructive/20 text)",
+    "count": 0,
+    "samples": []
+   },
+   "inputBorder": {
+    "selector": "[class*=\"border-input\"]",
+    "name": "NTX-INP (border-input)",
+    "count": 3,
+    "samples": [
+     {
+      "tag": "SELECT",
+      "cls": "appearance-none rounded-md border border-input bg-background pr-8 pl-3 outline-n",
+      "border": "rgb(226,232,240)",
+      "borderRaw": "rgb(226, 232, 240)",
+      "bgBehind": "rgb(249,250,251)",
+      "ratio": 1.18,
+      "threshold": 3,
+      "pass": false,
+      "placeholder": null,
+      "hasText": true
+     },
+     {
+      "tag": "BUTTON",
+      "cls": "group/button inline-flex shrink-0 items-center justify-center border bg-clip-pad",
+      "border": "rgb(226,232,240)",
+      "borderRaw": "rgb(226, 232, 240)",
+      "bgBehind": "rgb(249,250,251)",
+      "ratio": 1.18,
+      "threshold": 3,
+      "pass": false,
+      "placeholder": null,
+      "hasText": false
+     },
+     {
+      "tag": "INPUT",
+      "cls": "input peer w-full pl-9 focus:border-input focus:ring-0 focus-visible:border-ring",
+      "border": "rgb(226,232,240)",
+      "borderRaw": "rgb(226, 232, 240)",
+      "bgBehind": "rgb(249,250,251)",
+      "ratio": 1.18,
+      "threshold": 3,
+      "pass": false,
+      "placeholder": "Search bill no, customer, phone\u2026",
+      "hasText": false
+     }
+    ]
+   },
+   "focusRing": {
+    "selector": "[class*=\"focus-visible\\:border-ring\"],[class*=\"border-ring\"]",
+    "name": "NTX-FOC (focus-visible:border-ring)",
+    "count": 14,
+    "samples": [
+     {
+      "tag": "BUTTON",
+      "cls": "group/button inline-flex shrink-0 items-center justify-center border border-tran",
+      "border": "rgb(255,255,255)",
+      "borderRaw": "rgba(0, 0, 0, 0)",
+      "bgBehind": "rgb(255,255,255)",
+      "ratio": 1,
+      "threshold": 3,
+      "pass": false,
+      "placeholder": null,
+      "hasText": false
+     },
+     {
+      "tag": "SPAN",
+      "cls": "group/badge inline-flex shrink-0 items-center justify-center gap-1 overflow-hidd",
+      "border": "rgb(249,250,251)",
+      "borderRaw": "rgba(0, 0, 0, 0)",
+      "bgBehind": "rgb(249,250,251)",
+      "ratio": 1,
+      "threshold": 3,
+      "pass": false,
+      "placeholder": null,
+      "hasText": false
+     },
+     {
+      "tag": "BUTTON",
+      "cls": "group/button inline-flex shrink-0 items-center justify-center border border-tran",
+      "border": "rgb(249,250,251)",
+      "borderRaw": "rgba(0, 0, 0, 0)",
+      "bgBehind": "rgb(249,250,251)",
+      "ratio": 1,
+      "threshold": 3,
+      "pass": false,
+      "placeholder": null,
+      "hasText": false
+     }
+    ]
+   }
+  },
+  "dark": {
+   "theme": "dark",
+   "url": "#/sales",
+   "muted": {
+    "selector": ".text-muted-foreground",
+    "name": "MUT (text-muted-foreground)",
+    "count": 6,
+    "samples": [
+     {
+      "text": "\"LOCAL TEST SHOP\" \u00b7 Owner",
+      "cls": "truncate font-normal text-muted-foreground",
+      "fg": "rgb(148,163,184)",
+      "fgRaw": "rgb(148, 163, 184)",
+      "bg": "rgb(3,13,38)",
+      "opacity": 1,
+      "ratio": 7.518,
+      "threshold": 4.5,
+      "pass": true,
+      "visible": true
+     },
+     {
+      "text": "2",
+      "cls": "group/badge inline-flex shrink-0 items-center justify-center gap-1 overflow-hidd",
+      "fg": "rgb(148,163,184)",
+      "fgRaw": "rgb(148, 163, 184)",
+      "bg": "rgb(30,41,59)",
+      "opacity": 1,
+      "ratio": 5.705,
+      "threshold": 4.5,
+      "pass": true,
+      "visible": true
+     },
+     {
+      "text": "Bill",
+      "cls": "group/badge inline-flex shrink-0 items-center justify-center gap-1 overflow-hidd",
+      "fg": "rgb(148,163,184)",
+      "fgRaw": "rgb(148, 163, 184)",
+      "bg": "rgb(30,41,59)",
+      "opacity": 1,
+      "ratio": 5.705,
+      "threshold": 4.5,
+      "pass": true,
+      "visible": true
+     },
+     {
+      "text": "\u2014",
+      "cls": "tabular-nums text-muted-foreground",
+      "fg": "rgb(148,163,184)",
+      "fgRaw": "rgb(148, 163, 184)",
+      "bg": "rgb(3,13,38)",
+      "opacity": 1,
+      "ratio": 7.518,
+      "threshold": 4.5,
+      "pass": true,
+      "visible": true
+     }
+    ]
+   },
+   "sidebarPrimary": {
+    "selector": "[class*=\"bg-sidebar-primary\"]",
+    "name": "TXT-17 (sidebar-primary)",
+    "count": 1,
+    "samples": [
+     {
+      "text": "O",
+      "cls": "flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-sidebar-primary ",
+      "fg": "rgb(15,23,42)",
+      "fgRaw": "rgb(15, 23, 42)",
+      "bg": "rgb(59,130,246)",
+      "opacity": 1,
+      "ratio": 4.854,
+      "threshold": 4.5,
+      "pass": true,
+      "visible": true
+     }
+    ]
+   },
+   "destructiveTint20": {
+    "selector": "[class*=\"bg-destructive/20\"]",
+    "name": "TNT-destructive-20 (bg-destructive/20 text)",
+    "count": 0,
+    "samples": []
+   },
+   "inputBorder": {
+    "selector": "[class*=\"border-input\"]",
+    "name": "NTX-INP (border-input)",
+    "count": 3,
+    "samples": [
+     {
+      "tag": "SELECT",
+      "cls": "appearance-none rounded-md border border-input bg-background pr-8 pl-3 outline-n",
+      "border": "rgb(30,41,59)",
+      "borderRaw": "rgb(30, 41, 59)",
+      "bgBehind": "rgb(2,8,23)",
+      "ratio": 1.368,
+      "threshold": 3,
+      "pass": false,
+      "placeholder": null,
+      "hasText": true
+     },
+     {
+      "tag": "BUTTON",
+      "cls": "group/button inline-flex shrink-0 items-center justify-center border bg-clip-pad",
+      "border": "rgb(30,41,59)",
+      "borderRaw": "rgb(30, 41, 59)",
+      "bgBehind": "rgb(2,8,23)",
+      "ratio": 1.368,
+      "threshold": 3,
+      "pass": false,
+      "placeholder": null,
+      "hasText": false
+     },
+     {
+      "tag": "INPUT",
+      "cls": "input peer w-full pl-9 focus:border-input focus:ring-0 focus-visible:border-ring",
+      "border": "rgb(30,41,59)",
+      "borderRaw": "rgb(30, 41, 59)",
+      "bgBehind": "rgb(2,8,23)",
+      "ratio": 1.368,
+      "threshold": 3,
+      "pass": false,
+      "placeholder": "Search bill no, customer, phone\u2026",
+      "hasText": false
+     }
+    ]
+   },
+   "focusRing": {
+    "selector": "[class*=\"focus-visible\\:border-ring\"],[class*=\"border-ring\"]",
+    "name": "NTX-FOC (focus-visible:border-ring)",
+    "count": 14,
+    "samples": [
+     {
+      "tag": "BUTTON",
+      "cls": "group/button inline-flex shrink-0 items-center justify-center border border-tran",
+      "border": "rgb(3,13,38)",
+      "borderRaw": "rgba(0, 0, 0, 0)",
+      "bgBehind": "rgb(3,13,38)",
+      "ratio": 1,
+      "threshold": 3,
+      "pass": false,
+      "placeholder": null,
+      "hasText": false
+     },
+     {
+      "tag": "SPAN",
+      "cls": "group/badge inline-flex shrink-0 items-center justify-center gap-1 overflow-hidd",
+      "border": "rgb(2,8,23)",
+      "borderRaw": "rgba(0, 0, 0, 0)",
+      "bgBehind": "rgb(2,8,23)",
+      "ratio": 1,
+      "threshold": 3,
+      "pass": false,
+      "placeholder": null,
+      "hasText": false
+     },
+     {
+      "tag": "BUTTON",
+      "cls": "group/button inline-flex shrink-0 items-center justify-center border border-tran",
+      "border": "rgb(2,8,23)",
+      "borderRaw": "rgba(0, 0, 0, 0)",
+      "bgBehind": "rgb(2,8,23)",
+      "ratio": 1,
+      "threshold": 3,
+      "pass": false,
+      "placeholder": null,
+      "hasText": false
+     }
+    ]
+   }
+  }
+ }
+}

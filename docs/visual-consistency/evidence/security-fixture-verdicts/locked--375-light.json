@@ -1,0 +1,13 @@
+{
+  "score": 74,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Same measured chip contrast failures (-12).",
+    "'Unlock' label not centered (-4)."
+  ],
+  "suggestions": [
+    "As 1280 light TOP."
+  ],
+  "reasoning": "Normalized from Designer raw 84 (baseline 100) to canonical 74 (baseline 90): deductions preserved, not re-scored. Verdict revise: pass requires score >= 90 and no measured AA failure. Fixture evidence only (real phase component, inert; not a live flow). Mobile PIN field and Unlock at 46px meet the 44px primary target. Deductions are contrast and label alignment only."
+}

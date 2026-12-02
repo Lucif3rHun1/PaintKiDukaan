@@ -4,7 +4,6 @@
 //! `customer_outstanding` and `record_customer_payment`. Tests drive the `_impl` functions directly
 //! against a real SQLCipher in-memory DB (same production schema).
 
-
 use crate::common::*;
 use paintkiduakan_lib::commands::customer_ledger::{
     customer_ledger_impl, customer_outstanding_impl, record_customer_payment_impl,
@@ -32,7 +31,9 @@ fn ledger_runs_oldest_first_and_closes_on_outstanding() {
     assert_eq!(ledger.closing_balance_paise, 1200); // 1000 + 500 - 300
     assert_eq!(
         ledger.closing_balance_paise,
-        customer_outstanding_impl(&f.db, CUSTOMER_ID).unwrap().outstanding
+        customer_outstanding_impl(&f.db, CUSTOMER_ID)
+            .unwrap()
+            .outstanding
     );
 }
 

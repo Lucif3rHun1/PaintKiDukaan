@@ -9,7 +9,6 @@
 //! Tests run against a real SQLCipher database with the production
 //! `schema_final` applied — see `common.rs` for the shared fixture.
 
-
 use crate::common::*;
 use paintkiduakan_lib::commands::_stock_movements::{insert_stock_movement, StockMovementKind};
 use paintkiduakan_lib::db::Db;
@@ -65,7 +64,13 @@ fn kind_id_for(db: &Db, code: &str) -> i64 {
     })
 }
 
-fn assert_stock_balance(db: &Db, item_id: i64, location_id: i64, expected_qty: f64, last_movement_id: i64) {
+fn assert_stock_balance(
+    db: &Db,
+    item_id: i64,
+    location_id: i64,
+    expected_qty: f64,
+    last_movement_id: i64,
+) {
     let qty: f64 = db.with_raw(|c| {
         c.query_row(
             "SELECT COALESCE(qty, 0) FROM stock_balances \
@@ -213,11 +218,9 @@ fn adjustment_movement_writes_complete_row() {
 fn sale_unit_id_falls_back_to_pcs_when_item_has_no_sell_unit_id() {
     let fx = setup();
     let expected: i64 = fx.db.with_raw(|c| {
-        c.query_row(
-            "SELECT id FROM sale_units WHERE code = 'pcs'",
-            [],
-            |r| r.get(0),
-        )
+        c.query_row("SELECT id FROM sale_units WHERE code = 'pcs'", [], |r| {
+            r.get(0)
+        })
         .unwrap()
     });
     let id = fx
@@ -486,6 +489,9 @@ fn every_kind_code_matches_a_stock_movement_kinds_row() {
             )
             .unwrap()
         });
-        assert_eq!(count, 1, "stock_movement_kinds has no row for code = {code}");
+        assert_eq!(
+            count, 1,
+            "stock_movement_kinds has no row for code = {code}"
+        );
     }
 }

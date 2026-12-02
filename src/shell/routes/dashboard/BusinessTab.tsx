@@ -94,7 +94,7 @@ export function BusinessTab() {
       icon: Banknote,
       tone: "primary",
       ...regionState(sales),
-      value: s ? <Money paise={s.grand_total} className="text-xl font-semibold" /> : null,
+      value: s ? <Money paise={s.grand_total} className="font-semibold" /> : null,
       footer: s ? (
         <div className="space-y-1 text-xs">
           <Row label="Bills" value={s.bill_count} />
@@ -113,9 +113,9 @@ export function BusinessTab() {
       // Net sales less what went on credit: the money taken at the counter.
       label: `Counter collected · ${label}`,
       icon: Wallet,
-      tone: "success",
+      tone: "primary",
       ...regionState(sales),
-      value: s ? <Money paise={s.grand_total - s.credit_total} className="text-xl font-semibold" /> : null,
+      value: s ? <Money paise={s.grand_total - s.credit_total} className="font-semibold" /> : null,
       footer: (
         <div className="space-y-1 text-xs">
           <Row label="Khata collected" value={lineValue([payments], () => <Money paise={pay?.received_paise ?? 0} />)} />
@@ -133,7 +133,7 @@ export function BusinessTab() {
       icon: ArrowDownToLine,
       tone: "info",
       ...regionState(purchases),
-      value: purchases.data ? <Money paise={purchases.data.grand_total} className="text-xl font-semibold" /> : null,
+      value: purchases.data ? <Money paise={purchases.data.grand_total} className="font-semibold" /> : null,
       footer: (
         <div className="space-y-1 text-xs">
           <Row label="Expenses (closed days only)" value={lineValue([expenses], () => <Money paise={expenses.data?.grand_total ?? 0} />)} />
@@ -153,12 +153,12 @@ export function BusinessTab() {
       id: "business-parties",
       label: "Receivable · as of now",
       icon: Users,
-      tone: (o?.customer_total ?? 0) > 0 ? "destructive" : "success",
+      tone: (o?.customer_total ?? 0) > 0 ? "destructive" : "primary",
       ...regionState(outstanding),
-      value: o ? <Money paise={o.customer_total} className={`text-xl font-semibold ${o.customer_total > 0 ? "text-destructive" : ""}`} /> : null,
+      value: o ? <Money paise={o.customer_total} className={`font-semibold ${o.customer_total > 0 ? "text-destructive" : ""}`} /> : null,
       footer: o ? (
         <div className="space-y-1 text-xs">
-          <Row label="Payable" value={<Money paise={o.vendor_total} className={o.vendor_total > 0 ? "text-destructive" : undefined} />} />
+          <Row label="Payable" value={<Money paise={o.vendor_total} />} />
           <Row label="Net position" value={<Money paise={netPosition} className={netPosition > 0 ? "text-success" : undefined} />} />
         </div>
       ) : undefined,
@@ -167,8 +167,7 @@ export function BusinessTab() {
 
   return (
     <div className="w-full min-w-0 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border-b border-border bg-muted/30 px-3 py-2">
-        <h2 className="text-sm font-semibold">Business</h2>
+      <div className="flex items-center justify-end gap-2">
         <PeriodDropdown value={period} onChange={(f, t) => setPeriod({ from: f, to: t })} />
       </div>
 
@@ -196,7 +195,12 @@ export function BusinessTab() {
               {salesByDay.every((v) => v === 0) && purchasesByDay.every((v) => v === 0) ? (
                 <p className="py-6 text-center text-xs text-muted-foreground">No sales or purchases in {chart.label}.</p>
               ) : (
-                <TrendChartCard sales={salesByDay} purchases={purchasesByDay} labels={chartDates} height={200} />
+                <>
+                  <TrendChartCard sales={salesByDay} purchases={purchasesByDay} labels={chartDates} height={200} />
+                  {salesByDay.every((v) => v === 0) ? (
+                    <p className="pt-1 text-center text-xs text-muted-foreground">No sales in {chart.label} yet. Purchases only.</p>
+                  ) : null}
+                </>
               )}
             </QueryRegion>
           </Card.Body>

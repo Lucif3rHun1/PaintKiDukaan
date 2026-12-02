@@ -1,0 +1,15 @@
+{
+  "score": 70,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Lock card renders correctly with PIN field, helper text and recovery link.",
+    "Unlock button label sits at the top of the button rather than centered.",
+    "Key icon sits below the PIN dots instead of inline."
+  ],
+  "suggestions": [
+    "Confirm Unlock label centering in WebView; if it is off there, fix the button flex alignment.",
+    "Confirm key icon position in WebView before any change."
+  ],
+  "reasoning": "PROVISIONAL recapture review, Obscura engine (not Tauri WebView), first viewport; internal DESIGN.md consistency only; WCAG unmeasured. Source: Recapture session. This is the correct locked state, unlike the earlier bootstrap-error capture. Same provisional alignment findings as before."
+}

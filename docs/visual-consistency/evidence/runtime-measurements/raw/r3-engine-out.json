@@ -1,0 +1,14 @@
+[
+  {
+    "name": "engine-flex-chain-test",
+    "file": "r3-shots/engine-flex-chain-test.png",
+    "eval": "{\"scrollerH\":302,\"expectedApprox\":\"400-98=302 (spec)\"}",
+    "hash": "#000'%3E%3Cdiv%20style='height:900px'%3Erows%3C/div%3E%3C/div%3E%3C/div%3E%3C/div%3E%3C/div%3E%3C/body%3E",
+    "theme": null,
+    "len": 8,
+    "text": "hdr rows",
+    "locked": false,
+    "sw": 800,
+    "cw": 800
+  }
+]

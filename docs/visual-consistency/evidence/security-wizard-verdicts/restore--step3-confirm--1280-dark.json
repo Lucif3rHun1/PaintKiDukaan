@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Red destructive Restore and consequence text, and the summary, are readable. Warning at right edge not measured and not deducted. Footer below the fold is an expected scroll."
+}

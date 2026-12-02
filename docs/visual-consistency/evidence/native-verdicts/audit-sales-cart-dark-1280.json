@@ -1,0 +1,15 @@
+{
+  "score": 78,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Cart table wider than its card: Rate column cut at card edge, Amount column hidden behind horizontal scrollbar",
+    "Save bill (F9) visible, second action below fold at 1280x800",
+    "Stock chip 20, qty stepper and totals hierarchy are clear"
+  ],
+  "suggestions": [
+    "Fit cart table to card width (shrink Item column or hide Stock below a width threshold), or keep horizontal scroll with Amount visible",
+    "Pin Save bill and summary so actions are reachable at 800px height"
+  ],
+  "reasoning": "POS hierarchy is right; cart overflow is the main defect."
+}

@@ -1,0 +1,16 @@
+{
+  "score": 60,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Item name wraps across five lines; items table spans ~257px of ~540px card (-20; layout, cause provisional Obscura table sizing)",
+    "Print icon clipped at left edge of its button (-4, provisional)",
+    "Header 'New sale' label gap and Ctrl+N badge crowding (-4, provisional engine)",
+    "'Return items' label tight to right button edge (-2)"
+  ],
+  "suggestions": [
+    "Give Item column min-width; let the items table span the card width",
+    "Measure header and action padding in WebView"
+  ],
+  "reasoning": "Baseline 90, same rubric as sales--detail-1--1280-dark (56) minus its card-separation term (light theme). Visual only; cash-vs-paid line not scored. Supersedes 74 proposal and withdrawn UNVERIFIED state."
+}

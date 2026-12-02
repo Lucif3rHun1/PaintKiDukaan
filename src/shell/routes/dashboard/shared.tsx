@@ -4,7 +4,7 @@ import { LoadError, Skeleton, SkeletonRow, periodLabel, type PeriodRange } from 
 import { localYyyymmdd, shiftDaysLocal } from "../../../lib/date";
 
 /** A card header's "All" / "View all" link. */
-export const HEADER_LINK_CLASS = "text-xs font-medium text-primary hover:underline";
+export const HEADER_LINK_CLASS = "rounded-sm text-xs font-medium text-primary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring/40";
 
 /** Every dashboard query: refreshed every 32s, errors shown in the card. */
 export const DASH_QUERY_OPTS = { refetchInterval: 32_000 };

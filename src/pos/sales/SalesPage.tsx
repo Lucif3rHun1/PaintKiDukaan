@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Lock, PackagePlus, Paintbrush, Plus, Printer, Save, Users } from "lucide-react";
 import {
@@ -34,10 +34,12 @@ import {
 } from "@/lib/query/invalidateList";
 import { useSecurity } from "../../lib/security/state";
 import { isModalOpen, useShortcut } from "../../lib/shortcuts";
+import { setNavGuardActions } from "../hooks";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { editSale } from "../../domain/ipc";
-import { createSale, getSale } from "../api";
+import { createSale, deleteHeldBill, getSale, parkSale } from "../api";
 import { formatRupeesFromPaise } from "../../lib/money";
+import { commitPendingMoneyEdit, hasRejectedMoneyEdit } from "../../lib/moneyEdit";
 import { todayLocalYyyymmdd } from "../../lib/date";
 import { printSale } from "./printOrDownload";
 import { KIND_LABEL } from "./saleStatus";
@@ -51,6 +53,8 @@ interface SalesPageProps {
   user: { id: number; name: string; role: "owner" | "cashier" | "stocker" };
   /** Edit an existing FBill instead of starting a new sale. */
   editSaleId?: number;
+  /** Resume a held bill: its cart loads here, and saving or holding it again replaces the held bill. */
+  heldId?: number;
 }
 
 const KIND_TABS = (Object.keys(KIND_LABEL) as SaleKind[]).map((id) => ({ id, label: KIND_LABEL[id] }));
@@ -68,18 +72,18 @@ function printReceipt(sale: Sale) {
   printSale(sale).catch((e: unknown) => toast.warning(`Receipt not printed: ${extractError(e)}`));
 }
 
-export default function SalesPage({ user, editSaleId }: SalesPageProps) {
+export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) {
   const queryClient = useQueryClient();
   const canOwner = useSecurity((s) => s.session.user?.role === "owner");
   const dialogs = useSaleDialogs();
-  const draft = useSaleDraft({ editSaleId });
+  const draft = useSaleDraft({ editSaleId, heldId });
   const {
     kind, setKind, customer, setCustomer, lines, billDiscount, setBillDiscount, splits, setSplits,
     validityDays, setValidityDays, walkIn, setWalkIn, ackFlag, setAckFlag,
     subtotal, lineDiscountTotal, total, paid, balance, isDirty, resetDirty, editLoad,
   } = draft;
   const editMode = editSaleId != null;
-  const exitHref = editMode ? routes.sale(editSaleId) : withLastQuery(routes.sales);
+  const exitHref = editMode ? routes.sale(editSaleId) : heldId != null ? routes.heldBills : withLastQuery(routes.sales);
 
   const [busy, setBusy] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -89,6 +93,19 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
   const [confirmClear, setConfirmClear] = useState(false);
   // Bumped to move focus into the customer picker once it has rendered.
   const [pickerFocus, setPickerFocus] = useState(0);
+  // The page owns every amount field: the cart, the bill discount, the tenders.
+  const pageRef = useRef<HTMLDivElement>(null);
+  // The shortcut commits the pending amount first, so the save has to read the
+  // state of the render that commit produced — not the closure it was made in.
+  const submitRef = useRef<(print: boolean) => void>(() => {});
+  // A pending shortcut save: the amount still being typed is committed, then
+  // the bill is saved once the state has settled.
+  const [savePending, setSavePending] = useState(false);
+  // The tender that tracks the total is refilled by SplitPayment's own effect,
+  // one render after the total changes. A shortcut saves in the render the
+  // amount is committed, so it waits one more render for that refill.
+  const [settleTick, setSettleTick] = useState(0);
+  const settlingRef = useRef(false);
 
   const saleUnits = useQuery({ queryKey: ["sale-units"], queryFn: () => listSaleUnits() });
   const activeUnits = (saleUnits.data ?? []).filter((u) => u.is_active);
@@ -112,6 +129,7 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
     balance,
     hasCustomer: customer !== null,
     flaggedUnacknowledged: flagged && !ackFlag,
+    splits,
   });
 
   const leave = () => setHash(exitHref);
@@ -129,6 +147,9 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
 
   async function submit(print: boolean) {
     if (busy || blockReason) return;
+    // A rejected amount was never written through: saving it would write the
+    // previous amount instead of the one on screen.
+    if (hasRejectedMoneyEdit(pageRef.current)) return;
     setBusy(true);
     setSaveError(null);
     const finalSplits = kind === "quotation" ? [] : splits.filter((s) => s.amount > 0);
@@ -174,6 +195,7 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
         lines,
       };
       const id = await createSale(payload);
+      if (heldId != null) await releaseHeld(heldId);
       // Saved: clear for the next customer and go back to the scanner.
       draft.resetCart();
       void draft.resetDraft();
@@ -181,6 +203,7 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
       void invalidateStockViews(queryClient);
       void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
       void invalidateCustomerViews(queryClient);
+      if (heldId != null) setHash(routes.newSale);
       focusFirst('[data-shortcut="scan"]');
       const sale = await getSale(id).catch(() => null);
       setLastSaved(sale);
@@ -199,6 +222,62 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
       setBusy(false);
     }
   }
+  submitRef.current = submit;
+
+  /** A resumed held bill is replaced once its new sale or hold is saved. A failed delete leaves a duplicate to clear. */
+  async function releaseHeld(id: number) {
+    await deleteHeldBill(id).catch(() => toast.warning("Saved, but the held bill is still listed. Delete it under Held bills."));
+  }
+
+  /** Park the cart as a held bill: no tender, the cart clears for the next customer. */
+  async function holdBill() {
+    if (busy || lines.length === 0) return;
+    if (hasRejectedMoneyEdit(pageRef.current)) return;
+    setBusy(true);
+    setSaveError(null);
+    try {
+      await parkSale({
+        customer_id: customer?.id ?? null,
+        kind: "held",
+        date: todayLocalYyyymmdd(),
+        bill_discount: billDiscount,
+        paid_amount: 0,
+        payment_modes: [],
+        validity_days: null,
+        acknowledge_flag: ackFlag,
+        lines,
+      });
+      if (heldId != null) await releaseHeld(heldId);
+      draft.resetCart();
+      void draft.resetDraft();
+      resetDirty();
+      toast.success("Bill held");
+      if (heldId != null) setHash(routes.newSale);
+      focusFirst('[data-shortcut="scan"]');
+    } catch (e) {
+      setSaveError(extractError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** F9 / Ctrl+S: commit the amount still being typed, then save it. */
+  function saveFromShortcut() {
+    commitPendingMoneyEdit(pageRef.current);
+    setSavePending(true);
+  }
+
+  useEffect(() => {
+    if (!savePending) return;
+    if (!settlingRef.current) {
+      settlingRef.current = true;
+      setSettleTick((n) => n + 1);
+      return;
+    }
+    settlingRef.current = false;
+    setSavePending(false);
+    void submitRef.current(false);
+  }, [savePending, settleTick, splits, total]);
 
   useShortcut({
     key: "F2",
@@ -219,8 +298,8 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
     description: "Payment",
     onMatch: () => focusFirst("[data-payment-amount] input") || focusFirst("[data-payment-modes] button"),
   });
-  useShortcut({ key: "F9", allowInInputs: true, description: "Save", onMatch: () => void submit(false) });
-  useGlobalShortcuts({ onSave: () => { if (!isModalOpen()) void submit(false); } });
+  useShortcut({ key: "F9", allowInInputs: true, description: "Save", onMatch: () => saveFromShortcut() });
+  useGlobalShortcuts({ onSave: () => { if (!isModalOpen()) saveFromShortcut(); } });
 
   function handleKindChange(next: string) {
     const k = next as SaleKind;
@@ -235,7 +314,6 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
   }
 
   function handleSaveDraftAndExit() {
-    resetDirty();
     setShowExitModal(false);
     if (pendingTabSwitch) {
       toast.info(`Removed ${customLines.length} custom line${customLines.length === 1 ? "" : "s"}: ${customLineNames}`);
@@ -244,11 +322,10 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
       setPendingTabSwitch(null);
       return;
     }
-    void draft.saveDraftNow().then(leave);
+    void persistSaleDraft().then(leave);
   }
 
   function handleDiscardAndExit() {
-    resetDirty();
     setShowExitModal(false);
     if (pendingTabSwitch) {
       draft.clearLines();
@@ -256,9 +333,29 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
       setPendingTabSwitch(null);
       return;
     }
-    void draft.resetDraft();
-    leave();
+    void discardSaleDraft().then(leave);
   }
+
+  // The app-wide nav guard runs these same cores for sidebar/hash/quit nav.
+  // No save action in edit mode: an FBill being edited is already saved, and
+  // the test suite locks that (no Save as Draft, Discard keeps the counter's draft).
+  async function persistSaleDraft() {
+    resetDirty();
+    await draft.saveDraftNow();
+  }
+
+  async function discardSaleDraft() {
+    resetDirty();
+    await draft.resetDraft();
+  }
+
+  // ponytail: no dep array — the guard always needs the latest cart closure.
+  useEffect(() => {
+    setNavGuardActions(
+      editMode ? { discard: discardSaleDraft } : { saveDraft: persistSaleDraft, discard: discardSaleDraft },
+    );
+    return () => setNavGuardActions(null);
+  });
 
   function handleClearAll() {
     setConfirmClear(false);
@@ -274,7 +371,7 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
   const newOutstanding = outstanding.data ? outstanding.data.outstanding + balance : null;
 
   return (
-    <div>
+    <div ref={pageRef}>
       <PageHeader
         back={{ label: editMode ? "Bill" : "Sales", href: exitHref, onBack: requestExit }}
         title={title}
@@ -293,6 +390,11 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
         }
         actions={
           <>
+            {!editMode && (
+              <Button type="button" variant="ghost" size="sm" onClick={() => setHash(routes.heldBills)}>
+                Held bills
+              </Button>
+            )}
             <Button type="button" variant="secondary" size="sm" icon={PackagePlus} disabled={!canOwner} onClick={() => dialogs.setOpen("item")}>
               Item
             </Button>
@@ -424,7 +526,7 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
                 </>
               ) : null}
               <span className="text-muted-foreground">Bill discount</span>
-              <MoneyInput value={billDiscount} onChange={(v) => setBillDiscount(Math.max(0, v))} min={0} disabled={!canOwner} />
+              <MoneyInput value={billDiscount} onChange={(v) => setBillDiscount(Math.max(0, v))} min={0} disabled={!canOwner} zeroLabel="-" />
               <span className="text-base font-semibold text-foreground">Total</span>
               <MoneyStatic paise={total} className="text-base font-semibold" />
             </div>
@@ -463,6 +565,17 @@ export default function SalesPage({ user, editSaleId }: SalesPageProps) {
               >
                 {saveLabel}
               </Button>
+              {kind !== "quotation" && !editMode ? (
+                <Button
+                  type="button"
+                  size="lg"
+                  variant="outline"
+                  disabled={busy || lines.length === 0}
+                  onClick={() => void holdBill()}
+                >
+                  Hold
+                </Button>
+              ) : null}
               {kind !== "quotation" && !editMode ? (
                 <Button
                   type="button"

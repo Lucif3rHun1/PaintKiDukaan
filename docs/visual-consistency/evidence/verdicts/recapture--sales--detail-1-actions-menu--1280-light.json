@@ -1,0 +1,15 @@
+{
+  "score": 68,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Action menu opens with Download PDF, Share and Convert to FBill; alignment is correct.",
+    "Items table: the item name column is too narrow, so 'Asian Paints · Visual Qa Emulsion 1 L' wraps across five lines while the Amount column has spare width.",
+    "Print and Return items sit next to the menu trigger with no separator."
+  ],
+  "suggestions": [
+    "Give the item column a min width or let the name span the row; the right columns need less width.",
+    "Add a separator or spacing between Print and Return items."
+  ],
+  "reasoning": "PROVISIONAL recapture review, Obscura engine (not Tauri WebView), first viewport; internal DESIGN.md consistency only; WCAG unmeasured. Source: Recapture session. Menu is correct. The sale detail table layout is the real defect."
+}

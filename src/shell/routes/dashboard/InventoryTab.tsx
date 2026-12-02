@@ -119,11 +119,11 @@ export function InventoryTab() {
   if (!canReadAnalytics) {
     return (
       <section aria-labelledby="inventory-attention-title" className="min-w-0 space-y-3">
-        <div className="rounded-lg bg-surface-panel px-4 py-3 ring-1 ring-foreground/10">
-          <h2 id="inventory-attention-title" className="text-lg font-semibold text-foreground text-balance">
+        <div className="rounded-lg bg-surface-panel px-3 py-2 ring-1 ring-foreground/10">
+          <h2 id="inventory-attention-title" className="text-sm font-semibold text-foreground text-balance">
             Inventory attention
           </h2>
-          <p className="mt-1 max-w-3xl text-sm leading-5 text-muted-foreground text-pretty">
+          <p className="mt-0.5 max-w-3xl text-xs leading-5 text-muted-foreground text-pretty">
             Review items at or below their minimum stock, then open the catalog to update stock details.
           </p>
         </div>
@@ -151,7 +151,7 @@ export function InventoryTab() {
       icon: PackageOpen,
       tone: "info",
       ...regionState(stockHealth),
-      value: health ? <span className="text-xl font-semibold tabular-nums">{health.total_active_items}</span> : null,
+      value: health ? <span className="font-semibold tabular-nums">{health.total_active_items}</span> : null,
       // inventory_aging buckets items by when they were added to the catalogue.
       footer: (
         <p className="text-xs text-muted-foreground">
@@ -169,7 +169,7 @@ export function InventoryTab() {
       icon: Banknote,
       tone: "primary",
       ...regionState(stockHealth),
-      value: health ? <Money paise={health.retail_value_paise} className="text-xl font-semibold" /> : null,
+      value: health ? <Money paise={health.retail_value_paise} className="font-semibold" /> : null,
     },
     {
       id: "inventory-attention",
@@ -177,7 +177,7 @@ export function InventoryTab() {
       icon: AlertTriangle,
       tone: "warning",
       ...regionState(stockHealth),
-      value: health ? <span className="text-xl font-semibold tabular-nums">{attention}</span> : null,
+      value: health ? <span className="font-semibold tabular-nums">{attention}</span> : null,
       footer: health ? (
         <div className="space-y-1 text-xs">
           <Row label="Low" value={health.low_count} />
@@ -195,7 +195,7 @@ export function InventoryTab() {
           tone: "primary" as const,
           ...regionState(turnoverQuery, periodSales),
           value: turnoverQuery.data && periodSales.data ? (
-            <span className="text-xl font-semibold tabular-nums">
+            <span className="font-semibold tabular-nums">
               {turnoverQuery.data.stock_value_paise > 0
                 ? `${(periodSales.data.grand_total / turnoverQuery.data.stock_value_paise).toFixed(1)}×`
                 : "—"}
@@ -208,10 +208,7 @@ export function InventoryTab() {
 
   return (
     <div className="w-full min-w-0 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border-b border-border bg-muted/30 px-3 py-2">
-        <h2 className="text-sm font-semibold">
-          Stock <span className="font-normal text-muted-foreground">as of now · movement period</span>
-        </h2>
+      <div className="flex items-center justify-end gap-2">
         <PeriodDropdown value={period} onChange={(f, t) => setPeriod({ from: f, to: t })} />
       </div>
 
@@ -291,7 +288,7 @@ export function InventoryTab() {
               <h3 className="text-sm font-semibold">Stock by brand</h3>
               <p className="mt-0.5 text-xs text-muted-foreground">{byGroupMode === "qty" ? "Qty in mixed units" : "Retail value"}</p>
             </div>
-            <div className="flex gap-1 rounded-md border border-border bg-card p-0.5 text-xs">
+            <div className="flex gap-1 rounded-md border border-border bg-muted p-0.5 text-xs">
               {(["value", "qty"] as const).map((mode) => (
                 <Button
                   key={mode}
@@ -299,7 +296,7 @@ export function InventoryTab() {
                   size="xs"
                   onClick={() => setByGroupMode(mode)}
                   aria-pressed={byGroupMode === mode}
-                  className={byGroupMode === mode ? "bg-primary text-primary-foreground hover:bg-primary/80" : "text-muted-foreground"}
+                  className={byGroupMode === mode ? "bg-primary text-primary-foreground shadow-sm hover:bg-primary/80" : "text-muted-foreground hover:text-foreground"}
                 >
                   {mode === "value" ? "Value" : "Qty"}
                 </Button>

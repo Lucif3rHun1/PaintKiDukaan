@@ -1,0 +1,9 @@
+{
+  "score": 94,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Sales list: summary strip, kind filter chips, search, 2 rows (FBill+Bill) with chips Paid/FBill, row menus. No truncation.",
+  "screenshot": "/tmp/pkb-vis/page-sales-dark.png"
+}

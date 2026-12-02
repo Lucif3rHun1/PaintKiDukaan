@@ -19,6 +19,7 @@ pub mod anti_vm;
 // NOT antitamper-gated: the persisted rollback check below is the one guard
 // here that a default shop build actually needs, and `antitamper` ships off.
 pub mod clock_guard;
+pub mod destructive_policy;
 pub mod dpapi_keystore;
 #[cfg(feature = "antitamper")]
 pub mod firewall;

@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Warning callout in red is intentional for emergency-PIN consequence"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Strength indicator, warning copy and Back/Continue hierarchy are clear."
+}

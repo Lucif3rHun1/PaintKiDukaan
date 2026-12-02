@@ -78,9 +78,7 @@ pub fn provision_decoy_db_impl(
         ));
     }
     let decoy_db_path = decoy_db_path(db_path);
-    let keystore_path = db_path.with_extension("keystore");
-
-    let conn = crate::commands::auth::open_keystore(&keystore_path)?;
+    let conn = crate::commands::auth::open_keystore_for_db_write(db_path)?;
 
     // Both PINs are validated before anything touches the filesystem. Rejecting
     // after the decoy DB was created left an orphan SQLCipher file keyed to a
@@ -96,7 +94,9 @@ pub fn provision_decoy_db_impl(
     remove_decoy_files(&decoy_db_path)?;
 
     {
-        let decoy_db = db::Db::open(&decoy_db_path, &dek_decoy)
+        // Explicit creation: a stale decoy is cleared just above, so this
+        // must be a fresh file — never an overwrite.
+        let decoy_db = db::Db::create_new(&decoy_db_path, &dek_decoy)
             .map_err(|e| AppError::Crypto(format!("decoy DB open: {e}")))?;
 
         decoy_db.with_conn(|conn: &rusqlite::Connection| {
@@ -180,8 +180,7 @@ pub fn provision_decoy_db_impl(
 /// decoy + duress rows with random PINs. The user should set their own
 /// decoy/duress PINs via settings after upgrade.
 pub fn migrate_single_to_pde(db_path: &Path) -> Result<(), AppError> {
-    let keystore_path = db_path.with_extension("keystore");
-    let conn = crate::commands::auth::open_keystore(&keystore_path)?;
+    let conn = crate::commands::auth::open_keystore_for_db_write(db_path)?;
 
     let existing = keywrap::read_all(&conn)?;
     if existing
@@ -244,8 +243,7 @@ pub fn migrate_single_to_pde(db_path: &Path) -> Result<(), AppError> {
 pub async fn disable_pde(state: State<'_, AppState>) -> Result<(), AppError> {
     ipc_auth::authorize("disable_pde", state.inner())?;
     let db_path = state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?.clone().ok_or(AppError::NoDb)?;
-    let keystore_path = db_path.with_extension("keystore");
-    let conn = crate::commands::auth::open_keystore(&keystore_path)?;
+    let conn = crate::commands::auth::open_keystore_for_db_write(db_path.as_path())?;
     keywrap::delete_by_role(&conn, PinRole::Decoy)?;
     keywrap::delete_by_role(&conn, PinRole::Duress)?;
     conn.close()?;
@@ -286,8 +284,7 @@ pub fn get_pde_status(state: State<'_, AppState>) -> Result<PdeStatus, AppError>
         .unwrap()
         .clone()
         .ok_or(AppError::NoDb)?;
-    let keystore_path = db_path.with_extension("keystore");
-    let conn = crate::commands::auth::open_keystore(&keystore_path)?;
+    let conn = crate::commands::auth::open_keystore_for_db_read(db_path.as_path())?;
     let rows = keywrap::read_all(&conn)?;
 
     let has_decoy = rows.iter().any(|r| r.role == PinRole::Decoy);
@@ -334,8 +331,7 @@ pub fn change_decoy_pin(
         .unwrap()
         .clone()
         .ok_or(AppError::NoDb)?;
-    let keystore_path = db_path.with_extension("keystore");
-    let conn = crate::commands::auth::open_keystore(&keystore_path)?;
+    let conn = crate::commands::auth::open_keystore_for_db_write(db_path.as_path())?;
 
     let real_row = keywrap::read_by_role(&conn, PinRole::Real)?;
     let _ = keywrap::unwrap_with_pin(&real_row, &current_real_pin)?;
@@ -367,8 +363,7 @@ pub fn change_duress_pin(
         .unwrap()
         .clone()
         .ok_or(AppError::NoDb)?;
-    let keystore_path = db_path.with_extension("keystore");
-    let conn = crate::commands::auth::open_keystore(&keystore_path)?;
+    let conn = crate::commands::auth::open_keystore_for_db_write(db_path.as_path())?;
 
     let real_row = keywrap::read_by_role(&conn, PinRole::Real)?;
     let _ = keywrap::unwrap_with_pin(&real_row, &current_real_pin)?;

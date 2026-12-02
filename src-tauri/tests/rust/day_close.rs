@@ -5,7 +5,6 @@
 //! a real SQLCipher database with the production `schema_final` applied —
 //! see `common.rs` for the shared fixture.
 
-
 use crate::common::*;
 use paintkiduakan_lib::commands::day_close::{
     self, cash_sales_all_users_for, last_opening_shop, trigger_day_close_shop, DayCloseError,
@@ -131,9 +130,7 @@ fn trigger_day_close_writes_one_row_per_day_location() {
     .expect("sale upi");
 
     // Close with opening 500, no in/out, count = opening 500 + 300 cash = 800.
-    let id = trigger_day_close_shop(&fx.db, close_day(TEST_DAY, 500, 800),
-    )
-    .expect("day close");
+    let id = trigger_day_close_shop(&fx.db, close_day(TEST_DAY, 500, 800)).expect("day close");
     assert_eq!(id, 1);
 
     let row = day_close_for(&fx.db, TEST_DAY, LOCATION_ID)
@@ -167,18 +164,17 @@ fn trigger_day_close_double_close_rejected_with_conflict() {
     )
     .expect("sale");
 
-    let _ = trigger_day_close_shop(&fx.db, close_day(TEST_DAY, 0, 100),
-    )
-    .expect("first close");
-    let res = trigger_day_close_shop(&fx.db, close_day(TEST_DAY, 0, 100),
-    );
+    let _ = trigger_day_close_shop(&fx.db, close_day(TEST_DAY, 0, 100)).expect("first close");
+    let res = trigger_day_close_shop(&fx.db, close_day(TEST_DAY, 0, 100));
     assert!(matches!(res, Err(DayCloseError::AlreadyClosed { .. })));
 }
 
 #[test]
 fn trigger_day_close_rejects_invalid_inputs() {
     let fx = setup();
-    let bad_opening = trigger_day_close_shop(&fx.db, day_close::NewDayClose {
+    let bad_opening = trigger_day_close_shop(
+        &fx.db,
+        day_close::NewDayClose {
             date: Some(TEST_DAY.into()),
             opening_cash: -1,
             cash_in: 0,
@@ -186,11 +182,14 @@ fn trigger_day_close_rejects_invalid_inputs() {
             counted_cash: 0,
             notes: None,
             backup_decision: "fresh".into(),
+            backup_passphrase: None,
         },
     );
     assert!(matches!(bad_opening, Err(DayCloseError::BadOpening)));
 
-    let bad_counted = trigger_day_close_shop(&fx.db, day_close::NewDayClose {
+    let bad_counted = trigger_day_close_shop(
+        &fx.db,
+        day_close::NewDayClose {
             date: Some(TEST_DAY.into()),
             opening_cash: 0,
             cash_in: 0,
@@ -198,11 +197,14 @@ fn trigger_day_close_rejects_invalid_inputs() {
             counted_cash: -10,
             notes: None,
             backup_decision: "fresh".into(),
+            backup_passphrase: None,
         },
     );
     assert!(matches!(bad_counted, Err(DayCloseError::BadCounted)));
 
-    let bad_decision = trigger_day_close_shop(&fx.db, day_close::NewDayClose {
+    let bad_decision = trigger_day_close_shop(
+        &fx.db,
+        day_close::NewDayClose {
             date: Some(TEST_DAY.into()),
             opening_cash: 0,
             cash_in: 0,
@@ -210,9 +212,13 @@ fn trigger_day_close_rejects_invalid_inputs() {
             counted_cash: 0,
             notes: None,
             backup_decision: "weird".into(),
+            backup_passphrase: None,
         },
     );
-    assert!(matches!(bad_decision, Err(DayCloseError::BadBackupDecision(_))));
+    assert!(matches!(
+        bad_decision,
+        Err(DayCloseError::BadBackupDecision(_))
+    ));
 }
 
 #[test]
@@ -234,7 +240,9 @@ fn trigger_day_close_carries_over_opening_from_previous_close() {
     // literal 0 is honored (shops that bank the drawer nightly open at ₹0),
     // so `last_opening_shop` is what offers yesterday's actual to the operator.
     assert_eq!(last_opening_shop(&fx.db, TEST_DAY).expect("prefill"), 1000);
-    let id = trigger_day_close_shop(&fx.db, day_close::NewDayClose {
+    let id = trigger_day_close_shop(
+        &fx.db,
+        day_close::NewDayClose {
             date: Some(TEST_DAY.into()),
             opening_cash: 1000,
             cash_in: 0,
@@ -242,6 +250,7 @@ fn trigger_day_close_carries_over_opening_from_previous_close() {
             counted_cash: 1000,
             notes: None,
             backup_decision: "fresh".into(),
+            backup_passphrase: None,
         },
     )
     .expect("today close");
@@ -291,7 +300,9 @@ fn finalize_sale_to_close_day_chain_sums_today_sales_in_paise() {
     )
     .expect("sale 2");
     // 3) Close the day.
-    let id = trigger_day_close_shop(&fx.db, day_close::NewDayClose {
+    let id = trigger_day_close_shop(
+        &fx.db,
+        day_close::NewDayClose {
             date: Some(TEST_DAY.into()),
             opening_cash: 1000,
             cash_in: 0,
@@ -299,6 +310,7 @@ fn finalize_sale_to_close_day_chain_sums_today_sales_in_paise() {
             counted_cash: 1100, // opening 1000 + 100 cash sales = 1100
             notes: Some("end of day".into()),
             backup_decision: "fresh".into(),
+            backup_passphrase: None,
         },
     )
     .expect("close");
@@ -306,7 +318,9 @@ fn finalize_sale_to_close_day_chain_sums_today_sales_in_paise() {
 
     // 4) Verify the day-close row reflects the cash portion of today's
     //    sales (₹100 cash), the upi portion (₹200), and the variance.
-    let row = day_close_for(&fx.db, TEST_DAY, LOCATION_ID).expect("row").clone();
+    let row = day_close_for(&fx.db, TEST_DAY, LOCATION_ID)
+        .expect("row")
+        .clone();
     assert_eq!(row.cash_sales_paise, 100);
     assert_eq!(row.upi_sales_paise, 200);
     assert_eq!(row.actual_cash_paise, 1100);
@@ -315,7 +329,6 @@ fn finalize_sale_to_close_day_chain_sums_today_sales_in_paise() {
     // 5) Sanity: the sale number on s1 follows the global sequence.
     let _ = sale_no(&fx.db, s1);
 }
-
 
 // ---- one drawer (Q18): every close is a shop close -------------------------
 

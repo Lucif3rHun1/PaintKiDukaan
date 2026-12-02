@@ -1,0 +1,14 @@
+{
+  "score": 80,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Items rows not rendered (provisional, verify) (-6)",
+    "'New item F6' badge clipped (-4)"
+  ],
+  "suggestions": [
+    "Verify rows in Tauri",
+    "Badge padding"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 1280 dark JSON. Baseline 90. Segmented filter and selects follow dark tokens. Deductions -10."
+}

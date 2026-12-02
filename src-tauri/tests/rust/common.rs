@@ -187,9 +187,11 @@ fn seed_vendor(db: &Db) {
         .expect("seed vendor");
     });
     let id: i64 = db.with_raw(|c| {
-        c.query_row("SELECT id FROM vendors WHERE name = 'Acme Paints'", [], |r| {
-            r.get(0)
-        })
+        c.query_row(
+            "SELECT id FROM vendors WHERE name = 'Acme Paints'",
+            [],
+            |r| r.get(0),
+        )
         .expect("vendor id")
     });
     assert_eq!(id, VENDOR_ID, "vendor id drift broke fixture");
@@ -302,6 +304,7 @@ pub fn close_day(date: &str, opening: i64, counted: i64) -> NewDayClose {
         counted_cash: counted,
         notes: None,
         backup_decision: "fresh".into(),
+        backup_passphrase: None,
     }
 }
 
@@ -334,7 +337,11 @@ pub fn stock_qty(db: &Db, item_id: i64, location_id: i64) -> f64 {
 
 /// Read the latest day_close row for a `(day, location_id)`. Returns
 /// `None` if no close exists yet.
-pub fn day_close_for(db: &Db, day: &str, location_id: i64) -> Option<paintkiduakan_lib::commands::day_close::DayClose> {
+pub fn day_close_for(
+    db: &Db,
+    day: &str,
+    location_id: i64,
+) -> Option<paintkiduakan_lib::commands::day_close::DayClose> {
     use paintkiduakan_lib::commands::day_close::DayClose;
     db.with_raw(|c| {
         c.query_row(
@@ -448,7 +455,10 @@ pub fn customer_outstanding_in_db(db: &Db, customer_id: i64) -> i64 {
 }
 
 // Re-export the AppError matcher to keep the call sites readable.
-pub fn assert_app_error<T: std::fmt::Debug>(result: AppResult<T>, matcher: impl Fn(&AppError) -> bool) {
+pub fn assert_app_error<T: std::fmt::Debug>(
+    result: AppResult<T>,
+    matcher: impl Fn(&AppError) -> bool,
+) {
     match result {
         Ok(value) => panic!(
             "expected AppError, got Ok({value:?}) — test asserted on a happy path but the code returned success"
@@ -472,11 +482,7 @@ pub fn assert_app_error_msg<T: std::fmt::Debug>(result: AppResult<T>, expected_m
 // ---- Vendor payments ------------------------------------------------------
 
 /// Record a vendor payment, returning the new outstanding.
-pub fn record_vendor_payment_impl(
-    db: &Db,
-    user: &User,
-    payload: VendorPayment,
-) -> AppResult<i64> {
+pub fn record_vendor_payment_impl(db: &Db, user: &User, payload: VendorPayment) -> AppResult<i64> {
     paintkiduakan_lib::commands::vendor_ledger::record_vendor_payment_impl(db, user, payload)
         .map(|o| o.outstanding)
 }

@@ -1,0 +1,9 @@
+{
+  "score": 95,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "Stock light: metric cards, empty states and tables clean; value bar and badges consistent with dark.",
+  "screenshot": "/tmp/pkb-vis/dashboard-stock-light.png"
+}

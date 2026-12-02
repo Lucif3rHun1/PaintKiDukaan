@@ -38,6 +38,13 @@ const FRONTEND_OPS: Record<string, AclRole | undefined> = {
  *
  * Returns `false` for null/undefined roles and for unknown ops (default-deny,
  * matching `authorize` in ipc_auth.rs).
+ *
+ * Naming seam (ISSUE-02): op keys are the exact generated ACL names. A bare
+ * name without its `cmd_` prefix is a *different, unknown* key and denies
+ * even for owner — safe direction, but confusing at the call site. Callers
+ * must pass the full command name (e.g. `cmd_list_day_close_paged`, not
+ * `list_day_close_paged`); no alias map is kept, so a typo fails closed
+ * instead of silently granting.
  */
 export function canDo(role: Role | null | undefined, op: string): boolean {
   // `op` is a runtime string, so the lookup really can miss even though the

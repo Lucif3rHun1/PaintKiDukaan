@@ -114,8 +114,16 @@ export function TrendChartCard({ sales, purchases, labels = [], height = 96 }: T
                 axisLine={false}
                 tickLine={false}
                 interval="preserveStartEnd"
+                minTickGap={24}
               />
-              <YAxis hide domain={["auto", "auto"]} />
+              <YAxis
+                width={44}
+                tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
+                tickFormatter={(v: number) => formatRupeesCompact(Number(v))}
+                axisLine={false}
+                tickLine={false}
+                domain={["auto", "auto"]}
+              />
               <Tooltip
                 contentStyle={{
                   fontSize: 12,
@@ -148,8 +156,9 @@ export function TrendChartCard({ sales, purchases, labels = [], height = 96 }: T
                 type="monotone"
                 dataKey="purchases"
                 name="Purchases"
-                stroke="hsl(var(--info))"
+                stroke="hsl(var(--muted-foreground))"
                 strokeWidth={2}
+                strokeDasharray="6 4"
                 dot={false}
                 isAnimationActive={false}
                 connectNulls={false}
@@ -162,7 +171,7 @@ export function TrendChartCard({ sales, purchases, labels = [], height = 96 }: T
                   stroke="hsl(var(--primary))"
                   strokeWidth={2}
                   strokeDasharray="5 5"
-                  strokeOpacity={0.55}
+                  strokeOpacity={0.5}
                   dot={false}
                   isAnimationActive={false}
                   connectNulls={false}

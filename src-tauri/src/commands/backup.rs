@@ -6,22 +6,42 @@
 
 use std::path::PathBuf;
 
+use tauri::Manager;
+
+use base64::Engine as _;
 use chrono::Utc;
-use tauri::{Manager, State};
-use tempfile::NamedTempFile;
+use tauri::State;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backup::{
-    scheduler,
-    atomic_swap, decrypt_and_verify, encrypt_snapshot, list_backup_targets, snapshot, BackupError,
-    BackupMetadata, BackupTarget, TestRestoreResult,
+    list_backup_targets, scheduler, BackupError, BackupMetadata, BackupTarget, TestRestoreResult,
 };
-use crate::commands::auth::AppState;
-use crate::commands::recovery::wipe_existing_setup;
-use crate::obs;
+use crate::backup_v2::journal::{
+    self, journal_path_for, Fx, Journal, Outcome, PrepareSpec, RestoreMode,
+};
+use crate::backup_v2::{
+    acquire_operation, archive_filename, open_archive, seal_archive, validate_passphrase,
+    BackupOpPermit, CodecError, Counts, Dek, Pkb2Meta, RecoveryWrap, APP_ID, KDF_M_KIB, KDF_P,
+    KDF_T, MAX_DB_LEN,
+};
+use crate::commands::auth::{
+    verify_owner_pin as auth_verify_owner_pin, AppState,
+};
+use crate::crypto::kdf::{self, KdfParams};
+use crate::crypto::wrap::wrap_dek;
+use crate::db::keywrap::{self, KeywrapRow, PinRole};
+use crate::db::SCHEMA_ID_CURRENT;
 use crate::security::ipc_auth;
 
 const PKB1_MAGIC: &[u8; 4] = b"PKB1";
+const PKB2_MAGIC: &[u8; 4] = b"PKB2";
+
+/// Legacy v1 refusal (D4): v1 archives stay on disk but are never consumed.
+fn legacy_v1_refusal(what: &str) -> String {
+    format!(
+        "{what} failed: v1 backup not supported here — pick a v2 backup. Nothing was changed."
+    )
+}
 
 /// Canonicalise a caller-supplied envelope path.
 ///
@@ -40,18 +60,17 @@ fn canonicalize_and_validate_path(raw: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-fn validate_envelope_magic(path: &std::path::Path) -> Result<(), String> {
+fn validate_envelope_magic(path: &std::path::Path, what: &str) -> Result<(), String> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read envelope: {e}"))?;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{what} failed: cannot read envelope: {e}"))?;
     let mut header = [0u8; 8];
     file.read_exact(&mut header)
-        .map_err(|_| "envelope too small to contain header bytes".to_string())?;
-    if &header[0..4] != PKB1_MAGIC {
-        return Err("invalid envelope: bad magic bytes".into());
+        .map_err(|_| format!("{what} failed: envelope too small"))?;
+    if &header[0..4] == PKB1_MAGIC {
+        return Err(legacy_v1_refusal(what));
     }
-    let version = u16::from_be_bytes([header[4], header[5]]);
-    if version == 0 || version > 10 {
-        return Err(format!("invalid envelope: unsupported version {version}"));
+    if &header[0..4] != PKB2_MAGIC {
+        return Err(format!("{what} failed: bad magic bytes"));
     }
     Ok(())
 }
@@ -76,11 +95,17 @@ pub struct BackupStatus {
     /// the recovery passphrase is not in memory, so this is how an overdue
     /// backup reaches the shop owner.
     pub is_due: bool,
-    /// Whether the last backup this session was keyed with the recovery
-    /// passphrase (`Some(true)` — portable, opens anywhere) or with the
-    /// SQLCipher DEK fallback (`Some(false)` — machine-bound). `None` when
-    /// no backup has run since the app started.
+    /// Whether the last backup this session was keyed with a portable PKB2
+    /// passphrase (`Some(true)` — opens anywhere the phrase goes) or with a
+    /// legacy machine-bound key (`Some(false)`). `None` when no backup has run
+    /// since the app started. Every v2 archive seals the DEK inside the AEAD,
+    /// so every v2 backup is portable.
     pub last_backup_portable: Option<bool>,
+    /// Why automatic backups are PAUSED and visible instead of silently
+    /// skipped: `Some(reason)` names what the scheduler waits for (owner
+    /// sign-in, backup phrase). `None` while a RAM credential and an owner
+    /// session make scheduled creation possible. Never carries a phrase.
+    pub paused_reason: Option<String>,
 }
 
 /// Backup knobs read from the `settings` singleton row.
@@ -160,186 +185,1053 @@ fn err_str(e: BackupError) -> String {
 
 /// List available backup targets.
 #[tauri::command(rename_all = "snake_case")]
-pub fn list_targets(state: State<'_, AppState>) -> Result<Vec<BackupTarget>, String> {
-    if let Err(e) = ipc_auth::authorize_err("list_targets", state.inner()) {
+pub fn list_targets(state: State<'_, AppState>) -> Result<Vec<BackupTarget>, String> {    if let Err(e) = ipc_auth::authorize_err("list_targets", state.inner()) {
         return Err(e.to_string());
     }
     list_backup_targets().map_err(err_str)
 }
 
-/// Core backup work — no `state.db` lock held, so it's safe to call from
-/// inside other Tauri commands (e.g. `cmd_trigger_day_close` before the day
-/// close INSERT).
-pub(crate) fn do_backup<R: tauri::Runtime>(
-    state: &AppState,
-    app: &tauri::AppHandle<R>,
-    passphrase_override: Option<String>,
-) -> Result<BackupMetadata, String> {
-    let mut keyed_with_passphrase = true;
-    let mut passphrase = match passphrase_override
-        .filter(|p| !p.is_empty())
-        .map(Zeroizing::new)
+/// Owner witness threaded through every creation path (manual, day-close,
+/// scheduled) so no caller skips the authorized-session gate. Built ONLY from
+/// a live owner session — never from a bare PIN or a stored secret.
+#[derive(Clone, Debug)]
+pub(crate) struct OwnerWitness {
+    pub user_id: i64,
+}
+
+/// Authorize `backup_now` and bind the live owner session. Runs BEFORE any
+/// file access, snapshot cost or KDF. The staff role is known (owner-only
+/// ACL), so any non-owner session refuses here.
+fn authorize_owner_session(state: &AppState) -> Result<OwnerWitness, String> {
+    ipc_auth::authorize_err("backup_now", state)
+        .map_err(|e| format!("backup failed: {e}"))?;
+    let session = state
+        .session
+        .lock()
+        .map_err(|e| format!("lock poisoned: {e}"))?;
+    match session.as_ref() {
+        Some(u) if u.is_active && u.role == "owner" => Ok(OwnerWitness {
+            user_id: u.id,
+        }),
+        _ => Err("backup failed: owner session required".into()),
+    }
+}
+
+/// Re-check the session still belongs to the same owner after any expensive
+/// step (epoch recheck): a lock, logout or role change in between refuses the
+/// write instead of sealing under a stale witness.
+fn recheck_witness(state: &AppState, witness: &OwnerWitness) -> Result<(), String> {
+    let session = state
+        .session
+        .lock()
+        .map_err(|e| format!("lock poisoned: {e}"))?;
+    match session.as_ref() {
+        Some(u) if u.is_active && u.role == "owner" && u.id == witness.user_id => Ok(()),
+        _ => Err("backup failed: owner session changed".into()),
+    }
+}
+
+/// Owner-credential failures map to stable strings: no raw SQL, no keystore
+/// internals, no lockout timestamps cross the IPC boundary.
+fn owner_err(e: crate::AppError) -> String {
+    match e {
+        crate::AppError::WrongPin => "backup failed: incorrect owner PIN".into(),
+        crate::AppError::LockedOut { .. } => {
+            "backup failed: too many wrong PINs — locked out, try again later".into()
+        }
+        crate::AppError::InvalidPinFormat => "backup failed: invalid owner PIN format".into(),
+        _ => "backup failed: owner verification failed".into(),
+    }
+}
+
+fn codec_err(e: CodecError) -> String {
+    match e {
+        CodecError::Busy => "backup failed: another backup is already running".into(),
+        CodecError::TooLarge => "backup failed: database too large".into(),
+        CodecError::KdfProfile => "backup failed: unsupported kdf profile".into(),
+        _ => "backup failed: archive error".into(),
+    }
+}
+
+/// Typed BACKUP phrase gates (PLAN caps, cheap scalar checks BEFORE any KDF,
+/// snapshot or allocation). 12–1024 scalar/UTF-8-byte window per the codec;
+/// distinct from the owner RECOVERY secret by policy (D1).
+fn check_backup_phrase(p: &str) -> Result<(), String> {
+    match validate_passphrase(p) {
+        Ok(()) => Ok(()),
+        Err(CodecError::Invalid("passphrase too short")) => {
+            Err("backup failed: backup phrase must be at least 12 characters".into())
+        }
+        Err(CodecError::Invalid("passphrase too long")) => {
+            Err("backup failed: backup phrase too long".into())
+        }
+        Err(e) => Err(codec_err(e)),
+    }
+}
+
+/// RAM credential backing scheduled creation: the typed backup cache first,
+/// the in-memory recovery phrase only if factually present (D1 — never
+/// persisted, never copied between the two fields).
+pub(crate) fn ram_backup_credential(state: &AppState) -> Option<Zeroizing<String>> {
+    if let Ok(g) = state.backup_passphrase.lock() {
+        if let Some(p) = g.clone() {
+            return Some(p);
+        }
+    }
+    state
+        .recovery_passphrase
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+/// Exact META the archive carries. Every field is read from the SOURCE that
+/// the staged copy is verified against — never typed by the caller.
+fn collect_meta(
+    db: &crate::db::Db,
+    shop_name: String,
+    owner_label: String,
+    keywrap: &crate::db::keywrap::KeywrapRow,
+) -> Result<Pkb2Meta, String> {
+    let params: KdfParams =
+        serde_json::from_slice(&keywrap.rec_params).map_err(|_| "backup failed: keywrap unreadable")?;
+    if params.m_cost_kib != KDF_M_KIB || params.t_cost != KDF_T || params.p_cost != KDF_P {
+        return Err(codec_err(CodecError::KdfProfile));
+    }
+    // Pre-KDF structural shape: the codec re-validates, this fails before cost.
+    if !(16..=64).contains(&keywrap.rec_salt.len())
+        || !(16..=64).contains(&keywrap.backup_salt.len())
+        || !(28..=128).contains(&keywrap.rec_wrapped_dek.len())
     {
-        Some(p) => p,
-        None => {
-            // Try in-memory recovery passphrase first (set during onboarding
-            // or via Settings → System → Change recovery passphrase).
-            let from_state = state
-                .recovery_passphrase
-                .lock()
-                .map_err(|e| format!("backup failed: recovery-passphrase mutex poisoned: {e}"))?
-                .clone();
-            match from_state {
-                Some(p) => p,
-                None => {
-                    keyed_with_passphrase = false;
-                    // Fallback: the passphrase is an in-memory-only field that
-                    // isn't persisted to disk. After an app restart it's None
-                    // unless the user re-enters it. Use the DEK (available after
-                    // unlock) so backup doesn't fail silently after restart.
-                    let db_guard =
-                        state.db.lock().map_err(|e| format!("lock poisoned: {e}"))?;
-                    let db = db_guard
-                        .as_ref()
-                        .ok_or_else(|| "backup failed: database not unlocked".to_string())?;
-                    let dek_hex: String =
-                        db.dek().iter().map(|b| format!("{:02x}", b)).collect();
-                    Zeroizing::new(dek_hex)
-                }
+        return Err("backup failed: keywrap unreadable".into());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let counts: Counts = db
+        .with_conn(|c| -> Result<Counts, rusqlite::Error> {
+            let n = |t: &str| -> Result<u64, rusqlite::Error> {
+                Ok(c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })? as u64)
+            };
+            Ok(Counts {
+                items: n("items")?,
+                sales: n("sales")?,
+                customers: n("customers")?,
+                vendors: n("vendors")?,
+                users: n("users")?,
+            })
+        })
+        .map_err(|_| "backup failed: database unreadable")?;
+    let domain_hash_b64 = b64.encode(domain_hash(
+        &owner_label,
+        &shop_name,
+        &counts,
+        &keywrap.rec_wrapped_dek,
+    ));
+    let meta = Pkb2Meta {
+        shop_name,
+        owner_label,
+        schema_id: SCHEMA_ID_CURRENT.into(),
+        counts,
+        recovery: RecoveryWrap {
+            salt_b64: b64.encode(&keywrap.rec_salt),
+            backup_salt_b64: b64.encode(&keywrap.backup_salt),
+            m_kib: params.m_cost_kib,
+            t: params.t_cost,
+            p: params.p_cost,
+            wrapped_dek_b64: b64.encode(&keywrap.rec_wrapped_dek),
+            wrap_version: keywrap.version.to_string(),
+            created_ms: Utc::now().timestamp_millis(),
+        },
+        domain_hash_b64,
+    };
+    meta.validate()
+        .map_err(|_| "backup failed: invalid backup metadata")?;
+    Ok(meta)
+}
+
+// ponytail: domain_hash binds META to the exact source rows it was built
+// from (shop + owner + counts + wrapped source key). Splice check only.
+
+fn domain_hash(owner_label: &str, shop_name: &str, counts: &Counts, wrapped_dek: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    let mut h = sha2::Sha256::new();
+    h.update(b"pkb2-domain-v1|");
+    h.update(APP_ID.as_bytes());
+    h.update(b"|");
+    h.update(SCHEMA_ID_CURRENT.as_bytes());
+    h.update(b"|");
+    h.update(shop_name.as_bytes());
+    h.update(b"|");
+    h.update(owner_label.as_bytes());
+    h.update(b"|");
+    h.update(counts.items.to_le_bytes());
+    h.update(counts.sales.to_le_bytes());
+    h.update(counts.customers.to_le_bytes());
+    h.update(counts.vendors.to_le_bytes());
+    h.update(counts.users.to_le_bytes());
+    h.update(b"|");
+    h.update(wrapped_dek);
+    h.finalize().into()
+}
+/// Owned inputs for the blocking seal phase. Built synchronously with only
+/// short lock holds; the heavy SQLCipher/KDF/stream work moves into
+/// `spawn_blocking` with these values and NEVER holds `state.db` across await.
+struct BackupPlan {
+    db_path: PathBuf,
+    dek: Zeroizing<[u8; 32]>,
+    meta: Pkb2Meta,
+    dest_dir: PathBuf,
+}
+
+/// Snapshot state under short locks, then release BEFORE any untrusted-cost
+/// work: source path from `state.db_path` (the real derived path, never the
+/// legacy name), DEK copy from the unlocked `Db`, META from the live rows.
+/// No `state.db` guard is held on return.
+fn plan_backup(state: &AppState, witness: &OwnerWitness) -> Result<BackupPlan, String> {
+    recheck_witness(state, witness)?;
+    let db_path = state
+        .db_path
+        .lock()
+        .map_err(|e| format!("lock poisoned: {e}"))?
+        .clone()
+        .ok_or_else(|| "backup failed: database not configured".to_string())?;
+    if !db_path.is_file() {
+        return Err("backup failed: no live database to back up".into());
+    }
+    // Short scoped reads: DEK copy + shop/owner identity. Guards drop here.
+    let (dek, shop_name, owner_label) = {
+        let guard = state
+            .db
+            .lock()
+            .map_err(|e| format!("lock poisoned: {e}"))?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| "backup failed: database not unlocked".to_string())?;
+        let dek: Zeroizing<[u8; 32]> = Zeroizing::new(*db.dek());
+        let (shop_name, owners): (String, Vec<(i64, String)>) = db
+            .with_conn(|c| -> Result<(String, Vec<(i64, String)>), rusqlite::Error> {
+                let shop: String =
+                    c.query_row("SELECT shop_name FROM settings WHERE id = 1", [], |r| r.get(0))?;
+                let mut stmt = c.prepare(
+                    "SELECT id, name FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id",
+                )?;
+                let owners = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((shop, owners))
+            })
+            .map_err(|_| "backup failed: database unreadable")?;
+        // Exactly one active owner must own the archive: ambiguous or missing
+        // owner identity refuses instead of binding META to the wrong name.
+        if owners.len() != 1 {
+            return Err("backup failed: owner identity ambiguous".into());
+        }
+        let (_, owner_name) = &owners[0];
+        if owner_name.trim().is_empty() {
+            return Err("backup failed: owner identity ambiguous".into());
+        }
+        (dek, shop_name, owner_name.clone())
+    };
+    // Keystore row: separate file, no db-mutex interplay. The ORIGINAL
+    // recovery wrap travels in META (fresh-portable), never caller DEK material.
+    let keywrap = crate::commands::auth::read_keywrap_from_keystore(&db_path)
+        .map_err(|_| "backup failed: keywrap unreadable")?;
+    if keywrap.role != crate::db::keywrap::PinRole::Real {
+        return Err("backup failed: keywrap unreadable".into());
+    }
+    let targets = list_backup_targets().map_err(err_str)?;
+    let dest_dir = targets
+        .into_iter()
+        .find(|t| t.available)
+        .map(|t| PathBuf::from(t.path))
+        .ok_or_else(|| "backup failed: no available backup target".to_string())?;
+    // META counts are read inside collect_meta; the archived shop/owner names
+    // must match the rows the staged copy is verified against below.
+    let meta = {
+        let guard = state
+            .db
+            .lock()
+            .map_err(|e| format!("lock poisoned: {e}"))?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| "backup failed: database not unlocked".to_string())?;
+        collect_meta(db, shop_name, owner_label, &keywrap)?
+    };
+    Ok(BackupPlan {
+        db_path,
+        dek,
+        meta,
+        dest_dir,
+    })
+}
+
+/// Blocking phase: keyed snapshot → staged verify → PKB2 seal → `create_new`
+/// publish. Runs inside `spawn_blocking` holding the single `BackupOpPermit`
+/// for the whole operation. Stable strings only — no paths, SQL or KDF text.
+fn run_backup_blocking(
+    plan: BackupPlan,
+    phrase: Zeroizing<String>,
+    _permit: BackupOpPermit,
+) -> Result<BackupMetadata, String> {
+    let result = (|| -> Result<BackupMetadata, String> {
+        std::fs::create_dir_all(&plan.dest_dir).map_err(|_| "backup failed: target unwritable")?;
+        // Single deref of the protected DEK; every keyed open below borrows this.
+        let dek: &[u8; 32] = &plan.dek;
+        // Staged DB stays SQLCipher-encrypted (same DEK both sides), 0600 in
+        // a 0700 stage dir; a crash never leaves plaintext in the target dir.
+        let stage = tempfile::Builder::new()
+            .prefix("pkb2-stage-")
+            .tempdir()
+            .map_err(|_| "backup failed: snapshot failed")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(stage.path(), std::fs::Permissions::from_mode(0o700));
+        }
+        let staged = stage.path().join("stage.db");
+        crate::backup::snapshot::snapshot_via_backup_api_with_keys(
+            &plan.db_path,
+            Some(dek),
+            &staged,
+            Some(dek),
+        )
+        .map_err(|_| "backup failed: snapshot failed")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600));
+        }
+        let staged_len = std::fs::metadata(&staged)
+            .map_err(|_| "backup failed: snapshot failed")?
+            .len();
+        if staged_len == 0 || staged_len > MAX_DB_LEN {
+            return Err("backup failed: snapshot failed".into());
+        }
+        // Staged verify BEFORE seal: keyed open (baseline schema enforced by
+        // `open_existing`), counts match META, quick_check ok, domain splice
+        // check recomputed from the staged rows equals the sealed META.
+        {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let staged_db = crate::db::Db::open_existing(&staged, dek)
+                .map_err(|_| "backup failed: staged database unreadable")?;
+            let ok = staged_db
+                .with_raw(|c| -> Result<bool, rusqlite::Error> {
+                    let n = |t: &str| -> Result<u64, rusqlite::Error> {
+                        Ok(c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| {
+                            r.get::<_, i64>(0)
+                        })? as u64)
+                    };
+                    let counts = Counts {
+                        items: n("items")?,
+                        sales: n("sales")?,
+                        customers: n("customers")?,
+                        vendors: n("vendors")?,
+                        users: n("users")?,
+                    };
+                    if counts != plan.meta.counts {
+                        return Ok(false);
+                    }
+                    let shop: String =
+                        c.query_row("SELECT shop_name FROM settings WHERE id = 1", [], |r| {
+                            r.get(0)
+                        })?;
+                    let owner: String = c.query_row(
+                        "SELECT name FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    if shop != plan.meta.shop_name || owner != plan.meta.owner_label {
+                        return Ok(false);
+                    }
+                    let wrapped: Vec<u8> = b64
+                        .decode(&plan.meta.recovery.wrapped_dek_b64)
+                        .map_err(|_| rusqlite::Error::InvalidParameterName("wrap".into()))?;
+                    if b64.encode(domain_hash(&owner, &shop, &counts, &wrapped))
+                        != plan.meta.domain_hash_b64
+                    {
+                        return Ok(false);
+                    }
+                    let qc: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+                    Ok(qc.eq_ignore_ascii_case("ok"))
+                })
+                .unwrap_or(false);
+            drop(staged_db);
+            if !ok {
+                return Err("backup failed: staged database inconsistent".into());
             }
         }
-    };
-
-    let result = (|| -> Result<BackupMetadata, String> {
-        let targets = list_backup_targets().map_err(err_str)?;
-        let target = targets
-            .into_iter()
-            .find(|t| t.available)
-            .ok_or_else(|| "backup failed: no available backup target".to_string())?;
-
-        let live_db = resolve_live_db_path(app);
-        if !live_db.exists() {
-            return Err("backup failed: no live database to back up".into());
-        }
-
-        let target_dir = PathBuf::from(target.path);
-        std::fs::create_dir_all(&target_dir).map_err(|e| err_str(BackupError::Io(e)))?;
-
-        let timestamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
-        let envelope_path = target_dir.join(format!("paintkiduakan-{timestamp}.pkb1"));
-
-        // Snapshot into the OS temporary directory so a crash never leaves a
-        // plaintext copy inside the backup target folder.
-        let temp_snapshot = NamedTempFile::new().map_err(|e| err_str(BackupError::Io(e)))?;
-        let temp_path = temp_snapshot.path().to_path_buf();
-
-        // Read DEK from AppState.db so the snapshot is encrypted at the
-        // SQLCipher level even when the recovery passphrase is missing.
-        // Propagate lock errors (poisoned mutex = another thread panicked)
-        // rather than silently degrading to a plaintext temp snapshot.
-        let dek: Option<[u8; 32]> = {
-            let guard = state
-                .db
-                .lock()
-                .map_err(|e| format!("backup failed: db mutex poisoned: {e}"))?;
-            let db = guard
-                .as_ref()
-                .ok_or_else(|| "backup failed: database not unlocked".to_string())?;
-            Some(*db.dek())
+        // Seal the staged bytes straight into a temp file beside the target,
+        // then `create_new`-publish under the canonical UUID name: never
+        // overwrite, fresh salt/prefix per archive inside the codec.
+        let tmp_out = plan.dest_dir.join(format!(
+            ".pkb2-seal-{}.tmp",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_out);
+        let receipt = {
+            let src = std::fs::File::open(&staged).map_err(|_| "backup failed: snapshot failed")?;
+            let dst = std::fs::File::create(&tmp_out).map_err(|_| "backup failed: target unwritable")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = dst.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            let dek = Dek::new(*plan.dek);
+            let r = seal_archive(&_permit, src, staged_len, &dek, &plan.meta, &phrase, dst)
+                .map_err(codec_err)?;
+            let f = std::fs::File::open(&tmp_out).map_err(|_| "backup failed: target unwritable")?;
+            f.sync_all().map_err(|_| "backup failed: target unwritable")?;
+            drop(f);
+            r
         };
-        snapshot::snapshot_via_backup_api(&live_db, dek.as_ref(), &temp_path).map_err(err_str)?;
-
-        let metadata = encrypt_snapshot(&temp_path, &envelope_path, &passphrase).map_err(err_str)?;
-
-        // Drop the tempfile handle so the OS removes the plaintext snapshot.
-        drop(temp_snapshot);
-        Ok(metadata)
-    })();
-
-    passphrase.zeroize();
-    if result.is_ok() {
-        if let Ok(mut g) = state.last_backup_portable.lock() {
-            *g = Some(keyed_with_passphrase);
+        let final_path = plan
+            .dest_dir
+            .join(archive_filename(&receipt.gen).map_err(codec_err)?);
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&tmp_out);
+            return Err("backup failed: archive exists".into());
         }
+        // Ciphertext hash over the sealed bytes (streamed, never whole-file).
+        let (size_bytes, sha_hex) = {
+            use sha2::Digest as _;
+            use std::io::Read as _;
+            let mut f =
+                std::fs::File::open(&tmp_out).map_err(|_| "backup failed: target unwritable")?;
+            let mut h = sha2::Sha256::new();
+            let mut buf = vec![0u8; 65536];
+            let mut total = 0u64;
+            loop {
+                let n = f.read(&mut buf).map_err(|_| "backup failed: target unwritable")?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                total += n as u64;
+            }
+            (total, hex::encode(h.finalize()))
+        };
+        std::fs::rename(&tmp_out, &final_path).map_err(|_| "backup failed: target unwritable")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(0o600));
+            if let Ok(d) = std::fs::File::open(&plan.dest_dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(BackupMetadata {
+            envelope_path: final_path.to_string_lossy().into_owned(),
+            size_bytes,
+            created_at_unix_ms: Utc::now().timestamp_millis(),
+            argon2_m_cost_kib: crate::backup::BACKUP_ARGON2_M_COST_KIB,
+            argon2_t_cost: crate::backup::BACKUP_ARGON2_T_COST,
+            argon2_p_cost: crate::backup::BACKUP_ARGON2_P_COST,
+            plaintext_db_len: receipt.plain_len,
+            ciphertext_sha256_hex: sha_hex,
+        })
+    })();
+    if result.is_err() {
+        // Best-effort: never leave a half-sealed temp beside the target.
+        let _ = std::fs::remove_file(plan.dest_dir.join(format!(".pkb2-seal-{}.tmp", std::process::id())));
     }
     result
 }
 
-/// Candidate envelope keys for a restore: what the caller just typed in the
-/// restore dialog first, then the same two `do_backup` picks from — the
-/// in-memory recovery passphrase, then the SQLCipher DEK hex it falls back to
-/// when the passphrase is not in memory (which is every day-close backup after
-/// an app restart).
-///
-/// The caller-supplied passphrase has to come first and has to exist at all:
-/// `state.recovery_passphrase` is in-memory only and is `None` after every
-/// restart, and on a replacement machine there is no DEK either, so it is the
-/// only key a portable envelope can ever be opened with.
-///
-/// RESIDUAL RISK: a DEK-keyed envelope is machine-bound. The DEK only exists
-/// on this machine, so such a backup will NOT open after a drive or machine
-/// replacement — exactly the disaster backups exist for. Only a
-/// passphrase-keyed backup is portable; `BackupStatus.last_backup_portable`
-/// surfaces which kind the last backup was.
-fn restore_key_candidates(state: &AppState, supplied: Option<String>) -> Vec<Zeroizing<String>> {
-    let mut keys: Vec<Zeroizing<String>> = Vec::new();
-    if let Some(p) = supplied.filter(|p| !p.is_empty()) {
-        keys.push(Zeroizing::new(p));
-    }
-    if let Ok(g) = state.recovery_passphrase.lock() {
-        if let Some(p) = g.clone() {
-            keys.push(p);
-        }
-    }
-    if let Ok(g) = state.db.lock() {
-        if let Some(db) = g.as_ref() {
-            keys.push(Zeroizing::new(
-                db.dek().iter().map(|b| format!("{:02x}", b)).collect::<String>(),
-            ));
-        }
-    }
-    keys
+/// Shared creation core behind manual, day-close and scheduled jobs: the
+/// caller proves an authorized owner session with `witness`, this rechecks it,
+/// acquires the single permit BEFORE any KDF/snapshot cost, snapshots state
+/// with short locks, then seals inside `spawn_blocking` with the permit held
+/// whole-operation and no `db` mutex awaited.
+pub(crate) async fn create_using_authorized_owner(
+    state: &AppState,
+    phrase: Zeroizing<String>,
+    witness: OwnerWitness,
+) -> Result<BackupMetadata, String> {
+    check_backup_phrase(&phrase)?;
+    // Acquire BEFORE verify-adjacent cost and all untrusted-cost work: one
+    // conflict error, no queue. Held across reauth/verify/commit.
+    let permit = acquire_operation().map_err(codec_err)?;
+    let plan = plan_backup(state, &witness)?;
+    // pass owned values into blocking; no state guard crosses the await.
+    let meta = tokio::task::spawn_blocking(move || run_backup_blocking(plan, phrase, permit))
+        .await
+        .map_err(|_| "backup failed: interrupted")??;
+    record_backup(state, meta.created_at_unix_ms);
+    // Cache the typed BACKUP phrase in RAM (own field — the recovery field is
+    // never overwritten with this different artifact) so scheduled jobs can
+    // seal without a fresh human phrase until Lock/restart.
+    Ok(meta)
 }
 
-/// Run `op` against each candidate key until one opens the envelope.
-fn with_restore_keys<T>(
-    state: &AppState,
-    supplied: Option<String>,
-    what: &str,
-    mut op: impl FnMut(&str) -> Result<T, BackupError>,
-) -> Result<T, String> {
-    let keys = restore_key_candidates(state, supplied);
-    let mut last: Option<BackupError> = None;
-    for key in &keys {
-        match op(key) {
-            Ok(v) => return Ok(v),
-            Err(e) => last = Some(e),
-        }
+/// Counter-aware owner-PIN check as its own command (PLAN §4.1): the
+/// existing-install restore dialog calls this first, then `restore`. Shares
+/// the session lockout budget with unlock — a wrong PIN counts here, not
+/// after IO. Owner ACL: only an owner session may even attempt the check.
+#[tauri::command(rename_all = "snake_case")]
+pub fn verify_owner_pin(state: State<'_, AppState>, pin: String) -> Result<(), String> {
+    if let Err(e) = ipc_auth::authorize_err("verify_owner_pin", state.inner()) {
+        return Err(e.to_string());
     }
-    Err(match last {
-        Some(e) => err_str(e),
-        None => format!("{what} failed: no recovery passphrase on file"),
+    let pin = Zeroizing::new(pin);
+    auth_verify_owner_pin(state.inner(), &pin).map_err(|e| match e {
+        crate::AppError::WrongPin => "incorrect owner PIN".into(),
+        crate::AppError::LockedOut { .. } => {
+            "too many wrong PINs — locked out, try again later".into()
+        }
+        crate::AppError::InvalidPinFormat => "invalid owner PIN format".into(),
+        _ => "owner verification failed".into(),
     })
 }
 
-/// Create a new `.pkb1` backup of the live database.
-#[tauri::command(rename_all = "snake_case")]
-pub fn backup_now<R: tauri::Runtime>(
-    state: State<'_, AppState>,
-    app: tauri::AppHandle<R>,
-    passphrase: Option<String>,
-) -> Result<BackupMetadata, String> {
-    if let Err(e) = ipc_auth::authorize_err("backup_now", state.inner()) {
-        return Err(e.to_string());
+/// Map codec failures to stable restore strings: no raw SQL, no I/O
+/// internals, no argon2 internals, no secret material.
+fn restore_codec_err(e: CodecError) -> String {
+    match e {
+        CodecError::Busy => "restore failed: another operation is already running".into(),
+        CodecError::Auth => "restore failed: incorrect passphrase or corrupt archive".into(),
+        CodecError::Unsupported => {
+            "restore failed: v1 backup not supported here — pick a v2 backup".into()
+        }
+        CodecError::TooLarge => "restore failed: archive too large".into(),
+        CodecError::KdfProfile => "restore failed: unsupported archive".into(),
+        _ => "restore failed: archive error".into(),
     }
-    let metadata = do_backup(state.inner(), &app, passphrase)?;
-    record_backup(state.inner(), metadata.created_at_unix_ms);
+}
 
+/// Map journal failures to stable fail-closed strings (PLAN §7.6): preserve
+/// ALL bytes, never fall through to bootstrap.
+fn restore_journal_err(e: journal::JournalError) -> String {
+    match e {
+        journal::JournalError::Io => "restore failed: storage error".into(),
+        journal::JournalError::Corrupt => {
+            "restore failed: journal corrupt, all bytes preserved".into()
+        }
+        journal::JournalError::HashMismatch => {
+            "restore failed: hash mismatch, all bytes preserved".into()
+        }
+        journal::JournalError::PathRejected => "restore failed: path rejected".into(),
+        journal::JournalError::FailPoint => "restore failed: storage error".into(),
+        journal::JournalError::Uncertain => {
+            "restore failed: uncertain state, all bytes preserved".into()
+        }
+    }
+}
+
+/// Typed restore phrase gate (PLAN §4.1 caps, cheap scalar checks BEFORE any
+/// KDF, snapshot or allocation).
+fn check_restore_phrase(p: &str, what: &str) -> Result<(), String> {
+    match validate_passphrase(p) {
+        Ok(()) => Ok(()),
+        Err(CodecError::Invalid("passphrase too short")) => Err(format!(
+            "{what} failed: passphrase must be at least 12 characters"
+        )),
+        Err(CodecError::Invalid("passphrase too long")) => {
+            Err(format!("{what} failed: passphrase too long"))
+        }
+        Err(e) => Err(restore_codec_err(e).replacen("restore failed", what, 1)),
+    }
+}
+
+/// Read the five META-bound table counts from a live connection.
+fn table_counts(c: &rusqlite::Connection) -> Result<Counts, rusqlite::Error> {
+    let n = |t: &str| -> Result<u64, rusqlite::Error> {
+        Ok(c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| {
+            r.get::<_, i64>(0)
+        })? as u64)
+    };
+    Ok(Counts {
+        items: n("items")?,
+        sales: n("sales")?,
+        customers: n("customers")?,
+        vendors: n("vendors")?,
+        users: n("users")?,
+    })
+}
+
+/// Verify a staged (or freshly installed) database against the sealed META:
+/// supported schema, strict open, counts, LOCAL vs ARCHIVE shop/owner cross
+/// check, domain splice check recomputed from staged rows, quick_check ok.
+/// One stable message for every mismatch — no oracle.
+fn verify_db_against_meta(
+    path: &std::path::Path,
+    dek: &[u8; 32],
+    meta: &Pkb2Meta,
+    what: &str,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    if meta.schema_id != SCHEMA_ID_CURRENT {
+        return Err(format!("{what} failed: unsupported archive schema"));
+    }
+    let db = crate::db::Db::open_existing(path, dek)
+        .map_err(|_| format!("{what} failed: database unreadable"))?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let ok = db
+        .with_raw(|c| -> bool {
+            let counts = table_counts(c).ok();
+            let shop: Option<String> =
+                c.query_row("SELECT shop_name FROM settings WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .ok();
+            let owner: Option<String> = c
+                .query_row(
+                    "SELECT name FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            let (counts, shop, owner) = match (counts, shop, owner) {
+                (Some(n), Some(s), Some(o)) => (n, s, o),
+                _ => return false,
+            };
+            if counts != meta.counts || shop != meta.shop_name || owner != meta.owner_label {
+                return false;
+            }
+            let wrapped: Vec<u8> = match b64.decode(&meta.recovery.wrapped_dek_b64) {
+                Ok(w) => w,
+                Err(_) => return false,
+            };
+            if b64.encode(domain_hash(&owner, &shop, &counts, &wrapped))
+                != meta.domain_hash_b64
+            {
+                return false;
+            }
+            matches!(
+                c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)),
+                Ok(s) if s.eq_ignore_ascii_case("ok")
+            )
+        });
+    drop(db);
+    if !ok {
+        return Err(format!("{what} failed: archive inconsistent"));
+    }
+    Ok(())
+}
+
+/// Read-only twin of [`verify_db_against_meta`] for POST-INSTALL checks: the
+/// strict opener runs migrations/ANALYZE and would mutate the just-installed
+/// file, breaking the staged-hash binding `mark_committed` enforces. A
+/// read-only keyed handle cannot write by construction; the byte-identity
+/// proof stays with `mark_committed`.
+fn verify_db_against_meta_ro(
+    path: &std::path::Path,
+    dek: &[u8; 32],
+    meta: &Pkb2Meta,
+    what: &str,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    use zeroize::Zeroizing;
+    if meta.schema_id != SCHEMA_ID_CURRENT {
+        return Err(format!("{what} failed: unsupported archive schema"));
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|_| format!("{what} failed: database unreadable"))?;
+    let key_hex = Zeroizing::new(hex::encode(dek));
+    conn.execute_batch(&format!(
+        "PRAGMA key = \"x'{}'\"; PRAGMA cipher_compatibility = 4; PRAGMA cipher_page_size = 4096;",
+        key_hex.as_str()
+    ))
+    .map_err(|_| format!("{what} failed: database unreadable"))?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let ok = (|| -> bool {
+        // Baseline marker: a read-only handle runs no migrations, so the
+        // marker must already be there from the verified staged copy.
+        let marked: i64 = match conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_schema_final_applied'",
+            [],
+            |r| r.get(0),
+        ) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if marked != 1 {
+            return false;
+        }
+        let counts = match table_counts(&conn) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        let shop: String = match conn.query_row(
+            "SELECT shop_name FROM settings WHERE id = 1",
+            [],
+            |r| r.get(0),
+        ) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let owner: String = match conn.query_row(
+            "SELECT name FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        ) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if counts != meta.counts || shop != meta.shop_name || owner != meta.owner_label {
+            return false;
+        }
+        let wrapped: Vec<u8> = match b64.decode(&meta.recovery.wrapped_dek_b64) {
+            Ok(w) => w,
+            Err(_) => return false,
+        };
+        if b64.encode(domain_hash(&owner, &shop, &counts, &wrapped)) != meta.domain_hash_b64 {
+            return false;
+        }
+        matches!(
+            conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)),
+            Ok(s) if s.eq_ignore_ascii_case("ok")
+        )
+    })();
+    if !ok {
+        return Err(format!("{what} failed: archive inconsistent"));
+    }
+    Ok(())
+}
+/// D3: every non-owner account is DISABLED, identities and history preserved
+/// (rows stay, so META counts keep binding the installed copy).
+fn disable_non_owner_users(path: &std::path::Path, dek: &[u8; 32], what: &str) -> Result<(), String> {
+    let db = crate::db::Db::open_existing(path, dek)
+        .map_err(|_| format!("{what} failed: database unreadable"))?;
+    db.with_conn(|c| -> Result<(), rusqlite::Error> {
+        c.execute("UPDATE users SET is_active = 0 WHERE role <> 'owner'", [])?;
+        Ok(())
+    })
+    .map_err(|_| format!("{what} failed: database unreadable"))?;
+    Ok(())
+}
+
+/// Checkpoint the WAL into the main file so the journal captures the actual
+/// post-close family (a stale `-wal` beside a new main file would replay
+/// pre-restore pages into the restored database). Skipped — touching nothing
+/// — when no sidecars exist, so a clean live file stays byte-identical.
+fn checkpoint_truncate(path: &std::path::Path, dek: &[u8; 32], what: &str) -> Result<(), String> {
+    let has_sidecar = |suf: &str| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suf);
+        std::path::PathBuf::from(p).exists()
+    };
+    if !has_sidecar("-wal") && !has_sidecar("-shm") {
+        return Ok(());
+    }
+    let db = crate::db::Db::open_existing(path, dek)
+        .map_err(|_| format!("{what} failed: storage error"))?;
+    let ok = db.with_raw(|c| {
+        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .is_ok()
+    });
+    drop(db);
+    if !ok {
+        return Err(format!("{what} failed: storage error"));
+    }
+    Ok(())
+}
+
+/// Re-key a staged copy from the archive DEK to the local DEK (existing
+/// installs keep the local lock exactly as it was — D3).
+fn rekey_db_in_place(
+    path: &std::path::Path,
+    old_dek: &[u8; 32],
+    new_dek: &[u8; 32],
+    what: &str,
+) -> Result<(), String> {
+    use zeroize::Zeroizing;
+    let conn =
+        rusqlite::Connection::open(path).map_err(|_| format!("{what} failed: storage error"))?;
+    let old_hex = Zeroizing::new(hex::encode(old_dek));
+    conn.execute_batch(&format!(
+        "PRAGMA key = \"x'{}'\"; PRAGMA cipher_compatibility = 4; PRAGMA cipher_page_size = 4096;",
+        old_hex.as_str()
+    ))
+    .map_err(|_| format!("{what} failed: database unreadable"))?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map_err(|_| format!("{what} failed: database unreadable"))?;
+    let new_hex = Zeroizing::new(hex::encode(new_dek));
+    conn.execute_batch(&format!("PRAGMA rekey = \"x'{}'\";", new_hex.as_str()))
+        .map_err(|_| format!("{what} failed: database unreadable"))?;
+    drop(conn);
+    crate::db::Db::open_existing(path, new_dek)
+        .map_err(|_| format!("{what} failed: database unreadable"))?;
+    Ok(())
+}
+
+/// Roots for the journal: the owned parent of the destination, canonicalized.
+/// Both entries are the same directory — every journal path derives from the
+/// trusted destination, so confinement under it is sound.
+fn restore_roots_for(dest_db: &std::path::Path, what: &str) -> Result<[PathBuf; 2], String> {
+    let parent = dest_db
+        .parent()
+        .ok_or_else(|| format!("{what} failed: storage error"))?;
+    std::fs::create_dir_all(parent).map_err(|_| format!("{what} failed: storage error"))?;
+    let canon =
+        std::fs::canonicalize(parent).map_err(|_| format!("{what} failed: storage error"))?;
+    Ok([canon.clone(), canon])
+}
+
+/// Best-effort sweep of leftover pre-prepare scratch dirs from a killed run.
+/// Only the owned `<db>.restore-scratch-*` prefix, only inside the dest dir.
+fn sweep_scratch(parent: &std::path::Path, base: &str) {
+    let prefix = format!("{base}.restore-scratch-");
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if name.starts_with(&prefix) {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+/// Remove the owned journal + stage dir after the verified generation lands,
+/// then fsync the parent (PLAN §7.6: never before). Best-effort: a leftover
+/// COMMITTED journal reconciles to a roll-forward no-op on next boot.
+fn cleanup_restore_owned(journal: &Journal) {
+    let _ = std::fs::remove_dir_all(&journal.stage_dir);
+    let _ = std::fs::remove_file(journal_path_for(&journal.dest_db));
+    #[cfg(unix)]
+    {
+        if let Some(parent) = journal.dest_db.parent() {
+            if let Ok(d) = std::fs::File::open(parent) {
+                let _ = d.sync_all();
+            }
+        }
+    }
+}
+
+/// After any post-prepare failure: reconcile, then surface one stable string.
+/// Live-at-old outcomes let the caller drop the owned stage/journal; every
+/// other outcome preserves ALL bytes for the next startup reconcile.
+fn fail_with_reconcile(
+    journal_path: Option<&std::path::Path>,
+    roots: &[PathBuf],
+    original: String,
+) -> String {
+    const PRESERVED: &str = "restore failed: uncertain state, all bytes preserved";
+    let Some(jp) = journal_path else {
+        return original;
+    };
+    if std::fs::symlink_metadata(jp).is_err() {
+        return original;
+    }
+    match journal::reconcile(jp, roots, &Fx::default()) {
+        Ok(Outcome::DiscardStage)
+        | Ok(Outcome::RestorePrev)
+        | Ok(Outcome::RollbackQuarantineThenRestore) => {
+            match journal::load_journal(jp, roots) {
+                Ok(j) => cleanup_restore_owned(&j),
+                Err(_) => {
+                    let _ = std::fs::remove_file(jp);
+                }
+            }
+            original
+        }
+        _ => PRESERVED.into(),
+    }
+}
+
+/// Fresh-install keywrap row (D3): NEW owner PIN wrap + the SOURCE recovery
+/// wrap, so the original recovery phrase stays valid on the restored copy
+/// while the old owner PIN is not.
+fn build_fresh_keywrap_row(
+    new_pin: &str,
+    meta: &Pkb2Meta,
+    src_dek: &[u8; 32],
+    what: &str,
+) -> Result<KeywrapRow, String> {
+    use base64::Engine as _;
+    crate::commands::auth::validate_owner_pin(new_pin)
+        .map_err(|_| format!("{what} failed: invalid new PIN format"))?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let rec_salt = b64
+        .decode(&meta.recovery.salt_b64)
+        .map_err(|_| format!("{what} failed: archive error"))?;
+    let backup_salt = b64
+        .decode(&meta.recovery.backup_salt_b64)
+        .map_err(|_| format!("{what} failed: archive error"))?;
+    let rec_wrapped_dek = b64
+        .decode(&meta.recovery.wrapped_dek_b64)
+        .map_err(|_| format!("{what} failed: archive error"))?;
+    let rec_params = KdfParams {
+        m_cost_kib: meta.recovery.m_kib,
+        t_cost: meta.recovery.t,
+        p_cost: meta.recovery.p,
+    };
+    let pin_salt = kdf::random_salt();
+    let mut pin_kek = kdf::derive_pin_kek(new_pin, &pin_salt, &KdfParams::PIN)
+        .map_err(|_| format!("{what} failed: storage error"))?;
+    let pin_wrapped_dek =
+        wrap_dek(src_dek, &pin_kek).map_err(|_| format!("{what} failed: storage error"))?;
+    let verifier = keywrap::pin_verifier_for_kek(&pin_kek).to_vec();
+    kdf::zeroize_key(&mut pin_kek);
+    let now = crate::commands::auth::now_unix() as i64;
+    Ok(KeywrapRow {
+        id: 1,
+        role: PinRole::Real,
+        pin_salt: pin_salt.to_vec(),
+        pin_params: serde_json::to_vec(&KdfParams::PIN)
+            .map_err(|_| format!("{what} failed: storage error"))?,
+        pin_wrapped_dek,
+        pin_verifier: verifier,
+        rec_salt,
+        rec_params: serde_json::to_vec(&rec_params)
+            .map_err(|_| format!("{what} failed: storage error"))?,
+        rec_wrapped_dek,
+        backup_salt,
+        version: 1,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+/// Seal a keystore image for `dest_ks` (seal is path-bound to the destination
+/// id, never to the staging path) and write it 0600 to `staged_ks`.
+fn seal_staged_keystore(
+    dest_ks: &std::path::Path,
+    staged_ks: &std::path::Path,
+    row: &KeywrapRow,
+    what: &str,
+) -> Result<(), String> {
+    let conn = rusqlite::Connection::open_in_memory()
+        .map_err(|_| format!("{what} failed: storage error"))?;
+    conn.execute_batch(keywrap::KEYSTORE_SCHEMA)
+        .map_err(|_| format!("{what} failed: storage error"))?;
+    keywrap::migrate_keystore_schema(&conn).map_err(|_| format!("{what} failed: storage error"))?;
+    keywrap::upsert(&conn, row).map_err(|_| format!("{what} failed: storage error"))?;
+    keywrap::write_lockout(&conn, &crate::commands::auth::default_lockout_row())
+        .map_err(|_| format!("{what} failed: storage error"))?;
+    let plain: Vec<u8> = {
+        let data = conn
+            .serialize(rusqlite::MAIN_DB)
+            .map_err(|_| format!("{what} failed: storage error"))?;
+        let bytes: &[u8] = &data;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(format!("{what} failed: storage error"));
+        }
+        let owned = bytes.to_vec();
+        drop(data);
+        owned
+    };
+    conn.close()
+        .map_err(|_| format!("{what} failed: storage error"))?;
+    let db_id = dest_ks.to_string_lossy().to_string();
+    let sealed = crate::security::dpapi_keystore::encrypt_keystore(&plain, &db_id)
+        .map_err(|_| format!("{what} failed: storage error"))?;
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(staged_ks)
+            .map_err(|_| format!("{what} failed: storage error"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(&sealed)
+            .map_err(|_| format!("{what} failed: storage error"))?;
+        f.sync_all()
+            .map_err(|_| format!("{what} failed: storage error"))?;
+    }
+    Ok(())
+}
+
+/// Verify the staged sealed keywrap BEFORE any live byte moves (PLAN §7.1):
+/// decryptable under the destination id, well-formed image, Real role, and
+/// the recovery wrap binds the sealed META.
+fn verify_staged_keystore(
+    staged_ks: &std::path::Path,
+    dest_ks: &std::path::Path,
+    meta: &Pkb2Meta,
+    what: &str,
+) -> Result<KeywrapRow, String> {
+    use base64::Engine as _;
+    use std::io::Cursor;
+    let bytes =
+        std::fs::read(staged_ks).map_err(|_| format!("{what} failed: storage error"))?;
+    if crate::security::dpapi_keystore::is_sqlite_plaintext(&bytes) {
+        return Err(format!("{what} failed: archive error"));
+    }
+    let db_id = dest_ks.to_string_lossy().to_string();
+    let plain = crate::security::dpapi_keystore::decrypt_keystore(&bytes, &db_id)
+        .map_err(|_| format!("{what} failed: archive error"))?;
+    if plain.len() < 15 || &plain[..15] != b"SQLite format 3" {
+        return Err(format!("{what} failed: archive error"));
+    }
+    let mut conn = rusqlite::Connection::open_in_memory()
+        .map_err(|_| format!("{what} failed: storage error"))?;
+    conn.deserialize_read_exact(rusqlite::MAIN_DB, Cursor::new(plain.as_slice()), plain.len(), false)
+        .map_err(|_| format!("{what} failed: archive error"))?;
+    let qc: String = conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|_| format!("{what} failed: archive error"))?;
+    if !qc.eq_ignore_ascii_case("ok") {
+        return Err(format!("{what} failed: archive error"));
+    }
+    let row = keywrap::read(&conn).map_err(|_| format!("{what} failed: archive error"))?;
+    if row.role != PinRole::Real {
+        return Err(format!("{what} failed: archive error"));
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let expected = b64
+        .decode(&meta.recovery.wrapped_dek_b64)
+        .map_err(|_| format!("{what} failed: archive error"))?;
+    if row.rec_wrapped_dek != expected {
+        return Err(format!("{what} failed: archive error"));
+    }
+    let _ = conn.close();
+    Ok(row)
+}
+
+/// Create a new portable `.pkb2` backup of the live database.
+///
+/// SECURE DIRECT contract: `{ passphrase: Option<String>, owner_pin: String }`.
+/// OWNER ACL + counter-aware `verify_owner_pin` BEFORE file access, snapshot
+/// cost or KDF (not a separate verify IPC capability — the PIN rides this
+/// call). The typed BACKUP phrase may differ from the owner RECOVERY secret
+/// (D1: separate RAM field, never copied over). No DEK-hex fallback exists
+/// anywhere in v2; a missing phrase refuses with a stable reason instead of
+/// silently skipping. Async: SQLCipher/KDF/stream work runs in
+/// `spawn_blocking` with ONE acquired `BackupOpPermit` held whole-operation
+/// and no awaited db mutex.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn backup_now(
+    state: State<'_, AppState>,
+    passphrase: Option<String>,
+    owner_pin: String,
+) -> Result<BackupMetadata, String> {
+    let witness = authorize_owner_session(state.inner())?;
+    // Counter-aware owner check BEFORE file access/snapshot/KDF cost: a wrong
+    // PIN increments the shared lockout budget here, not after IO.
+    let mut pin = Zeroizing::new(owner_pin);
+    auth_verify_owner_pin(state.inner(), &pin).map_err(owner_err)?;
+    pin.zeroize();
+    let phrase = match passphrase.filter(|p| !p.is_empty()) {
+        Some(p) => Zeroizing::new(p),
+        None => return Err("backup failed: backup phrase required".into()),
+    };
+    let cache = phrase.clone();
+    let metadata = create_using_authorized_owner(state.inner(), phrase, witness).await?;
+    // Cache the typed BACKUP phrase for scheduled jobs (own RAM field only —
+    // the recovery field keeps its different artifact).
+    if let Ok(mut g) = state.inner().backup_passphrase.lock() {
+        *g = Some(cache);
+    }
+    if let Ok(mut g) = state.inner().last_backup_portable.lock() {
+        *g = Some(true);
+    }
     // Same retention sweep the scheduler runs, so manual backups can't grow
-    // the folder without bound either.
+    // the folder without bound either. v1 archives are never pruned.
     let cfg = read_backup_settings(state.inner());
     if let Some(dir) = std::path::Path::new(&metadata.envelope_path).parent() {
-        if let Err(e) = scheduler::prune(dir, cfg.retention_count.max(1) as usize) {
+        if let Err(e) = scheduler::prune_pkb2(dir, cfg.retention_count.max(1) as usize) {
             log::warn!("[backup] retention sweep failed: {e}");
         }
     }
@@ -347,113 +1239,653 @@ pub fn backup_now<R: tauri::Runtime>(
     Ok(metadata)
 }
 
-/// Restore the live database from a `.pkb1` envelope.
-#[tauri::command(rename_all = "snake_case")]
-pub fn restore<R: tauri::Runtime>(
-    state: State<'_, AppState>,
-    app: tauri::AppHandle<R>,
-    path: String,
-    passphrase: Option<String>,
-) -> Result<(), String> {
-    if let Err(e) = ipc_auth::authorize_err("restore", state.inner()) {
-        return Err(e.to_string());
+/// Owned inputs for the blocking existing-restore phase. Built synchronously
+/// with short lock holds; the heavy SQLCipher/KDF/stream/journal work moves
+/// into `spawn_blocking` holding the single `BackupOpPermit` whole-operation
+/// and NEVER holding `state.db` across await. The live `Db` is taken out of
+/// state (writers fence on `None`) and dropped first inside blocking, so the
+/// journal captures the post-close family.
+struct ExistingRestorePlan {
+    archive: PathBuf,
+    phrase: Zeroizing<String>,
+    dest_db: PathBuf,
+    dest_keystore: PathBuf,
+    dest_keystore_ext: Option<PathBuf>,
+    local_dek: Zeroizing<[u8; 32]>,
+    roots: [PathBuf; 2],
+    generation: String,
+    db: Option<crate::db::Db>,
+}
+
+/// Snapshot state under short locks, then release BEFORE any untrusted-cost
+/// work: owner witness recheck, live path + local DEK copy, keystore
+/// resolution (migrating the leftover original byte-for-byte when only it
+/// exists — never deleting it), journal roots, and the fenced `Db` take-out.
+/// No `state.db` guard is held on return.
+fn plan_existing_restore(
+    state: &AppState,
+    witness: &OwnerWitness,
+    archive: PathBuf,
+    phrase: Zeroizing<String>,
+) -> Result<ExistingRestorePlan, String> {
+    const WHAT: &str = "restore";
+    recheck_witness(state, witness)?;
+    let raw_dest = state
+        .db_path
+        .lock()
+        .map_err(|e| format!("lock poisoned: {e}"))?
+        .clone()
+        .ok_or_else(|| "restore failed: database not configured".to_string())?;
+    if !raw_dest.is_file() {
+        return Err("restore failed: no live database to restore over".into());
     }
-    let canonical = canonicalize_and_validate_path(&path)?;
-    validate_envelope_magic(&canonical)?;
+    // Canonicalize BEFORE anything journal-bound: the journal confines every
+    // path lexically under canonical roots, and temp/profile parents often
+    // hide a symlink (`/var` → `/private/var`).
+    let dest_db = std::fs::canonicalize(&raw_dest)
+        .map_err(|_| "restore failed: storage error".to_string())?;
+    let local_dek: Zeroizing<[u8; 32]> = {
+        let guard = state
+            .db
+            .lock()
+            .map_err(|e| format!("lock poisoned: {e}"))?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| "restore failed: database not unlocked".to_string())?;
+        Zeroizing::new(*db.dek())
+    };
+    // Keystore authority: canonical `<db>.keystore` first; a migrated-only
+    // install is resealed to the canonical name (original preserved) so reads
+    // and the staged copy can never fork. Both present and conflicting fails
+    // closed inside resolution.
+    let canonical = crate::commands::auth::keystore_path(&dest_db);
+    let migrated = crate::commands::auth::migrated_keystore_path(&dest_db);
+    if !canonical.exists() {
+        if !migrated.exists() {
+            return Err("restore failed: no local keystore to preserve".into());
+        }
+        crate::commands::auth::ensure_canonical_keystore(&dest_db)
+            .map_err(|_| "restore failed: storage error".to_string())?;
+    }
+    let dest_keystore_ext = if migrated.exists() {
+        Some(migrated)
+    } else {
+        None
+    };
+    let roots = restore_roots_for(&dest_db, WHAT)?;
+    let generation = uuid::Uuid::new_v4().to_string();
+    // Fence writers: take the live Db out of state. Held as an owned value
+    // (no guard) across the await below; dropped first inside blocking.
+    let db = state
+        .db
+        .lock()
+        .map_err(|e| format!("lock poisoned: {e}"))?
+        .take();
+    Ok(ExistingRestorePlan {
+        archive,
+        phrase,
+        dest_db,
+        dest_keystore: canonical,
+        dest_keystore_ext,
+        local_dek,
+        roots,
+        generation,
+        db,
+    })
+}
 
-    let live_db = resolve_live_db_path(&app);
-
-    let temp_plaintext = NamedTempFile::new().map_err(|e| err_str(BackupError::Io(e)))?;
-    let temp_path = temp_plaintext.path().to_path_buf();
-
-    with_restore_keys(state.inner(), passphrase, "restore", |key| {
-        decrypt_and_verify(&canonical, key, &temp_path)
-    })?;
-
-    // AEAD only proves the envelope round-tripped intact; it says nothing
-    // about whether the pages inside were healthy when the snapshot was taken.
-    // Gate the swap the same way `test_restore` does, so a corrupt snapshot
-    // never replaces a live database that was fine.
+/// Blocking existing-install restore (PLAN §7): stage → verify → journal →
+/// install → verify → COMMIT. The local keywrap is UNCHANGED; the staged DB
+/// is re-keyed to the local DEK before install; non-owner rows are disabled
+/// on the staged copy (D3). Every error preserves live bytes and runs the
+/// startup reconcile path before surfacing one stable string.
+fn run_existing_restore_blocking(
+    plan: ExistingRestorePlan,
+    permit: BackupOpPermit,
+) -> Result<(), String> {
+    const WHAT: &str = "restore";
+    // Fence is now real: close the live connection FIRST so the journal
+    // captures the post-close family (the WAL may already be gone).
+    drop(plan.db);
+    let ExistingRestorePlan {
+        archive,
+        phrase,
+        dest_db,
+        dest_keystore,
+        dest_keystore_ext,
+        local_dek,
+        roots,
+        generation,
+        db: _,
+    } = plan;
+    let roots_vec = vec![roots[0].clone(), roots[1].clone()];
+    let base = dest_db
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "live.db".into());
+    let parent = dest_db.parent().unwrap_or(std::path::Path::new("/")).to_path_buf();
+    let fail = |e: String| fail_with_reconcile(None, &roots_vec, e);
+    // Scratch lives beside the destination (owned prefix, confined under the
+    // journal roots) so `prepare` can adopt its files; swept on every path.
+    sweep_scratch(&parent, &base);
+    let tag = generation.split('-').next().unwrap_or("00000000").to_string();
+    let scratch = parent.join(format!("{base}.restore-scratch-{tag}"));
+    std::fs::create_dir(&scratch).map_err(|_| fail("restore failed: storage error".into()))?;
+    #[cfg(unix)]
     {
-        let conn = rusqlite::Connection::open(&temp_path).map_err(|e| err_str(e.into()))?;
-        let quick_check: String = conn
-            .query_row("PRAGMA quick_check", [], |r| r.get(0))
-            .map_err(|e| err_str(e.into()))?;
-        if !quick_check.eq_ignore_ascii_case("ok") {
-            return Err(format!(
-                "restore failed: database quick_check reported: {quick_check}"
-            ));
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700));
+    }
+    let cleanup_scratch = || {
+        let _ = std::fs::remove_dir_all(&scratch);
+    };
+    // Stream the envelope straight into caller-owned staging: a crash or a
+    // torn archive never touches a live path (staging rule stays quarantined
+    // until `open_archive` returns Ok).
+    let archive_len = std::fs::metadata(&archive)
+        .map_err(|_| fail("restore failed: cannot read envelope".into()))?
+        .len();
+    if archive_len == 0 || archive_len > crate::backup_v2::MAX_FILE {
+        cleanup_scratch();
+        return Err(fail("restore failed: archive error".into()));
+    }
+    let staged_src = scratch.join("incoming.db");
+    let opened = (|| -> Result<crate::backup_v2::OpenedArchive, String> {
+        let src = std::fs::File::open(&archive)
+            .map_err(|_| "restore failed: cannot read envelope".to_string())?;
+        let dst = std::fs::File::create(&staged_src)
+            .map_err(|_| "restore failed: storage error".to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = dst.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        // Single deref of the protected phrase for the KDF below. The
+        // operation permit is held by the caller whole-operation; the codec
+        // borrows it here rather than acquiring a second one.
+        let o = open_archive(&permit, src, archive_len, dst, &phrase)
+            .map_err(restore_codec_err)?;
+        Ok(o)
+    })()
+    .map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    // Verify BEFORE any live byte moves: strict open, counts, LOCAL vs
+    // ARCHIVE preview binding, domain splice check, quick_check.
+    verify_db_against_meta(&staged_src, &opened.dek.0, &opened.meta, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    // D3 on the staged copy: rows preserved, non-owners disabled.
+    disable_non_owner_users(&staged_src, &opened.dek.0, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    // Re-key the staged copy to the LOCAL DEK: the local lock stays exactly
+    // as it was, including PIN, wrap and audit key.
+    rekey_db_in_place(&staged_src, &opened.dek.0, &local_dek, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    checkpoint_truncate(&staged_src, &local_dek, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    verify_db_against_meta(&staged_src, &local_dek, &opened.meta, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    // Staged sealed copy of the LIVE keystore: the journal binds its hash and
+    // COMMIT refuses unless the live wrap is still byte-identical to it.
+    let live_ks_bytes = std::fs::read(&dest_keystore)
+        .map_err(|e| fail(format!("restore failed: storage error: {e}")))?;
+    let scratch_ks = scratch.join("sealed.ks");
+    std::fs::write(&scratch_ks, &live_ks_bytes)
+        .map_err(|e| fail(format!("restore failed: storage error: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&scratch_ks, std::fs::Permissions::from_mode(0o600));
+    }
+    // Checkpoint the live family post-close so the journal binds reality.
+    checkpoint_truncate(&dest_db, &local_dek, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    // Stage is sealed and verified. From here every failure reconciles.
+    let spec = PrepareSpec {
+        mode: RestoreMode::Existing,
+        generation: generation.clone(),
+        dest_db: dest_db.clone(),
+        dest_keystore: dest_keystore.clone(),
+        dest_keystore_ext: dest_keystore_ext.clone(),
+        roots,
+        stage_db_src: staged_src.clone(),
+        stage_keystore_src: Some(scratch_ks.clone()),
+    };
+    let journal = journal::prepare(spec, &Fx::default()).map_err(|e| {
+        cleanup_scratch();
+        restore_journal_err(e)
+    })?;
+    let journal_path = journal_path_for(&journal.dest_db);
+    let fail_j = |e: String| fail_with_reconcile(Some(&journal_path), &roots_vec, e);
+    // Install: live → prev copies (both families preserved), then the only
+    // overwrite this module ever performs — live proven old above and its
+    // prev copy verified — renames stage_db over dest_db. Keywrap untouched.
+    match journal::install(&journal_path, &roots_vec, &Fx::default()).map_err(restore_journal_err) {
+        Ok(Outcome::Installed) => {}
+        Ok(_) => {
+            cleanup_scratch();
+            return Err(fail_j("restore failed: uncertain state, all bytes preserved".into()));
+        }
+        Err(e) => {
+            cleanup_scratch();
+            return Err(fail_j(e));
         }
     }
-
-    atomic_swap(&live_db, &temp_path).map_err(err_str)?;
-
-    drop(temp_plaintext);
-
-    // ponytail: intentionally do NOT update last_backup_unix_ms here —
-    // this is a restore, not a backup. Touching the timestamp would make
-    // the "backup overdue" banner go green and unblock day-close gates
-    // even though no new backup was created.
-
+    // Verify the INSTALLED generation before COMMIT (read-only: the opener
+    // must not mutate the file whose hash `mark_committed` binds): live DB
+    // under the local DEK binds META, live keywrap still equals the old
+    // manifest.
+    if let Err(e) = verify_db_against_meta_ro(&dest_db, &local_dek, &opened.meta, WHAT) {
+        cleanup_scratch();
+        return Err(fail_j(e));
+    }
+    let live_ks_now = journal::hash_file(&dest_keystore).map_err(restore_journal_err)?;
+    let old_ks = journal.old_keystore.clone().ok_or_else(|| {
+        cleanup_scratch();
+        fail_j("restore failed: uncertain state, all bytes preserved".into())
+    })?;
+    if live_ks_now != old_ks {
+        cleanup_scratch();
+        return Err(fail_j("restore failed: uncertain state, all bytes preserved".into()));
+    }
+    journal::mark_committed(&journal_path, &roots_vec, &Fx::default())
+        .map_err(restore_journal_err)
+        .map_err(|e| {
+            cleanup_scratch();
+            fail_j(e)
+        })?;
+    // Verified generation landed: drop the owned stage/journal/scratch, fsync
+    // the parent. Prev + quarantine families are retained, never auto-deleted.
+    cleanup_restore_owned(&journal);
+    cleanup_scratch();
     Ok(())
 }
 
-/// Decrypt a `.pkb1` envelope directly into the first-launch target location.
+/// Restore the live database from a `.pkb2` envelope (existing install).
 ///
-/// This is the only route a backup has onto a replacement machine, so it runs
-/// before any session can exist and is ACL'd `public`. The bootstrap-only
-/// window is enforced by state instead: `app_bootstrap` calls it first launch
-/// exactly when the live database file is absent, so once that file exists the
-/// shop is set up and the owner-gated `restore` is the way back.
+/// OWNER ACL + active owner session bound BEFORE any file access, KDF or
+/// snapshot cost (the dialog additionally calls `verify_owner_pin` first, so
+/// a wrong PIN counts against the shared lockout budget there too). Single
+/// permit across the whole operation; SQLCipher/KDF/stream/journal work runs
+/// in `spawn_blocking` with no awaited db mutex. D3: local PIN, DEK, keywrap
+/// and audit key are preserved; non-owner accounts are disabled, rows kept.
+/// V1 envelopes refuse with the legacy label (D4) before any PIN/IPC cost.
 #[tauri::command(rename_all = "snake_case")]
-pub fn restore_into_first_launch<R: tauri::Runtime>(
+pub async fn restore<R: tauri::Runtime>(
+    state: State<'_, AppState>,
+    _app: tauri::AppHandle<R>,
+    path: String,
+    passphrase: Option<String>,
+) -> Result<(), String> {
+    let witness = authorize_owner_session(state.inner())?;
+    let canonical = canonicalize_and_validate_path(&path)
+        .map_err(|e| format!("restore failed: {e}"))?;
+    validate_envelope_magic(&canonical, "restore")?;
+    let phrase = match passphrase.filter(|p| !p.is_empty()) {
+        Some(p) => Zeroizing::new(p),
+        None => return Err("restore failed: passphrase required".into()),
+    };
+    check_restore_phrase(&phrase, "restore")?;
+    // Acquire BEFORE any KDF or snapshot cost: one conflict error, no queue.
+    // Held across reauth/verify/commit inside the blocking worker.
+    let permit = acquire_operation().map_err(restore_codec_err)?;
+    let plan = plan_existing_restore(state.inner(), &witness, canonical, phrase)?;
+    let local_dek = plan.local_dek.clone();
+    let dest_db = plan.dest_db.clone();
+    // No state guard crosses the await: the worker owns the plan + permit.
+    let result = tokio::task::spawn_blocking(move || run_existing_restore_blocking(plan, permit))
+        .await
+        .map_err(|_| "restore failed: interrupted".to_string())?;
+    // Reopen the live Db under the preserved local DEK on every path, so a
+    // failed restore never leaves the app wedged behind `None`.
+    match crate::db::Db::open_existing(&dest_db, &local_dek) {
+        Ok(db) => {
+            if let Ok(mut g) = state.inner().db.lock() {
+                *g = Some(db);
+            }
+        }
+        Err(_) => {
+            if result.is_ok() {
+                return Err("restore failed: storage error".to_string());
+            }
+        }
+    }
+    result
+}
+
+/// Owned inputs for the blocking fresh-install restore phase.
+struct FreshRestorePlan {
+    archive: PathBuf,
+    phrase: Zeroizing<String>,
+    new_pin: Zeroizing<String>,
+    dest_db: PathBuf,
+    dest_keystore: PathBuf,
+    roots: [PathBuf; 2],
+    generation: String,
+}
+
+/// Blocking fresh-install restore (PLAN §7): stage → verify → seal staged
+/// keywrap → verify it → journal → install both files → verify both →
+/// COMMIT. The staged DB keeps the SOURCE DEK; the staged keystore carries
+/// the NEW PIN wrap plus the SOURCE recovery wrap (D3). Fresh targets must be
+/// absent — any present byte refuses before mutation.
+#[allow(clippy::too_many_lines)]
+fn run_fresh_restore_blocking(
+    plan: FreshRestorePlan,
+    permit: BackupOpPermit,
+) -> Result<(Zeroizing<[u8; 32]>, Pkb2Meta), String> {
+    const WHAT: &str = "restore";
+    let FreshRestorePlan {
+        archive,
+        phrase,
+        new_pin,
+        dest_db,
+        dest_keystore,
+        roots,
+        generation,
+    } = plan;
+    let roots_vec = vec![roots[0].clone(), roots[1].clone()];
+    let base = dest_db
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "live.db".into());
+    let parent = dest_db.parent().unwrap_or(std::path::Path::new("/")).to_path_buf();
+    let fail = |e: String| fail_with_reconcile(None, &roots_vec, e);
+    sweep_scratch(&parent, &base);
+    let tag = generation.split('-').next().unwrap_or("00000000").to_string();
+    let scratch = parent.join(format!("{base}.restore-scratch-{tag}"));
+    std::fs::create_dir(&scratch).map_err(|_| fail("restore failed: storage error".into()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700));
+    }
+    let cleanup_scratch = || {
+        let _ = std::fs::remove_dir_all(&scratch);
+    };
+    let archive_len = std::fs::metadata(&archive)
+        .map_err(|_| fail("restore failed: cannot read envelope".into()))?
+        .len();
+    if archive_len == 0 || archive_len > crate::backup_v2::MAX_FILE {
+        cleanup_scratch();
+        return Err(fail("restore failed: archive error".into()));
+    }
+    let staged_src = scratch.join("incoming.db");
+    let opened = (|| -> Result<crate::backup_v2::OpenedArchive, String> {
+        let src = std::fs::File::open(&archive)
+            .map_err(|_| "restore failed: cannot read envelope".to_string())?;
+        let dst = std::fs::File::create(&staged_src)
+            .map_err(|_| "restore failed: storage error".to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = dst.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        let o = open_archive(&permit, src, archive_len, dst, &phrase)
+            .map_err(restore_codec_err)?;
+        Ok(o)
+    })()
+    .map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    verify_db_against_meta(&staged_src, &opened.dek.0, &opened.meta, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    // D3 on the staged copy before it ever goes live.
+    disable_non_owner_users(&staged_src, &opened.dek.0, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    // The restored copy must carry an active owner (fresh PIN is meaningless
+    // without one).
+    {
+        let has_owner = crate::db::Db::open_existing(&staged_src, &opened.dek.0)
+            .map_err(|_| fail("restore failed: archive inconsistent".into()))?
+            .with_raw(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM users WHERE role = 'owner' AND is_active = 1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                    > 0
+            });
+        if !has_owner {
+            cleanup_scratch();
+            return Err(fail("restore failed: archive has no active owner".into()));
+        }
+    }
+    checkpoint_truncate(&staged_src, &opened.dek.0, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    verify_db_against_meta(&staged_src, &opened.dek.0, &opened.meta, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    // Seal the staged keywrap (NEW PIN + SOURCE recovery wrap) under the
+    // DESTINATION id, then verify the sealed bytes before any live move.
+    let scratch_ks = scratch.join("staged.ks");
+    let row = build_fresh_keywrap_row(&new_pin, &opened.meta, &opened.dek.0, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    seal_staged_keystore(&dest_keystore, &scratch_ks, &row, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    verify_staged_keystore(&scratch_ks, &dest_keystore, &opened.meta, WHAT).map_err(|e| {
+        cleanup_scratch();
+        fail(e)
+    })?;
+    // Fresh journal: destinations must be absent (prepare enforces it too).
+    let spec = PrepareSpec {
+        mode: RestoreMode::Fresh,
+        generation: generation.clone(),
+        dest_db: dest_db.clone(),
+        dest_keystore: dest_keystore.clone(),
+        dest_keystore_ext: None,
+        roots,
+        stage_db_src: staged_src.clone(),
+        stage_keystore_src: Some(scratch_ks.clone()),
+    };
+    let journal = journal::prepare(spec, &Fx::default()).map_err(|e| {
+        cleanup_scratch();
+        restore_journal_err(e)
+    })?;
+    let journal_path = journal_path_for(&journal.dest_db);
+    let fail_j = |e: String| fail_with_reconcile(Some(&journal_path), &roots_vec, e);
+    match journal::install(&journal_path, &roots_vec, &Fx::default()).map_err(restore_journal_err) {
+        Ok(Outcome::Installed) => {}
+        Ok(_) => {
+            cleanup_scratch();
+            return Err(fail_j("restore failed: uncertain state, all bytes preserved".into()));
+        }
+        Err(e) => {
+            cleanup_scratch();
+            return Err(fail_j(e));
+        }
+    }
+    // Verify the INSTALLED generation before COMMIT (read-only: the opener
+    // must not mutate the file whose hash `mark_committed` binds): both
+    // files at their staged hashes, DB binds META under the source DEK,
+    // sealed keywrap decrypts under the destination id.
+    if let Err(e) = verify_db_against_meta_ro(&dest_db, &opened.dek.0, &opened.meta, WHAT) {
+        cleanup_scratch();
+        return Err(fail_j(e));
+    }
+    if let Err(e) = verify_staged_keystore(&dest_keystore, &dest_keystore, &opened.meta, WHAT) {
+        cleanup_scratch();
+        return Err(fail_j(e));
+    }
+    journal::mark_committed(&journal_path, &roots_vec, &Fx::default())
+        .map_err(restore_journal_err)
+        .map_err(|e| {
+            cleanup_scratch();
+            fail_j(e)
+        })?;
+    cleanup_restore_owned(&journal);
+    cleanup_scratch();
+    Ok((Zeroizing::new(opened.dek.0), opened.meta))
+}
+
+/// Decrypt a `.pkb2` envelope directly into the first-launch target location.
+///
+/// PUBLIC (first-launch screen, no session can exist — the bootstrap window
+/// is enforced by state instead): refuses once the live database file, any
+/// keystore, or any session exists, so it can never run inside or over an
+/// installed shop. Fresh-install restore takes the SOURCE DEK plus the NEW
+/// PIN wrap and carries the SOURCE recovery wrap (D3). V1 refuses with the
+/// legacy label (D4) before any cost. Single permit whole-operation.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn restore_into_first_launch<R: tauri::Runtime>(
     state: State<'_, AppState>,
     app: tauri::AppHandle<R>,
     path: String,
     passphrase: Option<String>,
+    new_pin: Option<String>,
 ) -> Result<(), String> {
     if let Err(e) = ipc_auth::authorize_err("restore_into_first_launch", state.inner()) {
         return Err(e.to_string());
     }
-
-    let target_db = app
-        .path()
-        .app_data_dir()
-        .map(|d| d.join(obs!("paintkiduakan.db")))
-        .unwrap_or_else(|_| PathBuf::from(obs!("paintkiduakan.db")));
-    if target_db.exists() {
-        return Err("restore failed: this app is already set up".into());
+    // Bootstrap window: no live database, no keystore, no session, no Db.
+    // Anything present means this is not a fresh install — refuse.
+    let in_session = state
+        .inner()
+        .session
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(true);
+    if in_session {
+        return Err("restore failed: not a fresh install".into());
     }
-
-    let canonical = canonicalize_and_validate_path(&path)?;
-    validate_envelope_magic(&canonical)?;
-
-    // Clears a keystore or sidecars left behind by a crashed setup attempt.
-    wipe_existing_setup(&target_db).map_err(|e| e.to_string())?;
-
-    let temp_plaintext = NamedTempFile::new().map_err(|e| err_str(BackupError::Io(e)))?;
-    let temp_path = temp_plaintext.path().to_path_buf();
-
-    // There is no open DB and no in-memory passphrase here, so the one the
-    // owner just typed is the only key that can open the envelope.
-    with_restore_keys(state.inner(), passphrase, "restore", |key| {
-        decrypt_and_verify(&canonical, key, &temp_path)
-    })?;
-
-    if let Err(e) = std::fs::rename(&temp_path, &target_db) {
-        log::warn!("rename failed ({e}), falling back to copy+remove");
-        std::fs::copy(&temp_path, &target_db).map_err(|e| err_str(BackupError::Io(e)))?;
-        std::fs::remove_file(&temp_path).map_err(|e| err_str(BackupError::Io(e)))?;
+    if state.inner().db.lock().map(|g| g.is_some()).unwrap_or(true) {
+        return Err("restore failed: not a fresh install".into());
     }
-
-    drop(temp_plaintext);
-
+    let raw_dest = match state
+        .inner()
+        .db_path
+        .lock()
+        .map_err(|e| format!("lock poisoned: {e}"))?
+        .clone()
+    {
+        Some(p) => p,
+        None => {
+            let dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("restore failed: storage error: {e}"))?;
+            dir.join(crate::security::app_paths::db_name())
+        }
+    };
+    // Canonicalize the destination family BEFORE anything journal-bound
+    // (symlinked temp/profile parents break lexical confinement otherwise).
+    let dest_db = {
+        let file = raw_dest
+            .file_name()
+            .ok_or_else(|| "restore failed: storage error".to_string())?;
+        let roots = restore_roots_for(&raw_dest, "restore")?;
+        roots[0].join(file)
+    };
+    if dest_db.exists() {
+        return Err("restore failed: not a fresh install".into());
+    }
+    let dest_keystore = crate::commands::auth::keystore_path(&dest_db);
+    if dest_keystore.exists()
+        || crate::commands::auth::migrated_keystore_path(&dest_db).exists()
+        || journal_path_for(&dest_db).exists()
+    {
+        return Err("restore failed: not a fresh install".into());
+    }
+    let canonical = canonicalize_and_validate_path(&path)
+        .map_err(|e| format!("restore failed: {e}"))?;
+    validate_envelope_magic(&canonical, "restore")?;
+    let phrase = match passphrase.filter(|p| !p.is_empty()) {
+        Some(p) => Zeroizing::new(p),
+        None => return Err("restore failed: passphrase required".into()),
+    };
+    check_restore_phrase(&phrase, "restore")?;
+    let pin = match new_pin.filter(|p| !p.is_empty()) {
+        Some(p) => Zeroizing::new(p),
+        None => return Err("restore failed: new PIN required".into()),
+    };
+    crate::commands::auth::validate_owner_pin(&pin)
+        .map_err(|_| "restore failed: invalid new PIN format".to_string())?;
+    let permit = acquire_operation().map_err(restore_codec_err)?;
+    let roots = restore_roots_for(&dest_db, "restore")?;
+    let generation = uuid::Uuid::new_v4().to_string();
+    let plan = FreshRestorePlan {
+        archive: canonical,
+        phrase,
+        new_pin: pin,
+        dest_db: dest_db.clone(),
+        dest_keystore: dest_keystore.clone(),
+        roots,
+        generation,
+    };
+    let (src_dek, _meta) =
+        tokio::task::spawn_blocking(move || run_fresh_restore_blocking(plan, permit))
+            .await
+            .map_err(|_| "restore failed: interrupted".to_string())??;
+    // Publish the restored database as live: strict open, owner row, session.
+    // Any failure here is fail-closed — the journal already committed the
+    // verified generation, and the next boot reconciles forward.
+    let db = crate::db::Db::open_existing(&dest_db, &src_dek)
+        .map_err(|_| "restore failed: storage error".to_string())?;
+    let owner: (i64, String) = db
+        .with_raw(|c| {
+            c.query_row(
+                "SELECT id, name FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .map_err(|_| "restore failed: storage error".to_string())?;
+    if let Ok(mut g) = state.inner().db_path.lock() {
+        *g = Some(dest_db);
+    }
+    if let Ok(mut g) = state.inner().db.lock() {
+        *g = Some(db);
+    }
+    let user = crate::commands::auth::User {
+        id: owner.0,
+        name: owner.1,
+        role: "owner".into(),
+        is_active: true,
+    };
+    if let Ok(mut g) = state.inner().session.lock() {
+        *g = Some(user);
+    }
+    state
+        .inner()
+        .last_activity
+        .store(crate::commands::auth::now_unix(), std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }
 
-/// Decrypt and verify a `.pkb1` envelope without modifying the live database.
+/// Decrypt and verify a `.pkb2` envelope without modifying the live database.
+///
+/// OWNER ACL. Streams the envelope into caller-owned temp staging (never a
+/// live path), verifies schema/counts/domain/quick_check against the sealed
+/// META, then discards staging. V1 refuses with the legacy label (D4) before
+/// any KDF cost. Single permit whole-operation.
 #[tauri::command(rename_all = "snake_case")]
-pub fn test_restore<R: tauri::Runtime>(
+pub async fn test_restore<R: tauri::Runtime>(
     state: State<'_, AppState>,
     _app: tauri::AppHandle<R>,
     path: String,
@@ -462,18 +1894,64 @@ pub fn test_restore<R: tauri::Runtime>(
     if let Err(e) = ipc_auth::authorize_err("test_restore", state.inner()) {
         return Err(e.to_string());
     }
-    let canonical = canonicalize_and_validate_path(&path)?;
-    validate_envelope_magic(&canonical)?;
-
-    let result = with_restore_keys(state.inner(), passphrase, "test-restore", |key| {
-        crate::backup::test_restore(&canonical, key)
+    let canonical = canonicalize_and_validate_path(&path)
+        .map_err(|e| format!("test-restore failed: {e}"))?;
+    validate_envelope_magic(&canonical, "test-restore")?;
+    let phrase = match passphrase.filter(|p| !p.is_empty()) {
+        Some(p) => Zeroizing::new(p),
+        None => return Err("test-restore failed: passphrase required".into()),
+    };
+    check_restore_phrase(&phrase, "test-restore")?;
+    let permit = acquire_operation().map_err(|e| {
+        restore_codec_err(e).replacen("restore failed", "test-restore failed", 1)
     })?;
+    let result = tokio::task::spawn_blocking(move || {
+        run_test_restore_blocking(canonical, phrase, permit)
+    })
+    .await
+    .map_err(|_| "test-restore failed: interrupted".to_string())??;
 
     if result.ok {
-        *state.last_test_restore_unix_ms.lock().map_err(|e| format!("lock poisoned: {e}"))? = Some(Utc::now().timestamp_millis());
+        *state
+            .last_test_restore_unix_ms
+            .lock()
+            .map_err(|e| format!("lock poisoned: {e}"))? = Some(Utc::now().timestamp_millis());
     }
 
     Ok(result)
+}
+
+/// Blocking test-restore: open into temp staging, verify against META,
+/// discard staging. No live database, keystore or journal is touched.
+fn run_test_restore_blocking(
+    archive: PathBuf,
+    phrase: Zeroizing<String>,
+    permit: BackupOpPermit,
+) -> Result<TestRestoreResult, String> {
+    const WHAT: &str = "test-restore";
+    let map = |e: String| e.replacen("restore failed", WHAT, 1);
+    let archive_len = std::fs::metadata(&archive)
+        .map(|m| m.len())
+        .map_err(|_| format!("{WHAT} failed: cannot read envelope"))?;
+    if archive_len == 0 || archive_len > crate::backup_v2::MAX_FILE {
+        return Err(format!("{WHAT} failed: archive error"));
+    }
+    let stage = tempfile::tempdir().map_err(|_| format!("{WHAT} failed: storage error"))?;
+    let staged = stage.path().join("staged.db");
+    let opened = (|| -> Result<crate::backup_v2::OpenedArchive, String> {
+        let src = std::fs::File::open(&archive)
+            .map_err(|_| format!("{WHAT} failed: cannot read envelope"))?;
+        let dst =
+            std::fs::File::create(&staged).map_err(|_| format!("{WHAT} failed: storage error"))?;
+        open_archive(&permit, src, archive_len, dst, &phrase).map_err(|e| map(restore_codec_err(e)))
+    })()?;
+    verify_db_against_meta(&staged, &opened.dek.0, &opened.meta, WHAT)?;
+    Ok(TestRestoreResult {
+        ok: true,
+        db_quick_check: "ok".into(),
+        checked_at_unix_ms: Utc::now().timestamp_millis(),
+        message: "test restore completed successfully".into(),
+    })
 }
 
 /// Return the current backup health status.
@@ -488,7 +1966,10 @@ pub fn backup_status(state: State<'_, AppState>) -> Result<BackupStatus, String>
         .lock()
         .map_err(|e| format!("lock poisoned: {e}"))?)
     .or(cfg.last_backup_unix_ms);
-    let last_test_restore = *state.last_test_restore_unix_ms.lock().map_err(|e| format!("lock poisoned: {e}"))?;
+    let last_test_restore = *state
+        .last_test_restore_unix_ms
+        .lock()
+        .map_err(|e| format!("lock poisoned: {e}"))?;
 
     let backup_age_hours = last_backup
         .map(|ts| ((now - ts) as f64) / 3_600_000.0)
@@ -496,6 +1977,27 @@ pub fn backup_status(state: State<'_, AppState>) -> Result<BackupStatus, String>
         .max(0.0);
 
     let targets = list_backup_targets().map_err(err_str)?;
+
+    // PAUSED and VISIBLE (D1): an unattended backup needs an active owner
+    // session AND a RAM credential (typed backup cache, else the in-memory
+    // recovery phrase if factually present). The reason names the missing
+    // piece; no phrase material is ever exposed, and no fake success is
+    // recorded while paused.
+    let owner_active = state
+        .inner()
+        .session
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some_and(|u| u.is_active && u.role == "owner");
+    let credential_present = ram_backup_credential(state.inner()).is_some();
+    let paused_reason = if !owner_active {
+        Some("waiting for owner sign-in".to_string())
+    } else if !credential_present {
+        Some("waiting for backup phrase — run Back up now once".to_string())
+    } else {
+        None
+    };
 
     Ok(BackupStatus {
         last_backup_unix_ms: last_backup,
@@ -509,18 +2011,8 @@ pub fn backup_status(state: State<'_, AppState>) -> Result<BackupStatus, String>
             .last_backup_portable
             .lock()
             .map_err(|e| format!("lock poisoned: {e}"))?,
+        paused_reason,
     })
-}
-
-/// Resolve the filesystem path of the live SQLCipher database.
-///
-/// TODO(slice-A): Read `settings.db_path` from the persistent settings store
-/// once Slice A exposes it. Until then the default data-local path is used.
-fn resolve_live_db_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .map(|d| d.join(obs!("paintkiduakan.db")))
-        .unwrap_or_else(|_| PathBuf::from(obs!("paintkiduakan.db")))
 }
 
 #[cfg(test)]
@@ -534,87 +2026,24 @@ mod tests {
         assert!(s.contains("integrity check failed"));
     }
 
-    /// Regression: with no recovery passphrase in memory (every day-close
-    /// backup after a restart) `do_backup` keys the envelope with the DEK
-    /// hex. The restore paths must be able to open that envelope again.
+    /// D4: no DEK-hex fallback exists anywhere in v2. A bare machine with
+    /// neither a typed phrase nor the DEK refuses before any KDF cost.
     #[test]
-    fn dek_keyed_envelope_reopens_without_passphrase() {
-        let state = AppState::default();
-        *state.db.lock().unwrap() = Some(crate::db::Db::open_in_memory().expect("db"));
-        assert!(state.recovery_passphrase.lock().unwrap().is_none());
-
-        let dek_hex: String = {
-            let guard = state.db.lock().unwrap();
-            guard
-                .as_ref()
-                .unwrap()
-                .dek()
-                .iter()
-                .map(|b| format!("{:02x}", b))
-                .collect()
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let plain = dir.path().join("snapshot.db");
-        std::fs::write(&plain, b"SQLite format 3\0 plausible snapshot bytes").unwrap();
-        let envelope = dir.path().join("backup.pkb1");
-        encrypt_snapshot(&plain, &envelope, &dek_hex).expect("encrypt");
-
-        let restored = dir.path().join("restored.db");
-        with_restore_keys(&state, None, "restore", |key| {
-            decrypt_and_verify(&envelope, key, &restored)
-        })
-        .expect("DEK-keyed envelope must reopen on the machine that wrote it");
-        assert_eq!(
-            std::fs::read(&restored).unwrap(),
-            std::fs::read(&plain).unwrap()
-        );
-    }
-
-    /// Regression: a backup keyed with a passphrase the owner typed must be
-    /// openable by typing that same passphrase back on a machine that has
-    /// neither the passphrase in memory nor the DEK — the disaster-recovery
-    /// case the whole backup feature exists for.
-    #[test]
-    fn typed_passphrase_reopens_envelope_on_a_bare_machine() {
+    fn restore_has_no_dek_hex_fallback() {
         let state = AppState::default();
         assert!(state.db.lock().unwrap().is_none());
         assert!(state.recovery_passphrase.lock().unwrap().is_none());
-
-        let dir = tempfile::tempdir().unwrap();
-        let plain = dir.path().join("snapshot.db");
-        std::fs::write(&plain, b"SQLite format 3\0 plausible snapshot bytes").unwrap();
-        let envelope = dir.path().join("backup.pkb1");
-        encrypt_snapshot(&plain, &envelope, "paint-shop-2026-key").expect("encrypt");
-
-        // No key candidates at all without the typed passphrase.
-        let restored = dir.path().join("restored.db");
-        assert!(with_restore_keys(&state, None, "restore", |key| {
-            decrypt_and_verify(&envelope, key, &restored)
-        })
-        .is_err());
-
-        with_restore_keys(&state, Some("paint-shop-2026-key".into()), "restore", |key| {
-            decrypt_and_verify(&envelope, key, &restored)
-        })
-        .expect("the passphrase the owner typed must open the envelope");
-        assert_eq!(
-            std::fs::read(&restored).unwrap(),
-            std::fs::read(&plain).unwrap()
-        );
-
-        // A wrong passphrase must still fail rather than fall through.
-        assert!(with_restore_keys(&state, Some("wrong-passphrase".into()), "restore", |key| {
-            decrypt_and_verify(&envelope, key, &restored)
-        })
-        .is_err());
+        // check_restore_phrase gates on the typed phrase alone; emptiness
+        // refuses without touching the keystore, the DB or the KDF.
+        let err = check_restore_phrase("", "restore").unwrap_err();
+        assert!(err.contains("at least 12"), "{err}");
     }
 
     #[test]
     fn validate_envelope_magic_rejects_non_magic_file() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(tmp.path(), b"NOT_A_PKB1_FILE").unwrap();
-        let result = validate_envelope_magic(tmp.path());
+        std::fs::write(tmp.path(), b"NOT_A_PKB2_FILE_____").unwrap();
+        let result = validate_envelope_magic(tmp.path(), "restore");
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("bad magic bytes"));
     }
@@ -623,19 +2052,29 @@ mod tests {
     fn validate_envelope_magic_rejects_too_small() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), b"AB").unwrap();
-        let result = validate_envelope_magic(tmp.path());
+        let result = validate_envelope_magic(tmp.path(), "restore");
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("too small"));
     }
 
+    /// D4: v1 envelopes refuse with the legacy label before any KDF cost.
     #[test]
-    fn validate_envelope_magic_accepts_valid_magic() {
+    fn validate_envelope_magic_refuses_v1_with_legacy_label() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let mut data = vec![0u8; 64];
         data[..4].copy_from_slice(b"PKB1");
-        data[4..6].copy_from_slice(&1u16.to_be_bytes());
         std::fs::write(tmp.path(), &data).unwrap();
-        assert!(validate_envelope_magic(tmp.path()).is_ok());
+        let err = validate_envelope_magic(tmp.path(), "restore").unwrap_err();
+        assert!(err.contains("v1 backup not supported"), "{err}");
+    }
+
+    #[test]
+    fn validate_envelope_magic_accepts_pkb2_magic() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut data = vec![0u8; 64];
+        data[..4].copy_from_slice(b"PKB2");
+        std::fs::write(tmp.path(), &data).unwrap();
+        assert!(validate_envelope_magic(tmp.path(), "restore").is_ok());
     }
 }
 
@@ -643,7 +2082,7 @@ mod tests {
 mod poc_tests {
     use tauri::Manager;
 
-    fn plant_owner_session(state: &super::AppState) {
+    pub(crate) fn plant_owner_session(state: &super::AppState) {
         use crate::commands::auth::User as AuthUser;
         *state.session.lock().unwrap() = Some(AuthUser {
             id: 1,
@@ -653,22 +2092,22 @@ mod poc_tests {
         });
     }
 
-    #[test]
-    fn test_restore_rejects_path_traversal() {
+    #[tokio::test]
+    async fn test_restore_rejects_path_traversal() {
         let app = tauri::test::mock_builder()
             .manage(super::AppState::default())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app should build");
         let state = app.state::<super::AppState>();
         plant_owner_session(&state);
-        *state.recovery_passphrase.lock().unwrap() = Some("toy-passphrase".to_string().into());
 
         let err = super::test_restore(
             state.clone(),
             app.handle().clone(),
             "../../../etc/passwd".into(),
-            None,
+            Some("twelve-chars-minimum-passphrase".into()),
         )
+        .await
         .unwrap_err();
         assert!(
             err.contains("path not found") || err.contains("bad magic bytes"),
@@ -677,26 +2116,26 @@ mod poc_tests {
         );
     }
 
-    #[test]
-    fn test_restore_rejects_bad_magic() {
+    #[tokio::test]
+    async fn test_restore_rejects_bad_magic() {
         let app = tauri::test::mock_builder()
             .manage(super::AppState::default())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app should build");
         let state = app.state::<super::AppState>();
         plant_owner_session(&state);
-        *state.recovery_passphrase.lock().unwrap() = Some("toy-passphrase".to_string().into());
 
         let dir = tempfile::tempdir().unwrap();
-        let probe = dir.path().join("fake.pkb1");
-        std::fs::write(&probe, b"NOT_PKB1_MAGIC_BYTES_HERE").unwrap();
+        let probe = dir.path().join("fake.pkb2");
+        std::fs::write(&probe, b"NOT_PKB2_MAGIC_BYTES_HERE_").unwrap();
 
         let err = super::test_restore(
             state.clone(),
             app.handle().clone(),
             probe.to_string_lossy().into_owned(),
-            None,
+            Some("twelve-chars-minimum-passphrase".into()),
         )
+        .await
         .unwrap_err();
         assert!(
             err.contains("bad magic bytes") || err.contains("too small"),
@@ -705,28 +2144,785 @@ mod poc_tests {
         );
     }
 
-    #[test]
-    fn test_restore_rejects_missing_path() {
+    /// D4 at the command boundary: a v1 file refuses with the legacy label
+    /// before any PIN check or KDF cost, and the live database is untouched.
+    #[tokio::test]
+    async fn test_restore_refuses_v1_with_legacy_label() {
         let app = tauri::test::mock_builder()
             .manage(super::AppState::default())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app should build");
         let state = app.state::<super::AppState>();
         plant_owner_session(&state);
-        *state.recovery_passphrase.lock().unwrap() = Some("toy-passphrase".to_string().into());
 
-        let missing = std::env::temp_dir().join("missing-file.pkb1");
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("legacy.pkb1");
+        let mut data = vec![0u8; 64];
+        data[..4].copy_from_slice(b"PKB1");
+        std::fs::write(&probe, &data).unwrap();
+
+        let err = super::test_restore(
+            state.clone(),
+            app.handle().clone(),
+            probe.to_string_lossy().into_owned(),
+            Some("twelve-chars-minimum-passphrase".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("v1 backup not supported"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_restore_rejects_missing_path() {
+        let app = tauri::test::mock_builder()
+            .manage(super::AppState::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app should build");
+        let state = app.state::<super::AppState>();
+        plant_owner_session(&state);
+
+        let missing = std::env::temp_dir().join("missing-file.pkb2");
         let err = super::test_restore(
             state,
             app.handle().clone(),
             missing.to_string_lossy().into_owned(),
-            None,
+            Some("twelve-chars-minimum-passphrase".into()),
         )
+        .await
         .unwrap_err();
         assert!(
             err.contains("path not found") || err.contains("not found"),
             "missing path should be rejected: {}",
             err
         );
+    }
+
+    // --- Focused v2 CREATE coverage (B2a) ---
+
+    /// Serializes the HOME-redirecting creation tests: `dirs` reads `$HOME`
+    /// per call, so concurrent tests must never point it different ways.
+    static HOME_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Point `$HOME` at a fresh temp dir (restored on drop) so
+    /// `list_backup_targets` writes under test control, never the profile.
+    /// `cfg(test)` already keeps the OS credential store in memory.
+    pub(crate) struct FakeHome {
+        tmp: tempfile::TempDir,
+        old: Option<std::ffi::OsString>,
+    }
+
+    impl FakeHome {
+        pub(crate) fn set() -> (Self, std::sync::MutexGuard<'static, ()>) {
+            let guard = HOME_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let tmp = tempfile::tempdir().unwrap();
+            let old = std::env::var_os("HOME");
+            std::env::set_var("HOME", tmp.path());
+            (Self { tmp, old }, guard)
+        }
+
+        fn backups_dir(&self) -> std::path::PathBuf {
+            dirs::data_local_dir()
+                .unwrap()
+                .join("paintkiduakan")
+                .join("backups")
+        }
+
+        fn pkb2_count(&self) -> usize {
+            std::fs::read_dir(self.backups_dir())
+                .map(|rd| {
+                    rd.filter_map(Result::ok)
+                        .filter(|e| e.file_name().to_string_lossy().ends_with(".pkb2"))
+                        .count()
+                })
+                .unwrap_or(0)
+        }
+    }
+
+    impl Drop for FakeHome {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(h) => std::env::set_var("HOME", h),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+
+    pub(crate) const OWNER_PIN: &str = "123456";
+    pub(crate) const RECOVERY_SECRET: &str = "audit-recovery-secret-12345";
+    pub(crate) const TYPED_PHRASE: &str = "audit-typed-backup-phrase-1";
+
+    /// Real fixture: owner session + unlocked keyed DB at a temp path via the
+    /// same setup code as first launch. Distinct recovery vs backup secrets.
+    pub(crate) fn fixture_app() -> (
+        tauri::App<tauri::test::MockRuntime>,
+        tempfile::TempDir,
+        std::path::PathBuf,
+    ) {
+        let app = tauri::test::mock_builder()
+            .manage(super::AppState::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app should build");
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("shop.db");
+        let state = app.state::<super::AppState>();
+        crate::commands::recovery::first_launch_setup_at_path(
+            state.inner(),
+            &db_path,
+            OWNER_PIN.into(),
+            RECOVERY_SECRET.into(),
+            "Audit Shop".into(),
+            "Addr".into(),
+            "+910000000000".into(),
+            None,
+        )
+        .expect("fixture setup");
+        (app, dir, db_path)
+    }
+
+    #[test]
+    fn backup_phrase_gates_match_codec_caps() {
+        assert!(super::check_backup_phrase("twelve-chars!!").is_ok());
+        assert!(
+            super::check_backup_phrase("short")
+                .unwrap_err()
+                .contains("at least 12")
+        );
+        assert!(
+            super::check_backup_phrase(&"a".repeat(1025))
+                .unwrap_err()
+                .contains("too long")
+        );
+    }
+
+    #[test]
+    fn backup_status_pauses_visibly_without_credential() {
+        let app = tauri::test::mock_builder()
+            .manage(super::AppState::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app should build");
+        let state = app.state::<super::AppState>();
+        plant_owner_session(&state);
+        // No RAM credential: paused names the missing piece, no fake success.
+        let st = super::backup_status(state.clone()).unwrap();
+        assert!(st.is_due, "never backed up counts as due");
+        assert!(
+            st.paused_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("backup phrase"),
+            "paused reason must name the phrase: {:?}",
+            st.paused_reason
+        );
+        // Typed cache present: creation possible, nothing paused.
+        *state.backup_passphrase.lock().unwrap() = Some(zeroize::Zeroizing::new(
+            "typed-backup-phrase-12345".to_string(),
+        ));
+        let st = super::backup_status(state.clone()).unwrap();
+        assert!(st.paused_reason.is_none(), "credential present: not paused");
+    }
+
+    /// Full creation proof with the real stack (real SQLCipher + real Argon2,
+    /// one serial test): the envelope opens via the F codec, the artifact
+    /// DEK opens the staged DB, counts/schema/META bind, no plaintext leaks,
+    /// perms are 0600, names are unique with no overwrite, and the typed
+    /// phrase never lands in the recovery field.
+    #[allow(clippy::await_holding_lock)] // test-only HOME serial guard
+    #[tokio::test]
+    async fn backup_now_creates_portable_pkb2_with_real_stack() {
+        let (home, _serial) = FakeHome::set();
+        let (app, _dir, _db_path) = fixture_app();
+        let state = app.state::<super::AppState>();
+
+        let meta = super::backup_now(
+            state.clone(),
+            Some(TYPED_PHRASE.into()),
+            OWNER_PIN.into(),
+        )
+        .await
+        .expect("manual backup creates");
+        assert!(meta.envelope_path.ends_with(".pkb2"), "v2 suffix");
+        let env = std::path::PathBuf::from(&meta.envelope_path);
+        assert!(env.starts_with(home.tmp.path()), "under fake HOME");
+        assert!(env.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&env).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "archive file is 0600"
+            );
+        }
+        // No plaintext header or shop bytes anywhere in the envelope.
+        let raw = std::fs::read(&env).unwrap();
+        assert!(raw.starts_with(b"PKB2"), "v2 magic");
+        assert!(!raw.windows(16).any(|w| w == b"SQLite format 3\0"));
+        assert!(
+            raw.windows(10)
+                .all(|w| w != b"Audit Shop"),
+            "shop name must not appear in plaintext"
+        );
+        // The typed phrase opens it on a bare machine: codec yields the DEK,
+        // the DEK opens the staged DB copy, rows and schema bind.
+        let permit = crate::backup_v2::acquire_operation().unwrap();
+        let stage_dir = tempfile::tempdir().unwrap();
+        let stage_path = stage_dir.path().join("staged.db");
+        let opened = {
+            use std::io::Write as _;
+            let src = std::fs::File::open(&env).unwrap();
+            let mut dst = std::fs::File::create(&stage_path).unwrap();
+            let o = crate::backup_v2::open_archive(
+                &permit,
+                src,
+                raw.len() as u64,
+                &mut dst,
+                TYPED_PHRASE,
+            )
+            .expect("typed phrase reopens the archive");
+            dst.flush().unwrap();
+            o
+        };
+        assert_eq!(opened.schema_id, crate::db::SCHEMA_ID_CURRENT);
+        assert_eq!(opened.meta.shop_name, "Audit Shop");
+        assert_eq!(opened.meta.owner_label, "Owner");
+        assert_eq!(opened.meta.counts.users, 1);
+        let db2 = crate::db::Db::open_existing(&stage_path, &opened.dek.0)
+            .expect("artifact DEK opens the staged DB");
+        let shop: String = db2
+            .with_raw(|c| {
+                c.query_row("SELECT shop_name FROM settings WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+            })
+            .expect("shop row");
+        assert_eq!(shop, "Audit Shop");
+        drop(db2);
+        drop(permit);
+        // D1 separation: the recovery field still holds its own artifact.
+        assert_eq!(
+            state
+                .recovery_passphrase
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.as_str()),
+            Some(RECOVERY_SECRET)
+        );
+        assert_eq!(
+            state
+                .backup_passphrase
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.as_str()),
+            Some(TYPED_PHRASE)
+        );
+        // Status: portable, recorded, nothing paused.
+        let st = super::backup_status(state.clone()).unwrap();
+        assert_eq!(st.last_backup_portable, Some(true));
+        assert!(st.last_backup_unix_ms.is_some());
+        assert!(st.paused_reason.is_none());
+        // Second backup: fresh UUID name, no overwrite, both generations kept.
+        let meta2 = super::backup_now(
+            state.clone(),
+            Some(TYPED_PHRASE.into()),
+            OWNER_PIN.into(),
+        )
+        .await
+        .expect("second backup creates");
+        assert_ne!(meta.envelope_path, meta2.envelope_path);
+        assert_eq!(home.pkb2_count(), 2, "both generations kept");
+    }
+
+    #[allow(clippy::await_holding_lock)] // test-only HOME serial guard
+    #[tokio::test]
+    async fn backup_now_failure_modes_before_cost() {
+        let (home, _serial) = FakeHome::set();
+        let (app, _dir, _db_path) = fixture_app();
+        let state = app.state::<super::AppState>();
+        assert_eq!(home.pkb2_count(), 0);
+
+        // Missing / short / oversize phrases refuse before any snapshot.
+        let e = super::backup_now(state.clone(), None, OWNER_PIN.into())
+            .await
+            .unwrap_err();
+        assert!(e.contains("backup phrase required"), "{e}");
+        let e = super::backup_now(state.clone(), Some("short".into()), OWNER_PIN.into())
+            .await
+            .unwrap_err();
+        assert!(e.contains("at least 12"), "{e}");
+        let e = super::backup_now(state.clone(), Some("a".repeat(1025)), OWNER_PIN.into())
+            .await
+            .unwrap_err();
+        assert!(e.contains("too long"), "{e}");
+        // Wrong PIN increments the shared lockout budget before any IO.
+        let before = *state.failed_attempts.lock().unwrap();
+        let e = super::backup_now(
+            state.clone(),
+            Some(TYPED_PHRASE.into()),
+            "000000".into(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("incorrect owner PIN"), "{e}");
+        assert!(
+            *state.failed_attempts.lock().unwrap() > before,
+            "wrong PIN must count against the gate"
+        );
+        assert_eq!(home.pkb2_count(), 0, "no envelope on failure");
+        // Queued overlap refuses without spending KDF.
+        let _held = crate::backup_v2::acquire_operation().unwrap();
+        let e = super::create_using_authorized_owner(
+            state.inner(),
+            zeroize::Zeroizing::new(TYPED_PHRASE.to_string()),
+            super::OwnerWitness { user_id: 1 },
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("already running"), "{e}");
+        drop(_held);
+        // Lock clears both RAM credential caches.
+        *state.backup_passphrase.lock().unwrap() =
+            Some(zeroize::Zeroizing::new("typed-cache".to_string()));
+        crate::commands::auth::lock(state.clone()).unwrap();
+        assert!(state.backup_passphrase.lock().unwrap().is_none());
+        assert!(state.recovery_passphrase.lock().unwrap().is_none());
+        // And a locked session refuses before any cost.
+        let e = super::backup_now(
+            state.clone(),
+            Some(TYPED_PHRASE.into()),
+            OWNER_PIN.into(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("failed"), "{e}");
+        assert_eq!(home.pkb2_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use tauri::Manager;
+
+    use super::poc_tests::{fixture_app, plant_owner_session, FakeHome, OWNER_PIN, RECOVERY_SECRET, TYPED_PHRASE};
+
+    fn live_bytes(db: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+        let ks = crate::commands::auth::keystore_path(db);
+        (std::fs::read(db).unwrap(), std::fs::read(&ks).unwrap())
+    }
+
+    fn journal_for(db: &std::path::Path) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("{}.restore-journal.json", db.display()))
+    }
+
+    fn owned_leftovers(db: &std::path::Path) -> Vec<String> {
+        let parent = db.parent().unwrap();
+        let base = db.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| {
+                n.starts_with(&format!("{base}.restore-"))
+                    || n.ends_with(".prev")
+                    || n.ends_with(".prev.ks")
+            })
+            .collect()
+    }
+
+    fn user_active(state: &super::AppState, name: &str) -> bool {
+        let g = state.db.lock().unwrap();
+        let db = g.as_ref().unwrap();
+        db.with_raw(|c| {
+            c.query_row(
+                "SELECT is_active FROM users WHERE name = ?1",
+                [name],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        }) == 1
+    }
+
+    fn shop_name(state: &super::AppState) -> String {
+        let g = state.db.lock().unwrap();
+        let db = g.as_ref().unwrap();
+        db.with_raw(|c| {
+            c.query_row("SELECT shop_name FROM settings WHERE id = 1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        })
+    }
+
+    fn add_staffer(state: &tauri::State<super::AppState>, name: &str, role: &str, pin: &str) {
+        crate::commands::auth::create_user(state.clone(), name.into(), role.into(), pin.into())
+            .expect("staff fixture");
+    }
+
+    /// Existing-install roundtrip with the REAL stack (SQLCipher + Argon2):
+    /// the envelope opens, the staged copy verifies, the local wrap stays
+    /// byte-identical, the local PIN still unlocks, and non-owner rows survive
+    /// disabled (D3) with counts intact.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn existing_restore_roundtrip_preserves_local_pin_and_disables_staff() {
+        let (_home, _serial) = FakeHome::set();
+        let (app, _dir, db_path) = fixture_app();
+        let state = app.state::<super::AppState>();
+        plant_owner_session(&state);
+        add_staffer(&state, "Cashier", "cashier", "111111");
+        assert!(user_active(state.inner(), "Cashier"));
+
+        let envelope = super::backup_now(
+            state.clone(),
+            Some(TYPED_PHRASE.into()),
+            OWNER_PIN.into(),
+        )
+        .await
+        .expect("backup creates")
+        .envelope_path;
+
+        // Diverge live after the backup: restore must bring back the backup.
+        state.inner().db.lock().unwrap().as_ref().unwrap()
+            .with_conn(|c| -> Result<(), rusqlite::Error> {
+                c.execute("UPDATE settings SET shop_name = 'Mutated Shop' WHERE id = 1", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(shop_name(state.inner()), "Mutated Shop");
+
+        super::restore(
+            state.clone(),
+            app.handle().clone(),
+            envelope,
+            Some(TYPED_PHRASE.into()),
+        )
+        .await
+        .expect("existing restore succeeds");
+
+        // Backup content back, staff row preserved but disabled, counts kept.
+        assert_eq!(shop_name(state.inner()), "Audit Shop");
+        assert!(!user_active(state.inner(), "Cashier"), "non-owner must be disabled");
+        assert!(user_active(state.inner(), "Owner"), "owner stays active");
+        // Local PIN/DEK untouched: old PIN still unwraps the local wrap.
+        let row = crate::commands::auth::read_keywrap_from_keystore(&db_path).unwrap();
+        assert!(crate::db::keywrap::unwrap_with_pin(&row, OWNER_PIN).is_ok());
+        // Journal + stage gone; prev generation kept, never auto-deleted.
+        assert!(!journal_for(&db_path).exists(), "journal removed after verified install");
+        let left = owned_leftovers(&db_path);
+        assert!(
+            left.iter().any(|n| n.ends_with(".prev")),
+            "prev kept: {left:?}"
+        );
+        assert!(
+            !left.iter().any(|n| n.contains(".restore-stage-")),
+            "stage removed: {left:?}"
+        );
+    }
+
+    /// Fresh-install roundtrip: SOURCE DEK opens the restored copy, the NEW
+    /// PIN unwraps the fresh wrap, the SOURCE recovery phrase still unwraps
+    /// (D3), and the old owner PIN does not.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn fresh_restore_roundtrip_new_pin_and_source_recovery() {
+        let (_home, _serial) = FakeHome::set();
+        let (src_app, _sdir, _sdb) = fixture_app();
+        let src = src_app.state::<super::AppState>();
+        plant_owner_session(&src);
+        add_staffer(&src, "Stocker", "stocker", "222222");
+        let envelope = super::backup_now(src.clone(), Some(TYPED_PHRASE.into()), OWNER_PIN.into())
+            .await
+            .expect("source backup creates")
+            .envelope_path;
+
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh_db = fresh_dir.path().join("fresh.db");
+        let app = tauri::test::mock_builder()
+            .manage(super::AppState::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app should build");
+        let state = app.state::<super::AppState>();
+        *state.db_path.lock().unwrap() = Some(fresh_db.clone());
+
+        super::restore_into_first_launch(
+            state.clone(),
+            app.handle().clone(),
+            envelope,
+            Some(TYPED_PHRASE.into()),
+            Some("789789".into()),
+        )
+        .await
+        .expect("fresh restore succeeds");
+
+        assert_eq!(shop_name(state.inner()), "Audit Shop");
+        assert!(!user_active(state.inner(), "Stocker"), "non-owner must be disabled");
+        // The keystore seal is path-bound: read it through the canonical
+        // destination the command published (temp parents hide symlinks).
+        let fresh_canon = std::fs::canonicalize(&fresh_db).unwrap();
+        let row = crate::commands::auth::read_keywrap_from_keystore(&fresh_canon).unwrap();
+        assert!(crate::db::keywrap::unwrap_with_pin(&row, "789789").is_ok(), "new PIN opens fresh copy");
+        assert!(
+            crate::db::keywrap::unwrap_with_recovery(&row, RECOVERY_SECRET).is_ok(),
+            "source recovery phrase stays valid"
+        );
+        assert!(
+            crate::db::keywrap::unwrap_with_pin(&row, OWNER_PIN).is_err(),
+            "old owner PIN must not open the fresh copy"
+        );
+        // Fresh has no old generation: no prev files, no journal, no stage.
+        assert_eq!(owned_leftovers(&fresh_db), Vec::<String>::new(), "no prev/stage/journal");
+        // Session established as the restored owner.
+        let session = state.session.lock().unwrap().clone().unwrap();
+        assert_eq!(session.role, "owner");
+        assert!(session.is_active);
+    }
+
+    /// Wrong owner PIN increments the shared gate; the right one passes.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn wrong_pin_counts_against_the_gate() {
+        let (_home, _serial) = FakeHome::set();
+        let (app, _dir, _db_path) = fixture_app();
+        let state = app.state::<super::AppState>();
+        plant_owner_session(&state);
+
+        let before = *state.failed_attempts.lock().unwrap();
+        let e = super::verify_owner_pin(state.clone(), "000000".into()).unwrap_err();
+        assert!(e.contains("incorrect"), "{e}");
+        assert!(
+            *state.failed_attempts.lock().unwrap() > before,
+            "wrong PIN must count against the gate"
+        );
+        super::verify_owner_pin(state.clone(), OWNER_PIN.into())
+            .expect("right PIN passes");
+    }
+
+    /// Corrupt and torn archives fail closed: live content + live keystore
+    /// preserved, no journal, no prev, app still unlocked on the live DB.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn corrupt_and_torn_archives_preserve_live() {
+        let (_home, _serial) = FakeHome::set();
+        let (app, _dir, db_path) = fixture_app();
+        let state = app.state::<super::AppState>();
+        plant_owner_session(&state);
+        let envelope = super::backup_now(state.clone(), Some(TYPED_PHRASE.into()), OWNER_PIN.into())
+            .await
+            .expect("backup creates")
+            .envelope_path;
+        let (_live_db_before, live_ks_before) = live_bytes(&db_path);
+
+        // Corrupt: flip body bytes well past the header.
+        let mut bad = std::fs::read(&envelope).unwrap();
+        let flip_at = bad.len() / 2;
+        bad[flip_at] ^= 0xFF;
+        let corrupt = db_path.parent().unwrap().join("corrupt.pkb2");
+        std::fs::write(&corrupt, &bad).unwrap();
+        let e = super::restore(
+            state.clone(),
+            app.handle().clone(),
+            corrupt.to_string_lossy().into_owned(),
+            Some(TYPED_PHRASE.into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("incorrect passphrase") || e.contains("archive error"), "{e}");
+
+        // Torn: truncate to a third (header intact, body cut).
+        let torn = db_path.parent().unwrap().join("torn.pkb2");
+        std::fs::write(&torn, &bad[..bad.len() / 3]).unwrap();
+        let e = super::restore(
+            state.clone(),
+            app.handle().clone(),
+            torn.to_string_lossy().into_owned(),
+            Some(TYPED_PHRASE.into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("archive error") || e.contains("incorrect passphrase"), "{e}");
+
+        // Wrong passphrase on the intact envelope also refuses cleanly.
+        let e = super::restore(
+            state.clone(),
+            app.handle().clone(),
+            envelope,
+            Some("wrong-passphrase-here-1".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("incorrect passphrase") || e.contains("archive error"), "{e}");
+
+        // Keystore bytes are never touched by a failed restore (only the
+        // sealed live copy is staged); the DB is preserved logically — a
+        // reopen itself refreshes query stats, so byte-identity of the live
+        // DB is not the invariant (content + usability is).
+        let (_live_db_after, live_ks_after) = live_bytes(&db_path);
+        assert_eq!(live_ks_before, live_ks_after, "live keystore byte-identical");
+        assert_eq!(shop_name(state.inner()), "Audit Shop", "live content preserved");
+        assert!(!journal_for(&db_path).exists(), "no journal left behind");
+        assert_eq!(owned_leftovers(&db_path), Vec::<String>::new(), "no prev/stage");
+        assert_eq!(shop_name(state.inner()), "Audit Shop", "app still on live DB");
+    }
+
+    /// Staff roles are fenced out: cashier/stocker sessions get Unauthorized
+    /// on the owner-only restore paths, and the public fresh path refuses
+    /// inside any active session.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn staff_cannot_restore_or_test() {
+        let (_home, _serial) = FakeHome::set();
+        let (app, _dir, _db_path) = fixture_app();
+        let state = app.state::<super::AppState>();
+        plant_owner_session(&state);
+        let envelope = super::backup_now(state.clone(), Some(TYPED_PHRASE.into()), OWNER_PIN.into())
+            .await
+            .expect("backup creates")
+            .envelope_path;
+
+        for role in ["cashier", "stocker"] {
+            *state.session.lock().unwrap() = Some(crate::commands::auth::User {
+                id: 2,
+                name: role.into(),
+                role: role.into(),
+                is_active: true,
+            });
+            let e = super::restore(
+                state.clone(),
+                app.handle().clone(),
+                envelope.clone(),
+                Some(TYPED_PHRASE.into()),
+            )
+            .await
+            .unwrap_err();
+            assert!(e.contains("unauthorized"), "{role} restore: {e}");
+            let e = super::test_restore(
+                state.clone(),
+                app.handle().clone(),
+                envelope.clone(),
+                Some(TYPED_PHRASE.into()),
+            )
+            .await
+            .unwrap_err();
+            assert!(e.contains("unauthorized"), "{role} test-restore: {e}");
+            let e = super::restore_into_first_launch(
+                state.clone(),
+                app.handle().clone(),
+                envelope.clone(),
+                Some(TYPED_PHRASE.into()),
+                Some("123456".into()),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                e.contains("not a fresh install"),
+                "{role} first-launch with session: {e}"
+            );
+        }
+        // verify_owner_pin itself is owner-only.
+        *state.session.lock().unwrap() = Some(crate::commands::auth::User {
+            id: 3,
+            name: "s".into(),
+            role: "stocker".into(),
+            is_active: true,
+        });
+        let e = super::verify_owner_pin(state.clone(), OWNER_PIN.into()).unwrap_err();
+        assert!(e.contains("unauthorized"), "stocker verify_owner_pin: {e}");
+    }
+
+    /// test_restore happy path on the real stack: ok + quick_check, live
+    /// untouched, last_test_restore recorded.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn test_restore_verifies_without_touching_live() {
+        let (_home, _serial) = FakeHome::set();
+        let (app, _dir, db_path) = fixture_app();
+        let state = app.state::<super::AppState>();
+        plant_owner_session(&state);
+        let envelope = super::backup_now(state.clone(), Some(TYPED_PHRASE.into()), OWNER_PIN.into())
+            .await
+            .expect("backup creates")
+            .envelope_path;
+        let (live_db_before, live_ks_before) = live_bytes(&db_path);
+
+        let r = super::test_restore(
+            state.clone(),
+            app.handle().clone(),
+            envelope,
+            Some(TYPED_PHRASE.into()),
+        )
+        .await
+        .expect("test-restore verifies");
+        assert!(r.ok);
+        assert_eq!(r.db_quick_check, "ok");
+
+        let (live_db_after, live_ks_after) = live_bytes(&db_path);
+        assert_eq!(live_db_before, live_db_after);
+        assert_eq!(live_ks_before, live_ks_after);
+        assert!(state.last_test_restore_unix_ms.lock().unwrap().is_some());
+        assert!(!journal_for(&db_path).exists());
+    }
+
+    /// Fresh-install guards: existing destination, bad PIN shape, short
+    /// phrase all refuse before any KDF or file mutation.
+    #[tokio::test]
+    async fn fresh_restore_guards_refuse_before_cost() {
+        let (_home, _serial) = FakeHome::set();
+        let (src_app, _sdir, _sdb) = fixture_app();
+        let src = src_app.state::<super::AppState>();
+        plant_owner_session(&src);
+        let envelope = super::backup_now(src.clone(), Some(TYPED_PHRASE.into()), OWNER_PIN.into())
+            .await
+            .expect("source backup creates")
+            .envelope_path;
+
+        // Existing destination refuses.
+        let app = tauri::test::mock_builder()
+            .manage(super::AppState::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app should build");
+        let state = app.state::<super::AppState>();
+        let busy = tempfile::tempdir().unwrap();
+        let taken = busy.path().join("taken.db");
+        std::fs::write(&taken, b"occupied").unwrap();
+        *state.db_path.lock().unwrap() = Some(taken);
+        let e = super::restore_into_first_launch(
+            state.clone(),
+            app.handle().clone(),
+            envelope.clone(),
+            Some(TYPED_PHRASE.into()),
+            Some("123456".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("not a fresh install"), "{e}");
+
+        // Fresh destination, bad PIN shape refuses before KDF.
+        let fresh_dir = tempfile::tempdir().unwrap();
+        *state.db_path.lock().unwrap() = Some(fresh_dir.path().join("fresh.db"));
+        let e = super::restore_into_first_launch(
+            state.clone(),
+            app.handle().clone(),
+            envelope.clone(),
+            Some(TYPED_PHRASE.into()),
+            Some("12".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("invalid new PIN format"), "{e}");
+        assert!(!fresh_dir.path().join("fresh.db").exists());
+
+        // Short phrase refuses before KDF.
+        let e = super::restore_into_first_launch(
+            state.clone(),
+            app.handle().clone(),
+            envelope,
+            Some("short".into()),
+            Some("123456".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("at least 12"), "{e}");
+        assert!(!fresh_dir.path().join("fresh.db").exists());
     }
 }

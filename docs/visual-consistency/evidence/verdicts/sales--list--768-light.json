@@ -1,0 +1,15 @@
+{
+  "score": 72,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Segmented 'Quotation' label clipped; chip row cramped (-8)",
+    "Sales rows not rendered (provisional, verify) (-6)",
+    "Top-bar 'New sale' button icon clipped (-4)"
+  ],
+  "suggestions": [
+    "Segmented fit-content width",
+    "Verify rows in Tauri"
+  ],
+  "reasoning": "PROVISIONAL, Obscura engine (not Tauri WebView), first viewport, internal DESIGN.md consistency only; WCAG unmeasured. Source: Designer 768 light JSON (tablet). Baseline 90. Deductions -18."
+}

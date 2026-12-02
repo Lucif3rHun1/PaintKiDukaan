@@ -1,0 +1,12 @@
+{
+  "score": 50,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "no zero-result copy"
+  ],
+  "suggestions": [
+    "verify empty state rendering then shared EmptyState"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/sales (list; kind is a query filter). Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/sales--list--kind-unpaid--1280-light.png."
+}

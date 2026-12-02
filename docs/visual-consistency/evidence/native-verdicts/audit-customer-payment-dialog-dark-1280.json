@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None confirmed. Amount default 0.00 is intended (kept). Text caret over digits is unverified and not deducted"
+  ],
+  "suggestions": [
+    "None required. Re-check caret only in a same-time native capture"
+  ],
+  "reasoning": "Real native dim backdrop, balance shown, Full balance (Alt+F), mode radios, Cancel/Record payment hierarchy correct."
+}

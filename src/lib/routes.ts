@@ -12,6 +12,8 @@ export const routes = {
   returns: "#/sales/return",
   newReturn: "#/sales/return/new",
   saleReturn: (id: number) => `#/sales/return/${id}`,
+  heldBills: "#/sales/held",
+  heldBill: (id: number) => `#/sales/held/${id}`,
   inward: "#/inward",
   newInward: "#/inward/new",
   inwardEntry: (id: number) => `#/inward/${id}`,

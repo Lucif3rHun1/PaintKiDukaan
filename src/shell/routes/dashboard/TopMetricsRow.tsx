@@ -56,6 +56,7 @@ export function TopMetricsRow({ metrics, label = "Top metrics", gridClassName }:
             footer={m.footer}
             error={m.error}
             onRetry={m.onRetry}
+            neutralValue
           >
             {m.value}
           </MetricCard>

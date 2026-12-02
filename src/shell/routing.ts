@@ -10,8 +10,8 @@ export type Route =
   | { tab: "day-close"; view: "detail"; day: string }
   | { tab: "items"; view: "list" | "new" }
   | { tab: "items"; view: "detail" | "edit"; id: number }
-  | { tab: "sales"; view: "list" | "new" | "return-list" | "return-new" }
-  | { tab: "sales"; view: "detail" | "edit" | "return-detail"; id: number }
+  | { tab: "sales"; view: "list" | "new" | "return-list" | "return-new" | "held" }
+  | { tab: "sales"; view: "detail" | "edit" | "return-detail" | "held-resume"; id: number }
   | { tab: "inward"; view: "list" | "new" }
   | { tab: "inward"; view: "detail"; id: number }
   | { tab: "customers"; view: "list" }
@@ -85,6 +85,8 @@ const ROUTES: ReadonlyArray<readonly [RegExp, (m: RegExpMatchArray) => Route]> =
   [/^sales\/return$/, () => ({ tab: "sales", view: "return-list" })],
   [/^sales\/return\/new$/, () => ({ tab: "sales", view: "return-new" })],
   [/^sales\/return\/(\d+)$/, (m) => ({ tab: "sales", view: "return-detail", id: Number(m[1]) })],
+  [/^sales\/held$/, () => ({ tab: "sales", view: "held" })],
+  [/^sales\/held\/(\d+)$/, (m) => ({ tab: "sales", view: "held-resume", id: Number(m[1]) })],
   [/^inward$/, () => ({ tab: "inward", view: "list" })],
   [/^inward\/new$/, () => ({ tab: "inward", view: "new" })],
   [/^inward\/(\d+)$/, (m) => ({ tab: "inward", view: "detail", id: Number(m[1]) })],

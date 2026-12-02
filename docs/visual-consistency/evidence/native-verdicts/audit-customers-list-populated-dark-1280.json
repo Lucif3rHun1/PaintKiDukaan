@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "No material design deduction. Filter chips (Has balance, Flagged, Show archived) show no visibly selected state in this capture"
+  ],
+  "suggestions": [
+    "Optional: confirm selected chip style in an active-filter capture"
+  ],
+  "reasoning": "Summary line, search, table, balance in red and Pay action are clear."
+}

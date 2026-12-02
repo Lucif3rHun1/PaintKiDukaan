@@ -1,0 +1,13 @@
+{
+  "score": 93,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "Dead-stock empty-state copy 'Everything sold in the last 60 days' reads contradictory next to 'Dead stock (60+ days idle)' heading"
+  ],
+  "suggestions": [
+    "Reword empty state to 'No dead stock \u2014 nothing idle 60+ days'"
+  ],
+  "reasoning": "Stock tab dark: cards, reorder/dead-stock panels, top-moving/purchased tables and brand bar all aligned. Copy nit only.",
+  "screenshot": "/tmp/pkb-vis/dashboard-stock-dark.png"
+}

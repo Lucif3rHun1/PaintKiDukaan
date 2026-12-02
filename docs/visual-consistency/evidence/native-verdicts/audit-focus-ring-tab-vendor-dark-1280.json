@@ -1,0 +1,13 @@
+{
+  "score": 89,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Inner bordered panel nested inside dialog surface duplicates the container",
+    "Phone focus ring is visible (blue, about 2px); AX focused state not read, so visual only"
+  ],
+  "suggestions": [
+    "Flatten to one dialog surface (remove inner border)"
+  ],
+  "reasoning": "Dim backdrop is real native dimming, primary action clear, required-field marker present."
+}

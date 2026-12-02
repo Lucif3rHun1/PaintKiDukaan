@@ -239,7 +239,7 @@ export function SalesReport() {
           <LoadError error={daily.error} title="Couldn't load sales totals" onRetry={() => void daily.refetch()} />
         ) : (
           <div className="space-y-2">
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-5">
               {figures.map((f) => (
                 <div key={f.label} className="space-y-1">
                   <p className="text-xs text-muted-foreground">{f.label}</p>

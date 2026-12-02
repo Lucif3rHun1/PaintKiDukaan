@@ -1,0 +1,13 @@
+{
+  "score": 92,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "Delete-timeout slider pinned at min with centered '1 min' value label overlapping track area"
+  ],
+  "suggestions": [
+    "Keep value label clear of the track at min position"
+  ],
+  "reasoning": "PDE Disabled badge, set-up CTA, duress Explainer banner, emergency-response select. One slider-label nit.",
+  "screenshot": "/tmp/pkb-vis/settings-security-dark.png"
+}

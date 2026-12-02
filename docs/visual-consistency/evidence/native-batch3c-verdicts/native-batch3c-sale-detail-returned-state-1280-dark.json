@@ -1,0 +1,12 @@
+{
+  "score": 90,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "None material. Absent Edit on returned bill is expected (Edit only for fbill); Total ₹0.00 is financial state"
+  ],
+  "suggestions": [
+    "None required"
+  ],
+  "reasoning": "Paid badge, disabled Return items, Print and ⋯ hierarchy correct; returns and payments cards clear."
+}

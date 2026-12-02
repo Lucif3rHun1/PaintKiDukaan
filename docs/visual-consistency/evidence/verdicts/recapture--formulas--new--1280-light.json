@@ -1,0 +1,15 @@
+{
+  "score": 72,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "New formula form is clear: Shade ID and Name on one row, Retail price below, Cancel and Save at the bottom right.",
+    "'Mixed on a base' checkbox is the browser default native checkbox, unbranded against the rest of the form.",
+    "Retail price row has a ₹ prefix and value, aligned correctly."
+  ],
+  "suggestions": [
+    "Replace the native checkbox with a shared Checkbox primitive (see components-framework-plan).",
+    "Align the Shade ID input height with the Name input (both shown at the same height here)."
+  ],
+  "reasoning": "PROVISIONAL recapture review, Obscura engine (not Tauri WebView), first viewport; internal DESIGN.md consistency only; WCAG unmeasured. Source: Recapture session. Form hierarchy and actions follow the DESIGN.md reference. The native checkbox breaks the visual system."
+}

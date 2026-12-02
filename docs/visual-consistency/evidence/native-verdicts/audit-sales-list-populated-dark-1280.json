@@ -1,0 +1,12 @@
+{
+  "score": 88,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "Customer name truncated 'Test Custome...' with contained horizontal scroll (polish); financial columns visible"
+  ],
+  "suggestions": [
+    "Give Customer column a flexible min-width"
+  ],
+  "reasoning": "Same surface and layout as batch-2 sales-list (88 revise). Aligned from prior 84; no layout difference found."
+}

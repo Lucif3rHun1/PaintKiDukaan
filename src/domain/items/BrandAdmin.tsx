@@ -27,6 +27,7 @@ export function BrandAdmin({ role }: Props) {
   const [editingPrefix, setEditingPrefix] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -36,10 +37,10 @@ export function BrandAdmin({ role }: Props) {
 
   const refresh = () => {
     setLoading(true);
-    setError(null);
+    setLoadError(null);
     listBrands()
       .then(setBrands)
-      .catch((e: unknown) => setError(extractError(e)))
+      .catch((e: unknown) => setLoadError(extractError(e)))
       .finally(() => setLoading(false));
   };
 
@@ -47,6 +48,7 @@ export function BrandAdmin({ role }: Props) {
 
   const clearMessages = () => {
     setError(null);
+    setLoadError(null);
     setSuccess(null);
   };
 
@@ -288,6 +290,8 @@ export function BrandAdmin({ role }: Props) {
         keyExtractor={(b) => b.id}
         caption="Brands"
         loading={loading}
+        error={loadError}
+        onRetry={refresh}
         emptyState={
           <EmptyState
             icon={Tag}

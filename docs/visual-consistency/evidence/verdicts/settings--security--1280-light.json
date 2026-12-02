@@ -1,0 +1,14 @@
+{
+  "score": 66,
+  "verdict": "revise",
+  "category_match": true,
+  "differences": [
+    "scale 0min vs minimum 1min",
+    "label offset"
+  ],
+  "suggestions": [
+    "verify scale semantics",
+    "align labels"
+  ],
+  "reasoning": "PROVISIONAL Designer per-file finding (later desktop review, parent-supplied). Internal DESIGN.md consistency only; Obscura engine; first viewport; not WCAG-measured. Route: #/settings/system/security. Engine-artifact suspects (rows absent, virtualizer, native dialog placement) are unconfirmed and not promoted to bugs. Capture: evidence/captures/settings--security--1280-light.png."
+}
