@@ -7,9 +7,9 @@
 //!   the backup fix lands; they must not be deleted to hide the defect.
 //! - REGRESSION tests assert the behaviour the shipped build must keep. The
 //!   `restore` / `restore_into_first_launch` assertions were converted from
-//!   audit pins when the interim fail-closed policy (owner-approved
-//!   2026-11-30) disabled the v1 restore paths; see
-//!   `destructive_policy.rs` for the matching policy tests.
+//!   audit pins when restore was wired: v1 envelopes refuse with the legacy
+//!   label before any KDF/IO, and `restore_into_first_launch` refuses outside
+//!   a fresh install; see `destructive_policy.rs` for the matching policy tests.
 //!
 //! Affordance: `tauri::test::mock_builder` + `mock_context` with
 //! `Context::config_mut()` setting the production identifier
@@ -108,16 +108,6 @@ fn backups_dir() -> PathBuf {
         .unwrap()
         .join("paintkiduakan")
         .join("backups")
-}
-
-fn envelope_count() -> usize {
-    std::fs::read_dir(backups_dir())
-        .map(|rd| {
-            rd.filter_map(Result::ok)
-                .filter(|e| e.file_name().to_string_lossy().ends_with(".pkb1"))
-                .count()
-        })
-        .unwrap_or(0)
 }
 
 fn envelope_count_pkb2() -> usize {
@@ -328,10 +318,9 @@ async fn backup_now_refuses_bad_pin_and_bad_phrase() {
 
 /// REGRESSION (was an audit pin): with the derived live DB present and no
 /// legacy file, `restore` used to decrypt, pass the unkeyed quick_check and
-/// then fail at the swap with a raw "No such file" error. The interim
-/// fail-closed policy disables the v1 restore, so the command refuses with a
-/// stable public error before it resolves anything. The derived DB stays
-/// keyed and nothing is installed.
+/// then fail at the swap with a raw "No such file" error. The wired restore
+/// refuses v1 envelopes with the stable legacy label before it resolves
+/// anything. The derived DB stays keyed and nothing is installed.
 #[tokio::test]
 #[ignore = "isolated HOME required; see file header"]
 async fn restore_refuses_instead_of_failing_at_the_swap() {
@@ -351,10 +340,7 @@ async fn restore_refuses_instead_of_failing_at_the_swap() {
     .expect_err("restore must refuse");
     assert_eq!(
         err,
-        format!(
-            "restore failed: {}",
-            paintkiduakan_lib::security::destructive_policy::RESTORE_UNAVAILABLE
-        )
+        "restore failed: v1 backup not supported here — pick a v2 backup. Nothing was changed."
     );
     assert!(
         !has_plain_header(&app_data.join(db_name())),
@@ -365,8 +351,8 @@ async fn restore_refuses_instead_of_failing_at_the_swap() {
 
 /// REGRESSION (was an audit pin): a plaintext-bodied envelope used to swap an
 /// UNKEYED file into the live (legacy) path and return Ok, with no post-swap
-/// reopen or rekey. The interim fail-closed policy disables the v1 restore:
-/// the command refuses and the live database keeps its bytes.
+/// reopen or rekey. The wired restore refuses v1 envelopes with the stable
+/// legacy label: the command refuses and the live database keeps its bytes.
 #[tokio::test]
 #[ignore = "isolated HOME required; see file header"]
 async fn restore_refuses_instead_of_installing_an_unkeyed_file() {
@@ -388,10 +374,7 @@ async fn restore_refuses_instead_of_installing_an_unkeyed_file() {
     .expect_err("restore must refuse");
     assert_eq!(
         err,
-        format!(
-            "restore failed: {}",
-            paintkiduakan_lib::security::destructive_policy::RESTORE_UNAVAILABLE
-        )
+        "restore failed: v1 backup not supported here — pick a v2 backup. Nothing was changed."
     );
 
     assert!(
@@ -427,8 +410,8 @@ async fn restore_refuses_instead_of_installing_an_unkeyed_file() {
 
 /// REGRESSION (was an audit pin): a legit keyed envelope used to fail the
 /// unkeyed quick_check gate and the raw rusqlite text reached the caller.
-/// The interim fail-closed policy disables the v1 restore: the command refuses
-/// with a stable public error, the live file is untouched and no raw SQL
+/// The wired restore refuses v1 envelopes with the stable legacy label
+/// before any SQL gate, the live file is untouched and no raw SQL
 /// text is exposed.
 #[tokio::test]
 #[ignore = "isolated HOME required; see file header"]
@@ -450,10 +433,7 @@ async fn restore_refuses_a_keyed_envelope_with_a_stable_public_error() {
     .expect_err("restore must refuse");
     assert_eq!(
         err,
-        format!(
-            "restore failed: {}",
-            paintkiduakan_lib::security::destructive_policy::RESTORE_UNAVAILABLE
-        )
+        "restore failed: v1 backup not supported here — pick a v2 backup. Nothing was changed."
     );
     assert!(
         !err.contains("rusqlite") && !err.contains("file is not a database"),
@@ -466,8 +446,8 @@ async fn restore_refuses_a_keyed_envelope_with_a_stable_public_error() {
     );
 }
 
-/// Wrong passphrase: the refusal is the same stable public error and the live
-/// file stays untouched.
+/// Wrong passphrase: a v1 envelope refuses with the stable legacy label
+/// before any KDF runs, and the live file stays untouched.
 #[tokio::test]
 #[ignore = "isolated HOME required; see file header"]
 async fn restore_with_wrong_passphrase_is_refused_and_keeps_live() {
@@ -488,19 +468,16 @@ async fn restore_with_wrong_passphrase_is_refused_and_keeps_live() {
     .expect_err("wrong passphrase");
     assert_eq!(
         err,
-        format!(
-            "restore failed: {}",
-            paintkiduakan_lib::security::destructive_policy::RESTORE_UNAVAILABLE
-        )
+        "restore failed: v1 backup not supported here — pick a v2 backup. Nothing was changed."
     );
     assert!(!has_plain_header(&legacy), "live file untouched");
 }
 
 /// REGRESSION (was an audit pin): `restore_into_first_launch` used to refuse
 /// only when the LEGACY path existed, and with the derived live DB present it
-/// still wrote a second database at the legacy name. The interim fail-closed
-/// policy disables the v1 restore entirely: no second DB, no derived DB
-/// change.
+/// still wrote a second database at the legacy name. The wired restore
+/// refuses outside a fresh install (a live owner session is present here):
+/// no second DB, no derived DB change.
 #[tokio::test]
 #[ignore = "isolated HOME required; see file header"]
 async fn first_launch_restore_refuses_instead_of_writing_a_second_db() {
@@ -519,13 +496,7 @@ async fn first_launch_restore_refuses_instead_of_writing_a_second_db() {
     )
     .await
     .expect_err("the first-launch restore must refuse");
-    assert_eq!(
-        err,
-        format!(
-            "restore failed: {}",
-            paintkiduakan_lib::security::destructive_policy::RESTORE_UNAVAILABLE
-        )
-    );
+    assert_eq!(err, "restore failed: not a fresh install");
 
     assert!(
         !app_data.join(LEGACY_DB).exists(),
@@ -539,7 +510,7 @@ async fn first_launch_restore_refuses_instead_of_writing_a_second_db() {
 
 /// REGRESSION (was an audit pin): a keyed envelope via the first-launch path
 /// used to install at the legacy name and migrate into the derived name. The
-/// interim fail-closed policy disables the v1 restore: nothing is installed
+/// wired restore refuses outside a fresh install: nothing is installed
 /// and no migration happens.
 #[tokio::test]
 #[ignore = "isolated HOME required; see file header"]
@@ -558,13 +529,7 @@ async fn first_launch_restore_refuses_instead_of_installing_a_keyed_envelope() {
     )
     .await
     .expect_err("the first-launch restore must refuse");
-    assert_eq!(
-        err,
-        format!(
-            "restore failed: {}",
-            paintkiduakan_lib::security::destructive_policy::RESTORE_UNAVAILABLE
-        )
-    );
+    assert_eq!(err, "restore failed: not a fresh install");
     assert!(!app_data.join(LEGACY_DB).exists(), "nothing installed");
 
     let log_dir = dir.path().join("logs");
@@ -577,8 +542,8 @@ async fn first_launch_restore_refuses_instead_of_installing_a_keyed_envelope() {
 }
 
 /// REGRESSION (was an audit pin): a plaintext envelope via first-launch used to
-/// land as an unkeyed file that `Db::open` refuses. The interim fail-closed
-/// policy disables the v1 restore: nothing lands at all.
+/// land as an unkeyed file that `Db::open` refuses. The wired restore refuses
+/// outside a fresh install: nothing lands at all.
 #[tokio::test]
 #[ignore = "isolated HOME required; see file header"]
 async fn first_launch_restore_refuses_instead_of_persisting_an_unkeyed_file() {
@@ -595,13 +560,7 @@ async fn first_launch_restore_refuses_instead_of_persisting_an_unkeyed_file() {
     )
     .await
     .expect_err("the first-launch restore must refuse");
-    assert_eq!(
-        err,
-        format!(
-            "restore failed: {}",
-            paintkiduakan_lib::security::destructive_policy::RESTORE_UNAVAILABLE
-        )
-    );
+    assert_eq!(err, "restore failed: not a fresh install");
 
     let log_dir = dir.path().join("logs");
     std::fs::create_dir_all(&log_dir).unwrap();

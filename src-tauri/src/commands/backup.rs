@@ -2865,6 +2865,7 @@ mod restore_tests {
 
     /// Fresh-install guards: existing destination, bad PIN shape, short
     /// phrase all refuse before any KDF or file mutation.
+    #[allow(clippy::await_holding_lock)] // test-only HOME serial guard
     #[tokio::test]
     async fn fresh_restore_guards_refuse_before_cost() {
         let (_home, _serial) = FakeHome::set();

@@ -156,7 +156,8 @@ fn build_nonce(prefix: &[u8; PREFIX_LEN], idx: u64) -> [u8; 12] {
 #[cfg(test)]
 mod test_kdf {
     use std::sync::{Mutex, OnceLock};
-    pub static OVERRIDE: Mutex<Option<fn(&str, &[u8]) -> [u8; 32]>> = Mutex::new(None);
+    type KdfFn = fn(&str, &[u8]) -> [u8; 32];
+    pub static OVERRIDE: Mutex<Option<KdfFn>> = Mutex::new(None);
     static CALLS: Mutex<usize> = Mutex::new(0);
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     /// Global test serializer: every test holding the OP permit takes this.
@@ -166,10 +167,10 @@ mod test_kdf {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
-    pub fn opt() -> Option<fn(&str, &[u8]) -> [u8; 32]> {
+    pub fn opt() -> Option<KdfFn> {
         *OVERRIDE.lock().unwrap_or_else(|e| e.into_inner())
     }
-    pub fn set(o: Option<fn(&str, &[u8]) -> [u8; 32]>) {
+    pub fn set(o: Option<KdfFn>) {
         *OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = o;
     }
     pub fn count() -> usize {
@@ -679,7 +680,7 @@ mod tests {
     #[test]
     fn golden_framing_prefix_layout() {
         let (p, _g) = with_spy();
-        let db = vec![0xABu8; 100];
+        let db = [0xABu8; 100];
         let dek = Dek::new([7u8; 32]);
         let mut out = Vec::new();
         seal_archive(
@@ -838,7 +839,7 @@ mod tests {
         }
         // v1 refused without decryption.
         let mut v1 = b"PKB1".to_vec();
-        v1.extend_from_slice(&vec![0u8; 64]);
+        v1.extend_from_slice(&[0u8; 64]);
         assert!(matches!(
             open_archive(
                 &p,
@@ -901,7 +902,7 @@ mod tests {
     #[test]
     fn preauth_rejects_before_kdf() {
         let (p, _g) = with_spy();
-        let db = vec![0u8; 16];
+        let db = [0u8; 16];
         let mut file = Vec::new();
         seal_archive(
             &p,
@@ -1081,7 +1082,7 @@ mod tests {
             Err(CodecError::Invalid("passphrase too long"))
         );
         test_kdf::reset();
-        let db = vec![0u8; 16];
+        let db = [0u8; 16];
         assert!(seal_archive(
             &p,
             &db[..],

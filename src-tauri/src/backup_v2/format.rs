@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(MAX_PLAIN, 25 + 32 + 34_359_738_368 + 1_048_576);
         assert_eq!(MAX_PLAIN, 34_360_787_001);
         assert_eq!(524_304u64 * 65_536, 34_360_786_944);
-        assert!(MAX_PLAIN > 524_304u64 * 65_536);
+        const _: () = assert!(MAX_PLAIN > 524_304u64 * 65_536);
         assert_eq!(MAX_PLAIN.div_ceil(65_536), 524_305);
         assert_eq!(MAX_CHUNKS, 524_305);
         assert_eq!(cipher_len_for(MAX_PLAIN), MAX_CIPHER);

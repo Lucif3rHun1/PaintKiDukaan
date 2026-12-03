@@ -10,13 +10,13 @@
 //! - `wipe_and_reset` (F-01): it deleted the database, the keystore sidecar
 //!   and the audit log with no secret at all — its only guard was "no session
 //!   exists", which is the state the lock and keystore-error screens are in.
-//! - `restore` and `restore_into_first_launch` (F-02b, F-02c, F-32): the v1
-//!   restore rejects a legitimate keyed envelope at the unkeyed integrity gate
-//!   and accepts an unkeyed plaintext envelope over the live database. There is
-//!   no safe restore to ship yet, so both refuse before any file operation.
 //! - The destructive `wipe` lockout action (F-18, F-19) and the duress wipe
 //!   (F-33): both used to delete the database, the keystore and the owner's
 //!   backup envelopes. They now refuse and log.
+//!
+//! Restore (`restore`, `restore_into_first_launch`) was wired after this
+//! policy landed (v2 flow: v1 envelopes refuse with a stable legacy label
+//! before any KDF/IO). Its pins live in `backup_command_audit.rs`.
 //!
 //! What the policy leaves alone: first-launch setup, PIN unlock, the
 //! recovery-passphrase unlock (`restore_from_recovery`), backup creation,
@@ -30,18 +30,10 @@
 //! screen has to state it):
 //! - "Erase & Start Fresh" is disabled — "In-app data reset is disabled until
 //!   it requires a verified owner credential. Nothing was deleted."
-//! - Backup restore is disabled — "Backup restore is disabled until a
-//!   verified, owner-bound restore flow is available. Your data was not
-//!   changed."
 
 /// Public reason returned by the `wipe_and_reset` command.
 pub const WIPE_RESET_UNAVAILABLE: &str =
     "in-app data reset is disabled until it requires a verified owner credential";
-
-/// Public reason returned by the `restore` and `restore_into_first_launch`
-/// commands.
-pub const RESTORE_UNAVAILABLE: &str =
-    "backup restore is disabled until a verified, owner-bound restore flow is available";
 
 /// Log reason for a refused destructive lockout action.
 pub const LEGACY_WIPE_ACTION_REFUSED: &str =

@@ -273,7 +273,6 @@ export const ipc = {
   autostartIsEnabled: () => invoke<boolean>("autostart_is_enabled"),
   setPreventSleep: (enabled: boolean) =>
     invoke<boolean>("set_prevent_sleep", { enabled }),
-  bitlockerStatus: () => invoke<string>("bitlocker_status"),
 
   readSessionLogs: (limit?: number) =>
     invoke<LogEntry[]>("cmd_read_session_logs", { limit: limit ?? null }),

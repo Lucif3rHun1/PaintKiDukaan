@@ -2,7 +2,9 @@
 //! policy (owner-approved 2026-11-30).
 //!
 //! Covered findings: F-01 (`wipe_and_reset` deletes the database with no
-//! credential), F-02b/F-02c and F-32 (the v1 restore paths).
+//! credential, plus the bootstrap NoKeywrap/unreadable-keystore paths). The
+//! v1 restore paths (F-02b/F-02c, F-32) are pinned wired in
+//! `backup_command_audit.rs` since restore was wired (v2 flow).
 //!
 //! These are REGRESSION tests, not audit pins: every assertion below is the
 //! behaviour the shipped build must keep. The former defect assertions live
@@ -43,9 +45,7 @@
 //!
 //! Fake payload only: canary text and test-literal keys/passphrases.
 
-use paintkiduakan_lib::backup::{encrypt_snapshot, snapshot};
 use paintkiduakan_lib::commands::auth::{app_bootstrap, AppState, Bootstrap, User};
-use paintkiduakan_lib::commands::backup::{restore, restore_into_first_launch};
 use paintkiduakan_lib::security::app_paths::db_name;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -53,7 +53,6 @@ use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
 use tauri::{App, Manager};
 
 const CANARY: &str = "PKD-CANARY-destructive-policy-9c1d4e70";
-const PASS: &str = "policy-test-passphrase";
 
 /// Build a mock app with the production identifier and an owner session,
 /// after proving HOME is an isolated temp dir.
@@ -137,25 +136,6 @@ fn assert_unchanged(paths: &[PathBuf], body: &[u8], what: &str) {
     }
 }
 
-/// A real `.pkb1` envelope over a plaintext SQLite body, keyed with the test
-/// passphrase. The restore commands must refuse before they ever open it —
-/// the old v1 path would have decrypted this envelope and swapped it over the
-/// live database.
-fn real_envelope(dir: &Path) -> PathBuf {
-    let src = dir.join("plain-src.db");
-    rusqlite::Connection::open(&src)
-        .unwrap()
-        .execute_batch(&format!(
-            "CREATE TABLE canary (v TEXT); INSERT INTO canary VALUES ('{CANARY}');"
-        ))
-        .unwrap();
-    let snap = dir.join("plain-snap.tmp");
-    snapshot::snapshot_via_backup_api(&src, None, &snap).expect("plain copy");
-    let env = dir.join("plain.pkb1");
-    encrypt_snapshot(&snap, &env, PASS).expect("encrypt plain");
-    env
-}
-
 /// F-01 regression: the in-app reset must refuse and must not delete the
 /// database, the keystore, the audit log or the decoy database — in the
 /// locked state (no session), which is the state the keystore-error screen
@@ -210,98 +190,6 @@ fn wipe_and_reset_refuses_and_deletes_nothing() {
         other => panic!("expected a Forbidden refusal, got {other:?}"),
     }
     assert_unchanged(&family, CANARY.as_bytes(), "wipe_and_reset");
-}
-
-/// F-02b/F-02c regression: the owner-gated restore must refuse before it
-/// resolves the envelope, decrypts anything or swaps a file over the live
-/// database.
-#[tokio::test]
-#[ignore = "isolated HOME required; see file header"]
-async fn restore_refuses_before_touching_any_file() {
-    let (app, app_data) = isolated_app();
-    let dir = tempfile::tempdir().unwrap();
-    let env = real_envelope(dir.path());
-
-    // The live database and its family must survive byte-identical.
-    let legacy = app_data.join("paintkiduakan.db");
-    let family = wipe_family(&legacy);
-    write_fixtures(&family, CANARY.as_bytes());
-
-    let err = restore(
-        app.state(),
-        app.handle().clone(),
-        env.to_string_lossy().into_owned(),
-        Some(PASS.into()),
-    )
-    .await
-    .expect_err("restore must refuse");
-
-    assert_eq!(
-        err,
-        format!(
-            "restore failed: {}",
-            paintkiduakan_lib::security::destructive_policy::RESTORE_UNAVAILABLE
-        ),
-        "the refusal must be the stable public error"
-    );
-    assert!(
-        !err.contains("rusqlite") && !err.contains("sqlcipher") && !err.contains("io:"),
-        "the refusal must not leak raw SQL or io text: {err}"
-    );
-
-    assert_unchanged(&family, CANARY.as_bytes(), "restore");
-    assert!(env.exists(), "restore must not rewrite the envelope");
-}
-
-/// F-32 regression: the public first-launch restore used to wipe the legacy
-/// database family and the decoy database BEFORE it decrypted anything, so a
-/// wrong passphrase still destroyed files. It must refuse before any file
-/// operation.
-///
-/// The legacy database file itself is absent here — that is the state the
-/// first-launch screen runs in, and the state the old guard accepted.
-#[tokio::test]
-#[ignore = "isolated HOME required; see file header"]
-async fn first_launch_restore_refuses_before_any_wipe() {
-    let (app, app_data) = isolated_app();
-    let dir = tempfile::tempdir().unwrap();
-    let env = real_envelope(dir.path());
-
-    let legacy = app_data.join("paintkiduakan.db");
-    let family = wipe_family(&legacy);
-    // Sidecars and the decoy database only: the live database file stays
-    // absent, exactly like a machine that has never been set up.
-    write_fixtures(&family[1..], CANARY.as_bytes());
-    assert!(!legacy.exists(), "precondition: no live database file");
-
-    let err = restore_into_first_launch(
-        app.state(),
-        app.handle().clone(),
-        env.to_string_lossy().into_owned(),
-        Some(PASS.into()),
-        None,
-    )
-    .await
-    .expect_err("the first-launch restore must refuse");
-
-    assert_eq!(
-        err,
-        format!(
-            "restore failed: {}",
-            paintkiduakan_lib::security::destructive_policy::RESTORE_UNAVAILABLE
-        ),
-        "the refusal must be the stable public error"
-    );
-
-    assert_unchanged(&family[1..], CANARY.as_bytes(), "first-launch restore");
-    assert!(
-        !legacy.exists(),
-        "the first-launch restore must not install a database"
-    );
-    assert!(
-        env.exists(),
-        "the first-launch restore must not rewrite the envelope"
-    );
 }
 
 /// F-01 regression (bootstrap, NoKeywrap path): a database whose keystore
