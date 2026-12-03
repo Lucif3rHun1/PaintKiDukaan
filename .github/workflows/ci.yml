@@ -63,7 +63,8 @@ jobs:
       # The antitamper feature is off by default, so it needs its own run or
       # the 9k lines behind it rot untested.
       - name: cargo test (antitamper feature)
-        run: cargo test --features antitamper --lib
+        timeout-minutes: 20
+        run: cargo test --features antitamper --lib -- --test-threads=1
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
       # `--tests` discovers every tests/*.rs target, so a new integration file
