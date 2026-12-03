@@ -106,7 +106,7 @@ export function DataTable<T>({
           ) : hasError ? (
             <tr>
               <td colSpan={columns.length}>
-                <div className="flex flex-col items-center justify-center gap-3 px-3 py-10 text-center">
+                <div role="alert" className="flex flex-col items-center justify-center gap-3 px-3 py-10 text-center">
                   <AlertCircle className="h-8 w-8 text-destructive" aria-hidden="true" />
                   <div className="space-y-1">
                     <p className="text-sm font-medium text-foreground">Failed to load data</p>

@@ -332,7 +332,7 @@ pub fn run() {
                     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                     if let Ok(wh) = main.window_handle() {
                         if let RawWindowHandle::Win32(w32) = wh.as_raw() {
-                            let hwnd_isize = w32.hwnd.get() as isize;
+                            let _hwnd_isize = w32.hwnd.get() as isize;
 
                             // WDA_EXCLUDEFROMCAPTURE breaks WebView2 rendering in VM
                             // environments because the virtual GPU driver uses the
@@ -343,7 +343,7 @@ pub fn run() {
                                 if in_vm {
                                     log::info!("security: window screenshot protection skipped (VM/hypervisor detected)");
                                 } else {
-                                    match security::anti_screenshot::WindowProtectionGuard::protect(hwnd_isize) {
+                                    match security::anti_screenshot::WindowProtectionGuard::protect(_hwnd_isize) {
                                         Ok(guard) => {
                                             std::mem::forget(guard);
                                             log::info!("security: window screenshot protection active");
@@ -352,7 +352,7 @@ pub fn run() {
                                     }
                                 }
 
-                                match security::usb_watch::register_usb_watch(hwnd_isize as usize) {
+                                match security::usb_watch::register_usb_watch(_hwnd_isize as usize) {
                                     Ok(_) => log::info!("security: USB watch started"),
                                     Err(e) => log::warn!("security: USB watch failed: {e}"),
                                 }

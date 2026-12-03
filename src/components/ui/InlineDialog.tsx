@@ -86,6 +86,28 @@ export function InlineDialog({
   }, [isClosing, open]);
 
   useEffect(() => {
+    if (!open || !dismissible) return;
+    // Native <dialog> Esc fires `cancel`, but synthetic keydown (tests) and
+    // remapped keys never reach it. requestClose is idempotent, and the
+    // cancel handler early-returns once closing, so real Esc still calls
+    // onClose exactly once.
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      if (isClosing) {
+        // Still entering (enter animation frame pending): requestClose
+        // early-returns while closing, so close directly. The cancel
+        // handler then early-returns, keeping onClose to exactly one call.
+        onClose?.();
+      } else {
+        requestClose();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, dismissible, isClosing, onClose, requestClose]);
+
+  useEffect(() => {
     if (!open) return;
     pushModalScope();
     return () => popModalScope();

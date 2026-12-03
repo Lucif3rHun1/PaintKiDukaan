@@ -75,7 +75,7 @@ pub fn init<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), Box<dyn st
 
     let buffer_for_thread = buffer.clone();
     let app_for_thread = app.handle().clone();
-    if let Err(e) = thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("pkb-inp".into())
         .spawn(move || run_hook(buffer_for_thread, app_for_thread))
     {
@@ -252,7 +252,6 @@ fn now_unix_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    
 
     #[test]
     fn wedge_rule_honors_min_length() {

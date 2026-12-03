@@ -33,7 +33,7 @@ export function UnsavedChangesModal({
         confirmLabel="Save as Draft"
         onConfirm={onSaveDraft}
         dangerLabel="Discard"
-        onDanger={onDiscard ?? onCancel}
+        onDanger={onDiscard}
         cancelLabel="Cancel"
         onCancel={onCancel}
       />

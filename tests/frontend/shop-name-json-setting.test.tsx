@@ -50,28 +50,26 @@ describe("loadString decodes the JSON-encoded setting contract", () => {
   });
 });
 
-describe("Shop info form reads shop_name (reported quote regression)", () => {
+describe("Shop info form reads shop_name (quote regression fixed)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setSetting.mockResolvedValue(undefined);
   });
 
-  // KNOWN BUG (pinned, not an acceptance test): ShopInfoSettings reads shop_name with the raw
-  // ipc.getSetting and never decodes the JSON encoding, so the input shows the quote characters.
-  // When the read path is fixed to decode (loadString or equivalent), this expectation must change to "Paint House".
-  it("KNOWN BUG: shows JSON quote characters in the Shop name input", async () => {
+  // The read path decodes the backend JSON encoding via loadString
+  // (ShopSettings.tsx), and the backend strips legacy quote layers on
+  // write/read (settings.rs), so no quote characters reach the input.
+  it("shows the decoded shop name without JSON quote characters", async () => {
     storedSettings({ shop_name: '"Paint House"' });
 
     render(<ShopInfoSettings />);
 
-    expect((await screen.findByLabelText<HTMLInputElement>("Shop name")).value).toBe('"Paint House"');
+    expect((await screen.findByLabelText<HTMLInputElement>("Shop name")).value).toBe("Paint House");
   });
 
-  // KNOWN BUG (pinned): because the displayed value still carries quotes, a save that edits the
-  // name writes the quote characters back through set_setting as part of the stored value.
-  // Observed at the component/IPC boundary only; not verified against real DB rows.
-  // When the read path is fixed, this expectation must change to "Paint House Ltd".
-  it("KNOWN BUG: an edit then save writes the displayed quote characters back", async () => {
+  // The displayed value carries no quotes, so a save writes the plain
+  // edited name through set_setting.
+  it("an edit then save writes the plain edited name", async () => {
     const user = userEvent.setup({ delay: null });
     storedSettings({ shop_name: '"Paint House"', phone: '"9999"' });
 
@@ -81,6 +79,6 @@ describe("Shop info form reads shop_name (reported quote regression)", () => {
     await user.click(screen.getByRole("button", { name: /^Save/ }));
 
     await waitFor(() => expect(setSetting).toHaveBeenCalledTimes(4));
-    expect(setSetting).toHaveBeenCalledWith("shop_name", '"Paint House" Ltd');
+    expect(setSetting).toHaveBeenCalledWith("shop_name", "Paint House Ltd");
   });
 });

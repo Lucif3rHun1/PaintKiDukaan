@@ -80,7 +80,7 @@ export const changePinSchema = z
 
 export const createUserSchema = z.object({
   name: z.string().min(1, "Name is required").max(50),
-  role: z.enum(["cashier", "stocker"], { required_error: "Role is required" }),
+  role: z.enum(["cashier", "stocker"], { error: "Role is required" }),
   pin: pinSchema,
   pinConfirm: pinSchema,
 }).refine((d) => d.pin === d.pinConfirm, {

@@ -247,9 +247,19 @@ fn fsync_dir(dir: &Path, fx: &Fx) -> Result<(), JournalError> {
     if fx.fail_before_dir_fsync {
         return Err(JournalError::FailPoint);
     }
-    let f = File::open(dir)?;
-    f.sync_all()?;
-    Ok(())
+    // Windows has no openable directory handle for fsync; the file fsyncs
+    // already persist the data, so the dir sync is a best-effort no-op there.
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let f = File::open(dir)?;
+        f.sync_all()?;
+        Ok(())
+    }
 }
 
 /// `O_NOFOLLOW` open: the final component must not be a symlink. Parent-dir
@@ -292,7 +302,16 @@ fn gate_first_mutation(fx: &Fx) -> Result<(), JournalError> {
 
 /// Rename with dir fsync after. Destination must be absent (checked by the
 /// caller via [`move_noclobber`]) — Unix rename would otherwise overwrite.
+/// Windows rename never overwrites: callers that intentionally replace
+/// (proven-old live install, journal re-persist) remove the destination
+/// first here; `move_noclobber` never reaches this with a present dst.
 fn rename_atomic(src: &Path, dst: &Path, c: &mut RenameCounter) -> Result<(), JournalError> {
+    #[cfg(windows)]
+    {
+        if fs::symlink_metadata(dst).is_ok() {
+            fs::remove_file(dst).map_err(JournalError::from)?;
+        }
+    }
     fs::rename(src, dst)?;
     if c.fx.fail_after_rename_at == Some(c.n) {
         c.n += 1;

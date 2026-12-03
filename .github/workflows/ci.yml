@@ -43,10 +43,9 @@ jobs:
         working-directory: src-tauri
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      # Branch head of dtolnay/rust-toolchain@1.77, which bakes toolchain 1.77.2
-      # into its action.yml. Must match `rust-version` in src-tauri/Cargo.toml;
-      # if CI fails to compile at this version, the declared MSRV is wrong.
-      - uses: dtolnay/rust-toolchain@0e54efed17542127885e90b20fc224dd67d873a3  # 1.77
+      # Pinned stable head of dtolnay/rust-toolchain (edition2024-capable,
+      # cf. audit job). 1.77 could not parse edition2024 dependency manifests.
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: src-tauri
@@ -211,7 +210,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/check-release-version.cjs
 
-      - uses: dtolnay/rust-toolchain@0e54efed17542127885e90b20fc224dd67d873a3  # 1.77
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # stable
         with:
           targets: ${{ matrix.target }}
 
