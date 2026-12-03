@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { AlertTriangle, ArrowDownToLine, Banknote, PackageOpen, ShoppingCart, TrendingUp } from "lucide-react";
 import { useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { Badge, Button, Card, EmptyState, Money, PeriodDropdown, periodLabel, resolvePeriod, Skeleton, TopItemsCard } from "../../../components/ui";
@@ -140,9 +140,9 @@ export function InventoryTab() {
   const health = stockHealth.data;
   const attention = health ? health.low_count + health.zero_count + health.negative_count : 0;
   const groupValue = (g: StockGroupRow) => (byGroupMode === "value" ? g.total_retail_value : g.total_qty);
-  // Largest first in the chosen measure, so the first 10 are the top 10.
-  const byGroup = [...(stockGroupsQuery.data ?? [])].sort((a, b) => groupValue(b) - groupValue(a));
-  const maxGroup = Math.max(...byGroup.map(groupValue), 1);
+  // Sorted once per data/mode change, not on every render (brand list is small but this runs inside a polling dashboard).
+  const byGroup = useMemo(() => [...(stockGroupsQuery.data ?? [])].sort((a, b) => groupValue(b) - groupValue(a)), [stockGroupsQuery.data, byGroupMode]);
+  const maxGroup = useMemo(() => Math.max(...byGroup.map(groupValue), 1), [byGroup, byGroupMode]);
 
   const metrics: TopMetric[] = [
     {

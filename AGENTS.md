@@ -270,6 +270,7 @@ Manual smoke-test sequence (no committed script — run commands directly):
 pnpm exec tsc -b
 ( cd src-tauri && cargo check )
 ```
+Local pre-push gate (replicates the CI blocking jobs in one command — run before every push): `pnpm pre-push` (`scripts/pre-push.cjs`; audits report only, everything else fails fast).
 On macOS dev, the receipt PDF path is printed in the toast after `cmd_print_receipt_dev`.
 
 ## Versioning & Releases

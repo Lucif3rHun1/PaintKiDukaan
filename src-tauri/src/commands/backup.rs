@@ -1101,7 +1101,7 @@ fn seal_staged_keystore(
     row: &KeywrapRow,
     what: &str,
 ) -> Result<(), String> {
-    let conn = rusqlite::Connection::open_in_memory()
+    let mut conn = rusqlite::Connection::open_in_memory()
         .map_err(|_| format!("{what} failed: storage error"))?;
     conn.execute_batch(keywrap::KEYSTORE_SCHEMA)
         .map_err(|_| format!("{what} failed: storage error"))?;

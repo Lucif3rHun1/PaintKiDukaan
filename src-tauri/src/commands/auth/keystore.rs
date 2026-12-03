@@ -520,7 +520,7 @@ impl KeystoreConn {
     /// otherwise). SQLite frees its buffer on close WITHOUT zeroizing —
     /// documented RAM residue (see module docs).
     fn seal_live(&mut self) -> Result<(), AppError> {
-        let Some(conn) = self.conn.as_ref() else {
+        let Some(conn) = self.conn.as_mut() else {
             return Ok(());
         };
         if !self.writable {
@@ -1160,7 +1160,7 @@ mod tests {
     /// SQLCipher rusqlite — no mocks, no hand-built DB bytes.
     #[test]
     fn mem_serialize_deserialize_roundtrip_real() {
-        let src = Connection::open_in_memory().unwrap();
+        let mut src = Connection::open_in_memory().unwrap();
         src.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB NOT NULL);")
             .unwrap();
         src.execute("INSERT INTO t (v) VALUES (?1)", [vec![7u8; 64]])

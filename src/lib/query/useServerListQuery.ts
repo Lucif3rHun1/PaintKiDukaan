@@ -98,9 +98,12 @@ export function useServerListQuery<T>(opts: UseServerListQueryOptions<T>): UseSe
     setPageState(1);
   }, []);
 
+  // filtersKey (stable string) — not the raw `filters` object — so inline
+  // filter literals with identical content share one cache entry instead of
+  // refetching on every render.
   const queryKey = useMemo(
-    () => ["list", endpoint, { search: debouncedSearch, sortField, sortDir, page, pageSize, filters, role, clientPaged }] as const,
-    [endpoint, debouncedSearch, sortField, sortDir, page, pageSize, filters, role, clientPaged],
+    () => ["list", endpoint, { search: debouncedSearch, sortField, sortDir, page, pageSize, filters: filtersKey, role, clientPaged }] as const,
+    [endpoint, debouncedSearch, sortField, sortDir, page, pageSize, filtersKey, role, clientPaged],
   );
 
   const args = useMemo<ListQuery>(() => {

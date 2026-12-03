@@ -48,8 +48,8 @@ tauri-plugin-updater = "2"
 # Windows requires OPENSSL_DIR pointing at a static OpenSSL build (set automatically by
 # vcpkg or any system OpenSSL install — no project-level setup needed if it's already
 # present). CI installs OpenSSL via vcpkg in release.yml.
-rusqlite = { version = "0.40", features = ["sqlcipher", "bundled-sqlcipher", "backup", "serialize"] }
-rusqlite_migration = "2.6"
+rusqlite = { version = "0.43", features = ["sqlcipher", "bundled-sqlcipher", "backup", "serialize"] }
+rusqlite_migration = "2.9"
 
 # Crypto
 argon2 = { version = "0.5", features = ["zeroize"] }
