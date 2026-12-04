@@ -581,7 +581,17 @@ fn run_backup_blocking(
             let dek = Dek::new(*plan.dek);
             let r = seal_archive(&_permit, src, staged_len, &dek, &plan.meta, &phrase, dst)
                 .map_err(codec_err)?;
-            let f = std::fs::File::open(&tmp_out).map_err(|_| "backup failed: target unwritable")?;
+            // The seal handle is closed by now, so this reopen cannot hit a
+            // sharing violation. It needs write access: on Windows
+            // `sync_all` is `FlushFileBuffers`, which fails with
+            // ERROR_ACCESS_DENIED on a read-only handle. Unix accepts
+            // `fsync` on a read-only fd, which is why this only failed on
+            // Windows.
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tmp_out)
+                .map_err(|_| "backup failed: target unwritable")?;
             f.sync_all().map_err(|_| "backup failed: target unwritable")?;
             drop(f);
             r
