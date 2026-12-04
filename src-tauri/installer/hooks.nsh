@@ -37,20 +37,7 @@
     Call un.pkbPostUninstall
 !macroend
 
-; TEMP DIAGNOSTIC: record which hook ran and what the path variables hold.
-Function pkbProbe
-    Exch $0
-    FileOpen $9 "$TEMP\pkb-hook-$0.txt" w
-    FileWrite $9 "hook=$0`r`nlocalappdata=[$LOCALAPPDATA]`r`nappdata=[$APPDATA]`r`ninstdir=[$INSTDIR]`r`n"
-    FileClose $9
-FunctionEnd
-
-Function un.pkbProbe
-    Exch $0
-    FileOpen $9 "$TEMP\pkb-hook-$0.txt" w
-    FileWrite $9 "hook=$0`r`nlocalappdata=[$LOCALAPPDATA]`r`nappdata=[$APPDATA]`r`ninstdir=[$INSTDIR]`r`n"
-    FileClose $9
-FunctionEnd
+; TEMP DIAGNOSTIC REMOVED
 
 ; Helper: returns 1 in $0 if paintkiduakan-master.exe is running, 0 otherwise.
 ; Branches on `find`'s exit code (0=found, 1=not-found), not on `tasklist`'s
@@ -78,9 +65,6 @@ Function un.pkbIsProcessRunning
 FunctionEnd
 
 Function pkbPreInstall
-    Push "pkbPreInstall"
-    Call pkbProbe
-    Pop $0
     ; bail early if we don't have a $INSTDIR yet (first install mode)
     ${IfNot} ${FileExists} "$INSTDIR\paintkiduakan-master.exe"
         Return
@@ -120,14 +104,11 @@ FunctionEnd
 ; if it still hasn't gone. The post-uninstall hook is best-effort cleanup of
 ; the per-user app-data directory if the user opted in via the data-wipe flow.
 Function un.pkbPreUninstall
-    Push "un.pkbPreUninstall"
-    Call un.pkbProbe
-    Pop $0
     ; Same running-process check as pkbPreInstall.
     Call un.pkbIsProcessRunning
     ${If} $0 == 0
         ; not running — proceed silently
-        Return
+        Goto un.pkbWipe
     ${EndIf}
 
     ; running — forward --graceful-quit through single_instance. The existing
@@ -146,13 +127,17 @@ Function un.pkbPreUninstall
     ; still running after the timeout — single clear message + Abort
     MessageBox MB_OK|MB_ICONEXCLAMATION "PaintKiDukaan is still running and could not be closed automatically. Please close it manually and re-run the uninstaller." /SD IDOK
     Abort
-FunctionEnd
 
-Function un.pkbPostUninstall
-    Push "un.pkbPostUninstall"
-    Call un.pkbProbe
-    Pop $0
-    ; audit(F11): post-uninstall cleanup. If the user opted in via the in-app
+un.pkbWipe:
+    ; The uninstall section of the *installer* runs here too — that is the
+    ; upgrade path, where the shop data must survive. So the wipe only runs
+    ; when this is the standalone uninstaller (uninstall.exe), not setup.exe.
+    ${GetFileName} "$EXEPATH" $0
+    ${If} $0 != "uninstall.exe"
+        Return
+    ${EndIf}
+
+    ; audit(F11): uninstall cleanup. If the user opted in via the in-app
     ; data-wipe flow (the app writes a marker file), wipe the app-data
     ; directory on the way out. Otherwise leave user data alone — Windows
     ; installer convention is "don't destroy user data on uninstall".
@@ -167,4 +152,11 @@ Function un.pkbPostUninstall
     ; the error code — this is best-effort, and a future reinstall will
     ; recreate the directory anyway.
     RMDir /r "$LOCALAPPDATA\in.paintkiduakan.master"
+FunctionEnd
+
+Function un.pkbPostUninstall
+    ; The template inserts this one in the *installer's* uninstall section —
+    ; the upgrade path. The shop data has to survive an upgrade, so there is
+    ; nothing to do here; the wipe lives in un.pkbPreUninstall, which the
+    ; standalone uninstaller also runs.
 FunctionEnd
