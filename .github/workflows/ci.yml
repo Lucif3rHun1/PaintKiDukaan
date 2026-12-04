@@ -514,8 +514,17 @@ jobs:
         # and the whole build exits 1 after the installer is already written.
         # The env var alone does not reach the bundler, so the key is handed
         # over as a config override that never lands in the repo.
+        #
+        # `beforeBuildCommand` is overridden as well: the repo's `pnpm build`
+        # runs `check:sql`, which needs a sqlite3 CLI WITH fts5 — windows-latest
+        # has no sqlite3 at all and macos-latest ships one built without fts5,
+        # so the schema validation fails there ("no such module: fts5") and
+        # every release leg dies before the bundler runs. The schema is
+        # already gated on this exact commit by the `sql-schema` job (this
+        # job needs it), so the release build only has to compile the
+        # frontend.
         run: |
-          printf '{"plugins":{"updater":{"pubkey":"%s"}}}' "$TAURI_UPDATER_PUBKEY" > updater-config.json
+          printf '{"plugins":{"updater":{"pubkey":"%s"}},"build":{"beforeBuildCommand":"tsc -b && vite build"}}' "$TAURI_UPDATER_PUBKEY" > updater-config.json
           pnpm tauri build --config updater-config.json --target ${{ matrix.target }}
 
       # Both macOS legs bundle as <productName>.app.tar.gz — the bundler leaves
