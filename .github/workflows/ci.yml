@@ -503,6 +503,14 @@ jobs:
         timeout-minutes: 10
         run: pnpm install --frozen-lockfile
 
+      # The action installs the requested target for the toolchain it
+      # resolved (`stable`), but rust-toolchain.toml overrides the active
+      # toolchain to 1.95.0 — so a cross target is missing from the
+      # toolchain that actually compiles the app. `rustup target add` uses
+      # the active (pinned) toolchain.
+      - name: Install the build target for the pinned toolchain
+        run: rustup target add ${{ matrix.target }}
+
       - name: Build Tauri app
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -515,16 +523,12 @@ jobs:
         # The env var alone does not reach the bundler, so the key is handed
         # over as a config override that never lands in the repo.
         #
-        # `beforeBuildCommand` is overridden as well: the repo's `pnpm build`
-        # runs `check:sql`, which needs a sqlite3 CLI WITH fts5 — windows-latest
-        # has no sqlite3 at all and macos-latest ships one built without fts5,
-        # so the schema validation fails there ("no such module: fts5") and
-        # every release leg dies before the bundler runs. The schema is
-        # already gated on this exact commit by the `sql-schema` job (this
-        # job needs it), so the release build only has to compile the
-        # frontend.
+        # The override is written by a script because this step runs in
+        # PowerShell on the Windows runners, where `printf` is Write-Output
+        # and never substitutes the format string — the config then carries
+        # the literal "%s" and the bundler rejects the pubkey.
         run: |
-          printf '{"plugins":{"updater":{"pubkey":"%s"}},"build":{"beforeBuildCommand":"tsc -b && vite build"}}' "$TAURI_UPDATER_PUBKEY" > updater-config.json
+          node scripts/write-updater-config.cjs updater-config.json
           pnpm tauri build --config updater-config.json --target ${{ matrix.target }}
 
       # Both macOS legs bundle as <productName>.app.tar.gz — the bundler leaves
