@@ -305,6 +305,25 @@ The release-build updater uses the bundled Tauri updater plugin. See `## Roadmap
 
 See also: `docs/SELF_UPDATE.md` for the updater pipeline, minisign key generation and rotation.
 
+## Data wipe on uninstall
+
+The shop data can be erased together with the app. Two halves have to stay in sync:
+
+| Half | Where | What it does |
+| ---- | ----- | ------------ |
+| App | `src-tauri/src/commands/updater.rs` (`cmd_request_data_wipe`, owner-only via `ipc_auth`) | Writes `pkb-wipe-on-uninstall.marker` into the app data dir when the user opts in |
+| Installer | `src-tauri/installer/hooks.nsh` (`NSIS_HOOK_PREUNINSTALL`) | Reads the marker and `RMDir /r` the app data dir |
+
+Rules:
+
+- The marker filename (`WIPE_MARKER_FILENAME` in Rust, `${FileExists}` in the NSH) must match.
+- The wipe only runs in the **standalone uninstaller**: the hook compares `$EXEPATH` against
+  `uninstall.exe`, so an upgrade (which runs the old uninstaller from the installer) keeps the data.
+- Tauri already inserts `CheckIfAppIsRunning` in both the install and the uninstall section. A hook
+  must never `Abort`: the installer runs the old uninstaller and treats a non-zero exit as a failed
+  upgrade, so an abort turns every silent install into a failed one (exit code 2).
+- Functions used from the uninstall section must be named `un.*`.
+
 ## Roadmap
 
 Aspirational features documented for future implementation. Moved here to keep the body of this file aligned with current code reality.
@@ -343,10 +362,6 @@ No user skip. Dev builds (`cfg!(debug_assertions)`) skip the gate.
 ### WebView2 child process tracking
 
 Process-tree monitoring for graceful child termination (requires `PsSetCreateProcessNotifyRoutine` or WMI watcher).
-
-### `pkb-wipe-on-uninstall` marker write path
-
-Marker file written from a Rust helper (currently only read in NSIS `HookPostUninstall`).
 
 ### Custom SHA-256 + Ed25519 key ceremony
 
