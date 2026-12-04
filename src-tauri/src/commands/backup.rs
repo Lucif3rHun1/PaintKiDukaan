@@ -2213,7 +2213,7 @@ mod poc_tests {
     /// per call, so concurrent tests must never point it different ways.
     static HOME_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Point `$HOME` at a fresh temp dir (restored on drop) so
+    /// Point the app data directory at a fresh temp dir (restored on drop) so
     /// `list_backup_targets` writes under test control, never the profile.
     /// `cfg(test)` already keeps the OS credential store in memory.
     pub(crate) struct FakeHome {
@@ -2227,11 +2227,16 @@ mod poc_tests {
             let tmp = tempfile::tempdir().unwrap();
             let old = std::env::var_os("HOME");
             std::env::set_var("HOME", tmp.path());
+            // On Windows `dirs::data_local_dir()` ignores HOME, so the
+            // redirect that isolates the backup directory has to go through
+            // the explicit override.
+            crate::backup::test_data_dir::set(Some(tmp.path().to_path_buf()));
             (Self { tmp, old }, guard)
         }
 
         fn backups_dir(&self) -> std::path::PathBuf {
-            dirs::data_local_dir()
+            crate::backup::test_data_dir::get()
+                .or_else(dirs::data_local_dir)
                 .unwrap()
                 .join("paintkiduakan")
                 .join("backups")
@@ -2250,6 +2255,7 @@ mod poc_tests {
 
     impl Drop for FakeHome {
         fn drop(&mut self) {
+            crate::backup::test_data_dir::set(None);
             match &self.old {
                 Some(h) => std::env::set_var("HOME", h),
                 None => std::env::remove_var("HOME"),

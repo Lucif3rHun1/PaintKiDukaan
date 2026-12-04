@@ -192,6 +192,34 @@ struct BackupManifest {
     metadata: serde_json::Value,
 }
 
+/// Test-only override for the app data directory.
+///
+/// `dirs::data_local_dir()` resolves through `SHGetKnownFolderPath` on
+/// Windows, which ignores `HOME`, so a test that redirects `HOME` cannot
+/// isolate the backup directory there and would write into the real
+/// profile. Tests point this at a temp dir instead.
+#[cfg(any(test, feature = "test-kdf-cost"))]
+pub mod test_data_dir {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    pub static OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+    pub fn set(o: Option<PathBuf>) {
+        *OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = o;
+    }
+    pub fn get() -> Option<PathBuf> {
+        OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// The app's local data directory, honouring the test override.
+fn app_data_dir() -> Option<std::path::PathBuf> {
+    #[cfg(any(test, feature = "test-kdf-cost"))]
+    if let Some(p) = test_data_dir::get() {
+        return Some(p);
+    }
+    dirs::data_local_dir()
+}
+
 /// Discover local backup targets.
 ///
 /// Both targets write to the same folder: `local` is the manual "Back up now"
@@ -199,7 +227,7 @@ struct BackupManifest {
 /// [`scheduler`]. USB and cloud targets are deliberately not implemented —
 /// this build is local-only, offline by design.
 pub fn list_backup_targets() -> BackupResult<Vec<BackupTarget>> {
-    let data_dir = dirs::data_local_dir()
+    let data_dir = app_data_dir()
         .ok_or_else(|| BackupError::Other("unable to resolve data local dir".into()))?;
     let path = data_dir.join("paintkiduakan").join("backups");
     fs::create_dir_all(&path)?;
@@ -494,7 +522,7 @@ pub fn test_restore(envelope: &Path, recovery_passphrase: &str) -> BackupResult<
 /// TODO(slice-A): Read `settings.db_path` from the settings store once Slice A
 /// exposes it.
 pub fn default_live_db_path() -> BackupResult<std::path::PathBuf> {
-    let data_dir = dirs::data_local_dir()
+    let data_dir = app_data_dir()
         .ok_or_else(|| BackupError::Other("unable to resolve data local dir".into()))?;
     Ok(data_dir.join("paintkiduakan").join("paintkiduakan.db"))
 }
