@@ -813,7 +813,13 @@ mod tests {
     /// `keystore.sqlite` files: snapshot the live-temp candidates before and
     /// after, and require zero NEW matches (a whole-TMP scan would false-fire
     /// on other writers' files, so only the delta counts).
+    /// Serializes the tests that watch the temp dir: they all create
+    /// `pkb-ks-*` dirs, so two of them running at once make each other look
+    /// like a plaintext leak.
+    static PLAINTEXT_WATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn no_new_plaintext_temps_during(f: impl FnOnce()) {
+        let _guard = PLAINTEXT_WATCH.lock().unwrap_or_else(|e| e.into_inner());
         fn snap() -> std::collections::HashSet<PathBuf> {
             std::fs::read_dir(std::env::temp_dir())
                 .map(|it| {

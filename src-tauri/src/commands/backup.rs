@@ -2089,6 +2089,12 @@ mod tests {
 }
 
 #[cfg(test)]
+/// Serializes the HOME-redirecting tests: `dirs` reads `$HOME` per call, so
+/// concurrent tests must never point it different ways. Other tests that
+/// read the app data directory take this lock too.
+#[cfg(test)]
+pub(crate) static HOME_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 mod poc_tests {
     use tauri::Manager;
 
@@ -2209,10 +2215,6 @@ mod poc_tests {
 
     // --- Focused v2 CREATE coverage (B2a) ---
 
-    /// Serializes the HOME-redirecting creation tests: `dirs` reads `$HOME`
-    /// per call, so concurrent tests must never point it different ways.
-    static HOME_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// Point the app data directory at a fresh temp dir (restored on drop) so
     /// `list_backup_targets` writes under test control, never the profile.
     /// `cfg(test)` already keeps the OS credential store in memory.
@@ -2223,7 +2225,7 @@ mod poc_tests {
 
     impl FakeHome {
         pub(crate) fn set() -> (Self, std::sync::MutexGuard<'static, ()>) {
-            let guard = HOME_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = super::HOME_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             let tmp = tempfile::tempdir().unwrap();
             let old = std::env::var_os("HOME");
             std::env::set_var("HOME", tmp.path());

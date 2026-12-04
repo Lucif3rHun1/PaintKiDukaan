@@ -250,6 +250,12 @@ mod tests {
 
     #[test]
     fn disk_free_gb_is_positive() {
+        // `dirs::data_local_dir()` follows HOME on macOS, and the backup
+        // tests swap HOME for a temp dir. Take the same lock they use so
+        // the probe does not run against a path that is about to vanish.
+        let _guard = crate::commands::backup::HOME_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let gb = disk_free_gb().expect("disk free probe should work");
         assert!(gb > 0.0, "expected positive free space, got {gb}");
     }
