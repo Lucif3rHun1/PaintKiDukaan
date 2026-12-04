@@ -152,7 +152,7 @@ fn check_debugger_present() -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        linux_ptrace_traceme()
+        linux_ptrace_attached()
     }
     #[cfg(target_os = "macos")]
     {
@@ -335,72 +335,27 @@ fn windows_hardware_breakpoints() -> bool {
 // ─── Linux implementations ─────────────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
-mod linux {
-    pub const PTRACE_TRACEME: i32 = 0;
-}
-
-#[cfg(target_os = "linux")]
-fn linux_ptrace_traceme() -> bool {
-    // If PTRACE_TRACEME fails (returns -1), a debugger is already attached.
-    // If it succeeds, we are NOT being debugged — detach immediately.
-    unsafe {
-        let ret = libc_ptrace(linux::PTRACE_TRACEME, 0, std::ptr::null(), std::ptr::null());
-        if ret == -1 {
-            true // debugger attached
-        } else {
-            // Detach so we don't stay in traced state.
-            libc_ptrace(PTRACE_DETACH, 0, std::ptr::null(), std::ptr::null());
-            false
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn linux_ptrace_attached() -> bool {
-    // Read /proc/self/status for TracerPid.
+    // A debugger on Linux is a tracer attached to this process, which shows
+    // up as a non-zero TracerPid. The old probe called PTRACE_TRACEME to
+    // test whether tracing was possible: from a non-leader thread that makes
+    // the whole thread group traced by its parent, and the next fork/exec in
+    // the group then blocks forever waiting for a tracer that never continues
+    // it. Reading the tracer pid has no such side effect.
+    linux_tracer_pid() != 0
+}
+
+#[cfg(target_os = "linux")]
+fn linux_tracer_pid() -> i32 {
     std::fs::read_to_string("/proc/self/status")
-        .map(|s| {
+        .ok()
+        .and_then(|s| {
             s.lines()
                 .find(|l| l.starts_with("TracerPid:"))
                 .and_then(|l| l.split_whitespace().nth(1))
                 .and_then(|v| v.parse::<i32>().ok())
-                .map(|pid| pid != 0)
-                .unwrap_or(false)
         })
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "linux")]
-const PTRACE_DETACH: i32 = 17;
-
-#[cfg(target_os = "linux")]
-unsafe fn libc_ptrace(request: i32, pid: i32, addr: *const (), data: *const ()) -> i64 {
-    // Direct syscall — avoids linking libc crate.
-    // On x86_64 Linux, syscall number for ptrace is 101.
-    #[cfg(target_arch = "x86_64")]
-    {
-        let ret: i64;
-        std::arch::asm!(
-            "syscall",
-            in("rax") 101i64,
-            in("rdi") request,
-            in("rsi") pid,
-            in("rdx") addr,
-            in("r10") data,
-            lateout("rax") ret,
-            out("rcx") _,
-            out("r11") _,
-        );
-        ret
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        // Fallback: link libc.
-        extern "C" {
-            fn ptrace(request: i32, pid: i32, addr: *const (), data: *const ()) -> i64;
-        }
-        ptrace(request, pid, addr, data)
-    }
+        .unwrap_or(0)
 }
 
 // ─── macOS implementations ─────────────────────────────────────────────────
