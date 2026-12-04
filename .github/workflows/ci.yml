@@ -62,6 +62,13 @@ jobs:
       # end-to-end against a live SQLCipher DB and are green, so they block.
       # The antitamper feature is off by default, so it needs its own run or
       # the 9k lines behind it rot untested.
+      # KDF cost note: every test-time Argon2id derivation runs on the
+      # cfg(test)-only 8 MiB/t1 profile (or the codec spy seam); production
+      # profiles (PIN 64 MiB, recovery/backup 256 MiB, all t=3) are proven by
+      # one real-cost canary per path (real_cost_*_proof,
+      # real_kdf_roundtrip_small, *_with_real_stack). That keeps this step
+      # inside its 20 min budget on shared runners. --test-threads=1 stays:
+      # the codec OP permit, the KDF override and the HOME redirect are global.
       - name: cargo test (antitamper feature)
         timeout-minutes: 20
         run: cargo test --features antitamper --lib -- --test-threads=1

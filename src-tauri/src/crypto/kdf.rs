@@ -44,6 +44,45 @@ pub enum KdfError {
     InvalidSalt(usize),
 }
 
+/// Test-only low-cost Argon2id profile (8 MiB / t=1 / p=1, milliseconds).
+/// Unit + command tests remap the production PIN/RECOVERY profiles onto it via
+/// `effective_test_params` so the suite fits in CI time on shared runners.
+/// Production builds never see it: every reference is `#[cfg(test)]`-gated,
+/// and the real profiles are proven by the `real_cost_*_proof` canaries below.
+#[cfg(test)]
+pub const TEST_M_COST_KIB: u32 = 8 * 1024;
+#[cfg(test)]
+pub const TEST_T_COST: u32 = 1;
+#[cfg(test)]
+pub const TEST_P_COST: u32 = 1;
+
+/// `#[cfg(test)]` only: remap the exact production profiles onto TEST.
+/// Anything else (legacy rows, crafted params, validation probes) passes
+/// through untouched so range checks keep testing the real validator.
+#[cfg(test)]
+fn effective_test_params(params: &KdfParams) -> KdfParams {
+    let triple = (params.m_cost_kib, params.t_cost, params.p_cost);
+    let pin = (
+        KdfParams::PIN.m_cost_kib,
+        KdfParams::PIN.t_cost,
+        KdfParams::PIN.p_cost,
+    );
+    let rec = (
+        KdfParams::RECOVERY.m_cost_kib,
+        KdfParams::RECOVERY.t_cost,
+        KdfParams::RECOVERY.p_cost,
+    );
+    if triple == pin || triple == rec {
+        KdfParams {
+            m_cost_kib: TEST_M_COST_KIB,
+            t_cost: TEST_T_COST,
+            p_cost: TEST_P_COST,
+        }
+    } else {
+        params.clone()
+    }
+}
+
 fn argon2_with(params: &KdfParams) -> Result<Argon2<'_>, KdfError> {
     let p = Params::new(
         params.m_cost_kib,
@@ -66,6 +105,10 @@ pub fn derive_pin_kek(
     if salt.len() < 16 {
         return Err(KdfError::InvalidSalt(salt.len()));
     }
+    // Test builds remap production profiles onto TEST (see above);
+    // production builds hash with the caller's params verbatim.
+    #[cfg(test)]
+    let params = &effective_test_params(params);
     let a2 = argon2_with(params)?;
     let mut out = [0u8; KEK_LEN];
     a2.hash_password_into(pin.as_bytes(), salt, &mut out)
@@ -160,6 +203,30 @@ mod tests {
     fn invalid_salt_length_rejected() {
         let bad = [0u8; 8];
         assert!(derive_pin_kek("123456", &bad, &KdfParams::PIN).is_err());
+    }
+
+    /// Real-cost proof (PIN path, 64 MiB / t=3): bypasses the low-cost test
+    /// mapping by calling `argon2_with` directly. The ONLY test that pays
+    /// the production PIN price; everything else runs on TEST.
+    #[test]
+    fn real_cost_pin_kdf_proof() {
+        let salt = [9u8; 32];
+        let a2 = argon2_with(&KdfParams::PIN).unwrap();
+        let mut out = [0u8; KEK_LEN];
+        a2.hash_password_into(b"123456", &salt, &mut out).unwrap();
+        assert_ne!(out, [0u8; KEK_LEN]);
+    }
+
+    /// Real-cost proof (RECOVERY path, 256 MiB / t=3): same bypass, single
+    /// hash. Slowest test in this module by design.
+    #[test]
+    fn real_cost_recovery_kdf_proof() {
+        let salt = [10u8; 32];
+        let a2 = argon2_with(&KdfParams::RECOVERY).unwrap();
+        let mut out = [0u8; KEK_LEN];
+        a2.hash_password_into(b"long passphrase here", &salt, &mut out)
+            .unwrap();
+        assert_ne!(out, [0u8; KEK_LEN]);
     }
 
     #[test]

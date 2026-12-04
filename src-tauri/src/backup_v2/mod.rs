@@ -154,7 +154,7 @@ fn build_nonce(prefix: &[u8; PREFIX_LEN], idx: u64) -> [u8; 12] {
 }
 
 #[cfg(test)]
-mod test_kdf {
+pub(crate) mod test_kdf {
     use std::sync::{Mutex, OnceLock};
     type KdfFn = fn(&str, &[u8]) -> [u8; 32];
     pub static OVERRIDE: Mutex<Option<KdfFn>> = Mutex::new(None);

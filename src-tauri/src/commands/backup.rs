@@ -2279,6 +2279,27 @@ mod poc_tests {
         (app, dir, db_path)
     }
 
+    /// Route the PKB2 codec KDF through the in-memory spy for this test:
+    /// seal/open stay byte-compatible (same sha256(pass, salt) both sides)
+    /// at millisecond cost. Holds the codec test-serializer for the test.
+    /// Call `codec_real()` instead for the ONE real-stack proof, and reset
+    /// with `test_kdf::set(None)` at the end of every spy test so the
+    /// override never leaks into the real-cost canary under --test-threads=1.
+    pub(crate) fn codec_spy() -> std::sync::MutexGuard<'static, ()> {
+        let g = crate::backup_v2::test_kdf::lock();
+        crate::backup_v2::test_kdf::set(Some(crate::backup_v2::test_kdf::spy));
+        crate::backup_v2::test_kdf::reset();
+        g
+    }
+
+    /// Real codec KDF for the ONE real-stack proof: clears any spy override
+    /// left by earlier tests and holds the serializer for the test.
+    pub(crate) fn codec_real() -> std::sync::MutexGuard<'static, ()> {
+        let g = crate::backup_v2::test_kdf::lock();
+        crate::backup_v2::test_kdf::set(None);
+        g
+    }
+
     #[test]
     fn backup_phrase_gates_match_codec_caps() {
         assert!(super::check_backup_phrase("twelve-chars!!").is_ok());
@@ -2329,6 +2350,7 @@ mod poc_tests {
     #[allow(clippy::await_holding_lock)] // test-only HOME serial guard
     #[tokio::test]
     async fn backup_now_creates_portable_pkb2_with_real_stack() {
+        let _kdf = codec_real();
         let (home, _serial) = FakeHome::set();
         let (app, _dir, _db_path) = fixture_app();
         let state = app.state::<super::AppState>();
@@ -2504,7 +2526,8 @@ mod poc_tests {
 mod restore_tests {
     use tauri::Manager;
 
-    use super::poc_tests::{fixture_app, plant_owner_session, FakeHome, OWNER_PIN, RECOVERY_SECRET, TYPED_PHRASE};
+    use super::poc_tests::{fixture_app, plant_owner_session, FakeHome, OWNER_PIN, RECOVERY_SECRET, TYPED_PHRASE, codec_spy};
+    use crate::backup_v2::test_kdf;
 
     fn live_bytes(db: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
         let ks = crate::commands::auth::keystore_path(db);
@@ -2566,6 +2589,7 @@ mod restore_tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn existing_restore_roundtrip_preserves_local_pin_and_disables_staff() {
+        let _kdf = codec_spy();
         let (_home, _serial) = FakeHome::set();
         let (app, _dir, db_path) = fixture_app();
         let state = app.state::<super::AppState>();
@@ -2618,6 +2642,7 @@ mod restore_tests {
             !left.iter().any(|n| n.contains(".restore-stage-")),
             "stage removed: {left:?}"
         );
+        test_kdf::set(None);
     }
 
     /// Fresh-install roundtrip: SOURCE DEK opens the restored copy, the NEW
@@ -2626,6 +2651,7 @@ mod restore_tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn fresh_restore_roundtrip_new_pin_and_source_recovery() {
+        let _kdf = codec_spy();
         let (_home, _serial) = FakeHome::set();
         let (src_app, _sdir, _sdb) = fixture_app();
         let src = src_app.state::<super::AppState>();
@@ -2676,6 +2702,7 @@ mod restore_tests {
         let session = state.session.lock().unwrap().clone().unwrap();
         assert_eq!(session.role, "owner");
         assert!(session.is_active);
+        test_kdf::set(None);
     }
 
     /// Wrong owner PIN increments the shared gate; the right one passes.
@@ -2703,6 +2730,7 @@ mod restore_tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn corrupt_and_torn_archives_preserve_live() {
+        let _kdf = codec_spy();
         let (_home, _serial) = FakeHome::set();
         let (app, _dir, db_path) = fixture_app();
         let state = app.state::<super::AppState>();
@@ -2763,6 +2791,7 @@ mod restore_tests {
         assert!(!journal_for(&db_path).exists(), "no journal left behind");
         assert_eq!(owned_leftovers(&db_path), Vec::<String>::new(), "no prev/stage");
         assert_eq!(shop_name(state.inner()), "Audit Shop", "app still on live DB");
+        test_kdf::set(None);
     }
 
     /// Staff roles are fenced out: cashier/stocker sessions get Unauthorized
@@ -2771,6 +2800,7 @@ mod restore_tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn staff_cannot_restore_or_test() {
+        let _kdf = codec_spy();
         let (_home, _serial) = FakeHome::set();
         let (app, _dir, _db_path) = fixture_app();
         let state = app.state::<super::AppState>();
@@ -2828,6 +2858,7 @@ mod restore_tests {
         });
         let e = super::verify_owner_pin(state.clone(), OWNER_PIN.into()).unwrap_err();
         assert!(e.contains("unauthorized"), "stocker verify_owner_pin: {e}");
+        test_kdf::set(None);
     }
 
     /// test_restore happy path on the real stack: ok + quick_check, live
@@ -2835,6 +2866,7 @@ mod restore_tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_restore_verifies_without_touching_live() {
+        let _kdf = codec_spy();
         let (_home, _serial) = FakeHome::set();
         let (app, _dir, db_path) = fixture_app();
         let state = app.state::<super::AppState>();
@@ -2861,6 +2893,7 @@ mod restore_tests {
         assert_eq!(live_ks_before, live_ks_after);
         assert!(state.last_test_restore_unix_ms.lock().unwrap().is_some());
         assert!(!journal_for(&db_path).exists());
+        test_kdf::set(None);
     }
 
     /// Fresh-install guards: existing destination, bad PIN shape, short
@@ -2868,6 +2901,7 @@ mod restore_tests {
     #[allow(clippy::await_holding_lock)] // test-only HOME serial guard
     #[tokio::test]
     async fn fresh_restore_guards_refuse_before_cost() {
+        let _kdf = codec_spy();
         let (_home, _serial) = FakeHome::set();
         let (src_app, _sdir, _sdb) = fixture_app();
         let src = src_app.state::<super::AppState>();
@@ -2925,5 +2959,6 @@ mod restore_tests {
         .unwrap_err();
         assert!(e.contains("at least 12"), "{e}");
         assert!(!fresh_dir.path().join("fresh.db").exists());
+        test_kdf::set(None);
     }
 }
