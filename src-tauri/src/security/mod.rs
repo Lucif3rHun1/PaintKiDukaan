@@ -265,7 +265,15 @@ fn run_security_init_inner(
                 "security: AMSI scan raw_result={} detected={} — {}",
                 verdict.raw_result, verdict.detected, verdict.explanation,
             );
-            if !verdict.detected {
+            if !verdict.scanned {
+                // The scan could not run (no AV provider registered, the
+                // provider disabled, or the call failed). That is not a
+                // bypass - a host without AV proves nothing about tampering.
+                log::warn!(
+                    "security: AMSI scan could not run (raw_result={}) — AV may be absent, disabled, or blocking AMSI",
+                    verdict.raw_result,
+                );
+            } else if !verdict.detected {
                 log::warn!(
                     "security: AMSI bypassed (raw_result={}) — {}",
                     verdict.raw_result, verdict.explanation,

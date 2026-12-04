@@ -38,6 +38,11 @@ pub struct AmsiVerdict {
     pub raw_result: i32,
     /// Human-readable explanation.
     pub explanation: String,
+    /// `true` only if the scan actually ran. `false` means AMSI could not
+    /// scan at all - no antimalware provider registered, the provider
+    /// disabled, or the scan call failed. That is NOT the same as a bypass:
+    /// a host without AV proves nothing about tampering.
+    pub scanned: bool,
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -83,6 +88,7 @@ pub fn self_scan_eicar(amsi: &AmsiContext) -> AmsiVerdict {
                 detected: false,
                 raw_result: -1,
                 explanation: "AMSI not initialized".into(),
+                scanned: false,
             };
         }
         windows_scan_eicar(amsi)
@@ -94,6 +100,7 @@ pub fn self_scan_eicar(amsi: &AmsiContext) -> AmsiVerdict {
             detected: false,
             raw_result: -1,
             explanation: "AMSI not available on this platform".into(),
+            scanned: false,
         }
     }
 }
@@ -220,6 +227,7 @@ fn windows_scan_eicar(amsi: &AmsiContext) -> AmsiVerdict {
             detected: false,
             raw_result: hr,
             explanation: format!("AmsiScanBuffer failed: 0x{hr:08X}"),
+            scanned: false,
         };
     }
 
@@ -231,6 +239,7 @@ fn windows_scan_eicar(amsi: &AmsiContext) -> AmsiVerdict {
         } else {
             format!("EICAR not detected (result={result}) — possible AMSI bypass")
         },
+        scanned: true,
     }
 }
 
@@ -268,11 +277,26 @@ mod tests {
         let verdict = self_scan_eicar(&ctx);
         #[cfg(target_os = "windows")]
         {
-            // If AMSI is initialized, EICAR should be detected.
-            if ctx.initialized {
+            // If AMSI is initialized AND the scan actually ran, EICAR must
+            // be detected. A scan that could not run - no antimalware
+            // provider registered, the provider disabled, or the call failed -
+            // proves nothing about tampering, so it must not be read as a
+            // bypass. Windows hosts without AV are common enough that
+            // asserting here would make the suite environment-dependent.
+            if ctx.initialized && verdict.scanned {
                 assert!(
                     verdict.detected,
                     "EICAR should be detected: {}",
+                    verdict.explanation
+                );
+            } else if ctx.initialized {
+                assert!(
+                    !verdict.detected,
+                    "a scan that did not run cannot detect anything"
+                );
+                assert!(
+                    verdict.explanation.contains("AmsiScanBuffer failed"),
+                    "the explanation must say the scan did not run: {}",
                     verdict.explanation
                 );
             }
@@ -280,6 +304,7 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         {
             assert!(!verdict.detected);
+            assert!(!verdict.scanned);
             assert!(verdict.explanation.contains("not available"));
         }
     }
@@ -309,6 +334,7 @@ mod tests {
             detected: true,
             raw_result: 32768,
             explanation: "test".into(),
+            scanned: true,
         };
         let json = serde_json::to_string(&verdict).unwrap();
         assert!(json.contains("detected"));

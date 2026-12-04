@@ -177,7 +177,19 @@ fn amsi_check_with_log(score: &mut u8) -> u8 {
                     "hostile_env/amsi: initialized=true  raw_result={}  detected={}  explanation='{}'",
                     verdict.raw_result, verdict.detected, verdict.explanation,
                 );
-                (true, verdict.detected, false)
+                if !verdict.scanned {
+                    // The scan could not run (no AV provider registered, the
+                    // provider disabled, or the call failed). A host without
+                    // AV is not a bypass, so it contributes no penalty - the
+                    // same treatment the uninitialized case gets below.
+                    log::info!(
+                        "hostile_env/amsi: no_provider reason='AmsiScanBuffer did not run' app='{}' (+0 pts)",
+                        ctx.app_name,
+                    );
+                    (false, false, false)
+                } else {
+                    (true, verdict.detected, false)
+                }
             }
             Ok(ctx) => {
                 log::info!(
