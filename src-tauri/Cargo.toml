@@ -4,7 +4,10 @@ version = "0.5.0"
 description = "PaintKiDukaan Master — paint shop inventory + billing system"
 authors = ["PaintKiDukaan"]
 edition = "2021"
-rust-version = "1.77"
+# 1.77 could not parse edition2024 dependency manifests (cf. ci.yml); the real
+# floor is the edition2024-capable toolchain, so 1.85. Pinned exactly in
+# rust-toolchain.toml; this is only the minimum cargo accepts.
+rust-version = "1.85"
 default-run = "paintkiduakan-master"
 autobenches = false
 
@@ -157,6 +160,16 @@ tiny_http = "0.12"
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 test-harness = []
+# Cheap-KDF test profile (8 MiB / t=1): remaps every production Argon2id
+# profile (PIN 64 MiB, recovery/backup 256 MiB, all t=3) onto milliseconds
+# in unit AND integration tests, which link the lib without cfg(test).
+# Honoured only with debug assertions on (see cheap_test_profile()), so
+# release builds always pay production cost even if this is enabled by
+# accident. CI passes it to the fast test steps; the real-cost canaries
+# (real_cost_*_proof, real_kdf_roundtrip_small, *_with_real_stack, the
+# isolated-HOME backup_now E2E) run WITHOUT it via explicit opt-out.
+# Never enable for a shipped build.
+test-kdf-cost = []
 # Aggressive Windows anti-tamper: anti-debug, anti-VM, direct syscalls,
 # ntdll integrity, IAT/PEB checks, AMSI, firewall, registry/USB watchers.
 # Off by default. These defend against a reverse engineer, not against the

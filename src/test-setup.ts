@@ -50,9 +50,9 @@ HTMLDialogElement.prototype.close = function close() {
   this.removeAttribute("open");
 };
 
-// Silence console noise in tests
+// Warn noise stays muted (theme/media-query chatter); real errors surface so
+// failing IPC paths cannot hide behind a silenced console.
 vi.spyOn(console, "warn").mockImplementation(() => {});
-vi.spyOn(console, "error").mockImplementation(() => {});
 
 // jsdom implements no scrolling, so Element.scrollIntoView is absent. The
 // combobox calls it to keep the active option visible during arrow-key

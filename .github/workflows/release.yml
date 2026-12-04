@@ -29,7 +29,9 @@ jobs:
       - name: Verify release version
         run: node scripts/check-release-version.cjs
 
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # stable
+      # Toolchain comes from rust-toolchain.toml (single source of truth);
+      # do not add a version pin here.
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           targets: x86_64-pc-windows-msvc
 

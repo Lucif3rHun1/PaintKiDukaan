@@ -8,21 +8,27 @@ use crate::backup::{
 };
 
 /// Test-only low-cost profile (8 MiB / t=1 / p=1). `derive_backup_key_with_params`
-/// remaps the exact production envelope profile onto it under `cfg(test)` so
-/// PKB1 round-trip tests run in milliseconds; production builds never see it.
+/// remaps the exact production envelope profile onto it under the
+/// `test-kdf-cost` feature (when `cheap_test_profile()` holds) so PKB1
+/// round-trip tests run in milliseconds; production builds never see it.
 /// The real 256 MiB profile is proven by `real_cost_backup_kdf_proof` below.
-#[cfg(test)]
+#[cfg(feature = "test-kdf-cost")]
 pub const TEST_M_COST_KIB: u32 = 8 * 1024;
-#[cfg(test)]
+#[cfg(feature = "test-kdf-cost")]
 pub const TEST_T_COST: u32 = 1;
-#[cfg(test)]
+#[cfg(feature = "test-kdf-cost")]
 pub const TEST_P_COST: u32 = 1;
 
-/// `#[cfg(test)]` only: exact production envelope triple maps to TEST,
-/// everything else (corrupt/crafted headers) passes through so the range
-/// checks keep testing the real validator.
-#[cfg(test)]
+/// `#[cfg(feature = "test-kdf-cost")]` only: exact production envelope triple
+/// maps to TEST, everything else (corrupt/crafted headers) passes through so
+/// the range checks keep testing the real validator. Returns the input
+/// unchanged unless `cheap_test_profile()` holds, so a release build with
+/// the feature accidentally enabled still hashes at production cost.
+#[cfg(feature = "test-kdf-cost")]
 fn effective_test_cost(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> (u32, u32, u32) {
+    if !crate::crypto::kdf::cheap_test_profile() {
+        return (m_cost_kib, t_cost, p_cost);
+    }
     if (m_cost_kib, t_cost, p_cost)
         == (
             BACKUP_ARGON2_M_COST_KIB,
@@ -57,9 +63,9 @@ pub fn derive_backup_key_with_params(
     t_cost: u32,
     p_cost: u32,
 ) -> BackupResult<[u8; 32]> {
-    // Test builds remap the production envelope profile onto TEST (above);
-    // production restores hash with the header's params verbatim.
-    #[cfg(test)]
+    // Feature test builds remap the production envelope profile onto TEST
+    // (above); production restores hash with the header's params verbatim.
+    #[cfg(feature = "test-kdf-cost")]
     let (m_cost_kib, t_cost, p_cost) = effective_test_cost(m_cost_kib, t_cost, p_cost);
     let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
         .map_err(|e| BackupError::Argon2(format!("invalid envelope parameters: {e}")))?;
@@ -127,5 +133,26 @@ mod tests {
         a2.hash_password_into(b"correct horse battery staple", &salt, &mut out)
             .unwrap();
         assert_ne!(out, [0u8; 32]);
+    }
+
+    /// The feature remap covers exactly the production envelope triple and
+    /// nothing else (guard against a silent no-op feature).
+    #[cfg(feature = "test-kdf-cost")]
+    #[test]
+    fn test_cost_remap_covers_envelope_triple() {
+        assert!(
+            crate::crypto::kdf::cheap_test_profile(),
+            "feature + debug build must enable the cheap profile"
+        );
+        assert_eq!(
+            super::effective_test_cost(
+                BACKUP_ARGON2_M_COST_KIB,
+                BACKUP_ARGON2_T_COST,
+                BACKUP_ARGON2_P_COST
+            ),
+            (TEST_M_COST_KIB, TEST_T_COST, TEST_P_COST)
+        );
+        // Crafted headers pass through untouched.
+        assert_eq!(super::effective_test_cost(8, 3, 4), (8, 3, 4));
     }
 }

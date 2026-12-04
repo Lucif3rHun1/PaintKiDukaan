@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { isAnyFormDirty } from "../../../pos/hooks/useDirtyForm";
 import { ShopInfoSettings } from "./ShopSettings";
 import { ipc } from "../../lib/ipc";
+import { toast } from "../../../lib/feedback/toast";
 
 vi.mock("../../lib/ipc", () => ({
   ipc: {
@@ -18,6 +19,7 @@ vi.mock("../../../lib/feedback/toast", () => ({
 
 const getSetting = vi.mocked(ipc.getSetting);
 const setSetting = vi.mocked(ipc.setSetting);
+const toastSuccess = vi.mocked(toast.success);
 
 describe("Shop settings state", () => {
   beforeEach(() => {
@@ -37,10 +39,11 @@ describe("Shop settings state", () => {
     expect(isAnyFormDirty()).toBe(true);
     await user.click(screen.getByRole("button", { name: /^Save/ }));
 
-    // Then: writes occur in key order and the saved baseline is clean.
-    await waitFor(() => expect(setSetting).toHaveBeenCalledTimes(4));
+    // Then: the user-visible save confirmation arrives; all four keys
+    // persist in order and the saved baseline is clean.
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Shop info saved"));
     expect(setSetting.mock.calls.map(([key]) => key)).toEqual(["shop_name", "phone", "gstin", "address"]);
-    await waitFor(() => expect(isAnyFormDirty()).toBe(false));
+    expect(isAnyFormDirty()).toBe(false);
   });
 
   it("rejects an invalid GSTIN before saving", async () => {

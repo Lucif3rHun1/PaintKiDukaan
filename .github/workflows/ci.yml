@@ -15,7 +15,11 @@ env:
 
 jobs:
   # ============================================================
-  # Fast checks (run on every push/PR) - ubuntu only
+  # Fast checks (run on every push/PR) - ubuntu only.
+  # These mirror gates.json (scripts/pre-push.cjs runs the same manifest
+  # locally). When adding a step here, add it to gates.json too, and vice
+  # versa. PRs run typecheck/rust-check/sql-schema/release-parity; the
+  # 4-platform bundle matrix below is tags + workflow_dispatch only.
   # ============================================================
   typecheck:
     name: typecheck
@@ -27,13 +31,21 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm test
+      - name: pnpm install
+        timeout-minutes: 10
+        run: pnpm install --frozen-lockfile
+      - name: pnpm typecheck
+        timeout-minutes: 10
+        run: pnpm typecheck
+      - name: pnpm test
+        timeout-minutes: 15
+        run: pnpm test
       # Blocking as of the 0.3.3 audit sweep: the tree is at zero eslint
       # errors, so the invalidateQueries guard in .eslintrc.cjs is a real
       # gate again. Do not re-add continue-on-error — fix the violation.
-      - run: pnpm lint
+      - name: pnpm lint
+        timeout-minutes: 10
+        run: pnpm lint
 
   rust-check:
     name: rust-check
@@ -43,9 +55,9 @@ jobs:
         working-directory: src-tauri
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      # Pinned stable head of dtolnay/rust-toolchain (edition2024-capable,
-      # cf. audit job). 1.77 could not parse edition2024 dependency manifests.
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # stable
+      # Toolchain comes from rust-toolchain.toml (single source of truth);
+      # do not add a version pin here.
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: src-tauri
@@ -55,30 +67,42 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libudev-dev
       - name: Create frontend dist stub for generate_context
         run: mkdir -p ../dist
-      - run: cargo check
+      - name: cargo check
+        timeout-minutes: 15
+        run: cargo check
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
       # Integration suites are the real regression gate: they drive commands
       # end-to-end against a live SQLCipher DB and are green, so they block.
       # The antitamper feature is off by default, so it needs its own run or
       # the 9k lines behind it rot untested.
-      # KDF cost note: every test-time Argon2id derivation runs on the
-      # cfg(test)-only 8 MiB/t1 profile (or the codec spy seam); production
-      # profiles (PIN 64 MiB, recovery/backup 256 MiB, all t=3) are proven by
-      # one real-cost canary per path (real_cost_*_proof,
-      # real_kdf_roundtrip_small, *_with_real_stack). That keeps this step
-      # inside its 20 min budget on shared runners. --test-threads=1 stays:
-      # the codec OP permit, the KDF override and the HOME redirect are global.
+      # KDF cost note: the `test-kdf-cost` feature remaps every test-time
+      # Argon2id derivation onto the 8 MiB/t1 profile (or the codec spy seam),
+      # in unit AND integration tests; production profiles (PIN 64 MiB,
+      # recovery/backup 256 MiB, all t=3) are proven by one real-cost canary
+      # per path (real_cost_*_proof, real_kdf_roundtrip_small,
+      # *_with_real_stack, plus the isolated-HOME backup_now E2E below, all
+      # run WITHOUT the feature). That keeps this step inside its 20 min
+      # budget on shared runners. --test-threads=1 stays: the codec OP
+      # permit, the KDF override and the HOME redirect are global.
       - name: cargo test (antitamper feature)
         timeout-minutes: 20
-        run: cargo test --features antitamper --lib -- --test-threads=1
+        run: cargo test --features antitamper,test-kdf-cost --lib -- --test-threads=1
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
       # `--tests` discovers every tests/*.rs target, so a new integration file
       # cannot be silently skipped. poc_security opts out via `test = false` in
       # src-tauri/Cargo.toml and runs in its own reporting-only step below.
-      - name: cargo test (blocking)
-        run: cargo test --lib --tests
+      - name: cargo test (blocking, cheap-KDF feature)
+        timeout-minutes: 20
+        run: cargo test --features test-kdf-cost --lib --tests -- --test-threads=1
+        env:
+          TAURI_UPDATER_PUBKEY: "dGVzdA=="
+      # Real-cost canaries run WITHOUT the feature so they prove the
+      # production profiles. Explicit opt-out by filter, not by code change.
+      - name: cargo test (real-cost canaries, no cheap-KDF feature)
+        timeout-minutes: 20
+        run: cargo test --lib -- real_cost real_kdf with_real_stack --test-threads=1
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
       # The destructive-policy suite is #[ignore]d on purpose: every test in
@@ -92,6 +116,7 @@ jobs:
       # toolchain and the cargo cache stay where they are (rustup looks for
       # its toolchain under $HOME/.rustup).
       - name: cargo test (isolated HOME - destructive-policy suite)
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           # Capture the real toolchain and cargo cache BEFORE HOME moves:
@@ -116,11 +141,62 @@ jobs:
       # must never gate. Tests renamed with a _rejects_/_denies_ suffix have
       # been inverted to assert the fix instead.
       - name: cargo test (security PoC — reporting only)
+        timeout-minutes: 10
         run: cargo test --test poc_security --no-fail-fast
         continue-on-error: true
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
-      - run: cargo clippy --all-targets -- -D warnings
+      - name: cargo clippy
+        timeout-minutes: 15
+        # Feature on so the cheap-KDF cfg branches lint too; they must stay
+        # warning-clean like the rest.
+        run: cargo clippy --all-targets --features test-kdf-cost -- -D warnings
+        env:
+          TAURI_UPDATER_PUBKEY: "dGVzdA=="
+
+  # Release-path parity on every branch push + PR (no bundling here): the
+  # checks that used to surface only at tag time — version sync, the Windows
+  # ship-target check, and ACL codegen freshness.
+  release-parity:
+    name: release-parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1  # v4.2.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        # Toolchain version comes from rust-toolchain.toml; this only adds the
+        # Windows ship target.
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          workspaces: src-tauri
+      # 3-way version sync (package.json/Cargo.toml/tauri.conf.json). No tag
+      # in this pipeline, so this asserts the three files agree with each other.
+      - name: version sync (branch pipeline)
+        timeout-minutes: 5
+        working-directory: .
+        run: node scripts/check-release-version.cjs
+      # What actually ships: the Windows msvc target (not gnu).
+      - name: cargo check (windows-msvc ship target)
+        timeout-minutes: 20
+        working-directory: src-tauri
+        run: cargo check --target x86_64-pc-windows-msvc
+        env:
+          TAURI_UPDATER_PUBKEY: "dGVzdA=="
+      # build.rs regenerates both files from commands.toml on any cargo run;
+      # a dirty tree means the committed codegen is stale.
+      - name: ACL codegen freshness
+        timeout-minutes: 15
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          cargo check
+          git diff --exit-code -- ../src/lib/security/acl.generated.ts src/security/acl_generated.rs
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
 
@@ -134,8 +210,12 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm check:sql
+      - name: pnpm install
+        timeout-minutes: 10
+        run: pnpm install --frozen-lockfile
+      - name: pnpm check:sql
+        timeout-minutes: 5
+        run: pnpm check:sql
 
   audit:
     name: audit
@@ -150,27 +230,34 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - name: pnpm install
+        timeout-minutes: 10
+        run: pnpm install --frozen-lockfile
       - name: npm audit
+        timeout-minutes: 10
         run: pnpm audit --audit-level=high
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # stable
+      # Toolchain comes from rust-toolchain.toml; do not pin a version here.
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: src-tauri
       - name: Install cargo-audit
+        timeout-minutes: 10
         working-directory: src-tauri
-        run: cargo install cargo-audit
+        run: cargo install cargo-audit --version 0.22.0
       - name: cargo audit
+        timeout-minutes: 10
         run: cargo audit
 
   # ============================================================
-  # Cross-OS Tauri builds (run on push to main, not on PRs to save time)
+  # Cross-OS Tauri builds (tags + manual dispatch only — 45 min per leg,
+  # so branch pushes and PRs do not bundle; release-parity covers them)
   # On tag pushes (v*), this does the full signed release build
   # ============================================================
   build:
     name: build (${{ matrix.artifact_name }})
-    needs: [typecheck, rust-check, sql-schema]
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: [typecheck, rust-check, sql-schema, release-parity]
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -218,7 +305,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/check-release-version.cjs
 
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # stable
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        # Toolchain version comes from rust-toolchain.toml; this only adds the
+        # matrix target.
         with:
           targets: ${{ matrix.target }}
 
@@ -340,7 +429,9 @@ jobs:
       # `pnpm tauri` resolves the CLI from node_modules/.bin, and
       # beforeBuildCommand runs `tsc -b && vite build` — both need this.
       # bee60f0 dropped it when release.yml was folded into ci.yml.
-      - run: pnpm install --frozen-lockfile
+      - name: pnpm install
+        timeout-minutes: 10
+        run: pnpm install --frozen-lockfile
 
       - name: Build Tauri app
         env:

@@ -153,8 +153,8 @@ fn build_nonce(prefix: &[u8; PREFIX_LEN], idx: u64) -> [u8; 12] {
     n
 }
 
-#[cfg(test)]
-pub(crate) mod test_kdf {
+#[cfg(any(test, feature = "test-kdf-cost"))]
+pub mod test_kdf {
     use std::sync::{Mutex, OnceLock};
     type KdfFn = fn(&str, &[u8]) -> [u8; 32];
     pub static OVERRIDE: Mutex<Option<KdfFn>> = Mutex::new(None);
@@ -167,7 +167,14 @@ pub(crate) mod test_kdf {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
+    /// Honours the spy override only when debug assertions hold, so a
+    /// release build with the feature accidentally enabled still runs the
+    /// real 256 MiB KDF. Production code never calls `set`, so the default
+    /// (None) is the real path.
     pub fn opt() -> Option<KdfFn> {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
         *OVERRIDE.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn set(o: Option<KdfFn>) {
@@ -196,7 +203,9 @@ pub(crate) mod test_kdf {
 }
 
 fn derive_key(passphrase: &str, salt: &[u8]) -> Result<[u8; DEK_LEN], CodecError> {
-    #[cfg(test)]
+    // Unit tests and `test-kdf-cost` integration tests may route through the
+    // in-memory spy; every other build hashes at production cost.
+    #[cfg(any(test, feature = "test-kdf-cost"))]
     if let Some(f) = test_kdf::opt() {
         return Ok(f(passphrase, salt));
     }

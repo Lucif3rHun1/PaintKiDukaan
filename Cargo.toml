@@ -1,3 +1,22 @@
 [workspace]
 members = ["src-tauri", "xtask"]
 resolver = "2"
+
+# Dev-profile speed for the Argon2id/AES-GCM hot paths (KDF-heavy test runs).
+# Profiles live ONLY here: [profile.*] in member manifests is ignored by
+# cargo ("profiles for the non root package will be ignored"). Security-neutral:
+# same semantics, only optimization level for these crates in dev builds.
+[profile.dev.package.argon2]
+opt-level = 2
+[profile.dev.package.blake2]
+opt-level = 2
+[profile.dev.package.aes-gcm]
+opt-level = 2
+[profile.dev.package.aes]
+opt-level = 2
+[profile.dev.package.cipher]
+opt-level = 2
+[profile.dev.package.ctr]
+opt-level = 2
+[profile.dev.package.ghash]
+opt-level = 2

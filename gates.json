@@ -1,0 +1,107 @@
+{
+  "$comment": "Single gate manifest: source of truth for local (scripts/pre-push.cjs) and CI (.github/workflows/ci.yml). Keep step names, commands, and timeoutMinutes in sync when editing either consumer.",
+  "blocking": [
+    {
+      "name": "pnpm typecheck",
+      "cmd": "pnpm",
+      "args": ["typecheck"],
+      "run": "pnpm typecheck",
+      "timeoutMinutes": 10
+    },
+    {
+      "name": "pnpm lint",
+      "cmd": "pnpm",
+      "args": ["lint"],
+      "run": "pnpm lint",
+      "timeoutMinutes": 10
+    },
+    {
+      "name": "pnpm check:sql",
+      "cmd": "pnpm",
+      "args": ["check:sql"],
+      "run": "pnpm check:sql",
+      "timeoutMinutes": 5
+    },
+    {
+      "name": "pnpm test",
+      "cmd": "pnpm",
+      "args": ["test"],
+      "run": "pnpm test",
+      "timeoutMinutes": 15
+    },
+    {
+      "name": "pnpm build",
+      "cmd": "pnpm",
+      "args": ["build"],
+      "run": "pnpm build",
+      "timeoutMinutes": 15
+    },
+    {
+      "name": "cargo check",
+      "cmd": "cargo",
+      "args": ["check"],
+      "run": "cargo check",
+      "workdir": "src-tauri",
+      "timeoutMinutes": 15
+    },
+    {
+      "name": "cargo test (antitamper lib)",
+      "cmd": "cargo",
+      "args": ["test", "--features", "antitamper,test-kdf-cost", "--lib", "--", "--test-threads=1"],
+      "run": "cargo test --features antitamper,test-kdf-cost --lib -- --test-threads=1",
+      "workdir": "src-tauri",
+      "timeoutMinutes": 20
+    },
+    {
+      "name": "cargo test (blocking, cheap-KDF feature)",
+      "cmd": "cargo",
+      "args": ["test", "--features", "test-kdf-cost", "--lib", "--tests", "--", "--test-threads=1"],
+      "run": "cargo test --features test-kdf-cost --lib --tests -- --test-threads=1",
+      "workdir": "src-tauri",
+      "timeoutMinutes": 20
+    },
+    {
+      "name": "cargo test (real-cost canaries, no cheap-KDF feature)",
+      "cmd": "cargo",
+      "args": ["test", "--lib", "--", "real_cost", "real_kdf", "with_real_stack", "--test-threads=1"],
+      "run": "cargo test --lib -- real_cost real_kdf with_real_stack --test-threads=1",
+      "workdir": "src-tauri",
+      "timeoutMinutes": 20
+    },
+    {
+      "name": "cargo test (isolated HOME - destructive suite)",
+      "cmd": "cargo",
+      "args": ["test", "--lib", "--test", "rust", "--", "--ignored", "--test-threads=1"],
+      "run": "cargo test --lib --test rust -- --ignored --test-threads=1",
+      "workdir": "src-tauri",
+      "timeoutMinutes": 20,
+      "isolatedHome": true,
+      "unixOnly": true
+    },
+    {
+      "name": "cargo clippy",
+      "cmd": "cargo",
+      "args": ["clippy", "--all-targets", "--features", "test-kdf-cost", "--", "-D", "warnings"],
+      "run": "cargo clippy --all-targets --features test-kdf-cost -- -D warnings",
+      "workdir": "src-tauri",
+      "timeoutMinutes": 15
+    }
+  ],
+  "reportOnly": [
+    {
+      "name": "pnpm audit",
+      "cmd": "pnpm",
+      "args": ["audit", "--audit-level=high"],
+      "run": "pnpm audit --audit-level=high",
+      "timeoutMinutes": 10
+    },
+    {
+      "name": "cargo audit",
+      "cmd": "cargo",
+      "args": ["audit"],
+      "run": "cargo audit",
+      "workdir": "src-tauri",
+      "timeoutMinutes": 10
+    }
+  ]
+}

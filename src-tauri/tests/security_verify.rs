@@ -32,6 +32,18 @@ const CANARY: &str = "PKD-CANARY-security-verify-9f2c";
 const PHRASE: &str = "verify-test-phrase-12345";
 const WRONG_PHRASE: &str = "wrong-test-phrase-67890";
 
+/// Under `test-kdf-cost`, route the PKB2 codec through its in-memory spy so
+/// this host-safe suite seals/opens at millisecond cost; without the feature
+/// the same assertions pay the real 256 MiB profile. No-op there, so this
+/// file compiles and passes either way.
+#[cfg(feature = "test-kdf-cost")]
+fn codec_fast() {
+    use paintkiduakan_lib::backup_v2::test_kdf;
+    test_kdf::set(Some(test_kdf::spy));
+}
+#[cfg(not(feature = "test-kdf-cost"))]
+fn codec_fast() {}
+
 fn test_meta(tag: &str) -> paintkiduakan_lib::backup_v2::Pkb2Meta {
     use paintkiduakan_lib::backup_v2::{Counts, Pkb2Meta, RecoveryWrap};
     let e = base64::engine::general_purpose::STANDARD;
@@ -155,6 +167,7 @@ fn db_file_is_encrypted_at_rest() {
 #[test]
 fn envelope_hides_plaintext_and_fails_closed() {
     let t0 = Instant::now();
+    codec_fast();
     assert!(validate_passphrase(PHRASE).is_ok());
     let dek = Dek::new([0x77u8; 32]);
     // Payload carries the shapes an attacker would hunt for.

@@ -44,23 +44,41 @@ pub enum KdfError {
     InvalidSalt(usize),
 }
 
+/// True only when the `test-kdf-cost` cargo feature is enabled AND the build
+/// keeps debug assertions (dev/test profiles). Release builds always hash at
+/// production cost even if the feature were enabled by accident: this is the
+/// single switch every KDF path (PIN/recovery, PKB1 envelope, PKB2 codec spy)
+/// honours, and it is provably false in any shipped binary.
+pub fn cheap_test_profile() -> bool {
+    cfg!(feature = "test-kdf-cost") && cfg!(debug_assertions)
+}
+
 /// Test-only low-cost Argon2id profile (8 MiB / t=1 / p=1, milliseconds).
-/// Unit + command tests remap the production PIN/RECOVERY profiles onto it via
-/// `effective_test_params` so the suite fits in CI time on shared runners.
-/// Production builds never see it: every reference is `#[cfg(test)]`-gated,
-/// and the real profiles are proven by the `real_cost_*_proof` canaries below.
-#[cfg(test)]
+/// Unit + command + integration tests remap the production PIN/RECOVERY
+/// profiles onto it via `effective_test_params` when `cheap_test_profile()`
+/// holds, so the suite fits in CI time on shared runners.
+/// Production builds never see it: every reference is
+/// `#[cfg(feature = "test-kdf-cost")]`-gated, the remap refuses unless
+/// `cheap_test_profile()` holds, and the real profiles are proven by the
+/// `real_cost_*_proof` canaries below.
+#[cfg(feature = "test-kdf-cost")]
 pub const TEST_M_COST_KIB: u32 = 8 * 1024;
-#[cfg(test)]
+#[cfg(feature = "test-kdf-cost")]
 pub const TEST_T_COST: u32 = 1;
-#[cfg(test)]
+#[cfg(feature = "test-kdf-cost")]
 pub const TEST_P_COST: u32 = 1;
 
-/// `#[cfg(test)]` only: remap the exact production profiles onto TEST.
-/// Anything else (legacy rows, crafted params, validation probes) passes
-/// through untouched so range checks keep testing the real validator.
-#[cfg(test)]
+/// `#[cfg(feature = "test-kdf-cost")]` only: remap the exact production
+/// profiles onto TEST. Anything else (legacy rows, crafted params, validation
+/// probes) passes through untouched so range checks keep testing the real
+/// validator. Returns the input unchanged unless `cheap_test_profile()`
+/// holds, so a release build with the feature accidentally enabled still
+/// hashes at production cost.
+#[cfg(feature = "test-kdf-cost")]
 fn effective_test_params(params: &KdfParams) -> KdfParams {
+    if !cheap_test_profile() {
+        return params.clone();
+    }
     let triple = (params.m_cost_kib, params.t_cost, params.p_cost);
     let pin = (
         KdfParams::PIN.m_cost_kib,
@@ -105,9 +123,9 @@ pub fn derive_pin_kek(
     if salt.len() < 16 {
         return Err(KdfError::InvalidSalt(salt.len()));
     }
-    // Test builds remap production profiles onto TEST (see above);
+    // Feature test builds remap production profiles onto TEST (see above);
     // production builds hash with the caller's params verbatim.
-    #[cfg(test)]
+    #[cfg(feature = "test-kdf-cost")]
     let params = &effective_test_params(params);
     let a2 = argon2_with(params)?;
     let mut out = [0u8; KEK_LEN];
@@ -227,6 +245,76 @@ mod tests {
         a2.hash_password_into(b"long passphrase here", &salt, &mut out)
             .unwrap();
         assert_ne!(out, [0u8; KEK_LEN]);
+    }
+
+    /// Pin the production profiles: the `effective_test_params` remap keys
+    /// off these exact triples, so any future constant change that is not
+    /// mirrored in the canaries fails here instead of silently cheapening
+    /// (or strengthening) what the canaries prove.
+    #[test]
+    fn kdf_production_profiles_pinned() {
+        assert_eq!(
+            (
+                KdfParams::PIN.m_cost_kib,
+                KdfParams::PIN.t_cost,
+                KdfParams::PIN.p_cost
+            ),
+            (64 * 1024, 3, 1),
+            "PIN profile must stay 64 MiB / t=3 / p=1"
+        );
+        assert_eq!(
+            (
+                KdfParams::RECOVERY.m_cost_kib,
+                KdfParams::RECOVERY.t_cost,
+                KdfParams::RECOVERY.p_cost
+            ),
+            (256 * 1024, 3, 1),
+            "RECOVERY profile must stay 256 MiB / t=3 / p=1"
+        );
+        assert_eq!(
+            (
+                crate::backup::BACKUP_ARGON2_M_COST_KIB,
+                crate::backup::BACKUP_ARGON2_T_COST,
+                crate::backup::BACKUP_ARGON2_P_COST,
+            ),
+            (262_144, 3, 1),
+            "PKB1 envelope profile must stay 256 MiB / t=3 / p=1"
+        );
+        assert_eq!(
+            (
+                crate::backup_v2::KDF_M_KIB,
+                crate::backup_v2::KDF_T,
+                crate::backup_v2::KDF_P,
+            ),
+            (262_144, 3, 1),
+            "PKB2 codec profile must stay 256 MiB / t=3 / p=1"
+        );
+    }
+
+    /// The feature remap covers exactly the production triples and nothing
+    /// else; also pins that the cheap profile is actually active here
+    /// (guard against a silent no-op feature).
+    #[cfg(feature = "test-kdf-cost")]
+    #[test]
+    fn test_profile_remap_covers_production_triples() {
+        assert!(
+            super::cheap_test_profile(),
+            "feature + debug build must enable the cheap profile"
+        );
+        for prod in [KdfParams::PIN, KdfParams::RECOVERY] {
+            let t = super::effective_test_params(&prod);
+            assert_eq!(
+                (t.m_cost_kib, t.t_cost, t.p_cost),
+                (TEST_M_COST_KIB, TEST_T_COST, TEST_P_COST)
+            );
+        }
+        // Non-production triples pass through untouched.
+        let other = KdfParams {
+            m_cost_kib: 8,
+            t_cost: 3,
+            p_cost: 4,
+        };
+        assert_eq!(super::effective_test_params(&other).m_cost_kib, 8);
     }
 
     #[test]
