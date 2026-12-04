@@ -155,6 +155,11 @@ libc = "0.2"
 
 [dev-dependencies]
 tiny_http = "0.12"
+# The Windows branch of examples/dev_verify_update.rs builds the fake
+# updater payload as a zip, so the example needs the writer. Without this the
+# example never compiles on Windows and `cargo clippy --all-targets` fails
+# there.
+zip = { version = "9", default-features = false }
 
 [features]
 default = ["custom-protocol"]

@@ -115,10 +115,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let expected_bytes = fs::read(&artifact)?;
     let expected_hash = sha256(&expected_bytes);
     let server = tiny_http::Server::http("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let port = match server.server_addr() {
-        tiny_http::ListenAddr::IP(addr) => addr.port(),
-        _ => return Err("expected TCP listen address".into()),
-    };
+    let port = server
+        .server_addr()
+        .to_ip()
+        .ok_or("expected TCP listen address")?
+        .port();
     let base = format!("http://127.0.0.1:{port}");
     let manifest = serde_json::json!({
         "version": "9.9.9",
