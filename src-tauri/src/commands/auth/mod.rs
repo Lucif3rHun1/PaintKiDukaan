@@ -47,6 +47,7 @@ pub use lockout::validate_owner_pin;
 // resolves them at the same path as the command function, so we
 // re-export them here to keep `commands::auth::app_bootstrap` invokable
 // from `lib.rs`'s `invoke_handler!`.
+pub use commands::lock_app;
 pub use commands::{
     __cmd__app_bootstrap, __cmd__change_pin, __cmd__create_user, __cmd__delete_user,
     __cmd__list_users, __cmd__lock, __cmd__login_user, __cmd__logout_for_switch,

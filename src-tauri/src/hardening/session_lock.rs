@@ -57,7 +57,7 @@ mod platform {
         use crate::commands::auth::AppState;
 
         let state = app.state::<AppState>();
-        match crate::commands::auth::commands::lock_app(state.inner()) {
+        match crate::commands::auth::lock_app(state.inner()) {
             // Nothing was unlocked, so there is nothing to lock.
             Err(crate::error::AppError::Forbidden(_)) => {}
             Err(e) => log::warn!("session lock: app lock failed: {e}"),
