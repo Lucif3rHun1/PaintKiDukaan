@@ -141,6 +141,12 @@ fn parse_text_section(image: &[u8]) -> Option<(SectionHeader, &[u8])> {
 fn scan_for_hooks(_text_data: &[u8], _text_rva: u32, base: *const u8) -> Vec<String> {
     let mut hooks = Vec::new();
 
+    // A null image pointer has no PE headers to walk; treat it as "no hooks"
+    // instead of dereferencing it.
+    if base.is_null() {
+        return hooks;
+    }
+
     unsafe {
         // Parse PE headers to find the import directory.
         let e_lfanew = *(base.add(0x3C) as *const i32) as usize;
