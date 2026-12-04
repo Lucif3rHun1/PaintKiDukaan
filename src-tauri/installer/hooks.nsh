@@ -1,6 +1,12 @@
 ; PKB installerHooks for Tauri v2 — bundled by NSIS via
 ; `bundle.windows.nsis.installerHooks` in tauri.conf.json.
 ;
+; The macro names are the ones the Tauri NSIS template inserts:
+; NSIS_HOOK_PREINSTALL / NSIS_HOOK_POSTINSTALL / NSIS_HOOK_PREUNINSTALL /
+; NSIS_HOOK_POSTUNINSTALL (plus NSIS_HOOK_PREFINISHPAGE). A hook file that
+; defines other names is silently ignored — the template guards every
+; insertion with `!ifmacrodef`, so a typo costs nothing but the behaviour.
+;
 ; Purpose: before NSIS copies the binary, detect if a running instance of
 ; paintkiduakan-master.exe holds the file locked. If so, ask it to gracefully
 ; quit via `--graceful-quit` (forwards through tauri_plugin_single_instance,
@@ -10,34 +16,28 @@
 ;
 ; Replaces the "Error opening file for writing: paintkiduakan-master.exe"
 ; Abort/Retry/Ignore dialog that users hit when they double-click setup.exe
-; while the app is already running (foreground, tray-minimised, or autostart).
-;
-; ponytail: nsProcess plugin (3rd-party) is NOT vendored and is unavailable
-; in Tauri-bundled NSIS 3.11. Use `nsExec` (always available) + `tasklist`
-; (always present on Windows) piped through `find /I` instead. `tasklist`
-; returns 0 regardless of whether a filter match was found, so we cannot
-; branch on its exit code — we branch on `find`'s exit code (0 = match found,
-; 1 = no match). This is the standard NSIS pattern for "is process X
-; running?" without a 3rd-party plugin.
+; while the app is running.
 
-!macro HookPreInstall
+!macro NSIS_HOOK_PREINSTALL
     Call pkbPreInstall
 !macroend
 
-!macro HookPreUninstall
+!macro NSIS_HOOK_POSTINSTALL
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
     Call pkbPreUninstall
 !macroend
 
-!macro HookPostUninstall
+!macro NSIS_HOOK_POSTUNINSTALL
     Call pkbPostUninstall
 !macroend
-
 
 ; TEMP DIAGNOSTIC: record which hook ran and what the path variables hold.
 Function pkbProbe
     Exch $0
     FileOpen $9 "$TEMP\pkb-hook-$0.txt" w
-    FileWrite $9 "hook=$0`r`nlocalappdata=[$LOCALAPPDATA]`r`nappdata=[$APPDATA]`r`ninstdir=[$INSTDIR]`r`ntemp=[$TEMP]`r`n"
+    FileWrite $9 "hook=$0`r`nlocalappdata=[$LOCALAPPDATA]`r`nappdata=[$APPDATA]`r`ninstdir=[$INSTDIR]`r`n"
     FileClose $9
 FunctionEnd
 
@@ -131,9 +131,9 @@ Function pkbPostUninstall
     Call pkbProbe
     Pop $0
     ; audit(F11): post-uninstall cleanup. If the user opted in via the in-app
-    ; data-wipe flow (security::install_cleanup writes a marker file), wipe
-    ; the app-data directory on the way out. Otherwise leave user data alone
-    ; — Windows installer convention is "don't destroy user data on uninstall".
+    ; data-wipe flow (the app writes a marker file), wipe the app-data
+    ; directory on the way out. Otherwise leave user data alone — Windows
+    ; installer convention is "don't destroy user data on uninstall".
     ; The directory is %LOCALAPPDATA%\in.paintkiduakan.master: that is where
     ; the DB, keystore, log and snapshots live. $APPDATA is the roaming dir
     ; and holds none of it, so wiping that one left the shop data behind.
