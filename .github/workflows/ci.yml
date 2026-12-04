@@ -172,6 +172,15 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: src-tauri
+      # The tauri build script needs the GTK/WebKit stack (glib-sys and
+      # friends) and a frontend dist directory to exist.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libudev-dev
+      - name: Create frontend dist stub for generate_context
+        working-directory: src-tauri
+        run: mkdir -p ../dist
       # 3-way version sync (package.json/Cargo.toml/tauri.conf.json). No tag
       # in this pipeline, so this asserts the three files agree with each other.
       - name: version sync (branch pipeline)
@@ -207,8 +216,29 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: src-tauri
+      # The tauri build script needs a frontend dist directory to exist.
+      - name: Create frontend dist stub for generate_context
+        working-directory: src-tauri
+        run: mkdir -p ../dist
+      # The bundled SQLCipher build compiles C against OpenSSL, so Windows
+      # needs a static OpenSSL (same vcpkg triplet the bundle matrix uses).
+      - name: Cache vcpkg binary packages (Windows)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/vcpkg-binary-cache
+          key: vcpkg-x64-windows-static-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            vcpkg-x64-windows-static-
+      - name: Install OpenSSL via vcpkg (Windows)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\vcpkg-binary-cache" | Out-Null
+          $env:VCPKG_BINARY_SOURCES = "clear;files,$env:RUNNER_TEMP\vcpkg-binary-cache,readwrite"
+          vcpkg install openssl:x64-windows-static
+          echo "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static" >> $env:GITHUB_ENV
+          echo "OPENSSL_STATIC=1" >> $env:GITHUB_ENV
       - name: cargo check (windows-msvc ship target)
-        timeout-minutes: 25
+        timeout-minutes: 30
         working-directory: src-tauri
         run: cargo check --target x86_64-pc-windows-msvc
         env:

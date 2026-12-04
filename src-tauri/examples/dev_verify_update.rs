@@ -76,7 +76,7 @@ fn make_fixture(path: &Path) -> io::Result<()> {
         .status()?;
     fs::remove_file(&img)?;
     if !s.success() {
-        return Err(io::Error::new(io::ErrorKind::Other, "tar failed"));
+        return Err(io::Error::other("tar failed"));
     }
     Ok(())
 }

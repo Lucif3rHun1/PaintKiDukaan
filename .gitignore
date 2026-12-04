@@ -3,6 +3,11 @@ dist/
 target/
 node_modules/
 
+# The dev_verify_update example's tauri fixture needs its frontendDist
+# directory to exist at build time (tauri::generate_context! panics
+# otherwise). It is a source fixture, not a build output, so track it.
+!src-tauri/tests/fixtures/dist/
+
 # Tauri / Rust
 src-tauri/target/
 
