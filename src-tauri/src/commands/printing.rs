@@ -399,7 +399,7 @@ fn print_raw(printer_name: &str, data: &[u8]) -> AppResult<()> {
         };
 
         let job_id = unsafe { StartDocPrinterW(hprinter, 1, &doc_info) };
-        if job_id <= 0 {
+        if job_id == 0 {
             last_err = Some(std::io::Error::last_os_error());
             unsafe {
                 let _ = ClosePrinter(hprinter);
@@ -498,10 +498,10 @@ pub fn cmd_print_receipt_dev(
     #[cfg(target_os = "windows")]
     {
         let _ = (sale_id, pdf_base64);
-        return Err(AppError::Internal(
+        Err(AppError::Internal(
             "cmd_print_receipt_dev is a macOS/Linux dev fallback; on Windows use cmd_print_receipt"
                 .into(),
-        ));
+        ))
     }
 
     #[cfg(not(target_os = "windows"))]

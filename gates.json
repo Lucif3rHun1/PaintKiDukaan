@@ -92,6 +92,33 @@
       "run": "cargo clippy --all-targets --features test-kdf-cost -- -D warnings",
       "workdir": "src-tauri",
       "timeoutMinutes": 15
+    },
+    {
+      "name": "cargo clippy (windows)",
+      "cmd": "cargo",
+      "args": ["clippy", "--all-targets", "--features", "test-kdf-cost", "--", "-D", "warnings"],
+      "run": "cargo clippy --all-targets --features test-kdf-cost -- -D warnings",
+      "workdir": "src-tauri",
+      "timeoutMinutes": 30,
+      "windowsOnly": true
+    },
+    {
+      "name": "cargo test (windows, blocking suites)",
+      "cmd": "cargo",
+      "args": ["test", "--features", "test-kdf-cost", "--lib", "--tests", "--", "--test-threads=1"],
+      "run": "cargo test --features test-kdf-cost --lib --tests -- --test-threads=1",
+      "workdir": "src-tauri",
+      "timeoutMinutes": 30,
+      "windowsOnly": true
+    },
+    {
+      "name": "cargo test (windows, antitamper feature)",
+      "cmd": "cargo",
+      "args": ["test", "--features", "antitamper,test-kdf-cost", "--lib", "--", "--test-threads=1"],
+      "run": "cargo test --features antitamper,test-kdf-cost --lib -- --test-threads=1",
+      "workdir": "src-tauri",
+      "timeoutMinutes": 30,
+      "windowsOnly": true
     }
   ],
   "reportOnly": [

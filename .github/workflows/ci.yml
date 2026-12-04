@@ -243,6 +243,29 @@ jobs:
         run: cargo check --target x86_64-pc-windows-msvc
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
+      # The Linux rust-check job never compiles the `cfg(windows)` modules, so
+      # a Windows-only defect (a `cfg(target_os = "windows")` panic, a wrong
+      # FFI cast, a lint the Linux build cannot see) passes CI and ships.
+      # The app ships as a Windows installer, so the Windows host has to run
+      # the same gates the Linux job runs.
+      - name: cargo clippy (windows)
+        timeout-minutes: 30
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --features test-kdf-cost -- -D warnings
+        env:
+          TAURI_UPDATER_PUBKEY: "dGVzdA=="
+      - name: cargo test (windows, blocking suites)
+        timeout-minutes: 30
+        working-directory: src-tauri
+        run: cargo test --features test-kdf-cost --lib --tests -- --test-threads=1
+        env:
+          TAURI_UPDATER_PUBKEY: "dGVzdA=="
+      - name: cargo test (windows, antitamper feature)
+        timeout-minutes: 30
+        working-directory: src-tauri
+        run: cargo test --features antitamper,test-kdf-cost --lib -- --test-threads=1
+        env:
+          TAURI_UPDATER_PUBKEY: "dGVzdA=="
 
   sql-schema:
     name: sql-schema

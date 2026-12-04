@@ -327,7 +327,7 @@ fn windows_is_ssd(path: &Path) -> Result<bool, AppError> {
 fn windows_issue_trim(file: &fs::File) -> Result<(), AppError> {
     use std::os::windows::io::AsRawHandle;
 
-    let handle = file.as_raw_handle() as *mut std::ffi::c_void;
+    let handle = file.as_raw_handle();
 
     // Trim the entire file: one range from 0 to u64::MAX (kernel clips to EOF).
     let range = win::FILE_LEVEL_TRIM_RANGE {

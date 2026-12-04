@@ -413,8 +413,14 @@ pub fn discover_system_printers(
 mod win32_printer_status {
     use std::ffi::c_void;
 
+    // These mirror the Win32 type names on purpose: the FFI calls below read
+    // against the platform headers, and matching names keeps the mapping
+    // checkable by eye.
+    #[allow(clippy::upper_case_acronyms)]
     type HANDLE = *mut c_void;
+    #[allow(clippy::upper_case_acronyms)]
     type DWORD = u32;
+    #[allow(clippy::upper_case_acronyms)]
     type BOOL = i32;
 
     const PRINTER_STATUS_PAUSED: u32 = 0x0000_0001;

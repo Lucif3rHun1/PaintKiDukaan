@@ -156,7 +156,7 @@ mod platform {
                 &mut output,
             );
             // Free the input buffer we allocated.
-            let _ = Box::from_raw(std::slice::from_raw_parts_mut(
+            let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                 input.pb_data,
                 input.cb_data as usize,
             ));
@@ -192,7 +192,7 @@ mod platform {
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &mut output,
             );
-            let _ = Box::from_raw(std::slice::from_raw_parts_mut(
+            let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                 input.pb_data,
                 input.cb_data as usize,
             ));

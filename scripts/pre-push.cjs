@@ -84,6 +84,10 @@ for (const step of gates.blocking) {
     console.warn(`\nSKIP: ${step.name} (Unix-only; CI covers it).`);
     continue;
   }
+  if (step.windowsOnly && process.platform !== "win32") {
+    console.warn(`\nSKIP: ${step.name} (Windows-only; CI's windows-ship-target job covers it).`);
+    continue;
+  }
   runStep(step);
 }
 

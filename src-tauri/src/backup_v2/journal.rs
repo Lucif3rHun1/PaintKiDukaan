@@ -1909,6 +1909,7 @@ mod tests {
         let (spec, r) = setup(t.path(), RestoreMode::Existing);
         let j = prepare(spec, &Fx::default()).unwrap();
         // Symlink stage: prepare must refuse it outright.
+        #[cfg(unix)]
         let link = r[1].join("link.db");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&j.stage_db, &link).unwrap();
@@ -2125,17 +2126,17 @@ mod tests {
         // A symlinked quarantine base is refused; unknown live + occupied
         // plant both survive untouched.
         let t = tempfile::tempdir().unwrap();
-        let (spec, r) = setup(t.path(), RestoreMode::Existing);
+        let (spec, _r) = setup(t.path(), RestoreMode::Existing);
         let j = prepare(spec, &Fx::default()).unwrap();
         fs::copy(&j.dest_db, &j.prev_db).unwrap();
         fs::copy(&j.dest_keystore, &j.prev_keystore).unwrap();
         fs::write(&j.dest_db, b"new-live-bytes!!!!").unwrap();
         #[cfg(unix)]
         {
-            let target = r[1].join("qtarget");
+            let target = _r[1].join("qtarget");
             fs::create_dir_all(&target).unwrap();
             std::os::unix::fs::symlink(&target, quarantine_base_for(&j.dest_db)).unwrap();
-            let out = reconcile(&jp(&j), &r, &Fx::default()).unwrap();
+            let out = reconcile(&jp(&j), &_r, &Fx::default()).unwrap();
             assert_eq!(out, Outcome::FailClosed(JournalError::PathRejected));
             assert_eq!(fs::read(&j.dest_db).unwrap(), b"new-live-bytes!!!!");
             assert_eq!(fs::read(&j.prev_db).unwrap(), b"old-db-bytes");

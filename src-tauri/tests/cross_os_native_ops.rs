@@ -397,8 +397,13 @@ fn scan_request_shutdown_is_idempotent() {
 #[cfg(target_os = "windows")]
 #[test]
 fn tray_init_succeeds_against_mock_app() {
+    use paintkiduakan_lib::commands::auth::AppState;
     use paintkiduakan_lib::hardening::tray;
+    use tauri::Manager;
     let mut app = tauri::test::mock_app();
+    // tray::init records its result in AppState, so the app has to manage it
+    // first - the real app does this in the builder, before setup runs.
+    app.manage(AppState::default());
     let result = tray::init(&mut app);
     assert!(
         result.is_ok(),

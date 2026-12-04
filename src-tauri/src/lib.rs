@@ -130,8 +130,10 @@ pub fn run() {
         };
 
         if let Ok(job) = CreateJobObjectW(None, None) {
-            let mut info = JOBOBJECT_BASIC_LIMIT_INFORMATION::default();
-            info.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let info = JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                ..Default::default()
+            };
             let _ = SetInformationJobObject(
                 job,
                 JobObjectBasicLimitInformation,
@@ -332,7 +334,7 @@ pub fn run() {
                     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                     if let Ok(wh) = main.window_handle() {
                         if let RawWindowHandle::Win32(w32) = wh.as_raw() {
-                            let _hwnd_isize = w32.hwnd.get() as isize;
+                            let _hwnd_isize = w32.hwnd.get();
 
                             // WDA_EXCLUDEFROMCAPTURE breaks WebView2 rendering in VM
                             // environments because the virtual GPU driver uses the
