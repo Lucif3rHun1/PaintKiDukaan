@@ -15,6 +15,7 @@ use crate::security::ipc_auth;
 use tauri::Manager;
 
 pub mod prevent_sleep;
+pub mod session_lock;
 pub mod tray;
 
 /// Aggregated Master Health snapshot returned to the Settings → Master

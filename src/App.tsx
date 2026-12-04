@@ -166,6 +166,7 @@ export default function App() {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let unlistenLock: (() => void) | undefined;
     (async () => {
       unlisten = await listen("app://graceful-quit-requested", () => {
         requestGracefulQuit(() => {
@@ -173,9 +174,17 @@ export default function App() {
           setShowNavGuard(true);
         });
       });
+      // The Windows session locked. The backend already dropped the key, so
+      // the app goes back to the lock screen without waiting for a command
+      // to fail.
+      unlistenLock = await listen("app://session-locked", () => {
+        setSession(LOCKED_SESSION);
+        setPhase("locked");
+      });
     })();
     return () => {
       unlisten?.();
+      unlistenLock?.();
     };
   }, []);
 

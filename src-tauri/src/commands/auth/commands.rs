@@ -383,6 +383,14 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
 /// recovery passphrase (Zeroizing clears the bytes on reassignment).
 #[tauri::command(rename_all = "snake_case")]
 pub fn lock(state: State<AppState>) -> Result<(), AppError> {
+    lock_app(state.inner())
+}
+
+/// The lock teardown.
+///
+/// Callable from outside a Tauri command, so the Windows session-lock
+/// watcher can lock the app without the frontend asking for it.
+pub fn lock_app(state: &AppState) -> Result<(), AppError> {
     // Ponytail: require active session to lock — prevents unauthenticated DoS
     {
         let guard = state

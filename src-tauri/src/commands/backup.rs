@@ -2092,9 +2092,9 @@ mod tests {
 /// Serializes the HOME-redirecting tests: `dirs` reads `$HOME` per call, so
 /// concurrent tests must never point it different ways. Other tests that
 /// read the app data directory take this lock too.
-#[cfg(test)]
 pub(crate) static HOME_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(test)]
 mod poc_tests {
     use tauri::Manager;
 

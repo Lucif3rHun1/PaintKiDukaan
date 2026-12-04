@@ -286,6 +286,9 @@ pub fn run() {
                 log::warn!("Prevent-sleep failed (non-fatal): {}", e);
             }
 
+            // The Windows session locking must lock the app with it.
+            hardening::session_lock::spawn(app.handle().clone());
+
             let handle = app.handle();
             let app_state = handle.state::<commands::auth::AppState>();
             if let Err(e) = security::anti_forensic::install(handle, &app_state) {
