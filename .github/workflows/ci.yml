@@ -168,10 +168,7 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
-        # Toolchain version comes from rust-toolchain.toml; this only adds the
-        # Windows ship target.
-        with:
-          targets: x86_64-pc-windows-msvc
+        # Toolchain version comes from rust-toolchain.toml.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: src-tauri
@@ -181,13 +178,6 @@ jobs:
         timeout-minutes: 5
         working-directory: .
         run: node scripts/check-release-version.cjs
-      # What actually ships: the Windows msvc target (not gnu).
-      - name: cargo check (windows-msvc ship target)
-        timeout-minutes: 20
-        working-directory: src-tauri
-        run: cargo check --target x86_64-pc-windows-msvc
-        env:
-          TAURI_UPDATER_PUBKEY: "dGVzdA=="
       # build.rs regenerates both files from commands.toml on any cargo run;
       # a dirty tree means the committed codegen is stale.
       - name: ACL codegen freshness
@@ -197,6 +187,30 @@ jobs:
           set -euo pipefail
           cargo check
           git diff --exit-code -- ../src/lib/security/acl.generated.ts src/security/acl_generated.rs
+        env:
+          TAURI_UPDATER_PUBKEY: "dGVzdA=="
+
+  # What actually ships: the Windows msvc target (not gnu). This runs on a
+  # Windows runner because ring's build script needs an MSVC-targeting C
+  # compiler — `cargo check --target x86_64-pc-windows-msvc` cannot build the
+  # C dependencies from a Linux host.
+  windows-ship-target:
+    name: windows-ship-target
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        # Toolchain version comes from rust-toolchain.toml; the Windows ship
+        # target is the host target on this runner.
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          workspaces: src-tauri
+      - name: cargo check (windows-msvc ship target)
+        timeout-minutes: 25
+        working-directory: src-tauri
+        run: cargo check --target x86_64-pc-windows-msvc
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
 
@@ -244,7 +258,10 @@ jobs:
       - name: Install cargo-audit
         timeout-minutes: 10
         working-directory: src-tauri
-        run: cargo install cargo-audit --version 0.22.0
+        # --locked keeps cargo-audit on the dependency versions its own
+        # Cargo.lock pins. Without it cargo resolves kstring 2.0.5, which
+        # demands rustc 1.96 and cannot build on the pinned 1.95 toolchain.
+        run: cargo install cargo-audit --version 0.22.0 --locked
       - name: cargo audit
         timeout-minutes: 10
         run: cargo audit
@@ -256,7 +273,7 @@ jobs:
   # ============================================================
   build:
     name: build (${{ matrix.artifact_name }})
-    needs: [typecheck, rust-check, sql-schema, release-parity]
+    needs: [typecheck, rust-check, sql-schema, release-parity, windows-ship-target]
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45

@@ -610,7 +610,8 @@ fn poc_r15_machine_salt_module_is_inert() {
 /// pin_wrapped_dek in the clear. Current behavior
 /// (`src/commands/auth/keystore.rs`): a plaintext legacy sidecar is REFUSED
 /// outright, the stored blob is decrypted via `dpapi_keystore`, and SQLite
-/// only ever opens a tempfile copy — never the original path.
+/// never opens the on-disk sidecar at all — the plaintext is deserialized
+/// into an in-memory `Connection::open_in_memory` database.
 #[test]
 fn poc_a10_keystore_open_path_is_plaintext_sqlite() {
     // 1. dpapi_keystore is compiled in.
@@ -629,14 +630,42 @@ fn poc_a10_keystore_open_path_is_plaintext_sqlite() {
     )
     .expect("must read auth/keystore.rs");
 
+    // The open path lives in the shared inner helper; the public entry
+    // points must route through it so the guard cannot be bypassed.
     let open_keystore_start = ks
-        .find("pub(crate) fn open_keystore")
+        .find("pub(crate) fn open_keystore(")
         .expect("open_keystore must exist");
     let open_keystore_end = ks[open_keystore_start..]
         .find("\n}\n")
         .map(|i| open_keystore_start + i + 2)
         .expect("end of open_keystore");
-    let body = &ks[open_keystore_start..open_keystore_end];
+    let entry = &ks[open_keystore_start..open_keystore_end];
+    assert!(
+        entry.contains("open_keystore_inner(path, true)"),
+        "open_keystore must delegate to open_keystore_inner — body:\n{entry}"
+    );
+
+    let read_only_start = ks
+        .find("pub(crate) fn open_keystore_read_only")
+        .expect("open_keystore_read_only must exist");
+    let read_only_end = ks[read_only_start..]
+        .find("\n}\n")
+        .map(|i| read_only_start + i + 2)
+        .expect("end of open_keystore_read_only");
+    let read_only_entry = &ks[read_only_start..read_only_end];
+    assert!(
+        read_only_entry.contains("open_keystore_inner(path, false)"),
+        "open_keystore_read_only must delegate to open_keystore_inner — body:\n{read_only_entry}"
+    );
+
+    let inner_start = ks
+        .find("fn open_keystore_inner")
+        .expect("open_keystore_inner must exist");
+    let inner_end = ks[inner_start..]
+        .find("\n}\n")
+        .map(|i| inner_start + i + 2)
+        .expect("end of open_keystore_inner");
+    let body = &ks[inner_start..inner_end];
 
     assert!(
         body.contains("dpapi_keystore::decrypt_keystore"),
@@ -651,17 +680,17 @@ fn poc_a10_keystore_open_path_is_plaintext_sqlite() {
         "plaintext keystore must be refused with an error, not opened"
     );
     assert!(
-        body.contains("Connection::open(&keystore_path)"),
-        "SQLite must open only the decrypted tempfile copy — body:\n{body}"
+        body.contains("Connection::open_in_memory"),
+        "SQLite must operate on an in-memory database — body:\n{body}"
     );
     assert!(
-        !body.contains("Connection::open(path)"),
-        "SQLite must never open the on-disk sidecar path directly"
+        !body.contains("Connection::open("),
+        "SQLite must never open the on-disk sidecar path directly — body:\n{body}"
     );
 
     eprintln!(
         "[A-10] FIXED: open_keystore refuses plaintext sidecars, decrypts via \
-         dpapi_keystore, and SQLite opens only a tempfile copy."
+         dpapi_keystore, and SQLite only ever runs in memory."
     );
 }
 

@@ -24,7 +24,13 @@ if (uniqueVersions.size !== 1) {
   process.exit(1);
 }
 
-const tag = process.env.GITHUB_REF_NAME;
+// Only a tag ref carries a release version to compare against. A branch
+// push sets GITHUB_REF_NAME to the branch name ("master"), which is not a
+// version and must not fail the check.
+const isTagRef =
+  process.env.GITHUB_REF_TYPE === "tag" ||
+  (process.env.GITHUB_REF || "").startsWith("refs/tags/");
+const tag = isTagRef ? process.env.GITHUB_REF_NAME : undefined;
 
 if (tag) {
   const tagVersion = tag.startsWith("v") ? tag.slice(1) : tag;

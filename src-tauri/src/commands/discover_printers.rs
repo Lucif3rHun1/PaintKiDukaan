@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::process::Command;
 #[cfg(target_os = "windows")]
 use std::process::Stdio;
@@ -391,7 +392,7 @@ pub fn discover_system_printers(
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         log::warn!("discover_system_printers: not supported on this platform");
-        return Ok(vec![]);
+        Ok(vec![])
     }
 
     #[cfg(target_os = "windows")]
