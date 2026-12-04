@@ -235,15 +235,14 @@ pub fn cmd_quit_app(app: tauri::AppHandle) -> Result<(), String> {
 // NSH `${FileExists}` check.
 const WIPE_MARKER_FILENAME: &str = "pkb-wipe-on-uninstall.marker";
 
-pub fn write_wipe_marker(app: &tauri::AppHandle, reason: &str) -> Result<(), String> {
-    // W1.1 hardening: resolve via `app.path().app_data_dir()` so the marker
-    // lands in the same directory Tauri uses for the DB, logs, and snapshots.
-    // `dirs::data_dir()` is host-level and can point elsewhere on macOS
-    // sandbox / Windows Store installs.
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| AppError::Internal(format!("app_data_dir unavailable: {e}")).to_string())?;
+pub fn write_wipe_marker(reason: &str) -> Result<(), String> {
+    // The marker has to sit in the SAME directory the uninstaller wipes, and
+    // that directory is the app's own data dir (`%LOCALAPPDATA%\
+    // in.paintkiduakan.master` on Windows) — where the DB, keystore, log and
+    // snapshots live. Tauri's `app.path().app_data_dir()` is the *roaming*
+    // dir on Windows, so the marker used to land in a directory the hook
+    // never wiped and the opt-in data wipe silently did nothing.
+    let dir = crate::security::app_paths::app_data_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let path = dir.join(WIPE_MARKER_FILENAME);
@@ -256,5 +255,5 @@ pub fn write_wipe_marker(app: &tauri::AppHandle, reason: &str) -> Result<(), Str
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_request_data_wipe(app: tauri::AppHandle, reason: String) -> Result<(), String> {
     ipc_auth::authorize("cmd_request_data_wipe", app.state::<AppState>().inner())?;
-    write_wipe_marker(&app, &reason)
+    write_wipe_marker(&reason)
 }

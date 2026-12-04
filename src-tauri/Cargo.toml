@@ -20,9 +20,12 @@ crate-type = ["lib", "cdylib"]
 name = "paintkiduakan-master"
 path = "src/main.rs"
 
-[[bin]]
-name = "bench_list_items"
+# A benchmark target, not a binary: as a `[[bin]]` cargo built it for every
+# release and Tauri bundled it, shipping a dev tool to every install.
+[[bench]]
+name = "list_items"
 path = "benches/list_items.rs"
+harness = false
 
 # Audit PoC suite with inverted polarity (a pass means the vulnerability still
 # reproduces). Excluded from `cargo test --tests`; CI runs it by name in its own

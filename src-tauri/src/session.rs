@@ -7,7 +7,6 @@
 
 use crate::commands::auth::AppState;
 use crate::error::{AppError, AppResult};
-use crate::obs;
 use crate::security::ipc_auth;
 pub use crate::security::roles::Role;
 use serde::{Deserialize, Serialize};
@@ -70,9 +69,7 @@ pub fn require_auth(cmd_name: &str, state: &AppState) -> AppResult<User> {
 }
 
 fn log_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_default()
-        .join(obs!("in.paintkiduakan.master"))
+    crate::security::app_paths::app_data_dir()
 }
 
 fn log_path() -> PathBuf {

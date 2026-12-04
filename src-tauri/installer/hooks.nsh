@@ -116,12 +116,15 @@ Function pkbPostUninstall
     ; data-wipe flow (security::install_cleanup writes a marker file), wipe
     ; the app-data directory on the way out. Otherwise leave user data alone
     ; — Windows installer convention is "don't destroy user data on uninstall".
-    ${IfNot} ${FileExists} "$APPDATA\in.paintkiduakan.master\pkb-wipe-on-uninstall.marker"
+    ; The directory is %LOCALAPPDATA%\in.paintkiduakan.master: that is where
+    ; the DB, keystore, log and snapshots live. $APPDATA is the roaming dir
+    ; and holds none of it, so wiping that one left the shop data behind.
+    ${IfNot} ${FileExists} "$LOCALAPPDATA\in.paintkiduakan.master\pkb-wipe-on-uninstall.marker"
         Return
     ${EndIf}
 
     ; RMDir /r recursively removes the directory and its contents. We ignore
     ; the error code — this is best-effort, and a future reinstall will
     ; recreate the directory anyway.
-    RMDir /r "$APPDATA\in.paintkiduakan.master"
+    RMDir /r "$LOCALAPPDATA\in.paintkiduakan.master"
 FunctionEnd

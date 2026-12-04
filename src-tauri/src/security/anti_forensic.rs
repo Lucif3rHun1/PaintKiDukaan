@@ -316,11 +316,7 @@ pub fn clear_macos_recent_items() -> Result<(), AppError> {
 /// Scrub it at startup so stale forensic artifacts from prior sessions are removed.
 pub fn clear_ebwebview_cache() -> Result<(), AppError> {
     // EBWebView lives under LocalAppData, not AppData.
-    let Some(local) = dirs::data_local_dir() else {
-        return Ok(());
-    };
-    let ebwebview = local
-        .join(obs!("in.paintkiduakan.master"))
+    let ebwebview = crate::security::app_paths::app_data_dir()
         .join(obs!("EBWebView"));
     if !ebwebview.exists() {
         return Ok(());

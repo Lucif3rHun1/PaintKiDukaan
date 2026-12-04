@@ -94,6 +94,18 @@ static SNAP_DIR: OnceLock<String> = OnceLock::new();
 static SNAP_PFX: OnceLock<String> = OnceLock::new();
 static LOG_NAME: OnceLock<String> = OnceLock::new();
 
+/// The app's data directory: the DB, keystore, log and security snapshots
+/// all live here. On Windows this is `%LOCALAPPDATA%\in.paintkiduakan.master`.
+/// Anything that has to reach the app's real files (the uninstall wipe
+/// marker, for one) must resolve the directory through this helper — Tauri's
+/// `app.path().app_data_dir()` is the *roaming* dir on Windows and does not
+/// hold the shop data.
+pub fn app_data_dir() -> std::path::PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(crate::obs!("in.paintkiduakan.master"))
+}
+
 /// Main encrypted database filename. Example: `a7f3c291d2e4.db`
 pub fn db_name() -> &'static str {
     DB_NAME.get_or_init(|| format!("{}.db", derive("main")))
