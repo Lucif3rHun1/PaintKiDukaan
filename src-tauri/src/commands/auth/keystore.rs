@@ -348,11 +348,16 @@ enum FailStage {
 }
 
 #[cfg(test)]
-static MIGRATE_FAIL: std::sync::Mutex<Option<FailStage>> = std::sync::Mutex::new(None);
+thread_local! {
+    /// Armed crash fault for the next migration ON THIS THREAD. Thread
+    /// local, so a test running the same migration on another thread cannot
+    /// trip over an armed fault.
+    static MIGRATE_FAIL: std::cell::Cell<Option<FailStage>> = const { std::cell::Cell::new(None) };
+}
 
 #[cfg(test)]
 fn failpoint(stage: FailStage) -> Result<(), AppError> {
-    if *MIGRATE_FAIL.lock().unwrap_or_else(|e| e.into_inner()) == Some(stage) {
+    if MIGRATE_FAIL.with(|armed| armed.get()) == Some(stage) {
         return Err(AppError::Internal("keystore migrate failpoint".into()));
     }
     Ok(())
@@ -765,27 +770,25 @@ mod tests {
         }
     }
 
-    /// Serializes migration tests: fail-armed tests must never overlap a
-    /// concurrent `ensure_canonical_keystore` in another test.
+    /// Serializes the migration tests: they all drive the same migration
+    /// window and the same on-disk sweep.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Arms one crash fault for the next migration and disarms on drop, so a
-    /// panicking test cannot leak the fault into the next test.
-    struct FailArm {
-        _serial: std::sync::MutexGuard<'static, ()>,
-    }
+    /// Arms one crash fault for the next migration on this thread and
+    /// disarms on drop, so a panicking test cannot leak the fault into the
+    /// next test.
+    struct FailArm;
 
     impl FailArm {
         fn arm(stage: FailStage) -> Self {
-            let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-            *MIGRATE_FAIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(stage);
-            Self { _serial: guard }
+            MIGRATE_FAIL.with(|armed| armed.set(Some(stage)));
+            Self
         }
     }
 
     impl Drop for FailArm {
         fn drop(&mut self) {
-            *MIGRATE_FAIL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            MIGRATE_FAIL.with(|armed| armed.set(None));
         }
     }
 

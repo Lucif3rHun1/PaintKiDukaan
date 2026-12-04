@@ -2221,10 +2221,14 @@ mod poc_tests {
     pub(crate) struct FakeHome {
         tmp: tempfile::TempDir,
         old: Option<std::ffi::OsString>,
+        /// Held for the lifetime of the fake HOME: the lock must outlive the
+        /// restore, otherwise the next test can grab it while the fake HOME
+        /// is still installed.
+        _serial: std::sync::MutexGuard<'static, ()>,
     }
 
     impl FakeHome {
-        pub(crate) fn set() -> (Self, std::sync::MutexGuard<'static, ()>) {
+        pub(crate) fn set() -> Self {
             let guard = super::HOME_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             let tmp = tempfile::tempdir().unwrap();
             let old = std::env::var_os("HOME");
@@ -2233,7 +2237,11 @@ mod poc_tests {
             // redirect that isolates the backup directory has to go through
             // the explicit override.
             crate::backup::test_data_dir::set(Some(tmp.path().to_path_buf()));
-            (Self { tmp, old }, guard)
+            Self {
+                tmp,
+                old,
+                _serial: guard,
+            }
         }
 
         fn backups_dir(&self) -> std::path::PathBuf {
@@ -2369,7 +2377,7 @@ mod poc_tests {
     #[tokio::test]
     async fn backup_now_creates_portable_pkb2_with_real_stack() {
         let _kdf = codec_real();
-        let (home, _serial) = FakeHome::set();
+        let home = FakeHome::set();
         let (app, _dir, _db_path) = fixture_app();
         let state = app.state::<super::AppState>();
 
@@ -2477,7 +2485,7 @@ mod poc_tests {
     #[allow(clippy::await_holding_lock)] // test-only HOME serial guard
     #[tokio::test]
     async fn backup_now_failure_modes_before_cost() {
-        let (home, _serial) = FakeHome::set();
+        let home = FakeHome::set();
         let (app, _dir, _db_path) = fixture_app();
         let state = app.state::<super::AppState>();
         assert_eq!(home.pkb2_count(), 0);
@@ -2608,12 +2616,23 @@ mod restore_tests {
     #[tokio::test]
     async fn existing_restore_roundtrip_preserves_local_pin_and_disables_staff() {
         let _kdf = codec_spy();
-        let (_home, _serial) = FakeHome::set();
+        let _home = FakeHome::set();
         let (app, _dir, db_path) = fixture_app();
         let state = app.state::<super::AppState>();
         plant_owner_session(&state);
         add_staffer(&state, "Cashier", "cashier", "111111");
         assert!(user_active(state.inner(), "Cashier"));
+
+        // A location must survive the roundtrip with its data intact. It is
+        // created BEFORE the backup, so the backup has to carry it.
+        crate::commands::locations::create_location(
+            state.clone(),
+            crate::commands::locations::NewLocation {
+                name: "Godown".into(),
+                zone: Some("North".into()),
+            },
+        )
+        .expect("location created");
 
         let envelope = super::backup_now(
             state.clone(),
@@ -2628,6 +2647,7 @@ mod restore_tests {
         state.inner().db.lock().unwrap().as_ref().unwrap()
             .with_conn(|c| -> Result<(), rusqlite::Error> {
                 c.execute("UPDATE settings SET shop_name = 'Mutated Shop' WHERE id = 1", [])?;
+                c.execute("UPDATE locations SET name = 'Mutated Location' WHERE name = 'Godown'", [])?;
                 Ok(())
             })
             .unwrap();
@@ -2644,6 +2664,16 @@ mod restore_tests {
 
         // Backup content back, staff row preserved but disabled, counts kept.
         assert_eq!(shop_name(state.inner()), "Audit Shop");
+        let locations = crate::commands::locations::list_locations(state.clone(), Some(false))
+            .expect("locations listed");
+        assert!(
+            locations.iter().any(|l| l.name == "Godown" && l.zone.as_deref() == Some("North")),
+            "the location from the backup must come back: {locations:?}"
+        );
+        assert!(
+            !locations.iter().any(|l| l.name == "Mutated Location"),
+            "the mutated location must not survive the restore"
+        );
         assert!(!user_active(state.inner(), "Cashier"), "non-owner must be disabled");
         assert!(user_active(state.inner(), "Owner"), "owner stays active");
         // Local PIN/DEK untouched: old PIN still unwraps the local wrap.
@@ -2670,7 +2700,7 @@ mod restore_tests {
     #[tokio::test]
     async fn fresh_restore_roundtrip_new_pin_and_source_recovery() {
         let _kdf = codec_spy();
-        let (_home, _serial) = FakeHome::set();
+        let _home = FakeHome::set();
         let (src_app, _sdir, _sdb) = fixture_app();
         let src = src_app.state::<super::AppState>();
         plant_owner_session(&src);
@@ -2727,7 +2757,7 @@ mod restore_tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn wrong_pin_counts_against_the_gate() {
-        let (_home, _serial) = FakeHome::set();
+        let _home = FakeHome::set();
         let (app, _dir, _db_path) = fixture_app();
         let state = app.state::<super::AppState>();
         plant_owner_session(&state);
@@ -2749,7 +2779,7 @@ mod restore_tests {
     #[tokio::test]
     async fn corrupt_and_torn_archives_preserve_live() {
         let _kdf = codec_spy();
-        let (_home, _serial) = FakeHome::set();
+        let _home = FakeHome::set();
         let (app, _dir, db_path) = fixture_app();
         let state = app.state::<super::AppState>();
         plant_owner_session(&state);
@@ -2819,7 +2849,7 @@ mod restore_tests {
     #[tokio::test]
     async fn staff_cannot_restore_or_test() {
         let _kdf = codec_spy();
-        let (_home, _serial) = FakeHome::set();
+        let _home = FakeHome::set();
         let (app, _dir, _db_path) = fixture_app();
         let state = app.state::<super::AppState>();
         plant_owner_session(&state);
@@ -2885,7 +2915,7 @@ mod restore_tests {
     #[tokio::test]
     async fn test_restore_verifies_without_touching_live() {
         let _kdf = codec_spy();
-        let (_home, _serial) = FakeHome::set();
+        let _home = FakeHome::set();
         let (app, _dir, db_path) = fixture_app();
         let state = app.state::<super::AppState>();
         plant_owner_session(&state);
@@ -2920,7 +2950,7 @@ mod restore_tests {
     #[tokio::test]
     async fn fresh_restore_guards_refuse_before_cost() {
         let _kdf = codec_spy();
-        let (_home, _serial) = FakeHome::set();
+        let _home = FakeHome::set();
         let (src_app, _sdir, _sdb) = fixture_app();
         let src = src_app.state::<super::AppState>();
         plant_owner_session(&src);

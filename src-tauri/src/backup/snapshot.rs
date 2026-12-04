@@ -75,3 +75,66 @@ pub fn snapshot_via_backup_api(
 ) -> BackupResult<()> {
     snapshot_via_backup_api_with_keys(src, dek, dest, dek)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn hex_key(key: &[u8; 32]) -> String {
+        key.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+
+    fn open_keyed(path: &std::path::Path, key: &[u8; 32]) -> rusqlite::Result<Connection> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex_key(key)))?;
+        conn.execute_batch("PRAGMA cipher_compatibility = 4; PRAGMA cipher_page_size = 4096;")?;
+        Ok(conn)
+    }
+
+    /// A snapshot taken while the writer still holds the WAL open must carry
+    /// every committed row, not just the ones already checkpointed into the
+    /// main database file.
+    #[test]
+    fn snapshot_of_a_wal_writer_carries_the_committed_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("wal.db");
+        let dest = dir.path().join("wal-snapshot.db");
+        let key = [0x42u8; 32];
+
+        let writer = open_keyed(&src, &key).expect("src keyed");
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")
+            .expect("wal mode");
+        writer
+            .execute_batch("CREATE TABLE loc (id INTEGER PRIMARY KEY, name TEXT, zone TEXT);")
+            .expect("table");
+        writer
+            .execute_batch("INSERT INTO loc (name, zone) VALUES ('Shop', NULL);")
+            .expect("first row");
+        // Committed, but still only in the WAL: no checkpoint, writer open.
+        writer
+            .execute_batch("INSERT INTO loc (name, zone) VALUES ('Godown', 'North');")
+            .expect("second row");
+
+        snapshot_via_backup_api_with_keys(&src, Some(&key), &dest, Some(&key))
+            .expect("snapshot completes");
+
+        let snap = open_keyed(&dest, &key).expect("snapshot keyed");
+        let rows: Vec<(String, Option<String>)> = snap
+            .prepare("SELECT name, zone FROM loc ORDER BY id")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows");
+        assert_eq!(
+            rows,
+            vec![
+                ("Shop".to_string(), None),
+                ("Godown".to_string(), Some("North".to_string()))
+            ],
+            "the snapshot must carry every committed row, not just the checkpointed ones"
+        );
+    }
+}

@@ -156,6 +156,105 @@ pub fn deactivate_location(state: State<'_, AppState>, id: i64) -> AppResult<()>
 }
 
 #[cfg(test)]
+mod command_tests {
+    use super::*;
+    use crate::commands::auth::{AppState, User as AuthUser};
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+    use tauri::Manager;
+
+    /// A mock app with a real (in-memory) DB and an owner session, so the
+    /// commands run through their real authorization path.
+    fn owner_app() -> (tauri::App<tauri::test::MockRuntime>, tempfile::TempDir) {
+        let app = mock_builder()
+            .manage(AppState::default())
+            .build(mock_context(noop_assets()))
+            .expect("mock app should build");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = app.state::<AppState>();
+        crate::commands::recovery::first_launch_setup_at_path(
+            state.inner(),
+            &dir.path().join("shop.db"),
+            "123456".into(),
+            "Recovery Secret".into(),
+            "Audit Shop".into(),
+            "Addr".into(),
+            "+910000000000".into(),
+            None,
+        )
+        .expect("fixture setup");
+        *state.session.lock().unwrap() = Some(AuthUser {
+            id: 1,
+            name: "owner".into(),
+            role: "owner".into(),
+            is_active: true,
+        });
+        (app, dir)
+    }
+
+    #[test]
+    fn commands_keep_the_zone_and_hide_deactivated_locations() {
+        let (app, _dir) = owner_app();
+        let state = app.state::<AppState>();
+
+        let created = create_location(
+            state.clone(),
+            NewLocation {
+                name: "Godown".into(),
+                zone: Some("North".into()),
+            },
+        )
+        .expect("location created");
+        assert_eq!(created.zone.as_deref(), Some("North"));
+
+        let listed = list_locations(state.clone(), Some(false)).expect("listed");
+        let godown = listed
+            .iter()
+            .find(|l| l.id == created.id)
+            .expect("created location listed");
+        assert_eq!(godown.zone.as_deref(), Some("North"));
+        assert!(godown.is_active);
+
+        let renamed = rename_location(
+            state.clone(),
+            created.id,
+            "Godown 2".into(),
+            Some("South".into()),
+        )
+        .expect("renamed");
+        assert_eq!(renamed.name, "Godown 2");
+        assert_eq!(renamed.zone.as_deref(), Some("South"));
+
+        deactivate_location(state.clone(), created.id).expect("deactivated");
+        let active = list_locations(state.clone(), Some(false)).expect("listed");
+        assert!(
+            !active.iter().any(|l| l.id == created.id),
+            "a deactivated location must not show in the active list"
+        );
+        let all = list_locations(state.clone(), Some(true)).expect("listed");
+        let hidden = all
+            .iter()
+            .find(|l| l.id == created.id)
+            .expect("deactivated location still listed");
+        assert!(!hidden.is_active);
+    }
+
+    #[test]
+    fn a_blank_name_is_refused() {
+        let (app, _dir) = owner_app();
+        let state = app.state::<AppState>();
+        let err = create_location(
+            state.clone(),
+            NewLocation {
+                name: "   ".into(),
+                zone: None,
+            },
+        )
+        .expect_err("blank name must be refused");
+        assert!(matches!(err, AppError::Validation(_)), "got {err:?}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     
     use crate::db::Db;
