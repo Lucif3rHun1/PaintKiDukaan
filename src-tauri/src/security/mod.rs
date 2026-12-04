@@ -21,6 +21,7 @@ pub mod anti_vm;
 pub mod clock_guard;
 pub mod destructive_policy;
 pub mod dpapi_keystore;
+pub mod enc_log;
 #[cfg(feature = "antitamper")]
 pub mod firewall;
 #[cfg(feature = "antitamper")]

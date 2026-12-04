@@ -169,43 +169,19 @@ pub fn run() {
 
     let log_name = security::app_paths::log_name().to_string();
     let log_file = log_dir.join(&log_name);
-    // Keep one previous session so a crash survives the restart that follows
-    // it; only the generation falling off the end is scrubbed. The
-    // wipe-everything path is `anti_forensic`/`SecureLog::scrub`, not launch.
-    let prev_log = log_dir.join(format!("{log_name}.1"));
-    let _ = security::anti_forensic::secure_delete(&prev_log);
-    let _ = std::fs::rename(&log_file, &prev_log);
+
+    // The legacy plaintext log (and its rotations) is replaced by the
+    // encrypted log below. Scrub what is already on disk so no plaintext
+    // survives the upgrade.
+    let _ = security::anti_forensic::secure_delete(&log_file);
+    for i in 1..=3 {
+        let _ = security::anti_forensic::secure_delete(&log_dir.join(format!("{log_name}.{i}")));
+    }
+
+    // The app log is encrypted at rest; its key is wrapped with DPAPI.
+    security::enc_log::install(&log_dir);
 
     let app = tauri::Builder::default()
-        .plugin(
-            tauri_plugin_log::Builder::default()
-                .target(tauri_plugin_log::Target::new(
-                    tauri_plugin_log::TargetKind::Folder {
-                        path: log_dir,
-                        file_name: Some(log_name.clone()),
-                    },
-                ))
-                .level(if cfg!(debug_assertions) {
-                    log::LevelFilter::Trace
-                } else {
-                    log::LevelFilter::Warn
-                })
-                .level_for("keyring", log::LevelFilter::Warn)
-                .level_for("tao", log::LevelFilter::Warn)
-                .level_for(
-                    "paintkiduakan_lib::security::mitigation_policy",
-                    log::LevelFilter::Warn,
-                )
-                .level_for(
-                    "paintkiduakan_lib::security::priv_strip",
-                    log::LevelFilter::Warn,
-                )
-                .level_for(
-                    "paintkiduakan_lib::security::anti_dump",
-                    log::LevelFilter::Warn,
-                )
-                .build(),
-        )
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             // Ponytail: NSIS installer forwards --graceful-quit to a running instance.
             // We emit a quit-request event so the frontend can persist any dirty form state

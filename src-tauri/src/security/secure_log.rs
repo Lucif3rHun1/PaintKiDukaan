@@ -289,6 +289,62 @@ impl SecureLog {
         Ok(())
     }
 
+    /// Decrypt the persisted entries and return their plaintext messages.
+    ///
+    /// The file on disk is encrypted, so the only way to read it back is to
+    /// unwrap it with the key. Returns one formatted line per entry in file
+    /// order; `limit` keeps only the last N.
+    pub fn read_entries(&self, limit: Option<usize>) -> Result<Vec<String>, AppError> {
+        let file = match fs::File::open(&self.file_path) {
+            Ok(f) => f,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let reader = BufReader::new(file);
+        let cipher = Aes256Gcm::new_from_slice(&self.key)
+            .map_err(|e| AppError::Internal(format!("aes key init: {e}")))?;
+
+        let mut out: Vec<String> = Vec::new();
+        for line_result in reader.lines() {
+            let line = line_result.map_err(io_err)?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: PersistedEntry = match serde_json::from_str(&line) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let nonce_bytes = match base64_decode(&entry.n) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let ciphertext = match base64_decode(&entry.c) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            #[allow(deprecated)]
+            let nonce = Nonce::from_slice(&nonce_bytes);
+            let plaintext = match cipher.decrypt(nonce, ciphertext.as_ref()) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            // The canonical JSON is {"ts":..,"level":"..","msg":".."}.
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&plaintext) {
+                let ts = value.get("ts").and_then(|t| t.as_u64()).unwrap_or(0);
+                let level = value.get("level").and_then(|l| l.as_str()).unwrap_or("");
+                let msg = value.get("msg").and_then(|m| m.as_str()).unwrap_or("");
+                out.push(format!("[{}] [{level}] {msg}", format_millis(ts)));
+            } else {
+                out.push(String::from_utf8_lossy(&plaintext).into_owned());
+            }
+        }
+
+        if let Some(max) = limit {
+            let start = out.len().saturating_sub(max);
+            out = out.split_off(start);
+        }
+        Ok(out)
+    }
+
     // ─── Internal helpers ───────────────────────────────────────────────────
 
     /// Read the last entry's hash from the persisted file to resume the chain.
@@ -308,6 +364,14 @@ impl SecureLog {
         }
 
         Ok(last_hash)
+    }
+}
+
+/// Render a millisecond epoch stamp as an RFC 3339 timestamp.
+fn format_millis(ms: u64) -> String {
+    match chrono::DateTime::from_timestamp_millis(ms as i64) {
+        Some(dt) => dt.to_rfc3339(),
+        None => ms.to_string(),
     }
 }
 
@@ -400,6 +464,51 @@ mod tests {
 
     fn test_key() -> [u8; 32] {
         [0x42u8; 32]
+    }
+
+    #[test]
+    fn log_file_on_disk_is_ciphertext() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.log");
+        let mut log = SecureLog::new(&path, test_key()).unwrap();
+
+        let secret = "shop=Priya General Store amount=4821.50";
+        log.append("INFO", secret).unwrap();
+        log.flush().unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains(secret),
+            "the plaintext must not be readable in the log file"
+        );
+        assert!(
+            !raw.contains("Priya") && !raw.contains("4821"),
+            "no fragment of the record may leak into the log file"
+        );
+
+        let entries = log.read_entries(None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0].contains(secret),
+            "the owner must get the plaintext back after decryption"
+        );
+    }
+
+    #[test]
+    fn read_entries_keeps_the_last_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.log");
+        let mut log = SecureLog::new(&path, test_key()).unwrap();
+
+        for i in 0..10 {
+            log.append("INFO", &format!("line {i}")).unwrap();
+        }
+        log.flush().unwrap();
+
+        let entries = log.read_entries(Some(3)).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(entries[2].contains("line 9"));
+        assert!(!entries[0].contains("line 6"));
     }
 
     #[test]

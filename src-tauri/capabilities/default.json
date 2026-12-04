@@ -12,7 +12,6 @@
     "core:menu:default",
     "core:tray:default",
     "core:path:default",
-    "log:default",
     "autostart:default",
     "process:default",
     "process:allow-restart"

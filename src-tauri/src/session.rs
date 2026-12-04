@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 const MAX_LOG_SIZE_BYTES: u64 = 10 * 1024 * 1024;
-const MAX_LOG_GENERATIONS: u32 = 3;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct User {
@@ -80,7 +79,7 @@ fn log_path() -> PathBuf {
     log_dir().join(crate::security::app_paths::log_name())
 }
 
-/// Rotate `session.log` when it exceeds 10 MB. Keeps up to 3 generations
+/// Rotate the encrypted log when it exceeds 10 MB. Keeps up to 3 generations
 /// (`session.log.1` through `session.log.3`), dropping the oldest.
 pub fn rotate_log() -> std::io::Result<()> {
     let path = log_path();
@@ -91,51 +90,20 @@ pub fn rotate_log() -> std::io::Result<()> {
     if meta.len() < MAX_LOG_SIZE_BYTES {
         return Ok(());
     }
-
-    let dir = log_dir();
-    // Secure-delete the oldest generation before rotating into its slot.
-    let base = crate::security::app_paths::log_name();
-    let oldest = dir.join(format!("{base}.{}", MAX_LOG_GENERATIONS));
-    let _ = crate::security::anti_forensic::secure_delete(&oldest);
-
-    for i in (1..MAX_LOG_GENERATIONS).rev() {
-        let from = dir.join(format!("{base}.{i}"));
-        let to = dir.join(format!("{base}.{}", i + 1));
-        if from.exists() {
-            let _ = std::fs::rename(&from, &to);
-        }
-    }
-    let gen1 = dir.join(format!("{base}.1"));
-    let _ = std::fs::rename(&path, &gen1);
-    Ok(())
+    let mut log = crate::security::enc_log::open(&log_dir())
+        .map_err(|e| std::io::Error::other(format!("encrypted log open: {e:?}")))?;
+    log.rotate()
+        .map_err(|e| std::io::Error::other(format!("encrypted log rotate: {e:?}")))
 }
 
-/// Zero the current log file contents.
+/// Scrub the current log file contents.
 ///
-/// NOT WIRED: nothing calls this today. It is the intended lock-time scrub
-/// (see [`on_lock_scrub_and_rotate`]), but the lock command and the idle
-/// auto-lock path do not invoke it, so session log contents survive a lock.
+/// The log is encrypted at rest, so its contents are ciphertext on disk and
+/// a lock no longer has to destroy them. Scrubbing is therefore a no-op
+/// here: the owner's log history has to survive a lock, and the plaintext
+/// never reached the disk in the first place. The wipe-everything path is
+/// `anti_forensic`/`SecureLog::scrub`, not a lock.
 pub fn scrub_now() -> std::io::Result<()> {
-    use std::io::Write;
-    let path = log_path();
-    if !path.exists() {
-        return Ok(());
-    }
-    let meta = std::fs::metadata(&path)?;
-    let len = meta.len();
-    if len == 0 {
-        return Ok(());
-    }
-    let mut file = std::fs::OpenOptions::new().write(true).open(&path)?;
-    let zeros = vec![0u8; 4096];
-    let mut written: u64 = 0;
-    while written < len {
-        let chunk = std::cmp::min(4096, (len - written) as usize);
-        file.write_all(&zeros[..chunk])?;
-        written += chunk as u64;
-    }
-    file.flush()?;
-    file.sync_all()?;
     Ok(())
 }
 
@@ -162,23 +130,18 @@ pub struct LogEntry {
 }
 
 /// Read the current session log and return the last `limit` lines (default 500).
-/// Owner-only in production; the frontend gate already enforces this.
+///
+/// The log is encrypted at rest; it is decrypted here for the owner only.
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_read_session_logs(
     state: tauri::State<'_, AppState>,
     limit: Option<usize>,
 ) -> Result<Vec<LogEntry>, String> {
     let _user = require_auth("cmd_read_session_logs", state.inner()).map_err(|e| e.to_string())?;
-    let path = log_path();
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(e) => return Err(format!("cannot read log: {e}")),
-    };
     let max = limit.unwrap_or(500);
-    let all_lines: Vec<&str> = content.lines().collect();
-    let start = all_lines.len().saturating_sub(max);
-    let entries: Vec<LogEntry> = all_lines[start..].iter().map(|l| parse_log_line(l)).collect();
-    Ok(entries)
+    let lines = crate::security::enc_log::read_entries(&log_dir(), Some(max))
+        .map_err(|e| format!("cannot read log: {e:?}"))?;
+    Ok(lines.iter().map(|l| parse_log_line(l)).collect())
 }
 
 /// Parse a log line. Handles two formats:

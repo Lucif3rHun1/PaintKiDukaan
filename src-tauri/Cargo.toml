@@ -38,7 +38,6 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 # Tauri core
 tauri = { version = "2", features = ["tray-icon", "test"] }
-tauri-plugin-log = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-process = "2.4"
@@ -85,7 +84,7 @@ tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros", 
 chrono = { version = "0.4", features = ["serde"] }
 
 # Logging
-log = "0.4"
+log = { version = "0.4", features = ["std"] }
 uuid = { version = "1", features = ["v4"] }
 
 # Concurrency primitives
