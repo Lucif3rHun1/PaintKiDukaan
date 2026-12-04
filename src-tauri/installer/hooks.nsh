@@ -7,6 +7,10 @@
 ; defines other names is silently ignored — the template guards every
 ; insertion with `!ifmacrodef`, so a typo costs nothing but the behaviour.
 ;
+; NSIS rule that bites next: anything called from the uninstall section has
+; to be named `un.*`. The uninstaller functions are therefore separate copies
+; of the installer-side helpers (NSIS keeps the two scripts apart).
+;
 ; Purpose: before NSIS copies the binary, detect if a running instance of
 ; paintkiduakan-master.exe holds the file locked. If so, ask it to gracefully
 ; quit via `--graceful-quit` (forwards through tauri_plugin_single_instance,
@@ -26,11 +30,11 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-    Call pkbPreUninstall
+    Call un.pkbPreUninstall
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-    Call pkbPostUninstall
+    Call un.pkbPostUninstall
 !macroend
 
 ; TEMP DIAGNOSTIC: record which hook ran and what the path variables hold.
@@ -41,10 +45,28 @@ Function pkbProbe
     FileClose $9
 FunctionEnd
 
+Function un.pkbProbe
+    Exch $0
+    FileOpen $9 "$TEMP\pkb-hook-$0.txt" w
+    FileWrite $9 "hook=$0`r`nlocalappdata=[$LOCALAPPDATA]`r`nappdata=[$APPDATA]`r`ninstdir=[$INSTDIR]`r`n"
+    FileClose $9
+FunctionEnd
+
 ; Helper: returns 1 in $0 if paintkiduakan-master.exe is running, 0 otherwise.
 ; Branches on `find`'s exit code (0=found, 1=not-found), not on `tasklist`'s
 ; exit code (always 0).
 Function pkbIsProcessRunning
+    nsExec::ExecToStack 'cmd /c "tasklist /FI "IMAGENAME eq paintkiduakan-master.exe" /NH 2>NUL | find /I "paintkiduakan-master.exe""'
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+        Push 1
+    ${Else}
+        Push 0
+    ${EndIf}
+FunctionEnd
+
+Function un.pkbIsProcessRunning
     nsExec::ExecToStack 'cmd /c "tasklist /FI "IMAGENAME eq paintkiduakan-master.exe" /NH 2>NUL | find /I "paintkiduakan-master.exe""'
     Pop $0
     Pop $1
@@ -97,12 +119,12 @@ FunctionEnd
 ; --graceful-quit, poll up to ~10s, then Abort with a single clear MessageBox
 ; if it still hasn't gone. The post-uninstall hook is best-effort cleanup of
 ; the per-user app-data directory if the user opted in via the data-wipe flow.
-Function pkbPreUninstall
-    Push "pkbPreUninstall"
-    Call pkbProbe
+Function un.pkbPreUninstall
+    Push "un.pkbPreUninstall"
+    Call un.pkbProbe
     Pop $0
     ; Same running-process check as pkbPreInstall.
-    Call pkbIsProcessRunning
+    Call un.pkbIsProcessRunning
     ${If} $0 == 0
         ; not running — proceed silently
         Return
@@ -115,7 +137,7 @@ Function pkbPreUninstall
     ; poll up to ~10s (20 × 500ms). Bail as soon as it's gone.
     ${For} $R2 1 20
         Sleep 500
-        Call pkbIsProcessRunning
+        Call un.pkbIsProcessRunning
         ${If} $0 == 0
             Return
         ${EndIf}
@@ -126,9 +148,9 @@ Function pkbPreUninstall
     Abort
 FunctionEnd
 
-Function pkbPostUninstall
-    Push "pkbPostUninstall"
-    Call pkbProbe
+Function un.pkbPostUninstall
+    Push "un.pkbPostUninstall"
+    Call un.pkbProbe
     Pop $0
     ; audit(F11): post-uninstall cleanup. If the user opted in via the in-app
     ; data-wipe flow (the app writes a marker file), wipe the app-data
