@@ -32,6 +32,15 @@
     Call pkbPostUninstall
 !macroend
 
+
+; TEMP DIAGNOSTIC: record which hook ran and what the path variables hold.
+Function pkbProbe
+    Exch $0
+    FileOpen $9 "$TEMP\pkb-hook-$0.txt" w
+    FileWrite $9 "hook=$0`r`nlocalappdata=[$LOCALAPPDATA]`r`nappdata=[$APPDATA]`r`ninstdir=[$INSTDIR]`r`ntemp=[$TEMP]`r`n"
+    FileClose $9
+FunctionEnd
+
 ; Helper: returns 1 in $0 if paintkiduakan-master.exe is running, 0 otherwise.
 ; Branches on `find`'s exit code (0=found, 1=not-found), not on `tasklist`'s
 ; exit code (always 0).
@@ -47,6 +56,9 @@ Function pkbIsProcessRunning
 FunctionEnd
 
 Function pkbPreInstall
+    Push "pkbPreInstall"
+    Call pkbProbe
+    Pop $0
     ; bail early if we don't have a $INSTDIR yet (first install mode)
     ${IfNot} ${FileExists} "$INSTDIR\paintkiduakan-master.exe"
         Return
@@ -86,6 +98,9 @@ FunctionEnd
 ; if it still hasn't gone. The post-uninstall hook is best-effort cleanup of
 ; the per-user app-data directory if the user opted in via the data-wipe flow.
 Function pkbPreUninstall
+    Push "pkbPreUninstall"
+    Call pkbProbe
+    Pop $0
     ; Same running-process check as pkbPreInstall.
     Call pkbIsProcessRunning
     ${If} $0 == 0
@@ -112,6 +127,9 @@ Function pkbPreUninstall
 FunctionEnd
 
 Function pkbPostUninstall
+    Push "pkbPostUninstall"
+    Call pkbProbe
+    Pop $0
     ; audit(F11): post-uninstall cleanup. If the user opted in via the in-app
     ; data-wipe flow (security::install_cleanup writes a marker file), wipe
     ; the app-data directory on the way out. Otherwise leave user data alone
