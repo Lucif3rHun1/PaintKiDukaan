@@ -427,14 +427,24 @@ mod tests {
         log.append("INFO", "entry two").unwrap();
         log.flush().unwrap();
 
-        // Tamper: corrupt a byte in the file.
-        let mut content = fs::read_to_string(&path).unwrap();
-        // Find the first 'A' in the base64 data and change it.
-        if let Some(pos) = content.find('A') {
-            let bytes = unsafe { content.as_bytes_mut() };
-            bytes[pos] = b'Z';
-        }
-        fs::write(&path, &content).unwrap();
+        // Tamper with the first base64 character of the nonce field. The
+        // position is fixed by the format, so the tamper always happens: the
+        // previous version searched the file for an 'A' and silently did
+        // nothing when the random nonce and ciphertext happened to contain
+        // none, which left the chain intact and failed the assert about one
+        // run in six. Corrupting the nonce breaks the authenticated
+        // decryption, so the chain cannot verify.
+        let content = fs::read_to_string(&path).unwrap();
+        let marker = "\"n\":\"";
+        let start = content
+            .find(marker)
+            .expect("nonce field present")
+            + marker.len();
+        let original = content.as_bytes()[start];
+        let replacement = if original == b'A' { b'B' } else { b'A' };
+        let mut bytes = content.as_bytes().to_vec();
+        bytes[start] = replacement;
+        fs::write(&path, &bytes).unwrap();
 
         // Verify with a fresh instance.
         let log2 = SecureLog::new(&path, test_key()).unwrap();
