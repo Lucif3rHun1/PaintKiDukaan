@@ -508,7 +508,15 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
-        run: pnpm tauri build --target ${{ matrix.target }}
+        # The bundler reads the updater public key from the CONFIG, not from
+        # the environment: with an empty `plugins.updater.pubkey` the
+        # updater-artifact step dies with "Missing comment in public key"
+        # and the whole build exits 1 after the installer is already written.
+        # The env var alone does not reach the bundler, so the key is handed
+        # over as a config override that never lands in the repo.
+        run: |
+          printf '{"plugins":{"updater":{"pubkey":"%s"}}}' "$TAURI_UPDATER_PUBKEY" > updater-config.json
+          pnpm tauri build --config updater-config.json --target ${{ matrix.target }}
 
       # Both macOS legs bundle as <productName>.app.tar.gz — the bundler leaves
       # arch and version out of the .app name on purpose. Uploaded as-is they

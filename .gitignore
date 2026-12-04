@@ -80,3 +80,6 @@ minisign.pub
 docs/visual-consistency/evidence/**/*.png
 docs/visual-consistency/evidence/**/*.jpg
 docs/visual-consistency/evidence/**/*.jpeg
+
+# Build-time updater key override written by the release workflow (holds the public key)
+updater-config.json

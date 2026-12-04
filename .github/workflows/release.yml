@@ -66,7 +66,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
-        run: pnpm tauri build --target x86_64-pc-windows-msvc
+        # The bundler takes the updater public key from the CONFIG; the env
+        # var alone leaves `plugins.updater.pubkey` empty and the build dies
+        # at the updater-artifact step with "Missing comment in public key".
+        run: |
+          printf '{"plugins":{"updater":{"pubkey":"%s"}}}' "$TAURI_UPDATER_PUBKEY" > updater-config.json
+          pnpm tauri build --config updater-config.json --target x86_64-pc-windows-msvc
 
       - name: Upload build artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
