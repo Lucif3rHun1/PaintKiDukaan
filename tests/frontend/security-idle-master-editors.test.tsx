@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../src/App";
+import type { Unit } from "../../src/domain/units/api";
 import { queryClient } from "../../src/lib/query/queryClient";
 import { routes } from "../../src/lib/routes";
 import { requestAppLock } from "../../src/lib/security/appLock";
@@ -42,6 +43,16 @@ const sale = {
 };
 const printer = { name: "Test TSPL", use_case: "label", label_width_mm: 50, label_height_mm: 25 };
 const emptyPage = { rows: [], total: 0, filtered_total: 0 };
+const piece: Unit = {
+  id: 1, code: "pc", label: "Piece", dimension: "count", dimension_class: "count",
+  base_code: "pc", factor_to_base: 1, quantity_precision: 0, is_sellable: true,
+  is_purchase_packaging: false, is_preset: true, is_active: true, created_at: 0, updated_at: 0,
+};
+const units: Unit[] = [
+  piece,
+  { ...piece, id: 2, code: "m", label: "Metre", dimension: "length", dimension_class: "length", base_code: "m", quantity_precision: 3 },
+  { ...piece, id: 3, code: "kg", label: "Kilogram", dimension: "mass", dimension_class: "mass", base_code: "kg", quantity_precision: 3 },
+];
 const calls = (cmd: string) => __tauriInvokeMock.mock.calls.filter(([name]) => name === cmd);
 
 function wire(role: Role = "owner", overrides: Record<string, unknown> = {}, proof: string | null = generation) {
@@ -75,8 +86,7 @@ function wire(role: Role = "owner", overrides: Record<string, unknown> = {}, pro
     list_categories: [],
     list_locations: [{ id: 1, name: "Shop" }],
     list_sub_locations: [],
-    list_purchase_units: [],
-    list_sale_units: [{ id: 1, code: "pcs", label: "Pieces", is_active: true }],
+    list_units: units,
     get_setting: ({ key }: { key: string }) => key === "shop_name" ? "Stored shop" : null,
     preview_next_barcode: "",
     "plugin:app|version": "0.5.2",
@@ -165,12 +175,11 @@ describe("idle checkpoint for vendors and payments", () => {
   });
 
   it("restores a cashier's inward vendor and bill together without retaining owner fields", async () => {
-    wire("cashier");
+    wire("cashier", { list_item_groups: [], cmd_list_inward_vendors: [] });
     const user = userEvent.setup();
     open(routes.newInward);
     fireEvent.change(await screen.findByLabelText("Vendor bill no"), { target: { value: "Retained vendor bill" } });
-    await user.click(screen.getByRole("combobox", { name: /Vendor/ }));
-    await user.click(await screen.findByRole("option", { name: /Add vendor/ }));
+    await user.click(screen.getByRole("button", { name: "New vendor" }));
     const dialog = within(await screen.findByRole("dialog", { name: "New vendor" }));
     fireEvent.change(dialog.getByLabelText(/^Name/), { target: { value: draft } });
     await lock();
@@ -577,13 +586,17 @@ describe("idle checkpoint composes nested editor and host form", () => {
     expect(screen.getByDisplayValue("Retained bill line")).toBeInTheDocument();
   });
 
-  it("restores an inward bill number and nested item together for a cashier", async () => {
-    wire("cashier");
+  it("restores an inward bill number and nested quick variation together for a cashier", async () => {
+    const group = { id: 71, name: "Grouped paint", is_active: true, price_basis: "per_unit", stock_unit_id: 1, sell_unit_id: 1, axes: [], variations: [] };
+    wire("cashier", { list_item_groups: [group], get_item_group: group, cmd_list_inward_vendors: [] });
     const user = userEvent.setup();
     open(routes.newInward);
     fireEvent.change(await screen.findByLabelText("Vendor bill no"), { target: { value: "Retained inward" } });
-    await user.click(screen.getByRole("button", { name: "New item", exact: true }));
-    fireEvent.change(within(await screen.findByRole("dialog", { name: "New item" })).getByLabelText(/^Name/), {
+    await user.click(screen.getByRole("combobox", { name: "Search product group" }));
+    await user.click(await screen.findByRole("option", { name: group.name }));
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Create missing variation" }));
+    fireEvent.change(within(await screen.findByRole("dialog", { name: /New variation/ })).getByLabelText("Variation name"), {
       target: { value: draft },
     });
 
@@ -593,6 +606,7 @@ describe("idle checkpoint composes nested editor and host form", () => {
     expect(await screen.findByDisplayValue(draft)).toBeInTheDocument();
     expect(screen.getByDisplayValue("Retained inward")).toBeInTheDocument();
     expect(screen.queryByLabelText(/Cost price/)).not.toBeInTheDocument();
+    expect(calls("create_variation")).toHaveLength(0);
   });
 
   it("restores a cashier's nested customer without replaying an interrupted create or selecting its late result", async () => {

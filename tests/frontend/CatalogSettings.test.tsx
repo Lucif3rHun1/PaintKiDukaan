@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Unit } from "../../src/domain/units/api";
+import { useSecurity } from "../../src/lib/security/state";
 
 const ipcMocks = vi.hoisted(() => ({
   addLocation: vi.fn(),
@@ -13,13 +15,10 @@ const ipcMocks = vi.hoisted(() => ({
 }));
 
 const unitsApiMocks = vi.hoisted(() => ({
-  listSaleUnits: vi.fn(),
-  createSaleUnit: vi.fn(),
-  updateSaleUnit: vi.fn(),
-  deactivateSaleUnit: vi.fn(),
-  listPurchaseUnits: vi.fn(),
-  createPurchaseUnit: vi.fn(),
-  updatePurchaseUnit: vi.fn(),
+  listUnits: vi.fn(),
+  createUnit: vi.fn(),
+  updateUnit: vi.fn(),
+  deactivateUnit: vi.fn(),
 }));
 
 const locationsApiMocks = vi.hoisted(() => ({
@@ -49,7 +48,13 @@ vi.mock("../../src/domain/locations/api", () => locationsApiMocks);
 vi.mock("../../src/domain/customerTypes/api", () => customerTypesApiMocks);
 vi.mock("../../src/domain/items/api", () => itemsApiMocks);
 vi.mock("../../src/domain/categories/api", () => categoriesApiMocks);
-vi.mock("../../src/domain/units/api", () => unitsApiMocks);
+vi.mock("../../src/domain/units/api", () => ({
+  ...unitsApiMocks,
+  unitRegistryQuery: {
+    queryKey: ["sale-units", "registry"],
+    queryFn: () => unitsApiMocks.listUnits(true),
+  },
+}));
 vi.mock("../../src/lib/feedback/toast", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }));
@@ -81,19 +86,30 @@ const SAMPLE_LOCATIONS = [
   { id: 1, name: "Warehouse", rack: null, zone: "Godown", is_active: true, created_at: "2025-01-01" },
 ];
 
-const SAMPLE_UNITS = [
+const SAMPLE_UNITS: Unit[] = [
   {
     id: 1,
     code: "kg",
     label: "Kilogram",
+    dimension: "mass",
+    dimension_class: "mass",
+    base_code: "kg",
+    factor_to_base: 1,
     quantity_precision: 3,
+    is_sellable: true,
+    is_purchase_packaging: false,
+    is_preset: true,
     is_active: true,
-    created_at: "2025-01-01",
-    updated_at: "2025-01-01",
+    created_at: 0,
+    updated_at: 0,
   },
+  { id: 2, code: "L", label: "Litre", dimension: "volume", dimension_class: "volume", base_code: "L",
+    factor_to_base: 1, quantity_precision: 3, is_sellable: true, is_purchase_packaging: false,
+    is_preset: true, is_active: true, created_at: 0, updated_at: 0 },
 ];
 
 beforeEach(() => {
+  useSecurity.getState().setSession({ user: { id: 1, name: "Owner", role: "owner" }, locked: false, pinRole: "real" });
   tauriInvokeMock.mockReset().mockResolvedValue(undefined);
   locationsApiMocks.listLocations.mockReset().mockResolvedValue([]);
   ipcMocks.addLocation.mockReset().mockResolvedValue(undefined);
@@ -104,13 +120,10 @@ beforeEach(() => {
   customerTypesApiMocks.listCustomerTypes.mockReset().mockResolvedValue([]);
   ipcMocks.addCustomerType.mockReset().mockResolvedValue([]);
   ipcMocks.removeCustomerType.mockReset().mockResolvedValue([]);
-  unitsApiMocks.listSaleUnits.mockReset().mockResolvedValue([]);
-  unitsApiMocks.createSaleUnit.mockReset().mockResolvedValue(1);
-  unitsApiMocks.updateSaleUnit.mockReset().mockResolvedValue(undefined);
-  unitsApiMocks.deactivateSaleUnit.mockReset().mockResolvedValue(undefined);
-  unitsApiMocks.listPurchaseUnits.mockReset().mockResolvedValue([]);
-  unitsApiMocks.createPurchaseUnit.mockReset().mockResolvedValue(1);
-  unitsApiMocks.updatePurchaseUnit.mockReset().mockResolvedValue(undefined);
+  unitsApiMocks.listUnits.mockReset().mockResolvedValue([]);
+  unitsApiMocks.createUnit.mockReset().mockResolvedValue(SAMPLE_UNITS[0]);
+  unitsApiMocks.updateUnit.mockReset().mockResolvedValue(SAMPLE_UNITS[0]);
+  unitsApiMocks.deactivateUnit.mockReset().mockResolvedValue(undefined);
   itemsApiMocks.listBrands.mockReset().mockResolvedValue([]);
   itemsApiMocks.createBrand.mockReset().mockResolvedValue(undefined);
   itemsApiMocks.updateBrandCodePrefix.mockReset().mockResolvedValue(undefined);
@@ -202,68 +215,68 @@ describe("CustomerTypesSettings", () => {
 });
 
 describe("CatalogUnitsSettings", () => {
-  it("renders sale and purchase empty states", async () => {
+  it("renders one empty state for the registry", async () => {
     render(<CatalogUnitsSettings />, { wrapper: createWrapper() });
-    expect(await screen.findByText("No sale units")).toBeInTheDocument();
-    expect(await screen.findByText("No purchase units")).toBeInTheDocument();
+    expect(await screen.findByText("No units configured")).toBeInTheDocument();
+    expect(screen.getAllByRole("table", { name: "Units" })).toHaveLength(1);
   });
 
   it("renders sale unit rows", async () => {
-    unitsApiMocks.listSaleUnits.mockResolvedValue(SAMPLE_UNITS);
+    unitsApiMocks.listUnits.mockResolvedValue(SAMPLE_UNITS);
     render(<CatalogUnitsSettings />, { wrapper: createWrapper() });
     expect(await screen.findByText("kg")).toBeInTheDocument();
     expect(screen.getByText("Kilogram")).toBeInTheDocument();
   });
 
-  it("creates a sale unit", async () => {
+  it("creates a sellable volume unit with the canonical base code", async () => {
+    unitsApiMocks.listUnits.mockResolvedValue(SAMPLE_UNITS);
     const user = userEvent.setup();
     render(<CatalogUnitsSettings />, { wrapper: createWrapper() });
-    await screen.findByText("No sale units");
 
-    const codeInput = screen.getByPlaceholderText("e.g. ltr");
-    const labelInput = screen.getByPlaceholderText("e.g. Litre");
-    await user.type(codeInput, "ML");
-    await user.type(labelInput, "Millilitre");
-    await user.click(screen.getByRole("button", { name: "Add sale unit" }));
+    await user.type(await screen.findByRole("textbox", { name: "Code" }), "cl");
+    await user.type(screen.getByRole("textbox", { name: "Label" }), "Centilitre");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Dimension" }), "volume");
+    await user.type(screen.getByRole("spinbutton", { name: "Conversion factor" }), "0.01");
+    await user.click(screen.getByRole("button", { name: "Add unit" }));
 
     await waitFor(() => {
-      expect(unitsApiMocks.createSaleUnit).toHaveBeenCalledWith({
-        code: "ml",
-        label: "Millilitre",
-        quantity_precision: 0,
+      expect(unitsApiMocks.createUnit).toHaveBeenCalledWith({
+        code: "cl", label: "Centilitre", dimension_class: "volume", base_code: "L", factor_to_base: 0.01,
+        quantity_precision: 0, is_sellable: true, is_purchase_packaging: false,
       });
     });
   });
 
-  it("normalizes sale unit code to lowercase", async () => {
+  it("trims a unit code without changing its case", async () => {
+    unitsApiMocks.listUnits.mockResolvedValue(SAMPLE_UNITS);
     const user = userEvent.setup();
     render(<CatalogUnitsSettings />, { wrapper: createWrapper() });
-    await screen.findByText("No sale units");
 
-    const codeInput = screen.getByPlaceholderText("e.g. ltr");
-    await user.type(codeInput, "abc");
-    await user.type(screen.getByPlaceholderText("e.g. Litre"), "Unit");
-    await user.click(screen.getByRole("button", { name: "Add sale unit" }));
-    await waitFor(() => expect(unitsApiMocks.createSaleUnit).toHaveBeenCalledWith(expect.objectContaining({ code: "abc" })));
+    await user.type(await screen.findByRole("textbox", { name: "Code" }), "  TestL  ");
+    await user.type(screen.getByRole("textbox", { name: "Label" }), "Test unit");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Dimension" }), "volume");
+    await user.type(screen.getByRole("spinbutton", { name: "Conversion factor" }), "1");
+    await user.click(screen.getByRole("button", { name: "Add unit" }));
+    await waitFor(() => expect(unitsApiMocks.createUnit).toHaveBeenCalledWith(expect.objectContaining({ code: "TestL" })));
   });
 
   it("deactivates a sale unit", async () => {
     const user = userEvent.setup();
-    unitsApiMocks.listSaleUnits.mockResolvedValue(SAMPLE_UNITS);
+    unitsApiMocks.listUnits.mockResolvedValue(SAMPLE_UNITS);
     render(<CatalogUnitsSettings />, { wrapper: createWrapper() });
     await screen.findByText("kg");
 
-    await user.click(screen.getByRole("switch", { name: "Deactivate Kilogram" }));
+    await user.click(screen.getByRole("button", { name: "Deactivate Kilogram" }));
 
     await waitFor(() => {
-      expect(unitsApiMocks.deactivateSaleUnit).toHaveBeenCalledWith(1);
+      expect(unitsApiMocks.deactivateUnit).toHaveBeenCalledWith(1);
     });
   });
 
   it("disables Add when sale unit fields are empty", async () => {
     render(<CatalogUnitsSettings />, { wrapper: createWrapper() });
-    await screen.findByText("No sale units");
-    expect(screen.getByRole("button", { name: "Add sale unit" })).toBeDisabled();
+    await screen.findByText("No units configured");
+    expect(screen.getByRole("button", { name: "Add unit" })).toBeDisabled();
   });
 });
 
@@ -278,8 +291,11 @@ describe("CatalogSettings tab badges", () => {
       { id: 2, name: "Exterior" },
       { id: 3, name: "Wood" },
     ]);
-    unitsApiMocks.listSaleUnits.mockResolvedValue(SAMPLE_UNITS);
-    unitsApiMocks.listPurchaseUnits.mockResolvedValue([{ id: 7, label: "Carton" }]);
+    unitsApiMocks.listUnits.mockResolvedValue([
+      SAMPLE_UNITS[0],
+      { ...SAMPLE_UNITS[0], id: 7, code: "carton", label: "Carton", dimension: "count", dimension_class: "count",
+        base_code: null, factor_to_base: null, quantity_precision: 0, is_sellable: false, is_purchase_packaging: true },
+    ] satisfies Unit[]);
     locationsApiMocks.listLocations.mockResolvedValue(SAMPLE_LOCATIONS);
     customerTypesApiMocks.listCustomerTypes.mockResolvedValue([{ name: "Retail" }]);
 

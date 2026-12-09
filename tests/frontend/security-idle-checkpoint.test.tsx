@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../src/App";
+import type { Unit } from "../../src/domain/units/api";
 import { toast } from "../../src/lib/feedback/toast";
 import { queryClient } from "../../src/lib/query/queryClient";
 import { requestAppLock } from "../../src/lib/security/appLock";
@@ -11,6 +12,7 @@ import { LOCKED_SESSION, useSecurity } from "../../src/lib/security/state";
 import { ThemeProvider } from "../../src/lib/theme";
 import type { AuthSessionResponse, PinRole } from "../../src/lib/types";
 import type { CashSalesSummary, HeldBillDetail, Sale } from "../../src/pos/types";
+import type { SaleWireLine } from "../../src/pos/sales/rates";
 
 const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 
@@ -28,6 +30,16 @@ const next = "9007199254740994";
 const owner = { id: 1, name: "Owner", role: "owner" } as const;
 const staff = { id: 2, name: "Private staff name", role: "cashier" } as const;
 const calls = (cmd: string) => __tauriInvokeMock.mock.calls.filter(([name]) => name === cmd);
+const piece: Unit = {
+  id: 1, code: "pc", label: "Piece", dimension: "count", dimension_class: "count",
+  base_code: "pc", factor_to_base: 1, quantity_precision: 0, is_sellable: true,
+  is_purchase_packaging: false, is_preset: true, is_active: true, created_at: 0, updated_at: 0,
+};
+const units: Unit[] = [
+  piece,
+  { ...piece, id: 2, code: "m", label: "Metre", dimension: "length", dimension_class: "length", base_code: "m", quantity_precision: 3 },
+  { ...piece, id: 3, code: "kg", label: "Kilogram", dimension: "mass", dimension_class: "mass", base_code: "kg", quantity_precision: 3 },
+];
 const sale: Sale = {
   id: 7, no: "INV-0007", date: "2026-01-15", status: "final", customer_id: null, customer_name: null,
   subtotal: 50000, bill_discount: 0, total: 50000, paid_amount: 50000, effective_paid: 50000,
@@ -48,19 +60,39 @@ function wire({
     ...(proof !== null ? { resume_from_generation: proof } : {}),
   }));
   const create = vi.fn(async () => 88);
-  __tauriInvokeMock.mockImplementation(async (command) => {
+  __tauriInvokeMock.mockImplementation(async (command, args) => {
     if (Object.hasOwn(responses, command)) return responses[command];
     switch (command) {
       case "app_bootstrap": return { kind: "unlocked", user_id: user.id, user: user.name, role: user.role, generation: source, pin_role: pinRole };
       case "lock": return { source_generation: source };
       case "unlock": return unlock();
       case "cmd_create_sale": return create();
+      case "cmd_preview_cart_total": {
+        const lines = (args?.lines as SaleWireLine[]).map((line) => {
+          const rate = line.rate_milli_paise ?? 25_000_000;
+          const gross = Math.round(line.qty * rate / 1000);
+          return {
+            entered_qty: line.qty, entered_unit_id: piece.id, entered_unit_code: piece.code, entered_unit_label: piece.label,
+            basis_qty: line.qty, basis_unit_id: piece.id, basis_unit_code: piece.code, basis_unit_label: piece.label,
+            piece_qty: line.qty, measure: null, measure_unit_label: null, rate_milli_paise: rate,
+            rate_basis: line.rate_basis ?? "per_basis", rate_source: line.explicit_rate ? "custom" : "variation",
+            gross_paise: gross, line_discount_paise: 0, bill_discount_paise: 0, net_paise: gross,
+            line_value_paise: gross, line_subtotal_paise: gross, unknown_cost: false,
+          };
+        });
+        const total = lines.reduce((sum, line) => sum + line.net_paise, 0);
+        return { lines, cart_subtotal_paise: total, cart_total_paise: total, bill_discount_paise: 0 };
+      }
+      case "cmd_resolve_sale_line_rate": return {
+        has_catalogue_rate: true, catalogue_rate_milli: 25_000_000, rate_milli_paise: 25_000_000,
+        rate_basis: "per_basis", rate_source: "variation", reference_sale_item_id: null,
+        basis_unit_id: piece.id, basis_unit_code: piece.code, basis_unit_label: piece.label, measure: null,
+      };
       case "list_vendors":
       case "list_brands":
       case "list_categories":
-      case "list_locations":
-      case "list_purchase_units":
-      case "list_sale_units": return [];
+      case "list_locations": return [];
+      case "list_units": return units;
       case "cmd_update_check": return { kind: "upToDate" };
       case "plugin:app|version": return "0.5.2";
       default: return null;
@@ -82,6 +114,7 @@ function open() {
 }
 
 async function makeBill(user: ReturnType<typeof userEvent.setup>) {
+  await act(async () => { await import("../../src/pos/sales/SalesPage"); });
   await user.click(await screen.findByRole("tab", { name: "FBill" }));
   await user.click(screen.getByRole("button", { name: "Custom line" }));
   await user.type(screen.getByRole("textbox", { name: "Line 1 name" }), "Private tint");
@@ -352,7 +385,12 @@ describe("renderer idle checkpoint", () => {
     await user.type(rate, "25");
     await user.tab();
     await user.click(screen.getByRole("button", { name: "Cash" }));
-    await user.click(screen.getByRole("button", { name: "Save & print" }));
+    const save = screen.getByRole("button", { name: "Save & print" });
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(calls("cmd_preview_cart_total").at(-1)?.[1]).toMatchObject({
+      lines: [expect.objectContaining({ explicit_rate: true, rate_milli_paise: 2_500_000 })],
+    });
+    await user.click(save);
     await waitFor(() => expect(create).toHaveBeenCalledOnce());
     await lock();
     await enterOwner(user);
@@ -371,7 +409,7 @@ describe("renderer idle checkpoint", () => {
   });
 
   it("uses two credentials to resume staff and restores an inward header before lines exist", async () => {
-    wire({ user: staff });
+    wire({ user: staff, responses: { list_item_groups: [], cmd_list_inward_vendors: [] } });
     window.history.replaceState(null, "", "#/inward/new");
     const user = userEvent.setup();
     open();

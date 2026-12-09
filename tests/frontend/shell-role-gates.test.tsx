@@ -33,7 +33,7 @@ const ALL_TARGETS = [
   "logs",
 ] as const;
 
-const CASHIER_TARGETS = ["sales", "sales-return", "inward", "customers", "vendors"] as const;
+const CASHIER_TARGETS = ["sales", "sales-return", "customers", "vendors"] as const;
 const OWNER_ONLY_TARGETS = [
   "sales-report",
   "reports-stock",
@@ -74,9 +74,10 @@ describe("roleCanAccessShellTarget matrix", () => {
   });
 
   it("stocker opens none of the gated targets", () => {
-    for (const target of ALL_TARGETS) {
+    for (const target of [...CASHIER_TARGETS, ...OWNER_ONLY_TARGETS]) {
       expect(roleCanAccessShellTarget("stocker", target), target).toBe(false);
     }
+    expect(roleCanAccessShellTarget("stocker", "inward")).toBe(true);
   });
 
   it("default-denies unknown tabs for every role (fail-closed)", () => {
@@ -103,12 +104,11 @@ describe("roleCanAccessShellTarget matrix", () => {
 // ---- Href flow: denied links must do nothing ---------------------------------
 
 describe("roleCanOpenHref bypass flow", () => {
-  it("stocker cannot open sales, returns, inward, customers, or day-close", () => {
+  it("stocker cannot open sales, returns, customers, vendors, or day-close", () => {
     for (const href of [
       routes.sales,
       routes.returns,
       routes.newReturn,
-      routes.inward,
       routes.customers,
       routes.vendors,
       routes.dayClose,
@@ -119,8 +119,8 @@ describe("roleCanOpenHref bypass flow", () => {
     }
   });
 
-  it("stocker can still open catalogue and dashboard hrefs", () => {
-    for (const href of [routes.dashboard, routes.items, routes.labels]) {
+  it("stocker can open catalogue, dashboard, and physical inward hrefs", () => {
+    for (const href of [routes.dashboard, routes.items, routes.labels, routes.inward, routes.newInward, routes.inwardEntry(7)]) {
       expect(roleCanOpenHref("stocker", href), href).toBe(true);
     }
   });

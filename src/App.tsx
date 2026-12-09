@@ -54,6 +54,15 @@ async function requestGracefulQuit(
 const ItemList = lazy(() =>
   import("./domain/items/ItemList").then((m) => ({ default: m.ItemList })),
 );
+const GroupList = lazy(() =>
+  import("./domain/items/GroupList").then((m) => ({ default: m.GroupList })),
+);
+const GroupDetailPage = lazy(() =>
+  import("./domain/items/GroupDetailPage").then((m) => ({ default: m.GroupDetailPage })),
+);
+const NewGroupPage = lazy(() =>
+  import("./domain/items/GroupEditor").then((m) => ({ default: m.NewGroupPage })),
+);
 const ItemDetailPage = lazy(() =>
   import("./domain/items/ItemDetailPage").then((m) => ({ default: m.ItemDetailPage })),
 );
@@ -595,7 +604,7 @@ export default function App() {
         </RoleGuard>
       )}
       {route.tab === "inward" && (
-        <RoleGuard minRole="cashier">
+        <RoleGuard minRole="stocker">
           {route.view === "new" ? (
             <ErrorBoundary context="Inward — new">
               <Suspense fallback={<RouteFallback />}>
@@ -668,21 +677,29 @@ export default function App() {
         </RoleGuard>
       )}
       {route.tab === "items" && (
-        <ErrorBoundary context="Items">
-          <Suspense fallback={<RouteFallback />}>
-            <div className="flex h-full flex-col">
-              {route.view === "detail" ? (
-                <ItemDetailPage key={route.id} id={route.id} role={role} />
-              ) : route.view === "edit" ? (
-                <ItemFormPage key={route.id} id={route.id} role={role} />
-              ) : route.view === "new" ? (
-                <ItemFormPage role={role} />
-              ) : (
-                <ItemList role={role} />
-              )}
-            </div>
-          </Suspense>
-        </ErrorBoundary>
+        <RoleGuard minRole="stocker">
+          <ErrorBoundary context="Inventory">
+            <Suspense fallback={<RouteFallback />}>
+              <div className="flex h-full flex-col">
+                {route.view === "detail" ? (
+                  <ItemDetailPage key={route.id} id={route.id} role={role} />
+                ) : route.view === "edit" ? (
+                  <ItemFormPage key={route.id} id={route.id} role={role} />
+                ) : route.view === "new" ? (
+                  <ItemFormPage role={role} />
+                ) : route.view === "group-new" ? (
+                  <NewGroupPage />
+                ) : route.view === "group-detail" ? (
+                  <GroupDetailPage key={route.id} id={route.id} role={role} />
+                ) : route.view === "variations" ? (
+                  <ItemList role={role} />
+                ) : (
+                  <GroupList role={role} />
+                )}
+              </div>
+            </Suspense>
+          </ErrorBoundary>
+        </RoleGuard>
       )}
       {route.tab === "formulas" && (
         <ErrorBoundary context="Formulas">

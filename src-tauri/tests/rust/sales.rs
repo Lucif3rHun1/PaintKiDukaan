@@ -16,6 +16,59 @@ use paintkiduakan_lib::commands::sales::{
 };
 use paintkiduakan_lib::error::AppError;
 
+#[test]
+fn unknown_stock_cost_stays_unknown_in_a_sealed_sale_after_later_costing() {
+    use paintkiduakan_lib::commands::purchases;
+
+    let fx = setup();
+    let item = seed_stock_item(&fx.db, "UNFINISHED-COST", "pc", "per_unit");
+    let receipt_id = purchases::create_inward(
+        &fx.db,
+        STOCKER_ID,
+        receipt(
+            Some(VENDOR_ID),
+            LOCATION_ID,
+            vec![inward_line(&fx.db, item, 1.0, "pc")],
+        ),
+    )
+    .unwrap()
+    .id;
+    let sale_id = create_final_bill(
+        &fx.db,
+        CASHIER_ID,
+        final_sale(
+            None,
+            TEST_DAY,
+            RED_RETAIL,
+            vec![pay("cash", RED_RETAIL)],
+            vec![item_line(item, 1.0, RED_RETAIL)],
+        ),
+    )
+    .unwrap();
+    let snapshot = || {
+        fx.db.with_raw(|c| {
+        c.query_row(
+            "SELECT cost_known,cost_rate_milli,cost_basis,cost_total_paise FROM sale_items WHERE sale_id=?1",
+            [sale_id],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?)),
+        )
+        .unwrap()
+    })
+    };
+    assert_eq!(snapshot(), (false, None, None, None));
+    let finalized =
+        complete_receipt(&fx.db, receipt_id, &[Some((6_000_000, "per_piece"))]).unwrap();
+    assert_eq!(finalized.economics.as_ref().unwrap().total, 6000);
+    assert_eq!(stock_qty(&fx.db, item, LOCATION_ID), 0.0);
+    assert_eq!(snapshot(), (false, None, None, None));
+    let rewrite = fx.db.with_raw(|c| c.execute(
+        "UPDATE sale_items SET cost_known=1,cost_rate_milli=6000000,cost_basis='per_piece',cost_total_paise=6000 WHERE sale_id=?1",
+        [sale_id],
+    ));
+    assert!(rewrite.is_err(), "sealed cost cannot be backfilled");
+    assert_eq!(snapshot(), (false, None, None, None));
+}
+
 // ============================================================================
 // finalize_sale (cmd_create_sale with kind="final")
 // ============================================================================
@@ -407,6 +460,7 @@ fn void_sale_real_equivalent_create_sale_return_restores_stock() {
                 sale_item_id: 1,
                 item_id: Some(ITEM_RED_ID),
                 qty: 1.0,
+                entered_unit_id: None,
                 refund_paise: RED_RETAIL,
                 refund_line_paise: None,
                 shade_note: None,
@@ -462,6 +516,7 @@ fn void_sale_rejects_return_qty_exceeding_sold() {
                 sale_item_id: 1,
                 item_id: Some(ITEM_RED_ID),
                 qty: 2.0, // > sold (1.0)
+                entered_unit_id: None,
                 refund_paise: RED_RETAIL,
                 refund_line_paise: None,
                 shade_note: None,

@@ -13,6 +13,7 @@ pub mod customer_ledger;
 pub mod customer_types;
 pub mod customers;
 pub mod formulas;
+pub mod item_groups;
 pub mod item_ledger;
 pub mod items;
 pub mod label_log;

@@ -1,5 +1,6 @@
-import type { PaymentMode, PaymentSplit } from "../../pos/types";
+import type { InwardDimensions, InwardEntryMode, PaymentMode, PaymentSplit, ReceiptKind, ReceiveInward, VendorInwardPreference } from "../../pos/types";
 import type { SectionPrintConfig } from "../../barcodes/usePrintConfig";
+import type { GroupedInventoryDraft } from "../../domain/items/groupedDraft";
 import type { Session } from "./state";
 
 type SaleLine = {
@@ -30,6 +31,36 @@ type InwardLine = {
   qty_per_purchase_unit: number;
 };
 
+export type InwardPhysicalLine = {
+  rowId: string;
+  itemId: number;
+  groupId: number | null;
+  name: string;
+  qty: number;
+  mode: InwardEntryMode;
+  dimensions?: InwardDimensions;
+  legacyUnit?: string;
+  legacyPackageFactor?: number;
+};
+
+export type InwardPhysicalCheckpoint = {
+  lines: InwardPhysicalLine[];
+  entry: InwardPhysicalLine | null;
+  editingRow: string | null;
+  kind: ReceiptKind;
+  preference: VendorInwardPreference | null;
+};
+
+export type InwardVariationCheckpoint = {
+  groupId: number;
+  label: string;
+  axes: [axisId: number, valueId: number][];
+  length: string;
+  width: string;
+  unitId: number;
+  interrupted: boolean;
+};
+
 export type SaleMoneyField = "discount" | `line:${number}:${"rate" | "discount" | "amount"}` | `tender:${PaymentMode}`;
 export type ReturnMoneyField = `rate:${number}` | `tender:${PaymentMode}`;
 export type InwardMoneyField = "cost" | "retail";
@@ -37,7 +68,7 @@ export type CloseMoneyField = "opening" | "cashIn" | "cashOut" | "counted";
 export type ItemMoneyField = "retail" | "cost" | "promo";
 export type RawMoney<K extends string> = Partial<Record<K, string>>;
 
-export type IdleEditorKind = "item" | "formula" | "customer" | "vendor" | "payment";
+export type IdleEditorKind = "item" | "formula" | "customer" | "vendor" | "payment" | "groupedInventory";
 export type IdleEditorDialog<K extends IdleEditorKind = IdleEditorKind> = {
   [P in K]: { kind: P; fields: CheckpointFields<P> }
 }[K];
@@ -45,6 +76,7 @@ export type SaleEditorDialog = IdleEditorDialog<"item" | "formula" | "customer">
 export type InwardEditorDialog = IdleEditorDialog<"item" | "vendor">;
 
 type CheckpointData = {
+  groupedInventory: GroupedInventoryDraft;
   sale: {
     kind: "quotation" | "final" | "fbill";
     customerId: number | null;
@@ -70,6 +102,9 @@ type CheckpointData = {
     notes: string;
     raw: RawMoney<InwardMoneyField>;
     dialog?: InwardEditorDialog | null;
+    physical?: InwardPhysicalCheckpoint;
+    quickVariation?: InwardVariationCheckpoint | null;
+    receiptAttempt?: { draftId: number; request: ReceiveInward; queueLabels: boolean; rejected?: true };
   };
   return: {
     saleId: number | null;

@@ -1,7 +1,7 @@
 //! Integration tests for `commands::_stock_movements::insert_stock_movement`.
 //!
 //! Locks the shape of every row the helper writes — column order, kind_id
-//! lookup, sale_unit_id fallback, and the FK / CHECK errors — so the 10
+//! lookup, group stock unit, and the FK / CHECK errors — so the 10
 //! production call sites that migrated onto this helper can never silently
 //! drop a column or pass a wrong enumerator (the bug class that audit-3 A5
 //! flagged at `sales.rs:629`).
@@ -19,7 +19,7 @@ struct MovementRow {
     location_id: i64,
     qty: f64,
     kind_id: i64,
-    sale_unit_id: i64,
+    basis_unit_id: i64,
     ref_kind: Option<String>,
     ref_id: Option<i64>,
     note: Option<String>,
@@ -30,7 +30,7 @@ struct MovementRow {
 fn read_movement(db: &Db, id: i64) -> MovementRow {
     db.with_raw(|c| {
         c.query_row(
-            "SELECT item_id, location_id, qty, kind_id, sale_unit_id, \
+            "SELECT item_id, location_id, qty, kind_id, basis_unit_id, \
                     ref_kind, ref_id, note, created_at, created_by \
              FROM stock_movements WHERE id = ?1",
             rusqlite::params![id],
@@ -40,7 +40,7 @@ fn read_movement(db: &Db, id: i64) -> MovementRow {
                     location_id: r.get(1)?,
                     qty: r.get(2)?,
                     kind_id: r.get(3)?,
-                    sale_unit_id: r.get(4)?,
+                    basis_unit_id: r.get(4)?,
                     ref_kind: r.get(5)?,
                     ref_id: r.get::<_, Option<i64>>(6)?,
                     note: r.get::<_, Option<String>>(7)?,
@@ -215,20 +215,17 @@ fn adjustment_movement_writes_complete_row() {
 }
 
 #[test]
-fn sale_unit_id_falls_back_to_pcs_when_item_has_no_sell_unit_id() {
+fn movement_uses_the_variation_group_stock_unit() {
     let fx = setup();
-    let expected: i64 = fx.db.with_raw(|c| {
-        c.query_row("SELECT id FROM sale_units WHERE code = 'pcs'", [], |r| {
-            r.get(0)
-        })
-        .unwrap()
-    });
+    let item = seed_stock_item(&fx.db, "MOVE-KG", "kg", "kg");
+    let expected = fx.db.with_raw(|c| unit_id(c, "kg"));
+    stock_in(&fx.db, item, LOCATION_ID, 1.0);
     let id = fx
         .db
         .with_tx(|tx| {
             insert_stock_movement(
                 tx,
-                ITEM_RED_ID,
+                item,
                 LOCATION_ID,
                 -1.0,
                 StockMovementKind::Sale,
@@ -240,7 +237,7 @@ fn sale_unit_id_falls_back_to_pcs_when_item_has_no_sell_unit_id() {
         })
         .unwrap();
     let row = read_movement(&fx.db, id);
-    assert_eq!(row.sale_unit_id, expected);
+    assert_eq!(row.basis_unit_id, expected);
 }
 
 #[test]

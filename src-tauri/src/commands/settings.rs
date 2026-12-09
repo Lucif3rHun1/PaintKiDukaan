@@ -206,42 +206,6 @@ fn normalize_setting_value(value: Value) -> Value {
     }
 }
 
-/// M-INLINE-048: strip one legacy quote layer from the shop-identity TEXT
-/// columns. Unconditional and idempotent — rows without matching
-/// surrounding quotes compare equal and are never rewritten, so re-runs
-/// are no-ops. Same semantics as [`strip_surrounding_quotes`].
-pub(crate) fn strip_legacy_quotes_from_settings(
-    conn: &rusqlite::Connection,
-) -> rusqlite::Result<()> {
-    const COLS: &[&str] = &["shop_name", "address", "phone", "gstin"];
-    for col in COLS {
-        let exists: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('settings') WHERE name = ?1",
-                [col],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if !exists {
-            continue;
-        }
-        let select = format!("SELECT id, {col} FROM settings WHERE {col} IS NOT NULL");
-        let rows: Vec<(i64, String)> = {
-            let mut stmt = conn.prepare(&select)?;
-            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            mapped.filter_map(Result::ok).collect()
-        };
-        for (id, current) in rows {
-            let cleaned = strip_surrounding_quotes(&current);
-            if cleaned != current {
-                let update = format!("UPDATE settings SET {col} = ?1 WHERE id = ?2");
-                conn.execute(&update, rusqlite::params![cleaned, id])?;
-            }
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
@@ -723,11 +687,6 @@ mod tests {
         let path = dir.path().join("shop.db");
         let key = [42; 32];
         let db = Db::create_new(&path, &key).expect("encrypted db");
-        // Simulate a known database from before M-INLINE-049.
-        db.with_raw(|conn| conn.execute_batch("DROP TABLE kv_settings"))
-            .unwrap();
-        drop(db);
-        let db = Db::open_existing(&path, &key).expect("migrate old database");
         let settings = Mutex::new(HashMap::<String, Value>::new());
         set_setting_impl(
             Some(&db),
@@ -891,42 +850,5 @@ mod tests {
             .unwrap();
         assert!(hydrate_session_settings(&db, &state).is_err());
         assert_eq!(failed_attempts_lockout(&state), 3);
-    }
-
-    #[test]
-    fn legacy_quote_migration_strips_once_and_is_idempotent() {
-        let db = Db::open_in_memory().expect("mem db");
-        db.with_raw(|c| {
-            c.execute_batch(
-                "INSERT OR REPLACE INTO settings (id, shop_name, address, phone, created_at, updated_at) \
-                 VALUES (1, '\"Quoted\"', '  padded  ', 'plain', 0, 0)",
-            )
-            .expect("seed rows");
-        });
-
-        let read_shop: Box<dyn Fn() -> String> = Box::new(|| {
-            db.with_raw(|c| {
-                c.query_row("SELECT shop_name FROM settings WHERE id = 1", [], |r| {
-                    r.get::<_, String>(0)
-                })
-            })
-            .expect("read shop_name")
-        });
-
-        db.with_raw(strip_legacy_quotes_from_settings)
-            .expect("migration");
-        assert_eq!(read_shop(), "Quoted");
-        db.with_raw(|c| {
-            c.query_row("SELECT address FROM settings WHERE id = 1", [], |r| {
-                r.get::<_, String>(0)
-            })
-        })
-        .map(|address: String| assert_eq!(address, "padded"))
-        .expect("read address");
-
-        // Second run: no-op, values byte-identical.
-        db.with_raw(strip_legacy_quotes_from_settings)
-            .expect("re-run");
-        assert_eq!(read_shop(), "Quoted");
     }
 }

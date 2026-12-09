@@ -3,7 +3,7 @@
 // UI can still be exercised during development.
 
 import { tauriInvoke } from "../lib/security/tauri";
-import type { Draft, ListQuery, ListPage, SaleReturn } from "../domain/types";
+import type { Draft, ListQuery, ListPage, SaleReturn, VendorOutstanding } from "../domain/types";
 import type {
   BackupGate,
   CashSalesSummary,
@@ -23,13 +23,16 @@ import type {
   ExpenseSummary,
   InventoryAgingReport,
   NewDayClose,
-  NewPurchase,
+  CompleteInward,
+  InwardHeaderPatch,
+  InwardReceipt,
+  InwardVendor,
   NewSale,
   OutstandingReport,
   PaymentSummary,
-  Purchase,
   PurchaseCreated,
   PurchaseSummary,
+  ReceiveInward,
   Sale,
   SalePayment,
   SalesBreakdown,
@@ -38,6 +41,7 @@ import type {
   StockReport,
   TopCustomerRow,
   TopItemRow,
+  VendorInwardPreference,
 } from "./types";
 
 const isTauri = (): boolean =>
@@ -66,12 +70,24 @@ export const getSale = (id: number): Promise<Sale | null> =>
 export const listSalePayments = (saleId: number): Promise<SalePayment[]> =>
   isTauri() ? tauriInvoke<SalePayment[]>("cmd_list_sale_payments", { sale_id: saleId }) : Promise.resolve([]);
 // ----- Inward / purchases -----
-export const createInward = (req: NewPurchase): Promise<PurchaseCreated> =>
-  isTauri() ? tauriInvoke<PurchaseCreated>("cmd_create_inward", { req }) : Promise.resolve({ id: 0, purchase_number: "" });
+export const createInward = (req: ReceiveInward, draft_id: number) =>
+  tauriInvoke<PurchaseCreated>("cmd_create_inward", { req, draft_id });
+export const completeInward = (req: CompleteInward) =>
+  tauriInvoke<InwardReceipt>("cmd_complete_inward", { req });
+export const voidInward = (id: number, reason: string) =>
+  tauriInvoke<void>("cmd_void_inward", { id, reason });
+export const updateInwardHeader = (id: number, patch: InwardHeaderPatch) =>
+  tauriInvoke<InwardReceipt>("cmd_update_inward_header", { id, patch });
+export const reverseInwardPayment = (payment_id: number, reason: string) =>
+  tauriInvoke<VendorOutstanding>("cmd_reverse_vendor_payment", { payment_id, reason });
+export const vendorInwardPreference = (vendor_id: number) =>
+  tauriInvoke<VendorInwardPreference>("cmd_get_vendor_inward_pref", { vendor_id });
+export const listInwardVendors = (query?: string) =>
+  tauriInvoke<InwardVendor[]>("cmd_list_inward_vendors", { query: query?.trim() || null });
 export const lastCost = (itemId: number): Promise<number | null> =>
   isTauri() ? tauriInvoke<number | null>("cmd_last_cost", { item_id: itemId }) : Promise.resolve(null);
-export const getPurchase = (id: number): Promise<Purchase | null> =>
-  isTauri() ? tauriInvoke<Purchase | null>("cmd_get_purchase", { id }) : Promise.resolve(null);
+export const getPurchase = (id: number): Promise<InwardReceipt | null> =>
+  isTauri() ? tauriInvoke<InwardReceipt | null>("cmd_get_purchase", { id }) : Promise.resolve(null);
 export const saveDraft = (formType: string, dataJson: string): Promise<Draft> =>
   isTauri() ? tauriInvoke<Draft>("cmd_save_draft", { payload: { form_type: formType, data_json: dataJson } }) : Promise.resolve({ id: 0, user_id: 0, form_type: formType, data_json: dataJson, created_at: 0, updated_at: 0 });
 export const getDraft = (formType: string): Promise<Draft | null> =>
@@ -201,8 +217,8 @@ export async function salesPeriodSummary(fromDate?: string, toDate?: string): Pr
   return tauriInvoke<SalesPeriodSummary>("cmd_sales_period_summary", { from_date: fromDate, to_date: toDate });
 }
 
-export async function listPurchasesPaged(query: ListQuery): Promise<ListPage<Purchase>> {
-  return tauriInvoke<ListPage<Purchase>>("cmd_list_purchases_paged", { query });
+export async function listPurchasesPaged(query: ListQuery): Promise<ListPage<InwardReceipt>> {
+  return tauriInvoke<ListPage<InwardReceipt>>("cmd_list_purchases_paged", { query });
 }
 export async function purchasePeriodSummary(fromDate?: string, toDate?: string): Promise<PurchasePeriodSummary> {
   return tauriInvoke<PurchasePeriodSummary>("cmd_purchase_period_summary", { from_date: fromDate, to_date: toDate });

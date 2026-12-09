@@ -2,6 +2,7 @@
 // row badge AND the detail-page header badge so they always agree.
 
 import type { Sale } from "../types";
+import { saleNetTotal, type SaleTotals } from "./rates";
 
 export const KIND_LABEL: Record<Sale["status"], string> = { final: "Bill", fbill: "FBill", quotation: "Quotation", held: "Held" };
 
@@ -24,7 +25,7 @@ export interface SaleStatus {
  *  - final + 0 < paid < total  → "Partial"      (warning)
  *  - final + paid === 0       → "Due"          (danger)
  */
-export function saleStatus(s: Pick<Sale, "status" | "total" | "effective_paid">): SaleStatus {
+export function saleStatus(s: Pick<SaleTotals, "status" | "total" | "effective_paid" | "refund_total_paise" | "net_total_paise">): SaleStatus {
   if (s.status === "quotation") {
     return { text: "Quotation", variant: "info" };
   }
@@ -34,7 +35,7 @@ export function saleStatus(s: Pick<Sale, "status" | "total" | "effective_paid">)
   if (s.status === "held") {
     return { text: "Held", variant: "warning" };
   }
-  const balance = s.total - s.effective_paid;
+  const balance = saleNetTotal(s) - s.effective_paid;
   if (balance <= 0) {
     return { text: "Paid", variant: "success" };
   }

@@ -150,7 +150,8 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
     .filter((entry): entry is NavEntry & { alt: string } => entry.alt !== undefined)
     .sort((a, b) => ALT_ORDER.indexOf(a.alt) - ALT_ORDER.indexOf(b.alt));
 
-  const newAction = resolveNewAction(route, role);
+  const newAction = resolveNewAction(route, role) ?? (route.tab === "inward" && isStocker
+    ? { label: "New inward", href: routes.newInward, minRole: "stocker" } satisfies NewAction : null);
   const runNewAction = (action: NewAction | null) => {
     if (!action) return;
     if (action.href) onNavigate(action.href);
@@ -174,7 +175,7 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
         { key: "?", shift: true, label: "Toggle this cheatsheet" },
       ],
     },
-    {
+    ...(!isStocker ? [{
       title: "Sales Entry",
       items: [
         { key: "F2", label: "Scan item" },
@@ -182,12 +183,12 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
         { key: "F6", label: "New bill" },
         { key: "F9", label: "Save bill" },
       ],
-    },
+    }] : []),
     {
       title: "Inward",
       items: [
-        { key: "F2", label: "Scan item" },
-        { key: "F9", label: "Save inward" },
+        { key: "F2", label: "Find product group" },
+        { key: "F9", label: "Receive stock" },
       ],
     },
   ];

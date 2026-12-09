@@ -49,10 +49,8 @@ pub struct DailySalesReport {
 }
 
 /// Bills count on their bill date at their original value; a return counts
-/// on the return date, as Close Day does (`day_close.rs`). `create_sale_return`
-/// shrinks `sales.total` by the refund and `paid_amount` by its non-`balance`
-/// share, so the original bill is the current one plus its refunds. A
-/// `balance` refund pays nothing out: it lowers the credit, not a mode.
+/// on the return date, as Close Day does (`day_close.rs`). A `balance`
+/// refund pays nothing out: it lowers the credit, not a mode.
 pub fn daily_sales(
     db: &Db,
     from_date: &str,
@@ -66,14 +64,14 @@ pub fn daily_sales(
                                   WHERE srp.sale_return_id = sr.id AND srp.mode = 'balance'), 0) AS to_dues
                  FROM sale_returns sr JOIN sales s ON s.id = sr.sale_id
                  WHERE s.status = 'final'
-             ),
-             per_sale AS (SELECT sale_id, SUM(refund) AS refund, SUM(to_dues) AS to_dues FROM r GROUP BY sale_id)
+             )
              SELECT day, SUM(bills), SUM(gross), SUM(discount), SUM(credit) FROM (
                  SELECT s.date AS day, 1 AS bills,
-                        s.total + COALESCE(ps.refund, 0) AS gross,
-                        s.bill_discount AS discount,
-                        s.total - s.paid_amount + COALESCE(ps.to_dues, 0) AS credit
-                 FROM sales s LEFT JOIN per_sale ps ON ps.sale_id = s.id
+                        s.total AS gross,
+                        s.bill_discount + COALESCE((SELECT SUM(MIN(si.gross_paise,si.line_discount_paise))
+                          FROM sale_items si WHERE si.sale_id=s.id),0) AS discount,
+                        s.total - COALESCE((SELECT SUM(sp.amount_paise) FROM sale_payments sp WHERE sp.sale_id=s.id),0) AS credit
+                 FROM sales s
                  WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
                  UNION ALL
                  SELECT date, 0, -refund, 0, -to_dues FROM r WHERE date BETWEEN ?1 AND ?2
@@ -145,6 +143,7 @@ pub fn daily_sales(
 #[derive(Debug, Clone, Serialize)]
 pub struct StockRow {
     pub item_id: i64,
+    pub group_id: i64,
     pub sku_code: String,
     pub name: String,
     pub location_id: i64,
@@ -157,11 +156,24 @@ pub struct StockRow {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StockGroupRow {
-    pub group: String, // brand or category
+    pub group_id: i64,
+    pub group: String,
+    pub unit: String,
     pub total_qty: f64,
     pub total_retail_value: i64,
+    pub unknown_retail_items: i64,
+    pub variations: Vec<StockVariationRow>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct StockVariationRow {
+    pub item_id: i64,
+    pub sku_code: String,
+    pub name: String,
+    pub unit: String,
+    pub total_qty: f64,
+    pub total_retail_value: Option<i64>,
+}
 #[derive(Debug, Clone, Serialize)]
 pub struct StockReport {
     pub by_location: Vec<StockRow>,
@@ -172,23 +184,56 @@ pub struct StockReport {
 /// `cmd_stock_group_summary`. ~50 rows; the dashboard wants only this, not the
 /// per-(item, location) ledger `stock_report` also carries.
 fn stock_groups_query(c: &rusqlite::Connection) -> Result<Vec<StockGroupRow>, ReportsError> {
-    let mut stmt = c.prepare(
-        "SELECT COALESCE(NULLIF(b.name, ''), NULLIF(i.category, ''), '(uncategorised)') AS grp,
-                COALESCE(SUM(sb.qty), 0) AS qty,
-                COALESCE(CAST(SUM(sb.qty * i.retail_price_paise) AS INTEGER), 0) AS value
-         FROM stock_balances sb
-         JOIN items i ON i.id = sb.item_id
-         LEFT JOIN brands b ON b.id = i.brand_id
-         GROUP BY grp ORDER BY grp",
-    )?;
+    let mut stmt = c.prepare(&format!(
+        "SELECT g.id,g.name,u.code,i.id,i.sku_code,i.variation_label,SUM(sb.qty),
+                CASE WHEN NOT i.is_unpriced THEN COALESCE(i.retail_rate_override_milli,{axis},g.retail_rate_milli) END
+         FROM stock_balances sb JOIN items i ON i.id=sb.item_id JOIN item_groups g ON g.id=i.group_id
+         JOIN units u ON u.id=g.stock_unit_id GROUP BY i.id ORDER BY g.name,g.id,i.variation_label,i.id",
+        axis=super::item_groups::AXIS_RATE,
+    ))?;
     let rows = stmt.query_map([], |r| {
-        Ok(StockGroupRow {
-            group: r.get(0)?,
-            total_qty: r.get::<_, f64>(1)?,
-            total_retail_value: r.get::<_, i64>(2)?,
-        })
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, f64>(6)?,
+            r.get::<_, Option<i64>>(7)?,
+        ))
     })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut groups: Vec<StockGroupRow> = Vec::new();
+    for row in rows {
+        let (id, name, unit, item_id, sku_code, variation, qty, rate) = row?;
+        if groups.last().map(|g| g.group_id) != Some(id) {
+            groups.push(StockGroupRow {
+                group_id: id,
+                group: name,
+                unit: unit.clone(),
+                total_qty: 0.0,
+                total_retail_value: 0,
+                unknown_retail_items: 0,
+                variations: Vec::new(),
+            });
+        }
+        let Some(group) = groups.last_mut() else {
+            continue;
+        };
+        let value = rate.map(|r| (qty * r as f64 / 1000.0).round() as i64);
+        group.total_qty += qty;
+        group.total_retail_value += value.unwrap_or(0);
+        group.unknown_retail_items += i64::from(value.is_none() && qty != 0.0);
+        group.variations.push(StockVariationRow {
+            item_id,
+            sku_code,
+            name: variation,
+            unit,
+            total_qty: qty,
+            total_retail_value: value,
+        });
+    }
+    Ok(groups)
 }
 
 pub fn stock_groups(db: &Db) -> Result<Vec<StockGroupRow>, ReportsError> {
@@ -200,18 +245,21 @@ pub fn stock_report(db: &Db) -> Result<StockReport, ReportsError> {
         let mut by_location: Vec<StockRow> = Vec::new();
         {
             let mut stmt = c.prepare(
-                "SELECT sb.item_id, i.sku_code, COALESCE(b.name || ' · ' || i.name, i.name), sb.location_id, l.name, sb.qty,
-                        i.min_stock, COALESCE(su.code, 'pcs')
+                "SELECT sb.item_id, i.sku_code,
+                        COALESCE(b.name || ' · ', '') || g.name || CASE WHEN i.is_default_variation THEN '' ELSE ' · ' || i.variation_label END,
+                        sb.location_id, l.name, sb.qty,i.min_stock*COALESCE(i.measure,1),su.code,g.id
                  FROM stock_balances sb
                  JOIN items i ON i.id = sb.item_id
-                 LEFT JOIN brands b ON b.id = i.brand_id
+                 JOIN item_groups g ON g.id=i.group_id
+                 LEFT JOIN brands b ON b.id = g.brand_id
                  JOIN locations l ON l.id = sb.location_id
-                 LEFT JOIN sale_units su ON su.id = i.sell_unit_id
-                 ORDER BY COALESCE(b.name || ' · ' || i.name, i.name), l.name",
+                 JOIN units su ON su.id = g.stock_unit_id
+                 ORDER BY 3, l.name",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(StockRow {
                     item_id: r.get(0)?,
+                    group_id: r.get(8)?,
                     sku_code: r.get(1)?,
                     name: r.get(2)?,
                     location_id: r.get(3)?,
@@ -398,7 +446,7 @@ pub fn cmd_stock_group_summary(state: tauri::State<'_, AppState>) -> AppResult<V
 #[derive(Debug, Clone, Serialize)]
 pub struct BrandSalesRow {
     pub brand: String,
-    pub total_qty: f64,
+    pub total_qty: Option<f64>,
     pub total_value: i64,
 }
 
@@ -413,12 +461,53 @@ pub struct CustomerTypeSalesRow {
 pub struct SalesBreakdown {
     pub by_brand: Vec<BrandSalesRow>,
     pub by_customer_type: Vec<CustomerTypeSalesRow>,
+    pub by_group: Vec<SalesGroupRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin: Option<SalesMargin>,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SalesGroupRow {
+    pub group_id: Option<i64>,
+    pub group: String,
+    pub unit: Option<String>,
+    pub total_qty: Option<f64>,
+    pub total_value: i64,
+    pub variations: Vec<TopItemRow>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SalesMargin {
+    pub unknown_cost_lines: i64,
+    pub unknown_cost_net_paise: i64,
+    pub known_cost_paise: i64,
+    pub known_cost_net_paise: i64,
+}
+
+pub(super) const SALE_LINE_EVENTS: &str = "WITH line_events AS (
+    SELECT si.id line_id,si.item_id,si.basis_unit_id,si.basis_unit_code,
+           si.basis_qty qty,si.net_paise value FROM sale_items si JOIN sales s ON s.id=si.sale_id
+     WHERE s.status='final' AND s.date BETWEEN ?1 AND ?2
+    UNION ALL
+    SELECT si.id,si.item_id,rl.basis_unit_id,rl.basis_unit_code,-rl.basis_qty,-rl.refund_total_paise
+      FROM sale_return_lines rl JOIN sale_returns sr ON sr.id=rl.sale_return_id
+      JOIN sales s ON s.id=sr.sale_id JOIN sale_items si ON si.id=rl.sale_item_id
+     WHERE s.status='final' AND sr.date BETWEEN ?1 AND ?2
+)";
 
 pub fn sales_breakdown(
     db: &Db,
     from_date: &str,
     to_date: &str,
+) -> Result<SalesBreakdown, ReportsError> {
+    sales_breakdown_for(db, from_date, to_date, false)
+}
+
+fn sales_breakdown_for(
+    db: &Db,
+    from_date: &str,
+    to_date: &str,
+    owner: bool,
 ) -> Result<SalesBreakdown, ReportsError> {
     db.with_conn(|c| -> Result<SalesBreakdown, ReportsError> {
         let by_brand = {
@@ -432,29 +521,18 @@ pub fn sales_breakdown(
             // column) shadows the alias — collapsing every brand into one row.
             // A returned line comes off on the return date, as in `daily_sales`.
             // Unverified legacy amounts cannot be attributed to a brand.
-            let mut stmt = c.prepare(
-                "SELECT COALESCE(NULLIF(b.name, ''), 'Unbranded') AS brand,
-                        COALESCE(SUM(x.qty), 0) AS total_qty,
-                        CAST(COALESCE(SUM(x.value), 0) AS INTEGER) AS total_value
-                 FROM (
-                     SELECT si.item_id, si.qty,
-                            MAX(0, CAST(ROUND(si.qty * si.price) AS INTEGER) - si.line_discount) AS value
-                     FROM sale_items si
-                     JOIN sales s ON s.id = si.sale_id
-                     WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
-                     UNION ALL
-                      SELECT si.item_id, -rl.qty, -rl.refund_line_paise
-                     FROM sale_return_lines rl
-                     JOIN sale_returns sr ON sr.id = rl.sale_return_id
-                     JOIN sales s ON s.id = sr.sale_id
-                     JOIN sale_items si ON si.id = rl.sale_item_id
-                     WHERE s.status = 'final' AND sr.date BETWEEN ?1 AND ?2
-                 ) x
+            let mut stmt = c.prepare(&format!(
+                "{SALE_LINE_EVENTS}
+                 SELECT COALESCE(NULLIF(b.name, ''), 'Unbranded') AS brand,
+                        CASE WHEN COUNT(DISTINCT x.basis_unit_id)=1 THEN SUM(x.qty) END AS total_qty,
+                        SUM(x.value) AS total_value
+                 FROM line_events x
                  LEFT JOIN items i ON i.id = x.item_id
-                 LEFT JOIN brands b ON b.id = i.brand_id
-                 GROUP BY COALESCE(NULLIF(b.name, ''), 'Unbranded')
+                 LEFT JOIN item_groups g ON g.id=i.group_id
+                 LEFT JOIN brands b ON b.id = g.brand_id
+                 GROUP BY b.id, brand
                  ORDER BY total_value DESC, brand",
-            )?;
+            ))?;
             let rows = stmt.query_map(params![from_date, to_date], |r| {
                 Ok(BrandSalesRow {
                     brand: r.get(0)?,
@@ -466,17 +544,13 @@ pub fn sales_breakdown(
         };
 
         let by_customer_type = {
-            // The `daily_sales` rule, so the types add up to its net sales: a
-            // bill at its original value (`create_sale_return` shrinks
-            // `s.total` in place) on its date, a return on the return date.
+            // Bills and returns contribute on their respective accounting dates.
             let mut stmt = c.prepare(
                 "SELECT COALESCE(NULLIF(t.name, ''), 'Walk-in') AS type_name,
                         SUM(x.bills) AS bill_count,
                         CAST(COALESCE(SUM(x.value), 0) AS INTEGER) AS total_value
                  FROM (
-                     SELECT s.customer_id, 1 AS bills,
-                            s.total + COALESCE((SELECT SUM(sr.refund_total_paise) FROM sale_returns sr
-                                                WHERE sr.sale_id = s.id), 0) AS value
+                     SELECT s.customer_id, 1 AS bills, s.total AS value
                      FROM sales s
                      WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
                      UNION ALL
@@ -500,9 +574,13 @@ pub fn sales_breakdown(
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
+        let by_group = sale_groups(c,from_date,to_date)?;
+        let margin = owner.then(|| sales_margin(c,from_date,to_date)).transpose()?;
         Ok(SalesBreakdown {
             by_brand,
             by_customer_type,
+            by_group,
+            margin,
         })
     })
 }
@@ -513,13 +591,115 @@ pub fn cmd_sales_breakdown(
     from_date: String,
     to_date: String,
 ) -> AppResult<SalesBreakdown> {
-    ipc_auth::authorize_err("cmd_sales_breakdown", state.inner())?;
+    let user = crate::session::require_auth("cmd_sales_breakdown", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    Ok(sales_breakdown(db, &from_date, &to_date)?)
+    Ok(sales_breakdown_for(
+        db,
+        &from_date,
+        &to_date,
+        user.is_owner(),
+    )?)
+}
+
+fn sale_groups(
+    c: &rusqlite::Connection,
+    from: &str,
+    to: &str,
+) -> Result<Vec<SalesGroupRow>, ReportsError> {
+    let mut stmt=c.prepare(&format!("{SALE_LINE_EVENTS}
+        SELECT g.id,COALESCE(g.name,'Non-inventory'),x.basis_unit_id,MIN(x.basis_unit_code),i.id,
+               COALESCE(i.variation_label,''),SUM(x.qty),SUM(x.value)
+        FROM line_events x LEFT JOIN items i ON i.id=x.item_id LEFT JOIN item_groups g ON g.id=i.group_id
+        GROUP BY g.id,x.basis_unit_id,i.id ORDER BY g.name,g.id,x.basis_unit_id,i.variation_label,i.id"))?;
+    let mut rows = stmt.query(params![from, to])?;
+    let mut groups: Vec<SalesGroupRow> = Vec::new();
+    let mut last_key = None;
+    while let Some(r) = rows.next()? {
+        let id = r.get::<_, Option<i64>>(0)?;
+        let unit_id = r.get::<_, i64>(2)?;
+        let key = (id, unit_id);
+        if last_key != Some(key) {
+            groups.push(SalesGroupRow {
+                group_id: id,
+                group: r.get(1)?,
+                unit: Some(r.get(3)?),
+                total_qty: Some(0.0),
+                total_value: 0,
+                variations: Vec::new(),
+            });
+            last_key = Some(key);
+        }
+        if let Some(g) = groups.last_mut() {
+            let qty = r.get::<_, f64>(6)?;
+            let val = r.get::<_, i64>(7)?;
+            g.total_qty = g.total_qty.map(|q| q + qty);
+            g.total_value += val;
+            if let Some(item_id) = r.get(4)? {
+                g.variations.push(TopItemRow {
+                    item_id,
+                    name: r.get(5)?,
+                    total_qty: qty,
+                    total_value: val,
+                });
+            }
+        }
+    }
+    Ok(groups)
+}
+
+fn sales_margin(
+    c: &rusqlite::Connection,
+    from: &str,
+    to: &str,
+) -> Result<SalesMargin, ReportsError> {
+    use crate::commands::sales::{pricing::qty_milli, return_sale::prorate};
+    let mut stmt=c.prepare(&format!("{SALE_LINE_EVENTS},
+       returned AS (
+          SELECT rl.sale_item_id,rl.basis_qty,sr.date,
+            COALESCE(SUM(CAST(round(rl.basis_qty*1000) AS INTEGER)) OVER
+              (PARTITION BY rl.sale_item_id ORDER BY rl.id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) prior
+          FROM sale_return_lines rl JOIN sale_returns sr ON sr.id=rl.sale_return_id
+          WHERE EXISTS(SELECT 1 FROM line_events x WHERE x.line_id=rl.sale_item_id)
+       )
+       SELECT si.id,si.basis_qty,si.cost_total_paise,totals.net,
+          CASE WHEN s.date BETWEEN ?1 AND ?2 THEN si.cost_total_paise ELSE 0 END,
+          r.basis_qty,r.prior
+       FROM (SELECT line_id,SUM(value) net FROM line_events GROUP BY line_id) totals
+       JOIN sale_items si ON si.id=totals.line_id JOIN sales s ON s.id=si.sale_id
+       LEFT JOIN returned r ON r.sale_item_id=si.id AND r.date BETWEEN ?1 AND ?2
+       ORDER BY si.id"))?;
+    let mut rows = stmt.query(params![from, to])?;
+    let mut margin = SalesMargin::default();
+    let mut seen = None;
+    while let Some(r) = rows.next()? {
+        let id = r.get::<_, i64>(0)?;
+        let sold = qty_milli(r.get(1)?).unwrap_or(0);
+        let cost = r.get::<_, Option<i64>>(2)?;
+        if seen != Some(id) {
+            let net = r.get::<_, i64>(3)?;
+            if cost.is_some() && sold > 0 {
+                margin.known_cost_net_paise += net;
+                margin.known_cost_paise += r.get::<_, Option<i64>>(4)?.unwrap_or(0);
+            } else {
+                margin.unknown_cost_lines += 1;
+                margin.unknown_cost_net_paise += net;
+            }
+            seen = Some(id);
+        }
+        if let (Some(cost), Some(qty), Some(prior)) = (
+            cost,
+            r.get::<_, Option<f64>>(5)?,
+            r.get::<_, Option<i64>>(6)?,
+        ) {
+            let through = prior + qty_milli(qty).unwrap_or(0);
+            margin.known_cost_paise -= prorate(cost, through, sold) - prorate(cost, prior, sold);
+        }
+    }
+    Ok(margin)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -559,10 +739,11 @@ pub fn purchase_summary(
         let from_ms = date_to_ms(from_date);
         let to_ms = date_to_ms(to_date).saturating_add(86_400_000);
         let mut stmt = c.prepare(
-            "SELECT date(bill_date/1000, 'unixepoch', 'localtime') AS day,
+            "SELECT date(COALESCE(bill_date,received_at)/1000, 'unixepoch', 'localtime') AS day,
                     COALESCE(SUM(total_paise), 0) AS total
              FROM purchases
-             WHERE bill_date >= ?1 AND bill_date < ?2
+             WHERE status='finalized' AND receipt_kind='purchase'
+               AND COALESCE(bill_date,received_at) >= ?1 AND COALESCE(bill_date,received_at) < ?2
              GROUP BY day ORDER BY day ASC",
         )?;
         let rows = stmt.query_map(params![from_ms, to_ms], |r| {
@@ -598,6 +779,93 @@ pub fn cmd_purchase_summary(
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     Ok(purchase_summary(db, &from_date, &to_date)?)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PhysicalReceiptRow {
+    pub purchase_id: i64,
+    pub purchase_number: String,
+    pub group_id: i64,
+    pub group_name: String,
+    pub item_id: i64,
+    pub variation_label: String,
+    pub location_id: i64,
+    pub location_name: String,
+    pub basis_unit_id: i64,
+    pub basis_unit_code: String,
+    pub basis_unit_label: String,
+    /// Positive for receipts, negative for reversal movements.
+    pub basis_qty: f64,
+    pub movement_kind: &'static str,
+    pub created_at: i64,
+}
+
+pub fn physical_receipt_report(
+    db: &Db,
+    from: &str,
+    to: &str,
+) -> AppResult<Vec<PhysicalReceiptRow>> {
+    let date = |s: &str| {
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .ok()
+            .filter(|d| d.format("%Y-%m-%d").to_string() == s)
+    };
+    if !matches!((date(from),date(to)),(Some(a),Some(b)) if a<=b) {
+        return Err(AppError::Validation(
+            "Choose a valid report date range".into(),
+        ));
+    }
+    db.with_raw(|c| {
+        let result = (|| -> rusqlite::Result<Vec<_>> {
+            let mut stmt=c.prepare(
+                "WITH movements AS (
+                     SELECT p.id purchase_id,p.location_id,pi.item_id,pi.basis_unit_id,pi.basis_unit_code,
+                            pi.basis_unit_label,pi.basis_qty,0 reversed,p.received_at at
+                       FROM purchase_items pi JOIN purchases p ON p.id=pi.purchase_id
+                      WHERE p.received_at IS NOT NULL
+                     UNION ALL
+                     SELECT p.id,sm.location_id,sm.item_id,sm.basis_unit_id,pi.basis_unit_code,
+                            pi.basis_unit_label,sm.qty,1,sm.created_at
+                       FROM stock_movements sm JOIN purchases p ON p.id=sm.ref_id
+                       JOIN purchase_items pi ON pi.purchase_id=p.id AND pi.item_id=sm.item_id
+                      WHERE sm.ref_kind='purchase' AND sm.qty<0 AND p.status='cancelled'
+                            AND sm.created_at=p.voided_at AND sm.basis_unit_id=pi.basis_unit_id
+                )
+                SELECT m.purchase_id,p.purchase_number,g.id,g.name,m.item_id,i.variation_label,m.location_id,l.name,
+                       m.basis_unit_id,m.basis_unit_code,m.basis_unit_label,m.basis_qty,m.reversed,m.at
+                  FROM movements m JOIN purchases p ON p.id=m.purchase_id JOIN locations l ON l.id=m.location_id
+                  JOIN items i ON i.id=m.item_id JOIN item_groups g ON g.id=i.group_id
+                 WHERE date(m.at/1000.0,'unixepoch','localtime') BETWEEN ?1 AND ?2
+                 ORDER BY m.at,m.purchase_id,m.reversed,m.item_id",
+            )?;
+            let rows=stmt.query_map(params![from,to],|r| Ok(PhysicalReceiptRow{
+                purchase_id:r.get(0)?,purchase_number:r.get(1)?,group_id:r.get(2)?,group_name:r.get(3)?,
+                item_id:r.get(4)?,variation_label:r.get(5)?,location_id:r.get(6)?,location_name:r.get(7)?,
+                basis_unit_id:r.get(8)?,basis_unit_code:r.get(9)?,basis_unit_label:r.get(10)?,basis_qty:r.get(11)?,
+                movement_kind:if r.get::<_,bool>(12)? {"reversal"} else {"receipt"},created_at:r.get(13)?,
+            }))?;
+            rows.collect()
+        })();
+        result.map_err(|_|AppError::Internal("Could not load the physical receipt report".into()))
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn cmd_physical_receipt_report(
+    state: tauri::State<'_, AppState>,
+    from_date: String,
+    to_date: String,
+) -> AppResult<Vec<PhysicalReceiptRow>> {
+    crate::session::require_auth("cmd_physical_receipt_report", state.inner())?;
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
+    physical_receipt_report(
+        guard.as_ref().ok_or(AppError::NotUnlocked)?,
+        &from_date,
+        &to_date,
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -656,23 +924,15 @@ pub fn top_items_sold(
     limit: i64,
 ) -> Result<Vec<TopItemRow>, ReportsError> {
     db.with_conn(|c| -> Result<Vec<TopItemRow>, ReportsError> {
-        let mut stmt = c.prepare(
-            // Net line value, matching `sales::line_value`: round(qty × price)
-            // less the line discount, floored at zero. The gross form ranked
-            // discounted lines by money that was never billed.
-            "SELECT si.item_id, COALESCE(b.name || ' · ' || i.name, i.name), SUM(si.qty) AS total_qty,
-                    CAST(SUM(MAX(0, CAST(ROUND(si.qty * si.price) AS INTEGER) - si.line_discount)) AS INTEGER) AS total_value
-             FROM sale_items si
-             JOIN sales s ON s.id = si.sale_id
-             JOIN items i ON i.id = si.item_id
-             LEFT JOIN brands b ON b.id = i.brand_id
-             WHERE s.status = 'final'
-               AND si.item_id IS NOT NULL
-               AND date(s.date) BETWEEN ?1 AND ?2
-             GROUP BY si.item_id
-             ORDER BY total_qty DESC
-             LIMIT ?3",
-        )?;
+        let mut stmt = c.prepare(&format!(
+            "{SALE_LINE_EVENTS}
+             SELECT i.id,COALESCE(b.name || ' · ', '') || g.name ||
+                     CASE WHEN i.is_default_variation THEN '' ELSE ' · ' || i.variation_label END,
+                    SUM(x.qty),SUM(x.value)
+             FROM line_events x JOIN items i ON i.id=x.item_id JOIN item_groups g ON g.id=i.group_id
+             LEFT JOIN brands b ON b.id=g.brand_id GROUP BY i.id
+             ORDER BY SUM(x.value) DESC,i.id LIMIT ?3",
+        ))?;
         let rows = stmt.query_map(params![from_date, to_date, limit], |r| {
             Ok(TopItemRow {
                 item_id: r.get(0)?,
@@ -717,12 +977,13 @@ pub fn top_customers(
 ) -> Result<Vec<TopCustomerRow>, ReportsError> {
     db.with_conn(|c| -> Result<Vec<TopCustomerRow>, ReportsError> {
         let mut stmt = c.prepare(
-            "SELECT s.customer_id, COALESCE(c.name, 'Walk-in') AS name,
-                    CAST(SUM(s.total) AS INTEGER) AS total_value, COUNT(*) AS bill_count
-             FROM sales s
-             LEFT JOIN customers c ON c.id = s.customer_id
-             WHERE s.status = 'final' AND date(s.date) BETWEEN ?1 AND ?2
-             GROUP BY s.customer_id
+            "SELECT x.customer_id, COALESCE(c.name, 'Walk-in') AS name,
+                    SUM(x.value) AS total_value,SUM(x.bills) AS bill_count
+             FROM (SELECT customer_id,total value,1 bills FROM sales WHERE status='final' AND date BETWEEN ?1 AND ?2
+                   UNION ALL SELECT s.customer_id,-r.refund_total_paise,0 FROM sale_returns r JOIN sales s ON s.id=r.sale_id
+                        WHERE s.status='final' AND r.date BETWEEN ?1 AND ?2) x
+             LEFT JOIN customers c ON c.id=x.customer_id
+             GROUP BY x.customer_id
              ORDER BY total_value DESC
              LIMIT ?3",
         )?;
@@ -764,15 +1025,18 @@ pub fn top_items_purchased(
         let from_ms = date_to_ms(from_date);
         let to_ms = date_to_ms(to_date).saturating_add(86_400_000);
         let mut stmt = c.prepare(
-            "SELECT pi.item_id, COALESCE(b.name || ' · ' || i.name, i.name), SUM(pi.qty) AS total_qty,
-                    CAST(SUM(pi.line_total_paise) AS INTEGER) AS total_value
+            "SELECT pi.item_id, COALESCE(b.name || ' · ', '') || g.name ||
+                     CASE WHEN i.is_default_variation THEN '' ELSE ' · ' || i.variation_label END,
+                    SUM(pi.basis_qty) AS total_qty, SUM(pi.net_paise) AS total_value
              FROM purchase_items pi
              JOIN purchases p ON p.id = pi.purchase_id
              JOIN items i ON i.id = pi.item_id
-             LEFT JOIN brands b ON b.id = i.brand_id
-             WHERE p.bill_date >= ?1 AND p.bill_date < ?2
+             JOIN item_groups g ON g.id=i.group_id
+             LEFT JOIN brands b ON b.id = g.brand_id
+             WHERE p.status='finalized' AND p.receipt_kind='purchase' AND pi.cost_known
+               AND COALESCE(p.bill_date,p.received_at) >= ?1 AND COALESCE(p.bill_date,p.received_at) < ?2
              GROUP BY pi.item_id
-             ORDER BY total_qty DESC
+             ORDER BY total_value DESC,pi.item_id
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![from_ms, to_ms, limit], |r| {
@@ -824,7 +1088,8 @@ pub fn top_vendors(
                     CAST(SUM(p.total_paise) AS INTEGER) AS total_value
              FROM purchases p
              LEFT JOIN vendors v ON v.id = p.vendor_id
-             WHERE p.bill_date >= ?1 AND p.bill_date < ?2
+             WHERE p.status='finalized' AND p.receipt_kind='purchase'
+               AND COALESCE(p.bill_date,p.received_at) >= ?1 AND COALESCE(p.bill_date,p.received_at) < ?2
              GROUP BY p.vendor_id
              ORDER BY total_value DESC
              LIMIT ?3",
@@ -863,7 +1128,10 @@ pub struct StockHealthSummary {
     pub low_count: i64,
     pub zero_count: i64,
     pub negative_count: i64,
-    pub retail_value_paise: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retail_value_paise: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_retail_items: Option<i64>,
 }
 
 /// The "low stock" bucket over a quantity and a min-stock SQL expression;
@@ -880,7 +1148,17 @@ pub fn stock_reorder_sql(qty: &str, min: &str) -> String {
 }
 
 pub fn stock_health_summary(db: &Db) -> Result<StockHealthSummary, ReportsError> {
+    stock_health_for(db, true)
+}
+
+fn stock_health_for(db: &Db, owner: bool) -> Result<StockHealthSummary, ReportsError> {
     let low = stock_low_sql("total_qty", "min_stock");
+    let retail = if owner {
+        format!("CASE WHEN NOT i.is_unpriced THEN COALESCE(i.retail_rate_override_milli,{},g.retail_rate_milli) END",
+            super::item_groups::AXIS_RATE)
+    } else {
+        "NULL".into()
+    };
     db.with_conn(|c| -> Result<StockHealthSummary, ReportsError> {
         let row = c.query_row(
             &format!("SELECT
@@ -889,17 +1167,18 @@ pub fn stock_health_summary(db: &Db) -> Result<StockHealthSummary, ReportsError>
                 COALESCE(SUM(CASE WHEN {low} THEN 1 ELSE 0 END), 0) AS low_count,
                 COALESCE(SUM(CASE WHEN total_qty = 0 THEN 1 ELSE 0 END), 0) AS zero_count,
                 COALESCE(SUM(CASE WHEN total_qty < 0 THEN 1 ELSE 0 END), 0) AS negative_count,
-                -- Negative rows count too, so this matches the stock-by-group totals.
-                CAST(COALESCE(SUM(total_qty * retail_price_paise), 0) AS INTEGER) AS retail_value_paise
+                CASE WHEN ?1 THEN COALESCE(SUM(CAST(ROUND(total_qty * retail_milli / 1000.0) AS INTEGER)),0) END,
+                CASE WHEN ?1 THEN COUNT(CASE WHEN retail_milli IS NULL AND total_qty<>0 THEN 1 END) END
              FROM (
-                SELECT i.id, i.min_stock, i.retail_price_paise,
+                SELECT i.id, i.min_stock*COALESCE(i.measure,1) AS min_stock, {retail} AS retail_milli,
                        COALESCE(SUM(sb.qty), 0) AS total_qty
                 FROM items i
+                JOIN item_groups g ON g.id=i.group_id
                 LEFT JOIN stock_balances sb ON sb.item_id = i.id
-                WHERE i.is_active = 1
+                WHERE i.is_active AND g.is_active
                 GROUP BY i.id
              )"),
-            [],
+            [owner],
             |r| {
                 Ok(StockHealthSummary {
                     total_active_items: r.get(0)?,
@@ -908,6 +1187,7 @@ pub fn stock_health_summary(db: &Db) -> Result<StockHealthSummary, ReportsError>
                     zero_count: r.get(3)?,
                     negative_count: r.get(4)?,
                     retail_value_paise: r.get(5)?,
+                    unknown_retail_items: r.get(6)?,
                 })
             },
         )?;
@@ -919,13 +1199,13 @@ pub fn stock_health_summary(db: &Db) -> Result<StockHealthSummary, ReportsError>
 pub fn cmd_stock_health_summary(
     state: tauri::State<'_, AppState>,
 ) -> AppResult<StockHealthSummary> {
-    ipc_auth::authorize_err("cmd_stock_health_summary", state.inner())?;
+    let user = crate::session::require_auth("cmd_stock_health_summary", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    Ok(stock_health_summary(db)?)
+    Ok(stock_health_for(db, user.is_owner())?)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -945,16 +1225,19 @@ pub fn dead_stock(db: &Db, days_idle: i64) -> Result<Vec<DeadStockRow>, ReportsE
         let mut stmt = c.prepare(
             // Last sale as a subquery: joining the movements would repeat each
             // stock_balances row once per sale and inflate SUM(sb.qty).
-            "SELECT i.id, COALESCE(b.name || ' · ' || i.name, i.name), COALESCE(SUM(sb.qty), 0) AS current_qty,
+            "SELECT i.id,COALESCE(b.name || ' · ', '') || g.name ||
+                     CASE WHEN i.is_default_variation THEN '' ELSE ' · ' || i.variation_label END,
+                    COALESCE(SUM(sb.qty), 0) AS current_qty,
                     (SELECT MAX(sm.created_at) FROM stock_movements sm
                      WHERE sm.item_id = i.id AND sm.ref_kind = 'sale') AS last_sale_ms
              FROM items i
-             LEFT JOIN brands b ON b.id = i.brand_id
+             JOIN item_groups g ON g.id=i.group_id
+             LEFT JOIN brands b ON b.id = g.brand_id
              LEFT JOIN stock_balances sb ON sb.item_id = i.id
-             WHERE i.is_active = 1 AND i.created_at <= ?1
+             WHERE i.is_active AND g.is_active AND i.created_at <= ?1
              GROUP BY i.id
              HAVING current_qty > 0 AND (last_sale_ms IS NULL OR last_sale_ms < ?1)
-             ORDER BY COALESCE(b.name || ' · ' || i.name, i.name)
+             ORDER BY 2
              LIMIT 50",
         )?;
         let rows = stmt.query_map(params![threshold_ms], |r| {
@@ -1052,7 +1335,7 @@ pub fn payment_summary(
         )?;
         let paid: i64 = c.query_row(
             "SELECT COALESCE(SUM(amount_paise), 0) FROM vendor_payments
-                 WHERE created_at >= ?1 AND created_at < ?2",
+                 WHERE reversed_at IS NULL AND created_at >= ?1 AND created_at < ?2",
             params![from_ms, to_ms],
             |r| r.get(0),
         )?;
@@ -1171,22 +1454,27 @@ pub fn cmd_comparison_metrics(
 #[derive(Debug, Clone, Serialize)]
 pub struct InventoryTurnoverReport {
     pub stock_value_paise: i64,
+    pub unknown_cost_items: i64,
 }
 
 pub fn inventory_turnover(db: &Db) -> Result<InventoryTurnoverReport, ReportsError> {
     db.with_conn(|c| -> Result<InventoryTurnoverReport, ReportsError> {
-        let val: i64 = c.query_row(
+        let (val,unknown): (i64,i64) = c.query_row(
             // No `qty > 0` filter: dropping negative rows inflates the value
             // exactly when the ledger is broken, and makes this disagree with
             // `stock_report.by_group`, which sums every row.
-            "SELECT CAST(COALESCE(SUM(sb.qty * i.cost_paise), 0) AS INTEGER)
-             FROM stock_balances sb
-             JOIN items i ON sb.item_id = i.id",
+            "SELECT COALESCE(SUM(CAST(ROUND(qty * cost / 1000.0) AS INTEGER)),0),
+                    COUNT(CASE WHEN qty<>0 AND cost IS NULL THEN 1 END)
+             FROM (SELECT SUM(sb.qty) qty,COALESCE(i.cost_rate_override_milli,
+                     CASE WHEN NOT i.is_unpriced THEN g.cost_rate_milli END) AS cost
+                   FROM stock_balances sb JOIN items i ON sb.item_id=i.id JOIN item_groups g ON g.id=i.group_id
+                   GROUP BY i.id)",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?,r.get(1)?)),
         )?;
         Ok(InventoryTurnoverReport {
             stock_value_paise: val,
+            unknown_cost_items: unknown,
         })
     })
 }
@@ -1227,7 +1515,7 @@ pub fn receivable_aging(db: &Db) -> Result<ReceivableAgingReport, ReportsError> 
             SELECT {outstanding} AS outstanding,
                    (SELECT MIN(s2.date)
                     FROM sales s2 JOIN bill_paid bp ON bp.sale_id = s2.id
-                    WHERE s2.customer_id = c.id AND s2.status = 'final' AND s2.total > bp.paid)
+                    WHERE s2.customer_id = c.id AND bp.net_total > bp.paid)
                        AS oldest_unpaid_date
             FROM customers c
         ),
@@ -1291,15 +1579,19 @@ mod tests {
                 "INSERT INTO brands (name, is_active, created_at, updated_at) VALUES ('AsianPaints',1,0,0)",
                 [],
             )?;
-            c.execute(
-                "INSERT INTO items (sku_code, barcode, name, brand_id, category, unit_code, unit_label, units_per_pack, retail_price_paise, cost_paise, is_active, sell_unit, sell_unit_id, min_stock, created_at, updated_at)
-                 VALUES ('SK001','111','Red 4L',(SELECT id FROM brands WHERE name='AsianPaints' LIMIT 1),'Interior','L','Liter',1,10000,5000,1,'pcs',NULL,2,0,0)",
-                [],
-            )?;
-            c.execute(
-                "INSERT INTO items (sku_code, barcode, name, brand_id, category, unit_code, unit_label, units_per_pack, retail_price_paise, cost_paise, is_active, sell_unit, sell_unit_id, min_stock, created_at, updated_at)
-                 VALUES ('SK002','222','Blue 4L',(SELECT id FROM brands WHERE name='AsianPaints' LIMIT 1),'Interior','L','Liter',1,15000,8000,1,'pcs',NULL,2,0,0)",
-                [],
+            c.execute_batch(
+                "INSERT INTO categories(name,created_at,updated_at) VALUES ('Interior',0,0);
+                 INSERT INTO item_groups(name,brand_id,category_id,stock_unit_id,sell_unit_id,price_basis,created_at,updated_at)
+                 SELECT 'Paint',(SELECT id FROM brands WHERE name='AsianPaints'),(SELECT id FROM categories WHERE name='Interior'),
+                     id,id,'per_unit',0,0 FROM units WHERE code='pc';
+                 INSERT INTO item_group_axes(group_id,name,position,created_at,updated_at) VALUES (1,'Shade',1,0,0);
+                 INSERT INTO item_group_axis_values(axis_id,value,position,created_at,updated_at)
+                     VALUES (1,'Red',1,0,0),(1,'Blue',2,0,0);
+                 INSERT INTO items(group_id,sku_code,barcode,variation_label,combination_key,retail_rate_override_milli,
+                     retail_price_paise,cost_rate_override_milli,cost_paise,min_stock,created_at,updated_at)
+                 VALUES (1,'SK001','111','Red 4L','[[1,1]]',10000000,10000,5000000,5000,2,0,0),
+                        (1,'SK002','222','Blue 4L','[[1,2]]',15000000,15000,8000000,8000,2,0,0);
+                 INSERT INTO item_variation_values(item_id,axis_id,axis_value_id) VALUES (1,1,1),(2,1,2);",
             )?;
             c.execute(
                 "INSERT INTO customers (name, phone, opening_balance_paise, is_active, created_at, updated_at)
@@ -1364,9 +1656,13 @@ mod tests {
                     display_name: None,
                     qty: 1.0,
                     price: amt,
-                    unit_type: "pcs".into(),
+                    rate_milli_paise: Some(amt * 1000),
+                    rate_basis: Some("per_basis".into()),
+                    explicit_rate: true,
+                    unit_type: "pc".into(),
                     line_discount: 0,
                     shade_note: None,
+                    ..CartLine::default()
                 }],
             },
         )
@@ -1443,6 +1739,7 @@ mod tests {
                     refund_paise: 0,
                     refund_line_paise: Some(refund),
                     shade_note: None,
+                    entered_unit_id: None,
                 }],
             },
         )
@@ -1523,7 +1820,7 @@ mod tests {
         db.with_conn(|c| -> anyhow::Result<()> {
             c.execute(
                 "INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at)
-                 VALUES ('INV-TEST-0001',2,'final',1,7500,0,7500,0,1736503200000,1736503200000)",
+                 VALUES ('INV-TEST-0001',2,'held',1,7500,0,7500,0,1736503200000,1736503200000)",
                 [],
             )?;
             c.execute(
@@ -1533,18 +1830,22 @@ mod tests {
             )?;
             c.execute(
                 "INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at)
-                 VALUES ('INV-TEST-0002',4,'final',1,12000,0,12000,0,1736506800000,1736506800000)",
+                 VALUES ('INV-TEST-0002',4,'held',1,12000,0,12000,0,1736506800000,1736506800000)",
                 [],
             )?;
-            c.execute(
-                "INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, created_at, updated_at)
-                 VALUES ('PINV-0001',1,1,5000,1,0,0)",
-                [],
-            )?;
+            sales::test_fixtures::seal_fixture(c,1)?;
+            sales::test_fixtures::seal_fixture(c,2)?;
             c.execute("UPDATE vendors SET phone = '9845012345' WHERE id = 1", [])?;
             Ok(())
         })
         .unwrap();
+        crate::commands::purchases::tests::priced_paint(
+            &db,
+            1,
+            5000,
+            Some("Report outstanding"),
+            "2026-06-19",
+        );
 
         let rep = outstanding_report(&db).expect("report");
         // Walk-in (id=1) and Zero Mr C (id=3) excluded.
@@ -1697,8 +1998,8 @@ mod tests {
                 .expect("brand");
             (row.total_qty, row.total_value)
         };
-        assert_eq!(brand("2026-06-19", "2026-06-19"), (1.0, 2000));
-        assert_eq!(brand("2026-06-20", "2026-06-20"), (0.0, -300));
+        assert_eq!(brand("2026-06-19", "2026-06-19"), (Some(1.0), 2000));
+        assert_eq!(brand("2026-06-20", "2026-06-20"), (Some(0.0), -300));
 
         // Today 500 sold − 800 returned; yesterday the bill's original 2000.
         let cmp = comparison_metrics(&db, "2026-06-20").expect("comparison");
@@ -1738,15 +2039,11 @@ mod tests {
             )?;
             c.execute(
                 "INSERT INTO sales (no, customer_id, date, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at)
-                 VALUES ('INV-BD-0001', 2, '2026-06-20', 'final', 1, 700, 0, 700, 700, 0, 0)",
+                 VALUES ('INV-BD-0001', 2, '2026-06-20', 'held', 1, 700, 0, 700, 700, 0, 0)",
                 [],
             )?;
             let sale_id = c.last_insert_rowid();
-            c.execute(
-                "INSERT INTO sale_items (sale_id, kind, item_id, qty, price, unit_type, line_discount, line_order, created_at)
-                 VALUES (?1, 'item', NULL, 1, 700, 'pcs', 0, 0, 0)",
-                params![sale_id],
-            )?;
+            sales::test_fixtures::seal_fixture(c,sale_id)?;
             Ok(())
         })
         .unwrap();
@@ -1759,7 +2056,7 @@ mod tests {
             .find(|r| r.brand == "AsianPaints")
             .expect("AsianPaints row");
         assert_eq!(asian.total_value, 3500);
-        assert_eq!(asian.total_qty, 2.0);
+        assert_eq!(asian.total_qty, Some(2.0));
         let unbranded = rep
             .by_brand
             .iter()
@@ -1815,10 +2112,50 @@ mod tests {
         }
         let asian = groups
             .iter()
-            .find(|g| g.group == "AsianPaints")
-            .expect("AsianPaints group");
+            .find(|g| g.group == "Paint")
+            .expect("Paint group");
         // 3 × ₹100.00 + 2.5 × ₹150.00
         assert_eq!(asian.total_retail_value, 3 * 10_000 + 37_500);
+        assert_eq!(
+            asian.variations.iter().map(|v| v.total_qty).sum::<f64>(),
+            asian.total_qty
+        );
+        assert_eq!(
+            asian
+                .variations
+                .iter()
+                .filter_map(|v| v.total_retail_value)
+                .sum::<i64>(),
+            asian.total_retail_value
+        );
+    }
+
+    #[test]
+    fn measured_valuation_uses_basis_rate_not_sheet_cache() {
+        let db = crate::commands::purchases::tests::seeded_db();
+        db.with_raw(|c|c.execute_batch("UPDATE item_groups SET retail_rate_milli=6000000,cost_rate_milli=4000000 WHERE id=2;
+            UPDATE items SET retail_price_paise=192000,cost_paise=128000,min_stock=2 WHERE id=2;
+            INSERT INTO stock_balances(item_id,location_id,qty,updated_at) VALUES(2,1,64,0);")).unwrap();
+        let stock = stock_report(&db).unwrap();
+        let group = stock.by_group.iter().find(|g| g.group_id == 2).unwrap();
+        assert_eq!(
+            (
+                group.unit.as_str(),
+                group.total_qty,
+                group.total_retail_value
+            ),
+            ("sqft", 64.0, 384_000)
+        );
+        assert_eq!(group.variations[0].total_retail_value, Some(384_000));
+        assert_eq!(
+            stock_health_summary(&db).unwrap().retail_value_paise,
+            Some(384_000)
+        );
+        assert_eq!(
+            stock_health_for(&db, false).unwrap().retail_value_paise,
+            None
+        );
+        assert_eq!(inventory_turnover(&db).unwrap().stock_value_paise, 256_000);
     }
 
     #[test]
@@ -1831,17 +2168,21 @@ mod tests {
             1,
             crate::commands::purchases::NewPurchase {
                 vendor_id: Some(1),
+                location_id: 1,
+                receipt_kind: crate::commands::purchases::ReceiptKind::Purchase,
                 date: Some("2026-06-18".into()),
                 notes: None,
                 bill_number: None,
-                allow_duplicate_bill: false,
+                vendor_preference: None,
                 lines: vec![crate::commands::purchases::InwardLine {
                     item_id: 1,
                     qty: 2.0,
-                    unit_type: "pcs".into(),
-                    unit_price_paise: 5000,
-                    location_id: 1,
-                    ..Default::default()
+                    entered_unit_id: db
+                        .with_raw(|c| {
+                            c.query_row("SELECT id FROM units WHERE code='pc'", [], |r| r.get(0))
+                        })
+                        .unwrap(),
+                    dimensions: None,
                 }],
             },
         )
@@ -1855,9 +2196,42 @@ mod tests {
             .find(|r| r.item_id == 1)
             .expect("item1 row");
         assert_eq!(item1.qty, 1.0);
-        assert_eq!(item1.unit, "pcs", "no sell unit set falls back to pcs");
-        // Group row exists with brand AsianPaints.
-        assert!(rep.by_group.iter().any(|g| g.group == "AsianPaints"));
+        assert_eq!(item1.unit, "pc");
+        assert!(rep.by_group.iter().any(|g| g.group == "Paint"));
+    }
+
+    #[test]
+    fn cancelled_receipt_remains_physical_but_not_financial() {
+        use crate::commands::purchases;
+        let db = purchases::tests::seeded_db();
+        let today = crate::commands::sales::today();
+        let kept = purchases::tests::priced_paint(&db, 1, 70, Some("keep"), &today);
+        let voided = purchases::tests::priced_paint(&db, 1, 90, Some("void"), &today);
+        let now = crate::commands::sales::now_epoch_ms();
+        db.with_conn_immediate(|c| {
+            c.execute("INSERT INTO stock_movements(item_id,location_id,kind_id,qty,basis_unit_id,ref_kind,ref_id,created_at,created_by)
+                SELECT 1,1,k.id,-1,u.id,'purchase',?1,?2,1
+                FROM stock_movement_kinds k CROSS JOIN units u WHERE k.code='adjustment' AND u.code='pc'",
+                params![voided,now])?;
+            c.execute("UPDATE purchases SET status='cancelled',voided_at=?2,voided_by=1,void_reason='Void' WHERE id=?1",
+                params![voided,now])?;
+            Ok::<_,rusqlite::Error>(())
+        }).unwrap();
+        let rows = physical_receipt_report(&db, &today, &today).unwrap();
+        assert_eq!(rows.iter().filter(|r| r.purchase_id == kept).count(), 1);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.purchase_id == voided)
+                .map(|r| (r.movement_kind, r.basis_qty))
+                .collect::<Vec<_>>(),
+            vec![("receipt", 1.0), ("reversal", -1.0)]
+        );
+        assert_eq!(
+            purchase_summary(&db, &today, &today).unwrap().grand_total,
+            70
+        );
+        let top = top_items_purchased(&db, &today, &today, 10).unwrap();
+        assert_eq!((top[0].total_qty, top[0].total_value), (1.0, 70));
     }
 
     #[test]
@@ -1868,7 +2242,7 @@ mod tests {
         let h = stock_health_summary(&db).expect("health");
         assert_eq!(
             (h.total_active_items, h.healthy_count, h.retail_value_paise),
-            (0, 0, 0)
+            (0, 0, Some(0))
         );
         let a = inventory_aging(&db).expect("aging");
         assert_eq!((a.bucket_0_30, a.bucket_91_plus), (0, 0));
@@ -1882,7 +2256,7 @@ mod tests {
             let bill = |no: &str, cust: i64, days: i64, total: i64, paid: i64| {
                 c.execute(
                     "INSERT INTO sales (no, customer_id, date, status, subtotal, total, paid_amount, user_id)
-                     VALUES (?1, ?2, date('now', 'localtime', ?3), 'final', ?4, ?4, ?5, 1)",
+                     VALUES (?1, ?2, date('now', 'localtime', ?3), 'held', ?4, ?4, ?5, 1)",
                     params![no, cust, format!("-{days} days"), total, paid],
                 )
             };
@@ -1896,6 +2270,7 @@ mod tests {
             // B: the whole balance ages by the oldest unpaid bill.
             bill("B1", 2, 100, 20_000, 0)?;
             bill("B2", 2, 10, 10_000, 4_000)?;
+            for id in 1..=4 { sales::test_fixtures::seal_fixture(c,id)?; }
             // C: opening balance only.
             c.execute("UPDATE customers SET opening_balance_paise = 5000 WHERE id = 3", [])?;
             Ok(())
@@ -1958,7 +2333,7 @@ mod tests {
         // 1 × ₹100 − 1 × ₹150: negative stock lowers the value.
         assert_eq!(
             stock_health_summary(&db).unwrap().retail_value_paise,
-            10_000 - 15_000
+            Some(10_000 - 15_000)
         );
     }
 }

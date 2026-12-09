@@ -14,17 +14,16 @@
  */
 import { invoke } from "../lib/ipc";
 import type {
-  CartPreview,
   CreateCustomerInlinePayload,
   CreateSaleReturnPayload,
   Customer,
   SaleReturn,
   Formula,
   FormulaFilter,
-  NewCartLine,
   NewFormula,
   UpdateFormula,
 } from "./types";
+import type { SaleCartPreview, SaleWireLine } from "../pos/sales/rates";
 
 // Sequence / billing helpers
 export async function getNextInvoiceNumber(): Promise<string> {
@@ -37,12 +36,14 @@ export async function getNextQuotationNumber(): Promise<string> {
 
 // Customer & Sales Return commands
 export async function previewCartTotal(
-  lines: NewCartLine[],
+  lines: SaleWireLine[],
   billDiscountPaise: number,
-): Promise<CartPreview> {
-  return invoke<CartPreview>("cmd_preview_cart_total", {
+  customerId?: number | null,
+): Promise<SaleCartPreview> {
+  return invoke<SaleCartPreview>("cmd_preview_cart_total", {
     lines,
     bill_discount: billDiscountPaise,
+    customer_id: customerId ?? null,
   });
 }
 

@@ -3,18 +3,19 @@
 //! Outstanding is `vendors::OUTSTANDING_SQL`:
 //! `opening_balance + Σ(purchases) - Σ(payments)`.
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use tauri::State;
 
 use crate::commands::auth::AppState;
 use crate::commands::customer_ledger::{fold_period, particulars, LedgerRow};
-use crate::commands::purchases::ms_to_date;
-use crate::commands::sales::{date_to_ms, now_epoch_ms, today};
+use crate::commands::purchases::{
+    clean_text, db_error, ms_to_date, parse_date, required_reason, MAX_PAISE,
+};
+use crate::commands::sales::{now_epoch_ms, today};
 use crate::commands::vendors;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::security::ipc_auth;
 use crate::session::{require_auth, require_role, Role, User};
 
 // -----------------------------------------------------------------------------
@@ -31,8 +32,8 @@ pub fn compute_outstanding_tx(
 ) -> AppResult<vendors::VendorOutstanding> {
     let sql = format!(
         "SELECT v.opening_balance_paise,
-                COALESCE((SELECT SUM(total_paise) FROM purchases WHERE vendor_id = v.id), 0),
-                COALESCE((SELECT SUM(amount_paise) FROM vendor_payments WHERE vendor_id = v.id), 0),
+                COALESCE((SELECT SUM(total_paise) FROM purchases WHERE vendor_id = v.id AND status='finalized' AND receipt_kind='purchase'), 0),
+                COALESCE((SELECT SUM(amount_paise) FROM vendor_payments WHERE vendor_id = v.id AND reversed_at IS NULL), 0),
                 {}
          FROM vendors v WHERE v.id = ?1",
         vendors::OUTSTANDING_SQL
@@ -55,20 +56,13 @@ pub fn vendor_outstanding(
     id: i64,
 ) -> AppResult<vendors::VendorOutstanding> {
     let user = require_auth("vendor_outstanding", state.inner())?;
-    require_role(&user, &[Role::Owner, Role::Cashier])?;
+    require_role(&user, &[Role::Owner])?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let mut balance = vendor_outstanding_impl(db, id)?;
-    if !user.is_owner() {
-        // Zeroes preserve the numeric IPC fields; they are withheld totals, not real history.
-        balance.opening_balance = 0;
-        balance.total_purchases = 0;
-        balance.total_payments = 0;
-    }
-    Ok(balance)
+    vendor_outstanding_impl(db, id).map_err(db_error)
 }
 
 // -----------------------------------------------------------------------------
@@ -103,7 +97,7 @@ pub fn vendor_ledger_impl(
 
         let mut stmt = c.prepare(
             "SELECT id, purchase_number, bill_date, created_at, total_paise, bill_number, notes
-             FROM purchases WHERE vendor_id = ?1",
+              FROM purchases WHERE vendor_id = ?1 AND status='finalized' AND receipt_kind='purchase'",
         )?;
         let purchases = stmt.query_map(params![vendor_id], |r| {
             let created_at: i64 = r.get(3)?;
@@ -131,7 +125,7 @@ pub fn vendor_ledger_impl(
             "SELECT vp.id, vp.created_at, vp.amount_paise, vp.mode, vp.reference, vp.note, pu.purchase_number, u.name
              FROM vendor_payments vp LEFT JOIN purchases pu ON pu.id = vp.purchase_id
              LEFT JOIN users u ON u.id = vp.created_by
-             WHERE vp.vendor_id = ?1",
+              WHERE vp.vendor_id = ?1 AND vp.reversed_at IS NULL",
         )?;
         let payments = stmt.query_map(params![vendor_id], |r| {
             let created_at: i64 = r.get(1)?;
@@ -172,32 +166,42 @@ pub fn cmd_vendor_ledger(
     from_date: Option<String>,
     to_date: Option<String>,
 ) -> AppResult<VendorLedger> {
-    ipc_auth::authorize_err("cmd_vendor_ledger", state.inner())?;
+    let user = require_auth("cmd_vendor_ledger", state.inner())?;
+    require_role(&user, &[Role::Owner])?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    vendor_ledger_impl(db, vendor_id, from_date.as_deref(), to_date.as_deref())
+    vendor_ledger_impl(db, vendor_id, from_date.as_deref(), to_date.as_deref()).map_err(db_error)
 }
 
 // -----------------------------------------------------------------------------
 // Payments.
 // -----------------------------------------------------------------------------
 
+pub(super) fn valid_vendor_payment_mode(mode: &str) -> bool {
+    matches!(mode, "cash" | "upi" | "card" | "bank" | "cheque")
+}
+
 pub fn record_vendor_payment_impl(
     db: &Db,
     user: &User,
     payload: vendors::VendorPayment,
 ) -> AppResult<vendors::VendorOutstanding> {
-    if payload.amount <= 0 {
-        return Err(AppError::Validation("amount must be > 0".into()));
+    if !(1..=MAX_PAISE).contains(&payload.amount) {
+        return Err(AppError::Validation(
+            "Payment amount is out of range".into(),
+        ));
     }
-    if payload.mode.trim().is_empty() {
-        return Err(AppError::Validation("mode is required".into()));
+    if !valid_vendor_payment_mode(&payload.mode) {
+        return Err(AppError::Validation(
+            "Choose a valid vendor payment mode".into(),
+        ));
     }
     // As for customer payments: today keeps the real time so the payment
     // sorts after today's inward; a backdated one sits at local midnight.
+    let date_ms = parse_date(&payload.date)?;
     let today = today();
     if payload.date > today {
         return Err(AppError::Validation(
@@ -207,13 +211,10 @@ pub fn record_vendor_payment_impl(
     let created_at = if payload.date == today {
         now_epoch_ms()
     } else {
-        date_to_ms(&payload.date)
+        date_ms
     };
-    let reference = payload
-        .reference
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let reference = clean_text(payload.reference.as_deref(), "payment reference", 250)?;
+    let notes = clean_text(payload.notes.as_deref(), "payment notes", 4000)?;
     db.with_tx(|tx| {
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM vendors WHERE id = ?1)",
@@ -230,7 +231,7 @@ pub fn record_vendor_payment_impl(
                 payload.mode,
                 payload.amount,
                 reference,
-                payload.notes,
+                notes,
                 created_at,
                 user.id,
             ],
@@ -251,7 +252,62 @@ pub fn record_vendor_payment(
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     let user = require_auth("record_vendor_payment", state.inner())?;
     require_role(&user, &[Role::Owner])?;
-    record_vendor_payment_impl(db, &user, payload)
+    record_vendor_payment_impl(db, &user, payload).map_err(db_error)
+}
+
+pub(super) fn reverse_vendor_payment(
+    db: &Db,
+    actor: i64,
+    payment_id: i64,
+    reason: &str,
+) -> AppResult<vendors::VendorOutstanding> {
+    let reason = required_reason(reason)?;
+    db.with_tx(|c| {
+        let (vendor,purchase,amount,reversed): (i64,Option<i64>,i64,Option<i64>) = c.query_row(
+            "SELECT vendor_id,purchase_id,amount_paise,reversed_at FROM vendor_payments WHERE id=?1",
+            [payment_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        ).optional()?.ok_or_else(|| AppError::NotFound("Vendor payment not found".into()))?;
+        if reversed.is_some() {
+            return Err(AppError::Conflict("Vendor payment is already reversed".into()));
+        }
+        let now = now_epoch_ms();
+        if let Some(purchase) = purchase {
+            let changed = c.execute(
+                "UPDATE purchases SET paid_paise=paid_paise-?3,balance_paise=balance_paise+?3,
+                     updated_at=?4,updated_by=?5
+                 WHERE id=?1 AND vendor_id=?2 AND status='finalized' AND receipt_kind='purchase'
+                   AND paid_paise>=?3 AND balance_paise=total_paise-paid_paise
+                   AND paid_paise=(SELECT COALESCE(SUM(amount_paise),0) FROM vendor_payments
+                                    WHERE purchase_id=?1 AND reversed_at IS NULL)",
+                params![purchase,vendor,amount,now,actor],
+            )?;
+            if changed != 1 {
+                return Err(AppError::Conflict("Linked purchase payment totals do not reconcile".into()));
+            }
+        }
+        c.execute(
+            "UPDATE vendor_payments SET reversed_at=?2,reversed_by=?3,reversal_reason=?4
+             WHERE id=?1 AND reversed_at IS NULL",
+            params![payment_id,now,actor,reason],
+        )?;
+        compute_outstanding_tx(c,vendor)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn cmd_reverse_vendor_payment(
+    state: State<'_, AppState>,
+    payment_id: i64,
+    reason: String,
+) -> AppResult<vendors::VendorOutstanding> {
+    let user = require_auth("cmd_reverse_vendor_payment", state.inner())?;
+    require_role(&user, &[Role::Owner])?;
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("Database lock poisoned".into()))?;
+    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    reverse_vendor_payment(db, user.id, payment_id, &reason).map_err(db_error)
 }
 
 // -----------------------------------------------------------------------------
@@ -261,12 +317,13 @@ pub fn record_vendor_payment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::purchases::tests::{priced_paint, seeded_db};
     use crate::db::Db;
     use serde_json::json;
     use tauri::Manager;
 
     #[test]
-    fn vendor_outstanding_wire_keeps_balance_without_cashier_history() {
+    fn vendor_outstanding_denies_cashier_and_keeps_owner_wire() {
         let state = AppState::default();
         *state.db.lock().unwrap() = Some(seeded());
         *state.session.lock().unwrap() = Some(crate::commands::auth::User {
@@ -287,11 +344,8 @@ mod tests {
                 "total_purchases": total_purchases, "total_payments": total_payments
             })
         };
-        assert_eq!(read(), expected(7000, 0, 0, 0));
-        assert!(matches!(
-            record_vendor_payment(state.clone(), pay(1, 100, &today())),
-            Err(AppError::Unauthorized(_))
-        ));
+        assert!(vendor_outstanding(state.clone(), 1).is_err());
+        assert!(record_vendor_payment(state.clone(), pay(1, 100, &today())).is_err());
         state.session.lock().unwrap().as_mut().unwrap().role = "owner".into();
         assert_eq!(read(), expected(7000, 1000, 8000, 2000));
         let payment = record_vendor_payment(state.clone(), pay(1, 100, &today())).unwrap();
@@ -303,14 +357,9 @@ mod tests {
 
     #[test]
     fn compute_outstanding_with_payment() {
-        let db = Db::open_in_memory().unwrap();
-        db.with_raw(|c| {
-            c.execute("INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, is_active, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 1, 0, 0)", []).unwrap();
-            c.execute("INSERT INTO vendors (name, opening_balance_paise, is_active, created_at, updated_at) VALUES ('V', 0, 1, 0, 0)", []).unwrap();
-            c.execute("INSERT INTO locations (id, name, zone, is_default, is_active, created_at, updated_at) VALUES (1, 'Main', NULL, 1, 1, 0, 0)", []).unwrap();
-            c.execute("INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, created_at, updated_at) VALUES ('PINV-0001', 1, 1, 5000, 1, 0, 0)", []).unwrap();
-            c.execute("INSERT INTO vendor_payments (vendor_id, purchase_id, mode, amount_paise, reference, note, created_at, created_by) VALUES (1, NULL, 'upi', 2000, NULL, NULL, 0, 1)", []).unwrap();
-        });
+        let db = seeded_db();
+        priced_paint(&db, 1, 5000, None, &today());
+        record_vendor_payment_impl(&db, &owner(), pay(1, 2000, &today())).unwrap();
         let out = vendor_outstanding_impl(&db, 1).unwrap();
         assert_eq!(out.total_purchases, 5000);
         assert_eq!(out.total_payments, 2000);
@@ -354,28 +403,20 @@ mod tests {
     }
 
     /// Vendor 1 (opening 1000): PINV-1 5000 billed 2 Apr, a 2000 payment on
-    /// 5 Apr, PINV-2 3000 entered 10 Apr with no bill date. Vendor 2 owes
+    /// 5 Apr, PINV-2 3000 billed 10 Apr. Vendor 2 owes
     /// nothing; vendor 3 is archived and owes 500.
     fn seeded() -> Db {
-        let db = Db::open_in_memory().unwrap();
+        let db = seeded_db();
         db.with_raw(|c| {
-            c.execute_batch(&format!(
-                "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, is_active, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 1, 0, 0);
-                 INSERT INTO locations (id, name, zone, is_default, is_active, created_at, updated_at) VALUES (1, 'Main', NULL, 1, 1, 0, 0);
-                 INSERT INTO vendors (name, opening_balance_paise, is_active, created_at, updated_at) VALUES ('Asian', 1000, 1, 0, 0);
-                 INSERT INTO vendors (name, opening_balance_paise, is_active, created_at, updated_at) VALUES ('Berger', 0, 1, 0, 0);
-                 INSERT INTO vendors (name, opening_balance_paise, is_active, created_at, updated_at) VALUES ('Old', 500, 0, 0, 0);
-                 INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, bill_number, bill_date, created_by, created_at, updated_at)
-                   VALUES ('PINV-1', 1, 1, 5000, 'B-7', {apr2}, 1, {apr2}, {apr2});
-                 INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, created_at, updated_at)
-                   VALUES ('PINV-2', 1, 1, 3000, 1, {apr10}, {apr10});
-                 INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, created_at, updated_at)
-                   VALUES ('PINV-3', NULL, 1, 9999, 1, {apr2}, {apr2});",
-                apr2 = date_to_ms("2026-04-02"),
-                apr10 = date_to_ms("2026-04-10") + 3_600_000,
-            ))
+            c.execute_batch(
+                "UPDATE vendors SET name='Asian',opening_balance_paise=1000 WHERE id=1;
+                 INSERT INTO vendors(name,opening_balance_paise,is_active,created_at,updated_at)
+                    VALUES ('Berger',0,1,0,0),('Old',500,0,0,0);",
+            )
             .unwrap();
         });
+        priced_paint(&db, 1, 5000, Some("B-7"), "2026-04-02");
+        priced_paint(&db, 1, 3000, None, "2026-04-10");
         record_vendor_payment_impl(&db, &owner(), pay(1, 2000, "2026-04-05")).unwrap();
         db
     }
@@ -401,9 +442,9 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                ("purchase", "2026-04-02", Some("PINV-1"), 5000, 0, 6000),
+                ("purchase", "2026-04-02", Some("PINV-0001"), 5000, 0, 6000),
                 ("payment", "2026-04-05", None, 0, 2000, 4000),
-                ("purchase", "2026-04-10", Some("PINV-2"), 3000, 0, 7000),
+                ("purchase", "2026-04-10", Some("PINV-0002"), 3000, 0, 7000),
             ]
         );
         assert_eq!(ledger.opening_balance_paise, 1000);
@@ -412,7 +453,7 @@ mod tests {
         let payment = &ledger.rows[1];
         assert_eq!(payment.mode.as_deref(), Some("upi"));
         assert_eq!(payment.particulars.as_deref(), Some("UTR9 · part"));
-        assert_eq!(payment.recorded_by.as_deref(), Some("O"));
+        assert_eq!(payment.recorded_by.as_deref(), Some("Owner"));
 
         // The one payable: ledger closing = outstanding = the list's column.
         assert_eq!(vendor_outstanding_impl(&db, 1).unwrap().outstanding, 7000);
@@ -451,7 +492,7 @@ mod tests {
             .unwrap()
         });
         assert!(
-            created_at > date_to_ms(&today()),
+            created_at > parse_date(&today()).unwrap(),
             "today's payment keeps the time of day"
         );
         assert_eq!(reference, "UTR9");

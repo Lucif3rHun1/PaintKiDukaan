@@ -19,7 +19,7 @@ const SHELL_TARGET_MIN_ROLE: Readonly<Record<string, Role>> = {
   "not-found": "stocker", // Unknown hashes carry no data; still render them.
   sales: "cashier",
   "sales-return": "cashier",
-  inward: "cashier",
+  inward: "stocker",
   customers: "cashier",
   vendors: "cashier",
   "sales-report": "owner",

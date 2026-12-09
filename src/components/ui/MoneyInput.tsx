@@ -22,15 +22,31 @@ export interface MoneyInputProps {
   zeroLabel?: string;
   raw?: { value: string | undefined; onChange: (value: string | undefined) => void };
   ariaLabel?: string;
+  /** Interpret value, min and onChange as integer milli-paise instead of paise. */
+  milliPaise?: boolean;
 }
 
-function formatEditableValue(paise: number): string {
+function formatEditableValue(paise: number, milliPaise: boolean): string {
   if (!Number.isFinite(paise) || paise === 0) return "0.00";
+  if (milliPaise) {
+    const digits = BigInt(Math.abs(paise)).toString().padStart(6, "0");
+    const whole = BigInt(digits.slice(0, -5)).toLocaleString("en-IN");
+    const fraction = digits.slice(-5).replace(/0+$/, "").padEnd(2, "0");
+    return `${paise < 0 ? "-" : ""}${whole}.${fraction}`;
+  }
   return EDIT_FORMAT.format(paise / 100);
 }
 
-function idleValue(paise: number, zeroLabel: string | undefined): string {
-  return zeroLabel != null && paise === 0 ? "" : formatEditableValue(paise);
+function parseMilliPaise(text: string): number | null {
+  const match = /^([+-]?)(\d*|\d{1,3}(?:,\d{2})*,\d{3})(?:\.(\d{0,5}))?$/.exec(text);
+  if (!match || (!match[2] && !match[3])) return null;
+  const amount = BigInt(`${match[1]}${match[2].replace(/,/g, "")}${(match[3] ?? "").padEnd(5, "0")}`);
+  const limit = BigInt(Number.MAX_SAFE_INTEGER);
+  return amount < -limit || amount > limit ? null : Number(amount);
+}
+
+function idleValue(paise: number, zeroLabel: string | undefined, milliPaise: boolean): string {
+  return zeroLabel != null && paise === 0 ? "" : formatEditableValue(paise, milliPaise);
 }
 
 export function MoneyInput({
@@ -45,18 +61,19 @@ export function MoneyInput({
   zeroLabel,
   raw,
   ariaLabel,
+  milliPaise = false,
 }: MoneyInputProps) {
   const errorId = useId();
   const [focused, setFocused] = useState(false);
   const [invalid, setInvalid] = useState(false);
-  const [display, setDisplay] = useState(() => idleValue(value, zeroLabel));
+  const [display, setDisplay] = useState(() => idleValue(value, zeroLabel, milliPaise));
   const showPending = raw?.value !== undefined && !focused && !invalid;
 
   useEffect(() => {
     // Never overwrite text the user has been told is invalid — that is what
     // silently turned a typo into ₹0 at the counter.
-    if (!focused && !invalid) setDisplay(idleValue(value, zeroLabel));
-  }, [focused, invalid, value, zeroLabel]);
+    if (!focused && !invalid) setDisplay(idleValue(value, zeroLabel, milliPaise));
+  }, [focused, invalid, value, zeroLabel, milliPaise]);
 
   function commitValue() {
     const text = (raw?.value ?? display).trim();
@@ -72,7 +89,7 @@ export function MoneyInput({
       return;
     }
 
-    const nextPaise = tryParseRupeesToPaise(text);
+    const nextPaise = milliPaise ? parseMilliPaise(text) : tryParseRupeesToPaise(text);
     if (nextPaise === null || (min != null && nextPaise < min)) {
       setInvalid(true);
       return;
@@ -80,7 +97,7 @@ export function MoneyInput({
     setInvalid(false);
     raw?.onChange(undefined);
     onChange(nextPaise);
-    setDisplay(formatEditableValue(nextPaise));
+    setDisplay(formatEditableValue(nextPaise, milliPaise));
   }
 
   return (
@@ -105,7 +122,7 @@ export function MoneyInput({
           }}
           onFocus={() => {
             setFocused(true);
-            setDisplay(value === 0 && zeroLabel != null ? "" : formatEditableValue(value));
+            setDisplay(value === 0 && zeroLabel != null ? "" : formatEditableValue(value, milliPaise));
           }}
           onBlur={() => {
             setFocused(false);
@@ -138,7 +155,7 @@ export function MoneyInput({
           keyboard nor screen reader. */}
       {invalid && (
         <p id={errorId} role="alert" className="mt-1 text-right text-xs text-destructive">
-          Enter a valid amount
+          {milliPaise ? "Enter a valid rate with up to five decimal places in rupees" : "Enter a valid amount"}
         </p>
       )}
       {showPending && (

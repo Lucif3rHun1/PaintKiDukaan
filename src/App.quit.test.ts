@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import type { Unit } from "./domain/units/api";
 import { routes } from "./lib/routes";
 import { useSecurity } from "./lib/security/state";
 import { ThemeProvider } from "./lib/theme";
@@ -23,6 +24,16 @@ vi.mock("@tauri-apps/api/event", () => ({
 const quit = vi.fn();
 const saveDraft = vi.fn();
 const deleteDraft = vi.fn();
+const piece: Unit = {
+  id: 1, code: "pc", label: "Piece", dimension: "count", dimension_class: "count",
+  base_code: "pc", factor_to_base: 1, quantity_precision: 0, is_sellable: true,
+  is_purchase_packaging: false, is_preset: true, is_active: true, created_at: 0, updated_at: 0,
+};
+const units: Unit[] = [
+  piece,
+  { ...piece, id: 2, code: "m", label: "Metre", dimension: "length", dimension_class: "length", base_code: "m", quantity_precision: 3 },
+  { ...piece, id: 3, code: "kg", label: "Kilogram", dimension: "mass", dimension_class: "mass", base_code: "kg", quantity_precision: 3 },
+];
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -35,7 +46,7 @@ beforeEach(() => {
       case "app_bootstrap": return { kind: "unlocked", user_id: 7, user: "Cashier", role: "cashier" };
       case "plugin:app|version": return "0.5.2";
       case "cmd_update_check": return { kind: "upToDate" };
-      case "list_sale_units": return [];
+      case "list_units": return units;
       case "cmd_quit_app": return quit();
       case "cmd_save_draft": return saveDraft(args.payload);
       case "cmd_delete_draft": return deleteDraft();

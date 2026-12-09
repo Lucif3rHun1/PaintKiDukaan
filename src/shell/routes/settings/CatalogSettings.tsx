@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { invalidateUnitViews } from "../../../lib/query/invalidateList";
 
 import { toast } from "../../../lib/feedback/toast";
-import { Alert, Badge, Button, Card, DataTable, EmptyState, InlineDialog, LoadError, Section, TabsLegacy } from "../../../components/ui";
+import { Alert, Badge, Button, Card, DataTable, EmptyState, Field, InlineDialog, LoadError, Section, Select, TabsLegacy } from "../../../components/ui";
 import type { ColumnDef } from "../../../components/ui";
 import { SkeletonRow } from "../../../components/ui/SkeletonRow";
 import { ipc } from "../../lib/ipc";
@@ -13,17 +13,18 @@ import { listBrands } from "../../../domain/items/api";
 import { listCategories } from "../../../domain/categories/api";
 import { listCustomerTypes } from "../../../domain/customerTypes/api";
 import { listLocations, listSubLocations } from "../../../domain/locations/api";
-import type { Location, SaleUnit, PurchaseUnit } from "../../../domain/types";
+import type { Location } from "../../../domain/types";
 import {
-  listSaleUnits,
-  createSaleUnit,
-  updateSaleUnit,
-  deactivateSaleUnit,
-  listPurchaseUnits,
-  createPurchaseUnit,
-  updatePurchaseUnit,
+  createUnit,
+  deactivateUnit,
+  unitRegistryQuery,
+  updateUnit,
+  type DimensionClass,
+  type Unit,
+  type UnitData,
 } from "../../../domain/units/api";
 import { useHashQuery } from "../../../lib/hooks/useHashQuery";
+import { useSecurity } from "../../../lib/security/state";
 import { useFocusShortcut } from "../../../lib/shortcuts/useFocusShortcut";
 
 import { extractError } from "../../../lib/extractError";
@@ -42,9 +43,6 @@ const useCustomerTypes = () =>
 // tables below, so each pill matches the rows its tab shows.
 const useBrandsCount = () => useQuery({ queryKey: ["brands"], queryFn: () => listBrands() });
 const useCategoriesCount = () => useQuery({ queryKey: ["categories"], queryFn: () => listCategories() });
-const useSaleUnitsCount = () => useQuery({ queryKey: ["sale-units", "all"], queryFn: () => listSaleUnits(true) });
-const usePurchaseUnitsCount = () =>
-  useQuery({ queryKey: ["purchase-units", "all"], queryFn: () => listPurchaseUnits(true) });
 
 const CATALOG_TABS = ["brands", "categories", "units", "locations", "customer-types"] as const;
 type CatalogTab = (typeof CATALOG_TABS)[number];
@@ -57,12 +55,7 @@ export function CatalogSettings() {
   const customerTypes = useCustomerTypes();
   const brands = useBrandsCount();
   const categories = useCategoriesCount();
-  const saleUnits = useSaleUnitsCount();
-  const purchaseUnits = usePurchaseUnitsCount();
-  const unitsBadge =
-    saleUnits.data !== undefined && purchaseUnits.data !== undefined
-      ? saleUnits.data.length + purchaseUnits.data.length
-      : undefined;
+  const units = useQuery(unitRegistryQuery);
   // Only the open tab is mounted, so F6 reaches that tab's add field and no other.
   useFocusShortcut({ key: "F6", selector: "#catalog-panel input[type=text]", description: "Add to this list" });
 
@@ -75,7 +68,7 @@ export function CatalogSettings() {
         items={[
           { id: "brands", label: "Brands", badge: brands.data?.length },
           { id: "categories", label: "Categories", badge: categories.data?.length },
-          { id: "units", label: "Units", badge: unitsBadge },
+          { id: "units", label: "Units", badge: units.data?.length },
           { id: "locations", label: "Locations", badge: locations.data?.length },
           { id: "customer-types", label: "Customer types", badge: customerTypes.data?.length },
         ]}
@@ -371,423 +364,205 @@ export function CustomerTypesSettings() {
   );
 }
 
+const DIMENSION_LABELS: Record<DimensionClass, string> = {
+  count: "Count",
+  length: "Length",
+  area: "Area",
+  volume: "Volume",
+  mass: "Mass",
+};
+
+function unitData(unit: Unit): UnitData {
+  return {
+    code: unit.code,
+    label: unit.label,
+    dimension_class: unit.dimension_class,
+    base_code: unit.base_code,
+    factor_to_base: unit.factor_to_base,
+    quantity_precision: unit.quantity_precision,
+    is_sellable: unit.is_sellable,
+    is_purchase_packaging: unit.is_purchase_packaging,
+    is_active: unit.is_active,
+  };
+}
+
+const NEW_UNIT = {
+  code: "",
+  label: "",
+  dimension_class: "count",
+  quantity_precision: 0,
+  is_sellable: true,
+  is_purchase_packaging: false,
+  factor: "",
+} satisfies Omit<UnitData, "base_code" | "factor_to_base"> & { factor: string };
+
 export function CatalogUnitsSettings() {
-  return (
-    <div className="space-y-6">
-      <SaleUnitsSettings />
-      <PurchaseUnitsSettings />
-    </div>
-  );
-}
-
-function SaleUnitsSettings() {
+  const registry = useQuery(unitRegistryQuery);
   const queryClient = useQueryClient();
-  const [units, setUnits] = useState<SaleUnit[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [editLabel, setEditLabel] = useState("");
-  const [editPrecision, setEditPrecision] = useState(0);
-  const [busy, setBusy] = useState(false);
-  const [newCode, setNewCode] = useState("");
-  const [newLabel, setNewLabel] = useState("");
-  const [newPrecision, setNewPrecision] = useState(0);
-
-  const refresh = () => {
-    setLoading(true);
-    setLoadError(null);
-    listSaleUnits(true)
-      .then((data) => setUnits(data ?? []))
-      .catch((e: unknown) => setLoadError(extractError(e)))
-      .finally(() => setLoading(false));
+  const owner = useSecurity((s) => !s.session.locked && s.session.user?.role === "owner");
+  const [editing, setEditing] = useState<Unit | null>(null);
+  const [draft, setDraft] = useState<Omit<UnitData, "base_code" | "factor_to_base"> & { factor: string }>(NEW_UNIT);
+  const codeInput = useRef<HTMLInputElement>(null);
+  const change = useMutation({
+    mutationFn: (run: () => Promise<unknown>) => run(),
+    onSuccess: () => invalidateUnitViews(queryClient),
+  });
+  const resetEditor = () => {
+    setEditing(null);
+    setDraft(NEW_UNIT);
   };
 
-  useEffect(refresh, []);
-
-  const add = async () => {
-    const code = newCode.trim().toLowerCase();
-    const label = newLabel.trim();
-    if (!code || !label) return;
-    setBusy(true);
-    setError(null);
-    setLoadError(null);
-    try {
-      await createSaleUnit({ code, label, quantity_precision: newPrecision });
-      setNewCode("");
-      setNewLabel("");
-      setNewPrecision(0);
-      refresh();
-      void invalidateUnitViews(queryClient);
-      toast.success("Sale unit created");
-    } catch (e) {
-      setError(extractError(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const startEdit = (u: SaleUnit) => {
-    setEditingId(u.id);
-    setEditLabel(u.label);
-    setEditPrecision(u.quantity_precision);
-    setError(null);
-  };
-
-  const cancelEdit = () => {
-    setEditingId(null);
-    setEditLabel("");
-    setEditPrecision(0);
-  };
-
-  const saveEdit = async () => {
-    if (editingId === null) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await updateSaleUnit(editingId, {
-        label: editLabel.trim(),
-        quantity_precision: editPrecision,
-      });
-      setEditingId(null);
-      refresh();
-      void invalidateUnitViews(queryClient);
-      toast.success("Sale unit updated");
-    } catch (e) {
-      setError(extractError(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const toggleActive = async (u: SaleUnit) => {
-    setBusy(true);
-    setError(null);
-    try {
-      if (u.is_active) {
-        await deactivateSaleUnit(u.id);
-      } else {
-        await updateSaleUnit(u.id, { is_active: true });
-      }
-      refresh();
-      toast.success(u.is_active ? "Deactivated" : "Activated");
-    } catch (e) {
-      setError(extractError(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const columns: ColumnDef<SaleUnit>[] = [
-    {
-      id: "code",
-      header: "Code",
-      width: "7rem",
-      cell: (u) => <span className="font-mono font-medium text-foreground">{u.code}</span>,
-    },
-    {
-      id: "label",
-      header: "Label",
-      flex: true,
-      minWidth: "10rem",
-      cell: (u) =>
-        editingId === u.id ? (
-          <input
-            type="text"
-            value={editLabel}
-            onChange={(e) => setEditLabel(e.target.value)}
-            className="input h-8 w-32 bg-surface-sunken"
-          />
-        ) : (
-          <span className="truncate text-foreground">{u.label}</span>
-        ),
-    },
-    {
-      id: "precision",
-      header: "Precision",
-      width: "10rem",
-      cell: (u) =>
-        editingId === u.id ? (
-          <div className="flex gap-3 text-xs">
-            <label className="flex min-h-10 cursor-pointer items-center gap-1">
-              <input type="radio" name={`prec-${u.id}`} checked={editPrecision === 0} onChange={() => setEditPrecision(0)} className="h-4 w-4" />
-              Whole
-            </label>
-            <label className="flex min-h-10 cursor-pointer items-center gap-1">
-              <input type="radio" name={`prec-${u.id}`} checked={editPrecision === 3} onChange={() => setEditPrecision(3)} className="h-4 w-4" />
-              Decimal
-            </label>
-          </div>
-        ) : (
-          <span className="text-muted-foreground">{u.quantity_precision === 0 ? "Whole" : "Decimal"}</span>
-        ),
-    },
-    {
-      id: "active",
-      header: "Active",
-      width: "5rem",
-      align: "center",
-      cell: (u) => (
-        <button
-          type="button"
-          role="switch"
-          aria-checked={u.is_active}
-          aria-label={`${u.is_active ? "Deactivate" : "Activate"} ${u.label}`}
-          onClick={() => void toggleActive(u)}
-          disabled={busy}
-          className="inline-flex h-10 w-11 items-center justify-center rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
-        >
-          <span className={`inline-flex h-6 w-10 items-center rounded-full transition-colors duration-fast ${u.is_active ? "bg-primary" : "bg-muted"}`}>
-            <span className={`inline-block h-4 w-4 rounded-full bg-background transition-transform duration-fast ${u.is_active ? "translate-x-5" : "translate-x-1"}`} />
-          </span>
-        </button>
-      ),
-    },
-    {
-      id: "actions",
-      header: "Actions",
-      align: "right",
-      width: "7rem",
-      cell: (u) =>
-        editingId === u.id ? (
-          <div className="flex justify-end gap-2">
-            <Button type="button" size="sm" onClick={() => void saveEdit()} disabled={busy}>Save</Button>
-            <Button type="button" size="sm" variant="secondary" onClick={cancelEdit} disabled={busy}>Cancel</Button>
-          </div>
-        ) : (
-          <Button type="button" size="sm" variant="secondary" onClick={() => startEdit(u)} disabled={busy}>Edit</Button>
-        ),
-    },
-  ];
-
-  return (
-    <Card depth="flat">
-      <Card.Body>
-      <Section title="Sale Units" description="The units items are sold in. Each controls quantity precision (whole numbers or decimals)." action={<Badge variant={units.length > 0 ? "success" : "warning"}>{units.length} units</Badge>}>
-        <div className="space-y-4 text-sm">
-          <div className="flex flex-wrap items-end gap-2">
-            <div className="flex flex-col">
-              <label className="mb-1 text-xs font-medium text-muted-foreground">Code</label>
-              <input
-                type="text"
-                value={newCode}
-                onChange={(e) => setNewCode(e.target.value)}
-                onKeyDown={(e) => { if (e.key === "Enter") void add(); }}
-                placeholder="e.g. ltr"
-                className="input w-24"
-                disabled={busy}
-              />
-            </div>
-            <div className="flex flex-col">
-              <label className="mb-1 text-xs font-medium text-muted-foreground">Label</label>
-              <input
-                type="text"
-                value={newLabel}
-                onChange={(e) => setNewLabel(e.target.value)}
-                onKeyDown={(e) => { if (e.key === "Enter") void add(); }}
-                placeholder="e.g. Litre"
-                className="input w-32"
-                disabled={busy}
-              />
-            </div>
-            <div className="flex flex-col">
-              <label className="mb-1 text-xs font-medium text-muted-foreground">Precision</label>
-              <div className="flex gap-3 rounded border border-border px-2 py-1.5 text-xs">
-                <label className="flex min-h-10 cursor-pointer items-center gap-1">
-                  <input type="radio" name="new-prec" checked={newPrecision === 0} onChange={() => setNewPrecision(0)} className="h-4 w-4" />
-                  Whole
-                </label>
-                <label className="flex min-h-10 cursor-pointer items-center gap-1">
-                  <input type="radio" name="new-prec" checked={newPrecision === 3} onChange={() => setNewPrecision(3)} className="h-4 w-4" />
-                  Decimal
-                </label>
-              </div>
-            </div>
-            <Button type="button" onClick={() => void add()} disabled={!newCode.trim() || !newLabel.trim() || busy}>
-              Add sale unit
-            </Button>
-          </div>
-          {error && <Alert>{error}</Alert>}
-          <DataTable
-            data={units}
-            columns={columns}
-            keyExtractor={(u) => u.id}
-            loading={loading}
-            error={loadError}
-            onRetry={refresh}
-            emptyState={<EmptyState title="No sale units" description="Add sale units above (e.g. pcs, mtr, kg)." className="rounded-md border border-border py-8" />}
-          />
-        </div>
-      </Section>
-      </Card.Body>
-    </Card>
+  const units = registry.data ?? [];
+  const packaging = draft.is_purchase_packaging === true;
+  const base = units.find((unit) =>
+    unit.dimension_class === draft.dimension_class &&
+    unit.base_code === unit.code &&
+    (unit.is_active || unit.code === editing?.base_code),
   );
-}
+  const factor = Number(draft.factor);
+  const locked = change.isPending || registry.isError;
+  const valid = draft.code.trim() && draft.label.trim() &&
+    (packaging || (base && Number.isFinite(factor) && factor > 0));
 
-function PurchaseUnitsSettings() {
-  const [units, setUnits] = useState<PurchaseUnit[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [newLabel, setNewLabel] = useState("");
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [editLabel, setEditLabel] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  const refresh = () => {
-    setLoading(true);
-    setLoadError(null);
-    listPurchaseUnits(true)
-      .then((data) => setUnits(data ?? []))
-      .catch((e: unknown) => setLoadError(extractError(e)))
-      .finally(() => setLoading(false));
+  const save = () => {
+    if (!owner || locked || !valid) return;
+    const data: UnitData = {
+      code: draft.code.trim(),
+      label: draft.label.trim(),
+      dimension_class: packaging ? "count" : draft.dimension_class,
+      base_code: packaging ? null : base?.code ?? null,
+      factor_to_base: packaging ? null : factor,
+      quantity_precision: packaging ? 0 : draft.quantity_precision,
+      is_sellable: !packaging && draft.is_sellable,
+      is_purchase_packaging: packaging,
+    };
+    change.mutate(() => editing ? updateUnit(editing.id, data) : createUnit(data), {
+      onSuccess: () => {
+        toast.success(editing ? "Unit updated" : "Unit added");
+        resetEditor();
+      },
+    });
   };
 
-  useEffect(refresh, []);
-
-  const add = async () => {
-    const label = newLabel.trim();
-    if (!label) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await createPurchaseUnit(label);
-      setNewLabel("");
-      refresh();
-      toast.success("Purchase unit added");
-    } catch (e) {
-      setError(extractError(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const startEdit = (u: PurchaseUnit) => {
-    setEditingId(u.id);
-    setEditLabel(u.label);
-    setError(null);
-  };
-
-  const saveEdit = async () => {
-    if (editingId === null) return;
-    const label = editLabel.trim();
-    if (!label) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await updatePurchaseUnit(editingId, { label });
-      setEditingId(null);
-      refresh();
-      toast.success("Label updated");
-    } catch (e) {
-      setError(extractError(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const toggleActive = async (u: PurchaseUnit) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await updatePurchaseUnit(u.id, { is_active: !u.is_active });
-      refresh();
-      toast.success(u.is_active ? "Deactivated" : "Activated");
-    } catch (e) {
-      setError(extractError(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const columns: ColumnDef<PurchaseUnit>[] = [
+  const columns: ColumnDef<Unit>[] = [
+    { header: "Code", cell: (unit) => <span className="break-all font-mono">{unit.code}</span> },
+    { header: "Label", className: "min-w-28 break-words", cell: (unit) => unit.label },
     {
-      id: "label",
-      header: "Label",
-      flex: true,
-      minWidth: "10rem",
-      cell: (u) =>
-        editingId === u.id ? (
-          <input
-            type="text"
-            value={editLabel}
-            onChange={(e) => setEditLabel(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") void saveEdit(); if (e.key === "Escape") setEditingId(null); }}
-            className="input h-8 w-40 bg-surface-sunken"
-            autoFocus
-          />
-        ) : (
-          <span className="truncate text-foreground">{u.label}</span>
-        ),
+      header: "Use",
+      cell: (unit) => unit.is_purchase_packaging ? "Purchase packaging" : unit.is_sellable ? "Sellable" : "Non-sellable",
     },
+    { header: "Dimension", cell: (unit) => DIMENSION_LABELS[unit.dimension_class] },
     {
-      id: "active",
-      header: "Active",
-      width: "5rem",
-      align: "center",
-      cell: (u) => (
-        <button
-          type="button"
-          role="switch"
-          aria-checked={u.is_active}
-          aria-label={`${u.is_active ? "Deactivate" : "Activate"} ${u.label}`}
-          onClick={() => void toggleActive(u)}
-          disabled={busy}
-          className="inline-flex h-10 w-11 items-center justify-center rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
-        >
-          <span className={`inline-flex h-6 w-10 items-center rounded-full transition-colors duration-fast ${u.is_active ? "bg-primary" : "bg-muted"}`}>
-            <span className={`inline-block h-4 w-4 rounded-full bg-background transition-transform duration-fast ${u.is_active ? "translate-x-5" : "translate-x-1"}`} />
-          </span>
-        </button>
+      header: "Conversion",
+      cell: (unit) => unit.is_purchase_packaging ? "Per item" : `${unit.factor_to_base} ${unit.base_code}`,
+    },
+    { header: "Precision", cell: (unit) => unit.quantity_precision === 0 ? "Whole" : "3 decimals" },
+    {
+      header: "Status",
+      cell: (unit) => (
+        <div className="flex flex-wrap gap-1">
+          <Badge variant={unit.is_active ? "success" : "muted"}>{unit.is_active ? "Active" : "Inactive"}</Badge>
+          {unit.is_preset && <Badge variant="outline">Preset</Badge>}
+        </div>
       ),
     },
-    {
-      id: "actions",
+  ];
+  if (owner) {
+    columns.push({
       header: "Actions",
       align: "right",
-      width: "7rem",
-      cell: (u) =>
-        editingId === u.id ? (
-          <div className="flex justify-end gap-2">
-            <Button type="button" size="sm" onClick={() => void saveEdit()} disabled={busy}>Save</Button>
-            <Button type="button" size="sm" variant="secondary" onClick={() => setEditingId(null)} disabled={busy}>Cancel</Button>
-          </div>
-        ) : (
-          <Button type="button" size="sm" variant="secondary" onClick={() => startEdit(u)} disabled={busy}>Edit</Button>
-        ),
-    },
-  ];
+      cell: (unit) => (
+        <div className="flex justify-end gap-2">
+          {!unit.is_preset && (
+            <Button type="button" size="sm" variant="secondary" disabled={locked} aria-label={`Edit ${unit.label}`} onClick={() => {
+              change.reset();
+              setEditing(unit);
+              setDraft({ ...unitData(unit), factor: unit.factor_to_base?.toString() ?? "" });
+              codeInput.current?.focus();
+            }}>
+              Edit
+            </Button>
+          )}
+          <Button type="button" size="sm" variant="secondary" disabled={locked || editing !== null}
+            aria-label={`${unit.is_active ? "Deactivate" : "Reactivate"} ${unit.label}`}
+            onClick={() => change.mutate(
+              () => unit.is_active ? deactivateUnit(unit.id) : updateUnit(unit.id, { ...unitData(unit), is_active: true }),
+              { onSuccess: () => toast.success(unit.is_active ? "Unit deactivated" : "Unit reactivated") },
+            )}
+          >
+            {unit.is_active ? "Deactivate" : "Reactivate"}
+          </Button>
+        </div>
+      ),
+    });
+  }
 
   return (
     <Card depth="flat">
       <Card.Body>
-      <Section title="Purchase Units" description="Packaging labels used when receiving stock (e.g. Carton, Roll, Sack). Per-item remembered." action={<Badge variant={units.length > 0 ? "success" : "warning"}>{units.length} units</Badge>}>
-        <div className="space-y-4 text-sm">
-          <div className="flex gap-2">
-            <input
-              type="text"
-              value={newLabel}
-              onChange={(e) => setNewLabel(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter") void add(); }}
-              placeholder="e.g. Carton, Roll, Sack"
-              className="input"
+        <Section title="Unit registry" description="Manage units of measure and purchase packaging. Pack sizes are set per item, not in this registry.">
+          {registry.isError && <LoadError error={registry.error} title="Couldn't load units" onRetry={() => void registry.refetch()} />}
+          {owner && registry.data && (
+            <form className="space-y-3 rounded-lg border border-border bg-surface-panel p-4" onSubmit={(event) => {
+              event.preventDefault();
+              save();
+            }}>
+              <h3 className="text-sm font-semibold">{editing ? `Edit ${editing.label}` : "Add a unit"}</h3>
+              <fieldset disabled={locked} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <Field label="Code" required>
+                  <input ref={codeInput} type="text" className="input w-full" value={draft.code} required onChange={(e) => setDraft({ ...draft, code: e.target.value })} />
+                </Field>
+                <Field label="Label" required>
+                  <input type="text" className="input w-full" value={draft.label} required onChange={(e) => setDraft({ ...draft, label: e.target.value })} />
+                </Field>
+                <Field label="Unit type">
+                  <Select value={packaging ? "packaging" : "measure"} onChange={(e) => setDraft({ ...draft, is_purchase_packaging: e.target.value === "packaging" })}
+                    options={[{ value: "measure", label: "Unit of measure" }, { value: "packaging", label: "Purchase packaging" }]} />
+                </Field>
+                {!packaging && (
+                  <>
+                    <Field label="Dimension">
+                      <Select value={draft.dimension_class} onChange={(e) => setDraft({ ...draft, dimension_class: e.target.value as DimensionClass, factor: "" })}
+                        options={Object.entries(DIMENSION_LABELS).map(([value, label]) => ({ value, label }))} />
+                    </Field>
+                    <Field label="Base unit" hint={base ? undefined : "No active base unit for this dimension."}>
+                      <input type="text" className="input w-full" value={base?.code ?? ""} readOnly />
+                    </Field>
+                    <Field label="Conversion factor" required hint={base ? `Number of ${base.code} in one of this unit.` : undefined}>
+                      <input type="number" step="any" className="input w-full" value={draft.factor} required onChange={(e) => setDraft({ ...draft, factor: e.target.value })} />
+                    </Field>
+                    <Field label="Quantity precision">
+                      <Select value={draft.quantity_precision.toString()} onChange={(e) => setDraft({ ...draft, quantity_precision: e.target.value === "3" ? 3 : 0 })}
+                        options={[{ value: "0", label: "Whole numbers" }, { value: "3", label: "3 decimal places" }]} />
+                    </Field>
+                    <label className="flex items-center gap-2 self-end py-2 text-sm">
+                      <input type="checkbox" checked={draft.is_sellable} onChange={(e) => setDraft({ ...draft, is_sellable: e.target.checked })} />
+                      Sellable
+                    </label>
+                  </>
+                )}
+              </fieldset>
+              <div className="flex flex-wrap gap-2">
+                <Button type="submit" disabled={locked || !valid}>{editing ? "Save unit" : "Add unit"}</Button>
+                {editing && <Button type="button" variant="secondary" disabled={change.isPending} onClick={() => {
+                  change.reset();
+                  resetEditor();
+                }}>Cancel</Button>}
+              </div>
+            </form>
+          )}
+          {change.error && <Alert variant="destructive">{extractError(change.error)}</Alert>}
+          {(!registry.isError || registry.data) && (
+            <DataTable
+              caption="Units"
+              data={units}
+              columns={columns}
+              keyExtractor={(unit) => unit.id}
+              loading={registry.isPending}
+              emptyState={<EmptyState title="No units configured" />}
             />
-            <Button type="button" onClick={() => void add()} disabled={!newLabel.trim() || busy}>
-              Add purchase unit
-            </Button>
-          </div>
-          {error && <Alert>{error}</Alert>}
-          <DataTable
-            data={units}
-            columns={columns}
-            keyExtractor={(u) => u.id}
-            loading={loading}
-            error={loadError}
-            onRetry={refresh}
-            emptyState={<EmptyState title="No purchase units" description="Add packaging labels used for inward stock." className="rounded-md border border-border py-8" />}
-          />
-        </div>
-      </Section>
+          )}
+        </Section>
       </Card.Body>
     </Card>
   );

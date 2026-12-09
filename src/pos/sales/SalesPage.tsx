@@ -39,8 +39,9 @@ import type { SaleEditorDialog } from "../../lib/security/idleCheckpoint";
 import { isModalOpen, useShortcut } from "../../lib/shortcuts";
 import { setNavGuardActions } from "../hooks";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
-import { editSale, getFormula } from "../../domain/ipc";
+import { editSale, getFormula, previewCartTotal } from "../../domain/ipc";
 import { getItem } from "../../domain/items/api";
+import { hasGroupedProjection } from "../../domain/items/groupedApi";
 import { convertHeldToFinal, createSale, getSale, parkSale } from "../api";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { commitPendingMoneyEdit, hasRejectedMoneyEdit } from "../../lib/moneyEdit";
@@ -52,6 +53,8 @@ import { listSaleUnits } from "../../domain/units/api";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
 import { withLastQuery } from "../../lib/hooks/useHashQuery";
+import { resolveSaleLineRate, saleWireLine, variationQuantity, type SaleCartLine } from "./rates";
+import { wholeQuantityError } from "./cartMath";
 
 interface SalesPageProps {
   user: { id: number; name: string; role: "owner" | "cashier" | "stocker" };
@@ -96,7 +99,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
   const {
     kind: draftKind, setKind, customer, setCustomer, lines, billDiscount, setBillDiscount, splits, setSplits,
     validityDays, setValidityDays, walkIn, setWalkIn, ackFlag, setAckFlag,
-    subtotal, lineDiscountTotal, total, paid, balance, isDirty, resetDirty, editLoad,
+    lineDiscountTotal, paid, isDirty, resetDirty, editLoad,
   } = draft;
   const editMode = editSaleId != null;
   const resumeMode = heldId != null;
@@ -120,6 +123,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
   // A pending shortcut save: the amount still being typed is committed, then
   // the bill is saved once the state has settled.
   const [savePending, setSavePending] = useState(false);
+  const saveTarget = useRef<string | null>(null);
   // The tender that tracks the total is refilled by SplitPayment's own effect,
   // one render after the total changes. A shortcut saves in the render the
   // amount is committed, so it waits one more render for that refill.
@@ -133,7 +137,11 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
     queryFn: () => customerOutstanding(customer!.id),
     enabled: customer != null,
   });
-  const resumedItemIds = [...new Set(draft.memory?.lines.flatMap((line) => line.item_id == null ? [] : [line.item_id]))];
+  const resumedItemIds = [...new Set([
+    ...(draft.memory?.lines.flatMap((line) => line.item_id == null ? [] : [line.item_id]) ?? []),
+    ...lines.flatMap((line) => line.item_id != null && (line.sale_item_id != null || line.require_resolved_rate && line.sell_unit_id == null)
+      ? [line.item_id] : []),
+  ])];
   const resumedFormulaIds = [...new Set(draft.memory?.lines.flatMap((line) => line.formula_id == null ? [] : [line.formula_id]))];
   const restoredItems = useQueries({
     queries: resumedItemIds.map((id) => ({ queryKey: ["idle-resumed-item", id], queryFn: () => getItem(id) })),
@@ -141,9 +149,27 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
   const restoredFormulas = useQueries({
     queries: resumedFormulaIds.map((id) => ({ queryKey: ["idle-resumed-formula", id], queryFn: () => getFormula(id) })),
   });
-  const cartLines = lines.map((line) => {
+  const rateItemIds = [...new Set(lines.flatMap((line) => line.item_id == null ? [] : [line.item_id]))];
+  const rates = useQueries({
+    queries: rateItemIds.map((id) => ({
+      queryKey: ["sale-line-rate", id, customer?.id ?? null],
+      queryFn: () => resolveSaleLineRate(id, customer?.id ?? null),
+      enabled: !draft.customerPending,
+      retry: false,
+      staleTime: 0,
+      refetchOnMount: "always",
+    })),
+  });
+  const cartLines = lines.map((line): SaleCartLine => {
     const item = line.item_id == null ? null : restoredItems[resumedItemIds.indexOf(line.item_id)]?.data;
-    return item ? { ...line, current_qty_at_add: item.current_qty, min_stock_at_add: item.min_stock } : line;
+    const rate = line.item_id == null ? null : rates[rateItemIds.indexOf(line.item_id)]?.data;
+    return {
+      ...(item && hasGroupedProjection(item) ? variationQuantity(item) : {}),
+      ...line,
+      ...(item && { current_qty_at_add: item.current_qty, min_stock_at_add: item.min_stock }),
+      ...(rate && { basis_unit_id: rate.basis_unit_id, basis_unit_label: rate.basis_unit_label,
+        basis_unit_code: rate.basis_unit_code, measure: rate.measure, has_catalogue_rate: rate.has_catalogue_rate }),
+    };
   });
 
   useEffect(() => {
@@ -159,10 +185,53 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
   ];
   const missingRecord = restoredRecords.some((record) => record.isError || record.data === null || record.data?.is_active === false);
   const checkingRecords = restoredRecords.some((record) => record.isPending);
+  const lineIssues = cartLines.map((line, index) => {
+    const qtyError = wholeQuantityError(line, line.qty, line.unit_type);
+    if (qtyError) return qtyError;
+    if (kind === "final" && line.measure != null && line.sale_item_id == null && line.current_qty_at_add != null) {
+      const basis = line.unit_type === line.basis_unit_code ? line.qty : line.qty * line.measure;
+      if (basis > line.current_qty_at_add + 1e-9) return "Insufficient stock for this quantity.";
+    }
+    if (line.explicit_rate) {
+      return line.rate_milli_paise === 0 && !canOwner ? "Enter a rate above ₹0." : null;
+    }
+    if (line.sale_item_id != null && line.rate_milli_paise != null) {
+      return line.rate_milli_paise === 0 && !canOwner ? "Enter a rate above ₹0." : null;
+    }
+    if (line.kind === "item" && line.item_id == null) return `Enter price for line ${index + 1}.`;
+    const rate = line.item_id == null ? undefined : rates[rateItemIds.indexOf(line.item_id)]?.data;
+    if (rate && (!rate.has_catalogue_rate || rate.rate_milli_paise === 0)) return `Enter price for line ${index + 1}.`;
+    return null;
+  });
+  const rateError = rates.some((rate) => rate.isError);
+  const rateLoading = rates.some((rate) => rate.isPending || rate.isFetching);
+  const wireLines = lines.map(saleWireLine);
+  const previewKey = ["sale-cart-preview", customer?.id ?? null, billDiscount, wireLines] as const;
+  const requestIdentity = JSON.stringify(previewKey);
+  const latestRequest = useRef(requestIdentity);
+  latestRequest.current = requestIdentity;
+  const previewEnabled = lines.length > 0 && !draft.customerPending && !editLoad.loading && !editLoad.error
+    && !checkingRecords && !missingRecord && !draft.unitIssue && !lineIssues.some(Boolean) && !rateLoading && !rateError;
+  const previewQuery = useQuery({
+    queryKey: previewKey,
+    queryFn: () => previewCartTotal(wireLines, billDiscount, customer?.id ?? null),
+    enabled: previewEnabled,
+    placeholderData: (previous) => previous,
+    retry: false,
+    gcTime: 0,
+  });
+  const preview = previewEnabled && !previewQuery.isPlaceholderData && !previewQuery.isFetching ? previewQuery.data : undefined;
+  const previewPending = previewEnabled && !preview && !previewQuery.isError;
+  const total = preview?.cart_total_paise ?? 0;
+  const tenderTotal = lines.length > 0 ? previewQuery.data?.cart_total_paise ?? total : 0;
+  const balance = total - paid;
   const blockReason = draft.customerPending ? "Verify the customer before saving."
     : missingRecord ? "Review items that could not be verified before saving."
-    : checkingRecords ? "Checking resumed items…"
-    : saleBlockReason({
+    : draft.unitIssue ?? (checkingRecords ? "Checking resumed items…" : null)
+    ?? lineIssues.find(Boolean)
+    ?? (rateError ? "Couldn't check current rates." : rateLoading ? "Checking current rates…" : null)
+    ?? (previewQuery.isError ? extractError(previewQuery.error) : previewPending ? "Checking totals…" : null)
+    ?? saleBlockReason({
     kind,
     lines,
     total,
@@ -170,8 +239,9 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
     hasCustomer: customer !== null,
     flaggedUnacknowledged: flagged && !ackFlag,
     splits,
+    canOwner,
   });
-  const canSubmit = !draft.write.blocked && blockReason === null && !editLoad.loading && editLoad.error === null;
+  const canSubmit = !draft.write.blocked && blockReason === null && preview != null;
 
   const leave = () => setHash(exitHref);
   function requestExit() {
@@ -201,17 +271,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
       if (editMode) {
         await editSale({
           sale_id: editSaleId,
-          lines: lines.map((l) => ({
-            kind: l.kind,
-            item_id: l.item_id,
-            formula_id: l.formula_id,
-            display_name: l.item_name ?? null,
-            qty: l.qty,
-            price: l.price,
-            unit_type: l.unit_type,
-            line_discount: l.line_discount,
-            shade_note: l.shade_note ?? null,
-          })),
+          lines: wireLines,
           bill_discount: billDiscount,
           customer_id: customer?.id ?? null,
           paid_amount: finalPaid,
@@ -236,7 +296,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
         payment_modes: finalSplits,
         validity_days: kind === "quotation" ? validityDays : null,
         acknowledge_flag: ackFlag,
-        lines,
+        lines: wireLines,
       };
       const id = resumeMode
         ? await convertHeldToFinal({ held_id: heldId, sale: { ...payload, kind: "final" } })
@@ -275,7 +335,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
 
   /** Park the cart as a held bill: no tender, the cart clears for the next customer. */
   async function holdBill() {
-    if (resumeMode || busy || draft.customerPending || missingRecord || checkingRecords || lines.length === 0) return;
+    if (resumeMode || busy || !preview) return;
     if (hasRejectedMoneyEdit(pageRef.current)) return;
     const write = draft.write.begin();
     if (!write) return;
@@ -291,7 +351,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
         payment_modes: [],
         validity_days: null,
         acknowledge_flag: ackFlag,
-        lines,
+        lines: wireLines,
       });
       if (!write.live()) return;
       void invalidateHeldBills(queryClient);
@@ -310,13 +370,20 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
 
   /** F9 / Ctrl+S: commit the amount still being typed, then save it. */
   function saveFromShortcut() {
-    if (draft.write.blocked || draft.write.active.current || busy) return;
+    if (draft.write.blocked || draft.write.active.current || busy || draft.unitIssue || draft.customerPending || checkingRecords || editLoad.loading) return;
     commitPendingMoneyEdit(pageRef.current);
+    saveTarget.current = latestRequest.current;
     setSavePending(true);
   }
 
   useEffect(() => {
     if (!savePending) return;
+    if (saveTarget.current !== requestIdentity) {
+      settlingRef.current = false;
+      setSavePending(false);
+      return;
+    }
+    if (previewPending || rateLoading && !rateError) return;
     if (!settlingRef.current) {
       settlingRef.current = true;
       setSettleTick((n) => n + 1);
@@ -325,7 +392,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
     settlingRef.current = false;
     setSavePending(false);
     void submitRef.current(false);
-  }, [savePending, settleTick, splits, total]);
+  }, [savePending, settleTick, splits, total, previewPending, rateLoading, rateError, requestIdentity]);
 
   useShortcut({
     key: "F2",
@@ -487,8 +554,8 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
             </div>
             <ItemSearchInput
               onPick={draft.handleItemPick}
+              groupedSale
               onCreateItem={canOwner ? () => dialogs.setOpen("item") : undefined}
-              requirePrice
               display={{ showBrand: true }}
               scanEnabled={!dialogs.anyOpen}
             />
@@ -538,6 +605,11 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
                 onAmountChange={draft.handleAmountChange}
                 onSetLastUsedUnit={draft.setLastUsedUnit}
                 moneySlot={draft.raw.slot}
+                previewLines={preview?.lines}
+                checkingTotals={previewPending || rateLoading && !rateError || checkingRecords}
+                rates={cartLines.map((line) => line.item_id == null ? undefined : rates[rateItemIds.indexOf(line.item_id)]?.data)}
+                lineIssues={lineIssues}
+                onChangeEnteredUnit={(index, unit, id) => draft.changeEnteredUnit(index, unit, id, cartLines[index])}
               />
             )}
           </Card>
@@ -593,8 +665,9 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
 
           <Card as="section" depth="raised" className="space-y-3 bg-surface-raised p-4 text-sm">
             <div className="grid grid-cols-[1fr_8rem] items-center gap-3">
-              <span className="text-muted-foreground">Subtotal</span>
-              <MoneyStatic paise={subtotal} />
+              <span className="text-muted-foreground">{lineDiscountTotal > 0 ? "Subtotal after line discounts" : "Subtotal"}</span>
+              {preview ? <MoneyStatic paise={preview.cart_subtotal_paise} /> : previewPending || rateLoading
+                ? <Skeleton aria-label="Loading subtotal" className="h-5" /> : <span>—</span>}
               {lineDiscountTotal > 0 ? (
                 <>
                   <span className="text-muted-foreground">Line discounts</span>
@@ -604,7 +677,8 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
               <span className="text-muted-foreground">Bill discount</span>
               <MoneyInput ariaLabel="Bill discount" raw={draft.raw.slot("discount")} value={billDiscount} onChange={(v) => setBillDiscount(Math.max(0, v))} min={0} disabled={!canOwner} zeroLabel="-" />
               <span className="text-base font-semibold text-foreground">Total</span>
-              <MoneyStatic paise={total} className="text-base font-semibold" />
+              {preview ? <MoneyStatic paise={total} className="text-base font-semibold" /> : previewPending || rateLoading
+                ? <Skeleton aria-label="Loading total" className="h-5" /> : <span>—</span>}
             </div>
 
             {kind === "quotation" ? (
@@ -621,10 +695,16 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
                 />
               </Field>
             ) : (
-              <PaymentStrip total={total} splits={splits} onChange={setSplits} paid={paid} balance={balance} moneySlot={(mode) => draft.raw.slot(`tender:${mode}`)} preserveInitialSplits={draft.memory != null} />
+              <PaymentStrip total={tenderTotal} splits={splits} onChange={setSplits} paid={paid} balance={tenderTotal - paid} moneySlot={(mode) => draft.raw.slot(`tender:${mode}`)} preserveInitialSplits={draft.memory != null} />
             )}
 
             {draft.write.blocked && <InterruptedWriteNotice />}
+            {rateError && <Alert variant="warning">Couldn't check current rates.{" "}
+              <Button type="button" variant="ghost" onClick={() => rates.filter((rate) => rate.isError).forEach((rate) => void rate.refetch())}>Retry</Button>
+            </Alert>}
+            {previewEnabled && previewQuery.isError && <Alert variant="destructive">Couldn't preview this bill.{" "}
+              <Button type="button" variant="ghost" onClick={() => void previewQuery.refetch()}>Retry</Button>
+            </Alert>}
             {missingRecord && (
               <Alert variant="warning">
                 Some resumed items are unavailable. Remove missing lines or{" "}
@@ -653,7 +733,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
                   type="button"
                   size="lg"
                   variant="outline"
-                  disabled={busy || draft.write.blocked || draft.customerPending || missingRecord || checkingRecords || lines.length === 0}
+                  disabled={busy || draft.write.blocked || !preview}
                   onClick={() => void holdBill()}
                 >
                   Hold
@@ -673,7 +753,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
               ) : null}
             </div>
             {blockReason ? (
-              <p className="text-xs text-muted-foreground">{blockReason}</p>
+              <p role="status" className="text-xs text-muted-foreground">{blockReason}</p>
             ) : kind === "final" && balance > 0 ? (
               <p className="text-xs text-warning">
                 Will save with {formatRupeesFromPaise(balance)} as balance due

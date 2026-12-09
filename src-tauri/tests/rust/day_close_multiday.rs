@@ -160,6 +160,7 @@ fn day2_cash_refund_hits_day2_summary_only() {
                 sale_item_id: line,
                 item_id: Some(ITEM_RED_ID),
                 qty: 3.0,
+                entered_unit_id: None,
                 refund_paise: 100,
                 refund_line_paise: None,
                 shade_note: None,
@@ -187,8 +188,8 @@ fn day2_cash_refund_hits_day2_summary_only() {
 
 // ---- Return history preserved ------------------------------------------------
 
-/// A return shrinks the sale but the paper trail (return row, lines, payments)
-/// survives the day-close — the sale is never deleted or rewritten away.
+/// A return reduces receivables but preserves the original invoice and its
+/// paper trail (return row, lines, payments) through day close.
 #[test]
 fn return_history_preserved_across_day_close() {
     let fx = setup();
@@ -226,6 +227,7 @@ fn return_history_preserved_across_day_close() {
                 sale_item_id: line,
                 item_id: Some(ITEM_RED_ID),
                 qty: 3.0,
+                entered_unit_id: None,
                 refund_paise: 100,
                 refund_line_paise: None,
                 shade_note: None,
@@ -236,9 +238,9 @@ fn return_history_preserved_across_day_close() {
 
     trigger_day_close_shop(&fx.db, close(D1, 0, 0)).expect("D1 close");
 
-    // After the close: sale shrunk, customer owes ₹700, stock restored, and
+    // After the close: invoice unchanged, customer owes 700 paise, stock restored, and
     // the return row plus its lines and payments are all still present.
-    assert_eq!(sale_total(&fx.db, sale_id), 700);
+    assert_eq!(sale_total(&fx.db, sale_id), 1_000);
     assert_eq!(customer_outstanding_in_db(&fx.db, CUSTOMER_ID), 700);
     // Stock math: 100 preloaded - 10 sold + 3 returned = 93.
     assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), 93.0);

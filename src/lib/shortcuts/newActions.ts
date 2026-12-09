@@ -27,7 +27,7 @@ export const NEW_ACTIONS: Readonly<Record<string, NewAction>> = {
   sales: { label: "New sale", href: routes.newSale, minRole: "cashier", ownsButton: true },
   "sales-return": { label: "New return", href: routes.newReturn, minRole: "cashier" },
   inward: { label: "New inward", href: routes.newInward, minRole: "cashier" },
-  items: { label: "New item", href: routes.newItem, minRole: "stocker" },
+  items: { label: "New product group", href: routes.newItemGroup, minRole: "stocker", ownsButton: true },
   customers: { label: "New customer", opener: "customers", minRole: "cashier", ownsButton: true },
   vendors: { label: "New vendor", opener: "vendors", minRole: "owner", ownsButton: true },
   formulas: { label: "New formula", href: routes.newFormula, minRole: "owner" },
@@ -38,8 +38,6 @@ export const NEW_ACTIONS: Readonly<Record<string, NewAction>> = {
 export function resolveNewAction(route: Route, role: Role): NewAction | null {
   const action = NEW_ACTIONS[routeKey(route)];
   if (!action || RANK[role] < RANK[action.minRole]) return null;
-  // Items: cashiers cannot create; stockers can.
-  if (route.tab === "items" && role === "cashier") return null;
   // Openers are registered by list pages only.
   if (action.opener && !("view" in route && route.view === "list")) return null;
   return action;

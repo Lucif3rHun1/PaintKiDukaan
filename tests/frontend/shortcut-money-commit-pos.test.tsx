@@ -25,10 +25,17 @@ vi.mock("../../src/lib/feedback/toast", () => ({
 
 import SalesPage from "../../src/pos/sales/SalesPage";
 import ReturnPage from "../../src/pos/sales/ReturnPage";
+import type { Unit } from "../../src/domain/units/api";
 import { HELD_BILLS_QUERY_KEY } from "../../src/lib/query/invalidateList";
 import { useSecurity } from "../../src/lib/security/state";
+import type { SaleWireLine } from "../../src/pos/sales/rates";
 
 const invoke = globalThis.__tauriInvokeMock;
+const units: Unit[] = [{
+  id: 1, code: "pc", label: "Piece", dimension: "count", dimension_class: "count",
+  base_code: "pc", factor_to_base: 1, quantity_precision: 0, is_sellable: true,
+  is_purchase_packaging: false, is_active: true, is_preset: true, created_at: 0, updated_at: 0,
+}];
 
 /** Routes the Tauri commands by name and records every call. */
 function installIpc(handlers: Record<string, unknown>) {
@@ -37,6 +44,19 @@ function installIpc(handlers: Record<string, unknown>) {
     calls.push({ cmd, args });
     const handler = handlers[cmd];
     if (typeof handler === "function") return await (handler as (a: unknown) => unknown)(args);
+    if (cmd === "cmd_resolve_sale_line_rate") return {
+      has_catalogue_rate: true, rate_milli_paise: 50_000_000, rate_basis: "per_basis",
+      basis_unit_id: 1, basis_unit_code: "pcs", measure: null,
+    };
+    if (cmd === "cmd_preview_cart_total") {
+      const lines = (args.lines as SaleWireLine[]).map((l) => {
+        const rate = l.rate_milli_paise ?? l.price * 1000;
+        const gross = Math.round(l.qty * rate / 1000);
+        return { rate_milli_paise: rate, line_value_paise: gross, line_subtotal_paise: Math.max(0, gross - l.line_discount) };
+      });
+      const subtotal = lines.reduce((sum, line) => sum + line.line_subtotal_paise, 0);
+      return { lines, cart_subtotal_paise: subtotal, cart_total_paise: subtotal - Number(args.bill_discount) };
+    }
     return handler ?? null;
   });
   return {
@@ -106,6 +126,7 @@ async function addItemToCart() {
   fireEvent.change(scan, { target: { value: "apex" } });
   fireEvent.click(await screen.findByRole("option", { name: /apex white/i }));
   await screen.findByLabelText(/qty of/i);
+  await waitFor(() => expect(screen.queryByLabelText("Loading total")).not.toBeInTheDocument());
 }
 
 /** The cashier picks the cash tender: that creates the split for the total. */
@@ -146,7 +167,7 @@ describe("sale amounts on the save shortcut", () => {
       cmd_delete_draft: null,
       list_items: [ITEM],
       lookup_item: null,
-      list_sale_units: [],
+      list_units: units,
       list_locations: [],
       cmd_list_formulas: [],
       list_customers: [CUSTOMER],
@@ -264,7 +285,7 @@ describe("resuming a held bill", () => {
       list_items: [],
       list_customers: [CUSTOMER],
       customer_outstanding: { outstanding: 0 },
-      list_sale_units: [],
+      list_units: units,
       list_locations: [],
       cmd_list_formulas: [],
     });
@@ -321,6 +342,7 @@ describe("resuming a held bill", () => {
     fireEvent.change(qty, { target: { value: "4" } });
     pickCashTender();
     const save = screen.getByRole("button", { name: /save bill/i });
+    await waitFor(() => expect(save).toBeEnabled());
     fireEvent.click(save);
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Not enough stock");
@@ -347,6 +369,7 @@ describe("resuming a held bill", () => {
     pickCashTender();
     const save = screen.getByRole("button", { name: /save bill/i });
     const print = screen.getByRole("button", { name: /save & print/i });
+    await waitFor(() => expect(save).toBeEnabled());
     act(() => {
       fireEvent.click(save);
       expect(print).toBeEnabled();
@@ -383,7 +406,7 @@ describe("return amounts on the save shortcut", () => {
       cmd_delete_draft: null,
       list_items: [],
       list_locations: [],
-      list_sale_units: [],
+      list_units: units,
       cmd_list_formulas: [],
       list_customers: [],
     });

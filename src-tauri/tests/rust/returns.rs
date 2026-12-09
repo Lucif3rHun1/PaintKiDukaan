@@ -1,8 +1,6 @@
 //! Money-invariant regression tests for `sales::create_sale_return`.
 //!
-//! Outstanding is DERIVED (`opening + SUM(sales.total - sales.paid_amount)
-//! - SUM(customer_payments)`), so a refund must shrink the SALE — see the
-//! money model comment in `commands/sales/return_sale.rs`.
+//! Returns reduce the net receivable without changing the sealed invoice total.
 
 use crate::common::*;
 use paintkiduakan_lib::commands::sales::{
@@ -29,6 +27,7 @@ fn ret(
             sale_item_id,
             item_id: Some(ITEM_RED_ID),
             qty,
+            entered_unit_id: None,
             refund_paise,
             refund_line_paise: None,
             shade_note: None,
@@ -106,47 +105,71 @@ fn bill_discount_caps_the_full_refund_and_mixed_tenders_reduce_only_cash_paid() 
     let posted = sales::get_return(&fx.db, return_id).unwrap().unwrap();
     assert_eq!(posted.refund_total, 1200);
     assert_eq!(posted.lines[0].refund_line_paise, Some(1200));
-    assert_eq!(refund_state(&fx.db, id), (0, 0, 1, 2, 1));
+    assert_eq!(refund_state(&fx.db, id), (1200, 0, 1, 2, 1));
+    assert_eq!(sales::get(&fx.db, id).unwrap().unwrap().net_total_paise, 0);
     assert_eq!(customer_outstanding_in_db(&fx.db, CUSTOMER_ID), 0);
     assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), PRELOADED_STOCK);
 }
 
 #[test]
-fn invoice_discount_residue_follows_line_order_then_id_including_formula_lines() {
+fn invoice_discount_residue_follows_line_order_including_formula_lines() {
     let fx = setup();
-    fx.db.with_raw(|c| {
+    let formula_id = fx.db.with_raw(|c| {
         c.execute(
-            "INSERT INTO sales (id, no, status, date, subtotal, bill_discount, total, paid_amount, user_id)
-             VALUES (1, 'INV-ALLOCATION', 'final', ?1, 9, 1, 8, 8, ?2)",
-            rusqlite::params![TEST_DAY, CASHIER_ID],
+            "INSERT INTO formulas (id_code,name,retail_price_paise) VALUES ('FORM-ALLOCATION','Tint',3)",
+            [],
         )
         .unwrap();
-        c.execute(
-            "INSERT INTO sale_items (id, sale_id, kind, item_id, qty, price, line_discount, line_order)
-             VALUES (11, 1, 'item', ?1, 1, 4, 1, 1),
-                    (12, 1, 'formula', NULL, 1, 3, 0, 1),
-                    (13, 1, 'item', ?1, 1, 4, 1, 0)",
-            [ITEM_RED_ID],
-        )
-        .unwrap();
+        c.last_insert_rowid()
     });
-    let sale = sales::get(&fx.db, 1).unwrap().unwrap();
+    let mut item = item_line(ITEM_RED_ID, 1.0, 4);
+    item.line_discount = 1;
+    let formula = sales::CartLine {
+        kind: "formula".into(),
+        formula_id: Some(formula_id),
+        qty: 1.0,
+        unit_type: "pc".into(),
+        ..Default::default()
+    };
+    let id = create_final_bill(
+        &fx.db,
+        CASHIER_ID,
+        NewSale {
+            bill_discount: 1,
+            ..final_sale(
+                None,
+                TEST_DAY,
+                8,
+                vec![pay("cash", 8)],
+                vec![item.clone(), item, formula],
+            )
+        },
+    )
+    .unwrap();
+    let sale = sales::get(&fx.db, id).unwrap().unwrap();
     let caps: Vec<_> = sale
         .items
         .iter()
-        .map(|line| (line.id, line.refund_net_paise))
+        .map(|line| (line.kind.as_str(), line.refund_net_paise))
         .collect();
-    assert_eq!(caps, [(13, Some(3)), (11, Some(3)), (12, Some(2))]);
-    let payload = exact_ret(1, &[(11, 1.0, 3), (13, 1.0, 3)]);
+    assert_eq!(
+        caps,
+        [("item", Some(3)), ("item", Some(3)), ("formula", Some(2))]
+    );
+    let payload = exact_ret(
+        id,
+        &[(sale.items[1].id, 1.0, 3), (sale.items[0].id, 1.0, 3)],
+    );
     create_sale_return(&fx.db, OWNER_ID, payload).unwrap();
-    assert_eq!(refund_state(&fx.db, 1), (2, 2, 1, 1, 1));
+    assert_eq!(refund_state(&fx.db, id), (8, 2, 1, 1, 1));
+    assert_eq!(sales::get(&fx.db, id).unwrap().unwrap().net_total_paise, 2);
 }
 
 #[test]
-fn a_saturated_invoice_subtotal_does_not_offer_unverifiable_line_refunds() {
+fn an_overflowing_invoice_is_rejected_instead_of_sealing_an_unverifiable_refund_cap() {
     let fx = setup();
     let maximum = i64::MAX;
-    let id = create_final_bill(
+    let res = create_final_bill(
         &fx.db,
         CASHIER_ID,
         NewSale {
@@ -159,19 +182,26 @@ fn a_saturated_invoice_subtotal_does_not_offer_unverifiable_line_refunds() {
                 vec![item_line(ITEM_RED_ID, 1.0, maximum); 3],
             )
         },
-    )
-    .unwrap();
-    let sale = sales::get(&fx.db, id).unwrap().unwrap();
-    assert!(sale
-        .items
-        .iter()
-        .all(|line| { line.refund_cap_unknown == Some(true) && line.refund_net_paise.is_none() }));
-    let payload = exact_ret(id, &[(sale.items[0].id, 1.0, 1)]);
-    assert!(matches!(
-        create_sale_return(&fx.db, OWNER_ID, payload),
-        Err(sales::ReturnError::RefundCapUnknown(0))
-    ));
-    assert_eq!(refund_state(&fx.db, id), (100, 100, 0, 0, 0));
+    );
+    assert!(
+        matches!(
+            res,
+            Err(sales::SaleError::Input(
+                paintkiduakan_lib::error::AppError::Validation(_)
+            ))
+        ),
+        "{res:?}"
+    );
+    assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), PRELOADED_STOCK);
+    let counts = fx.db.with_raw(|c| {
+        c.query_row(
+            "SELECT (SELECT COUNT(*) FROM sales),(SELECT COUNT(*) FROM sale_returns)",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(counts, (0, 0));
 }
 
 fn residue_sale(db: &Db) -> (i64, i64) {
@@ -199,7 +229,10 @@ fn whole_and_split_returns_pay_the_same_exact_2999_paise() {
             assert_eq!(posted.refund_total, amount);
         }
         let sale = sales::get(&fx.db, id).unwrap().unwrap();
-        assert_eq!((sale.total, sale.paid_amount), (0, 0));
+        assert_eq!(
+            (sale.total, sale.paid_amount, sale.net_total_paise),
+            (2999, 0, 0)
+        );
         assert_eq!(sale.items[0].refunded_paise, Some(2999));
         assert_eq!(sale.items[0].returned_qty, 3.0);
     }
@@ -235,7 +268,7 @@ fn exact_caps_track_duplicate_lines_and_allow_only_earned_catch_up() {
     ));
     let valid = exact_ret(id, &[(item, 1.0, 1999), (item, 1.0, 1000)]);
     create_sale_return(&fx.db, OWNER_ID, valid).unwrap();
-    assert_eq!(refund_state(&fx.db, id), (0, 0, 2, 1, 2));
+    assert_eq!(refund_state(&fx.db, id), (2999, 0, 2, 1, 2));
     assert!(matches!(
         create_sale_return(&fx.db, OWNER_ID, exact_ret(id, &[(item, 1.0, 0)])),
         Err(sales::ReturnError::QtyExceedsSold { .. })
@@ -311,7 +344,7 @@ fn return_uses_its_event_day_for_the_closed_day_guard() {
         sales::get_return(&fx.db, ret_id).unwrap().unwrap().date,
         next_day
     );
-    assert_eq!(refund_state(&fx.db, id), (0, 0, 1, 1, 1));
+    assert_eq!(refund_state(&fx.db, id), (2999, 0, 1, 1, 1));
 }
 
 // ---- B1 -------------------------------------------------------------------
@@ -349,7 +382,14 @@ fn refund_on_fully_paid_sale_leaves_zero_outstanding() {
         0,
         "a fully-paid sale refunded in cash must leave nothing outstanding"
     );
-    assert_eq!(sale_total(&fx.db, sale_id), 70_000);
+    assert_eq!(sale_total(&fx.db, sale_id), 100_000);
+    assert_eq!(
+        sales::get(&fx.db, sale_id)
+            .unwrap()
+            .unwrap()
+            .net_total_paise,
+        70_000
+    );
     assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), 93.0);
 }
 
@@ -508,7 +548,6 @@ fn standalone_return_is_rejected_and_mints_no_stock() {
 // draining the largest outstanding one first, minus whatever earlier returns
 // against the same sale already put back.
 
-use paintkiduakan_lib::commands::purchases::{self, InwardLine, NewPurchase};
 use paintkiduakan_lib::db::Db;
 
 fn new_location(db: &Db, name: &str) -> i64 {
@@ -526,42 +565,7 @@ fn new_location(db: &Db, name: &str) -> i64 {
 /// A fresh item with NO seeded stock, so each test owns its bin layout instead
 /// of unwinding the fixture's 100 units at location 1.
 fn new_item(db: &Db, sku: &str) -> i64 {
-    db.with_raw(|c| {
-        c.execute(
-            "INSERT INTO items \
-                (sku_code, name, unit_code, unit_label, retail_price_paise, cost_paise, \
-                 is_active, created_at, updated_at) \
-             VALUES (?1, 'Bin Test', 'pc', 'Piece', 10000, 5000, 1, 0, 0)",
-            rusqlite::params![sku],
-        )
-        .expect("insert item");
-        c.last_insert_rowid()
-    })
-}
-
-/// Put `qty` units into one bin through the production inward path, so the
-/// `stock_movements` trigger maintains `stock_balances` exactly as in the shop.
-fn stock_in(db: &Db, item_id: i64, location_id: i64, qty: f64) {
-    purchases::create_inward(
-        db,
-        OWNER_ID,
-        NewPurchase {
-            vendor_id: None,
-            date: Some(TEST_DAY.into()),
-            notes: Some("bin seed".into()),
-            bill_number: None,
-            allow_duplicate_bill: false,
-            lines: vec![InwardLine {
-                item_id,
-                qty,
-                unit_type: "pcs".into(),
-                unit_price_paise: 0,
-                location_id,
-                ..Default::default()
-            }],
-        },
-    )
-    .expect("seed bin");
+    seed_stock_item(db, sku, "pc", "per_unit")
 }
 
 /// `sale_items.id` for a sale, in line order — the FK a return line needs.
@@ -597,6 +601,7 @@ fn ret_lines(
                 sale_item_id,
                 item_id: None,
                 qty,
+                entered_unit_id: None,
                 refund_paise,
                 refund_line_paise: None,
                 shade_note: None,
@@ -787,40 +792,32 @@ fn repeated_partial_returns_refill_each_bin_exactly_once() {
 }
 
 #[test]
-fn return_against_a_sale_with_no_stock_movements_uses_the_fallback_bin() {
+fn return_against_a_sale_with_no_stock_movements_leaves_all_bins_untouched() {
     let fx = setup();
-    // A second, higher-id location exists so "the fallback" is a real choice
-    // rather than the only row in the table.
+    // Neither the default location nor the other stocked bin has provenance
+    // for the sold units.
     let godown = new_location(&fx.db, "Godown");
     let orphan = new_item(&fx.db, "BIN-ORPHAN");
     stock_in(&fx.db, orphan, godown, 3.0);
 
-    // A bill written while stock tracking was off (or predating this change):
-    // sale_items rows, no `stock_movements`. `stock_movements` is append-only,
-    // so this is seeded by hand rather than by deleting movements.
+    // Seal a bill with line snapshots but no movements, without deleting history.
     let sale_id = fx.db.with_raw(|c| {
-        c.execute(
-            "INSERT INTO sales (no, customer_id, date, status, subtotal, bill_discount, \
-                                total, paid_amount, payment_modes_json, user_id, \
-                                created_at, updated_at, created_by) \
-             VALUES ('INV/NOSTOCK/1', NULL, ?1, 'final', 20000, 0, 20000, 20000, \
-                     '[{\"mode\":\"cash\",\"amount\":20000}]', ?2, 0, 0, ?2)",
-            rusqlite::params![TEST_DAY, CASHIER_ID],
+        seed_sale_without_movements(
+            c,
+            "INV/NOSTOCK/1",
+            final_sale(
+                None,
+                TEST_DAY,
+                20_000,
+                vec![pay("cash", 20_000)],
+                vec![item_line(orphan, 2.0, 10_000)],
+            ),
+            0,
         )
-        .expect("seed sale");
-        let sid = c.last_insert_rowid();
-        c.execute(
-            "INSERT INTO sale_items (sale_id, kind, item_id, qty, price, unit_type, \
-                                     line_discount, line_order, created_at, created_by) \
-             VALUES (?1, 'item', ?2, 2.0, 10000, 'pcs', 0, 0, 0, ?3)",
-            rusqlite::params![sid, orphan, CASHIER_ID],
-        )
-        .expect("seed sale item");
-        sid
     });
     let line = sale_item_ids(&fx.db, sale_id)[0];
 
-    create_sale_return(
+    let result = create_sale_return(
         &fx.db,
         OWNER_ID,
         ret_lines(
@@ -828,11 +825,13 @@ fn return_against_a_sale_with_no_stock_movements_uses_the_fallback_bin() {
             vec![(line, 2.0, 10_000)],
             vec![pay("cash", 20_000)],
         ),
-    )
-    .expect("return must still succeed without a sale movement to reverse");
-
-    // Fallback is `default_location` — the first active location by id.
-    assert_eq!(stock_qty(&fx.db, orphan, LOCATION_ID), 2.0);
+    );
+    assert!(
+        matches!(result, Err(sales::ReturnError::RefundCapUnknown(0))),
+        "{result:?}"
+    );
+    assert_eq!(refund_state(&fx.db, sale_id), (20_000, 20_000, 0, 0, 0));
+    assert_eq!(stock_qty(&fx.db, orphan, LOCATION_ID), 0.0);
     assert_eq!(
         stock_qty(&fx.db, orphan, godown),
         3.0,

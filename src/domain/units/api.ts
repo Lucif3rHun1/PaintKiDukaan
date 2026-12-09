@@ -1,78 +1,102 @@
 import { invoke } from "../../lib/ipc";
-import type {
-  SaleUnit,
-  PurchaseUnit,
-  ItemPurchasePackaging,
-} from "../types";
+import type { ItemPurchasePackaging } from "../types";
 
-// ── Sale Units ───────────────────────────────────────────────────
+export type DimensionClass = "count" | "length" | "area" | "volume" | "mass";
 
-export async function listSaleUnits(
-  includeInactive = false,
-): Promise<SaleUnit[]> {
-  return invoke<SaleUnit[]>("list_sale_units", {
-    include_inactive: includeInactive,
-  });
-}
-
-export async function createSaleUnit(data: {
+export interface UnitData {
   code: string;
   label: string;
-  quantity_precision: number;
-}): Promise<number> {
-  return invoke<number>("create_sale_unit", { data });
+  dimension_class: DimensionClass;
+  base_code: string | null;
+  factor_to_base: number | null;
+  quantity_precision: 0 | 3;
+  is_sellable: boolean;
+  is_purchase_packaging?: boolean;
+  is_active?: boolean;
 }
 
-export async function updateSaleUnit(
-  id: number,
-  data: { label?: string; quantity_precision?: number; is_active?: boolean },
-): Promise<void> {
-  return invoke<void>("update_sale_unit", { id, data });
+export interface Unit extends UnitData {
+  id: number;
+  dimension: DimensionClass;
+  is_purchase_packaging: boolean;
+  is_active: boolean;
+  is_preset: boolean;
+  created_at: number;
+  updated_at: number;
 }
 
-export async function deactivateSaleUnit(id: number): Promise<void> {
-  return invoke<void>("deactivate_sale_unit", { id });
+function isUnit(value: unknown): value is Unit {
+  if (typeof value !== "object" || value === null) return false;
+  const unit = value as Record<string, unknown>;
+  const dimension = unit.dimension_class;
+  return Number.isSafeInteger(unit.id)
+    && typeof unit.code === "string" && unit.code.trim() !== ""
+    && typeof unit.label === "string" && unit.label.trim() !== ""
+    && (dimension === "count" || dimension === "length" || dimension === "area" || dimension === "volume" || dimension === "mass")
+    && unit.dimension === dimension
+    && (unit.quantity_precision === 0 || unit.quantity_precision === 3)
+    && typeof unit.is_sellable === "boolean"
+    && typeof unit.is_purchase_packaging === "boolean"
+    && typeof unit.is_active === "boolean"
+    && typeof unit.is_preset === "boolean"
+    && Number.isSafeInteger(unit.created_at) && Number.isSafeInteger(unit.updated_at)
+    && (unit.is_purchase_packaging
+      ? dimension === "count" && unit.base_code === null && unit.factor_to_base === null
+        && unit.quantity_precision === 0 && !unit.is_sellable
+      : typeof unit.base_code === "string" && unit.base_code.trim() !== ""
+        && typeof unit.factor_to_base === "number" && Number.isFinite(unit.factor_to_base) && unit.factor_to_base > 0);
 }
 
-// ── Purchase Units ───────────────────────────────────────────────
-
-export async function listPurchaseUnits(
-  includeInactive = false,
-): Promise<PurchaseUnit[]> {
-  return invoke<PurchaseUnit[]>("list_purchase_units", {
-    include_inactive: includeInactive,
-  });
+export async function listUnits(includeInactive = false): Promise<Unit[]> {
+  const units = await invoke<unknown>("list_units", { include_inactive: includeInactive });
+  if (!Array.isArray(units) || !units.every(isUnit)) {
+    throw new Error("Invalid unit registry response.");
+  }
+  return units;
 }
 
-export async function createPurchaseUnit(label: string): Promise<number> {
-  return invoke<number>("create_purchase_unit", { label });
+// Use the existing unit invalidation prefix until the legacy picker queries migrate.
+export const unitRegistryQuery = {
+  queryKey: ["sale-units", "registry"] as const,
+  queryFn: () => listUnits(true),
+};
+
+export function createUnit(data: UnitData): Promise<Unit> {
+  return invoke<Unit>("create_unit", { data });
 }
 
-export async function updatePurchaseUnit(
-  id: number,
-  data: { label?: string; is_active?: boolean },
-): Promise<void> {
-  return invoke<void>("update_purchase_unit", { id, data });
+export function updateUnit(id: number, data: UnitData): Promise<Unit> {
+  return invoke<Unit>("update_unit", { id, data });
 }
 
-// ── Item Purchase Packaging ──────────────────────────────────────
-
-export async function getItemPackaging(
-  itemId: number,
-): Promise<ItemPurchasePackaging[]> {
-  return invoke<ItemPurchasePackaging[]>("get_item_packaging", {
-    item_id: itemId,
-  });
+export function deactivateUnit(id: number): Promise<void> {
+  return invoke<void>("deactivate_unit", { id });
 }
 
-export async function setItemPackaging(
+export async function listSaleUnits(includeInactive = false): Promise<Unit[]> {
+  return (await listUnits(includeInactive)).filter((unit) => unit.is_sellable);
+}
+
+export async function listPurchaseUnits(includeInactive = false): Promise<Unit[]> {
+  return (await listUnits(includeInactive)).filter((unit) => unit.is_purchase_packaging);
+}
+
+export interface ItemPackaging extends ItemPurchasePackaging {
+  basis_qty_per_package: number;
+}
+
+export function getItemPackaging(itemId: number): Promise<ItemPackaging[]> {
+  return invoke<ItemPackaging[]>("get_item_packaging", { item_id: itemId });
+}
+
+export function setItemPackaging(
   itemId: number,
   purchaseUnitId: number,
-  qty: number,
+  basisQtyPerPackage: number,
 ): Promise<void> {
   return invoke<void>("set_item_packaging", {
     item_id: itemId,
     purchase_unit_id: purchaseUnitId,
-    qty,
+    qty: basisQtyPerPackage,
   });
 }

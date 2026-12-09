@@ -3,8 +3,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const items = vi.hoisted(() => ({
   getItem: vi.fn(),
   listBrands: vi.fn(),
-  previewNextBarcode: vi.fn(),
-  updateItem: vi.fn(),
   recordLabelPrint: vi.fn(),
 }));
 const toast = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), error: vi.fn() }));
@@ -26,15 +24,10 @@ describe("seedLabels", () => {
     items.listBrands.mockResolvedValue([]);
   });
 
-  it("queues one label per whole base unit, generates a missing barcode, and names skipped items", async () => {
+  it("queues whole copies of minted barcodes and names skipped items", async () => {
     items.getItem.mockImplementation(async (id: number) =>
       id === 1 ? item(1, "red paint", "111") : id === 2 ? item(2, "blue paint", null) : item(3, "green paint", null),
     );
-    items.previewNextBarcode.mockImplementation(async (_b: null, name: string) => {
-      if (name === "green paint") throw new Error("no sequence");
-      return "222";
-    });
-
     await seedLabels(
       [
         { item_id: 1, qty: 2.5 },
@@ -46,11 +39,10 @@ describe("seedLabels", () => {
 
     const { groups, sources } = useLabelBatch.getState();
     expect(sources).toEqual(["PINV-0142"]);
-    expect(groups.map((g) => [g.labels[0].barcode, g.copies])).toEqual([["111", 2], ["222", 1]]);
+    expect(groups.map((g) => [g.labels[0].barcode, g.copies])).toEqual([["111", 2]]);
     expect(groups[0].labels[0]).toMatchObject({ line1: "Paint Ki Dukaan", line2: "Red Paint", sku: "SKU-1" });
-    expect(items.updateItem).toHaveBeenCalledWith(2, { barcode: "222" });
     expect(window.location.hash).toBe("#/barcodes");
-    expect(toast.warning).toHaveBeenCalledWith("3 labels queued · 1 item skipped: Green Paint");
+    expect(toast.warning).toHaveBeenCalledWith("2 labels queued · 2 items skipped: Blue Paint, Green Paint");
   });
 
   it("adds to the batch already queued, merging copies and listing every source", async () => {

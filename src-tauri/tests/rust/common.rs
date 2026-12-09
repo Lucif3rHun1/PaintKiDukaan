@@ -3,7 +3,7 @@
 //! Tests run against a real SQLCipher database (`Db::open_in_memory()`) with
 //! the production `schema_final` applied — same path the binary uses at first
 //! launch. No mocks of the DB, no mocks of the `Db` wrapper, no mocks of the
-//! command bodies. Migrations 001–026 run exactly as in production.
+//! command bodies. The database starts directly on the v2 schema.
 //!
 //! `setup()` returns a `Fixture` with:
 //!   * one active owner user (id 1),
@@ -26,13 +26,20 @@
 
 #![allow(dead_code)] // Per-test binaries only use a subset of helpers.
 
+use paintkiduakan_lib::commands::auth::{AppState, User as AuthUser};
 use paintkiduakan_lib::commands::day_close::NewDayClose;
-use paintkiduakan_lib::commands::purchases::{self, InwardLine, NewPurchase};
+use paintkiduakan_lib::commands::items::{self, NewItem};
+use paintkiduakan_lib::commands::purchases::{
+    self, CompleteInward, InwardLine, NewPurchase, Purchase, ReceiptKind,
+};
 use paintkiduakan_lib::commands::sales::{CartLine, NewSale, PaymentSplit};
 use paintkiduakan_lib::commands::vendors::VendorPayment;
 use paintkiduakan_lib::db::Db;
 use paintkiduakan_lib::error::{AppError, AppResult};
 use paintkiduakan_lib::session::{Role, User};
+use rusqlite::{params, Connection};
+use serde_json::json;
+use tauri::Manager;
 
 /// Stable test ids — the seed runs in a fixed order so tests can refer to
 /// specific rows by id without a SELECT round-trip.
@@ -68,8 +75,7 @@ pub struct Fixture {
     pub vendor_phone: Option<&'static str>,
 }
 
-/// Build a fresh in-memory database, apply the production schema + inline
-/// migrations, and seed the canonical fixture.
+/// Build a fresh in-memory database with the production schema and canonical fixture.
 pub fn setup() -> Fixture {
     let db = Db::open_in_memory().expect("Db::open_in_memory should open with prod cipher");
 
@@ -77,7 +83,7 @@ pub fn setup() -> Fixture {
     seed_location(&db);
     seed_customer(&db);
     seed_vendor(&db);
-    seed_items(&db);
+    let db = seed_items(db);
     seed_initial_stock(&db);
 
     let owner = User {
@@ -197,52 +203,174 @@ fn seed_vendor(db: &Db) {
     assert_eq!(id, VENDOR_ID, "vendor id drift broke fixture");
 }
 
-fn seed_items(db: &Db) {
-    // Schema final seeds `sale_units` (pcs, mtr, kg) and `units` (L, ml, kg, g,
-    // pc, box, bundle, roll, sqft, sqm). Items use the legacy `unit_code` /
-    // `unit_label` denormalized strings; the `sell_unit_id` falls back to
-    // (SELECT id FROM sale_units WHERE code = 'pcs') at write time, so we
-    // leave it NULL.
-    db.with_raw(|c| {
-        c.execute(
-            "INSERT INTO items \
-                (sku_code, barcode, name, unit_code, unit_label, retail_price_paise, cost_paise, is_active, created_at, updated_at) \
-             VALUES ('TEST-RED','8900000001','Red',  'pc','Piece', ?1, ?2, 1, 0, 0)",
-            rusqlite::params![RED_RETAIL, RED_COST],
-        )
-        .expect("seed red item");
-        c.execute(
-            "INSERT INTO items \
-                (sku_code, barcode, name, unit_code, unit_label, retail_price_paise, cost_paise, is_active, created_at, updated_at) \
-             VALUES ('TEST-BLU','8900000002','Blue', 'pc','Piece', ?1, ?2, 1, 0, 0)",
-            rusqlite::params![BLUE_RETAIL, BLUE_COST],
-        )
-        .expect("seed blue item");
+pub fn app_with_db(db: Db, id: i64, role: &str) -> tauri::App<tauri::test::MockRuntime> {
+    let app = tauri::test::mock_app();
+    app.manage(AppState {
+        db: std::sync::Mutex::new(Some(db)),
+        session: std::sync::Mutex::new(Some(AuthUser {
+            id,
+            name: role.into(),
+            role: role.into(),
+            is_active: true,
+        })),
+        ..AppState::default()
     });
+    app
+}
+
+pub fn save_purchase_draft(state: tauri::State<'_, AppState>, data: serde_json::Value) -> i64 {
+    use paintkiduakan_lib::commands::drafts::{cmd_save_draft, SaveDraftPayload};
+
+    let draft = cmd_save_draft(
+        state,
+        SaveDraftPayload {
+            form_type: "purchase".into(),
+            data_json: data.to_string(),
+        },
+    )
+    .expect("save actor's purchase draft");
+    assert!(draft.id > 0);
+    draft.id
+}
+
+fn seed_items(db: Db) -> Db {
+    let app = app_with_db(db, OWNER_ID, "owner");
+    let state = app.state::<AppState>();
+    for (id, name, retail, cost) in [
+        (ITEM_RED_ID, "Red", RED_RETAIL, RED_COST),
+        (ITEM_BLUE_ID, "Blue", BLUE_RETAIL, BLUE_COST),
+    ] {
+        let payload: NewItem = serde_json::from_value(json!({
+            "name": name,
+            "primary_location_id": LOCATION_ID,
+            "retail_price_paise": retail,
+            "cost_paise": cost,
+        }))
+        .unwrap();
+        let item = items::create_item(state.clone(), payload).expect("seed default variation");
+        assert_eq!(item.id, id, "item id drift broke fixture");
+    }
+    let db = state.db.lock().unwrap().take().unwrap();
+    db
+}
+
+pub fn unit_id(c: &Connection, code: &str) -> i64 {
+    c.query_row("SELECT id FROM units WHERE code=?1", [code], |r| r.get(0))
+        .expect("fixture unit must exist")
+}
+
+/// Seed an extra item for low-level bin fixtures that borrow an already open DB.
+pub fn seed_stock_item(db: &Db, sku: &str, code: &str, basis: &str) -> i64 {
+    db.with_raw(|c| {
+        let unit = unit_id(c, code);
+        c.execute(
+            "INSERT INTO item_groups (name,stock_unit_id,sell_unit_id,price_basis,whole_units_only,
+              retail_rate_milli,cost_rate_milli,created_at,updated_at)
+             VALUES (?1,?2,?2,?3,?4,10000000,5000000,0,0)",
+            params![sku, unit, basis, code == "pc"],
+        )
+        .unwrap();
+        let group = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO items (group_id,sku_code,variation_label,combination_key,is_default_variation,measure,
+                 retail_price_paise,cost_paise,created_at,updated_at)
+             VALUES (?1,?2,'Default','[]',1,?3,10000,5000,0,0)",
+            params![group, sku, (basis != "per_unit").then_some(1.0)],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    })
+}
+
+pub fn inward_line(db: &Db, item_id: i64, qty: f64, code: &str) -> InwardLine {
+    InwardLine {
+        item_id,
+        qty,
+        entered_unit_id: db.with_raw(|c| unit_id(c, code)),
+        dimensions: None,
+    }
+}
+
+pub fn receipt(vendor_id: Option<i64>, location_id: i64, lines: Vec<InwardLine>) -> NewPurchase {
+    NewPurchase {
+        vendor_id,
+        location_id,
+        receipt_kind: if vendor_id.is_some() {
+            ReceiptKind::Purchase
+        } else {
+            ReceiptKind::Opening
+        },
+        date: Some(TEST_DAY.into()),
+        notes: None,
+        bill_number: None,
+        vendor_preference: None,
+        lines,
+    }
+}
+
+pub fn stock_in(db: &Db, item_id: i64, location_id: i64, qty: f64) {
+    let entered_unit_id = db.with_raw(|c| {
+        c.query_row(
+            "SELECT g.sell_unit_id FROM items i JOIN item_groups g ON g.id=i.group_id WHERE i.id=?1",
+            [item_id],
+            |r| r.get(0),
+        )
+        .expect("fixture sell unit")
+    });
+    purchases::create_inward(
+        db,
+        OWNER_ID,
+        receipt(
+            None,
+            location_id,
+            vec![InwardLine {
+                item_id,
+                qty,
+                entered_unit_id,
+                dimensions: None,
+            }],
+        ),
+    )
+    .expect("seed opening stock");
 }
 
 fn seed_initial_stock(db: &Db) {
-    // One opening-stock inward with no vendor for each item. The `pcs` unit
-    // type is the default the schema seeds into `sale_units`.
-    let inward = |item_id: i64, qty: f64| NewPurchase {
-        vendor_id: None,
-        date: Some(TEST_DAY.into()),
-        notes: Some("opening stock".into()),
-        bill_number: None,
-        allow_duplicate_bill: false,
-        lines: vec![InwardLine {
-            item_id,
-            qty,
-            unit_type: "pcs".into(),
-            unit_price_paise: 0,
-            location_id: LOCATION_ID,
-            ..Default::default()
-        }],
-    };
-    let _ = purchases::create_inward(db, OWNER_ID, inward(ITEM_RED_ID, PRELOADED_STOCK))
-        .expect("seed red stock");
-    let _ = purchases::create_inward(db, OWNER_ID, inward(ITEM_BLUE_ID, PRELOADED_STOCK))
-        .expect("seed blue stock");
+    stock_in(db, ITEM_RED_ID, LOCATION_ID, PRELOADED_STOCK);
+    stock_in(db, ITEM_BLUE_ID, LOCATION_ID, PRELOADED_STOCK);
+}
+
+pub fn costing(purchase: &Purchase, rates: &[Option<(i64, &str)>]) -> CompleteInward {
+    assert_eq!(purchase.items.len(), rates.len());
+    let lines: Vec<_> = purchase.items.iter().zip(rates).map(|(line, rate)| {
+        json!({
+            "line_id": line.id,
+            "entered_qty": line.entered_qty,
+            "cost": rate.map(|(rate_milli, rate_basis)| json!({ "rate_milli": rate_milli, "rate_basis": rate_basis })),
+        })
+    }).collect();
+    serde_json::from_value(json!({ "purchase_id": purchase.id, "lines": lines })).unwrap()
+}
+
+pub fn complete_receipt(db: &Db, id: i64, rates: &[Option<(i64, &str)>]) -> AppResult<Purchase> {
+    let received = purchases::get(db, id).unwrap().unwrap();
+    purchases::complete_inward(db, OWNER_ID, costing(&received, rates))
+}
+
+pub fn seed_paid_receipt(db: &Db, qty: f64, price_paise: i64, date: &str) -> Purchase {
+    let received = purchases::create_inward(
+        db,
+        OWNER_ID,
+        NewPurchase {
+            date: Some(date.into()),
+            ..receipt(
+                Some(VENDOR_ID),
+                LOCATION_ID,
+                vec![inward_line(db, ITEM_RED_ID, qty, "pc")],
+            )
+        },
+    )
+    .unwrap();
+    complete_receipt(db, received.id, &[Some((price_paise * 1000, "per_piece"))]).unwrap()
 }
 
 // ---- Domain builders ------------------------------------------------------
@@ -257,9 +385,13 @@ pub fn item_line(item_id: i64, qty: f64, price_paise: i64) -> CartLine {
         display_name: None,
         qty,
         price: price_paise,
-        unit_type: "pcs".into(),
+        rate_milli_paise: Some(price_paise.saturating_mul(1000)),
+        rate_basis: Some("per_piece".into()),
+        explicit_rate: true,
+        unit_type: "pc".into(),
         line_discount: 0,
         shade_note: None,
+        ..Default::default()
     }
 }
 
@@ -292,6 +424,35 @@ pub fn final_sale(
         acknowledge_flag: false,
         lines,
     }
+}
+
+/// Seed one sealed line without stock movements for ledger-only and fallback tests.
+pub fn seed_sale_without_movements(c: &Connection, no: &str, sale: NewSale, at: i64) -> i64 {
+    let [line] = sale.lines.as_slice() else {
+        panic!("fixture needs one line");
+    };
+    assert_eq!((line.line_discount, sale.bill_discount), (0, 0));
+    let total = (line.qty * line.price as f64).round() as i64;
+    let id = c.query_row(
+        "INSERT INTO sales(no,status,customer_id,date,subtotal,total,paid_amount,user_id,created_at,updated_at)
+         VALUES (?1,'quotation',?2,?3,?4,?4,?5,?6,?7,?7) RETURNING id",
+        params![no, sale.customer_id, sale.date, total, sale.paid_amount, OWNER_ID, at],
+        |r| r.get(0),
+    )
+    .unwrap();
+    let unit = unit_id(c, &line.unit_type);
+    c.execute(
+        "INSERT INTO sale_items(sale_id,item_id,entered_qty,entered_unit_id,entered_unit_code,
+           entered_unit_label,basis_unit_id,basis_unit_code,basis_unit_label,basis_qty,piece_qty,
+           rate_milli_paise,rate_basis,rate_source,gross_paise,net_paise)
+         SELECT ?1,?2,?3,id,code,label,id,code,label,?3,?3,?4,'per_piece','counter_edit',?5,?5
+         FROM units WHERE id=?6",
+        params![id, line.item_id, line.qty, line.price * 1000, total, unit],
+    )
+    .unwrap();
+    c.execute("UPDATE sales SET status='final' WHERE id=?1", [id])
+        .unwrap();
+    id
 }
 
 /// Build a NewDayClose request.
@@ -485,32 +646,4 @@ pub fn assert_app_error_msg<T: std::fmt::Debug>(result: AppResult<T>, expected_m
 pub fn record_vendor_payment_impl(db: &Db, user: &User, payload: VendorPayment) -> AppResult<i64> {
     paintkiduakan_lib::commands::vendor_ledger::record_vendor_payment_impl(db, user, payload)
         .map(|o| o.outstanding)
-}
-
-/// Guard for the above: the fixture vendor and both inline tests of
-/// `compute_outstanding_tx` seed `opening_balance_paise = 0`, so dropping the
-/// opening balance from the production formula used to leave every test in the
-/// repo green while under-reporting a migrated vendor's dues everywhere.
-#[test]
-fn vendor_payment_outstanding_includes_opening_balance() {
-    let f = setup();
-    let opening: i64 = 5_000_000; // ₹50,000 carried in at migration
-    f.db.with_raw(|c| {
-        c.execute(
-            "UPDATE vendors SET opening_balance_paise = ?1 WHERE id = ?2",
-            rusqlite::params![opening, VENDOR_ID],
-        )
-        .expect("seed opening balance");
-    });
-
-    let paid: i64 = 200_000; // ₹2,000
-    let outstanding = record_vendor_payment_impl(
-        &f.db,
-        &f.owner,
-        vendor_payment(VENDOR_ID, paid, "cash", TEST_DAY),
-    )
-    .expect("payment should record");
-
-    assert_eq!(outstanding, opening - paid);
-    assert_eq!(vendor_outstanding_in_db(&f.db, VENDOR_ID), outstanding);
 }

@@ -13,32 +13,24 @@
 use paintkiduakan_lib::commands::sales as sales_mod;
 use paintkiduakan_lib::db::Db;
 
+#[path = "rust/common.rs"]
+mod common;
+use common::*;
+
 fn seed_minimum(db: &Db) {
-    db.with_raw(|c| {
-        c.execute(
-            "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) \
-             VALUES ('test', 'owner', X'00', X'00', 6, 0, 0)",
-            [],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO locations (name, is_active, created_at, updated_at) VALUES ('Main', 1, 0, 0)",
-            [],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) \
-             VALUES ('Cust', '999', 0, 0, 0)",
-            [],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO sales (id, no, status, date, subtotal, bill_discount, total, paid_amount, customer_id, user_id) \
-             VALUES (1, 'INV-1', 'final', '2025-01-01', 100, 0, 100, 100, 1, 1)",
-            [],
-        )
-        .unwrap();
-    });
+    let id = sales_mod::create_final_bill(
+        db,
+        OWNER_ID,
+        final_sale(
+            Some(CUSTOMER_ID),
+            "2025-01-01",
+            100,
+            vec![pay("cash", 100)],
+            vec![item_line(ITEM_RED_ID, 1.0, 100)],
+        ),
+    )
+    .unwrap();
+    assert_eq!(id, 1);
 }
 
 fn seed_return_with_date(db: &Db, id: i64, date: Option<&str>, created_at: i64) {
@@ -54,13 +46,16 @@ fn seed_return_with_date(db: &Db, id: i64, date: Option<&str>, created_at: i64) 
 
 #[test]
 fn get_return_handles_null_date_row() {
-    let db = Db::open_in_memory().unwrap();
+    let db = setup().db;
     seed_minimum(&db);
     seed_return_with_date(&db, 1, None, 1_700_000_000_000);
     seed_return_with_date(&db, 2, Some("2025-06-01"), 1_730_000_000_000);
 
-    for id in [1, 2] {
-        let ret = sales_mod::get_return(&db, id).expect("get_return must succeed for NULL-date rows");
-        assert!(ret.is_some());
-    }
+    let fallback = sales_mod::get_return(&db, 1).unwrap().unwrap();
+    let explicit = sales_mod::get_return(&db, 2).unwrap().unwrap();
+    assert!(
+        !fallback.date.is_empty(),
+        "NULL-date return needs a formatted fallback"
+    );
+    assert_eq!(explicit.date, "2025-06-01");
 }

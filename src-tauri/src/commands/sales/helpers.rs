@@ -1,8 +1,10 @@
 //! Shared sales types, cart math, row mappers, and stock helpers.
+use super::snapshot::{snapshot_row, snapshot_select};
 use crate::commands::_stock_movements::{insert_stock_movement, StockMovementKind};
+use crate::commands::auth::AppState;
 use crate::commands::customers;
-use crate::commands::items::legacy_qty_precision;
 use crate::error::AppError;
+use crate::session::{require_auth, require_role, Role};
 use chrono::{Local, NaiveDate};
 use rusqlite::params;
 use rusqlite::OptionalExtension;
@@ -23,6 +25,8 @@ pub struct Sale {
     pub subtotal: i64,
     pub bill_discount: i64,
     pub total: i64,
+    pub refund_total_paise: i64,
+    pub net_total_paise: i64,
     /// Taken at the counter.
     pub paid_amount: i64,
     /// Counter + khata payments against the bill + its share of account credit
@@ -68,6 +72,9 @@ pub struct SaleItem {
     pub refunded_paise: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refund_cap_unknown: Option<bool>,
+    #[serde(flatten)]
+    pub snapshot: super::snapshot::LineSnapshot,
+    pub returned_basis_qty: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,17 +83,24 @@ pub struct PaymentSplit {
     pub amount: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct CartLine {
     pub kind: String, // "item" | "formula"
     pub item_id: Option<i64>,
     pub formula_id: Option<i64>,
     pub display_name: Option<String>,
-    pub qty: f64, // BASE units (frontend already converted box → base)
+    pub qty: f64,
+    #[serde(default)]
     pub price: i64,
     pub unit_type: String,
     pub line_discount: i64,
     pub shade_note: Option<String>,
+    pub entered_unit_id: Option<i64>,
+    pub rate_milli_paise: Option<i64>,
+    pub rate_basis: Option<String>,
+    #[serde(default)]
+    pub explicit_rate: bool,
+    pub sale_item_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -153,6 +167,8 @@ pub enum SaleError {
     InvalidKind(String),
     #[error("{0}")]
     PostingDay(#[source] AppError),
+    #[error(transparent)]
+    Input(AppError),
     #[error("insufficient stock for item '{item_name}' (id={item_id}): available {available}, need {requested}")]
     InsufficientStock {
         item_id: i64,
@@ -190,6 +206,7 @@ impl From<SaleError> for AppError {
             | SaleError::InvalidKind(_) => AppError::Validation(e.to_string()),
             SaleError::InvalidHeldActor => AppError::Forbidden(e.to_string()),
             SaleError::PostingDay(error) => error,
+            SaleError::Input(error) => error,
             SaleError::InsufficientStock {
                 item_name,
                 available,
@@ -201,8 +218,9 @@ impl From<SaleError> for AppError {
                     "Not enough stock for '{item_name}'. Only {avail:.1} available, you need {requested:.1}."
                 ))
             }
-            SaleError::Db(inner) => AppError::from(inner),
-            SaleError::Other(inner) => AppError::Internal(inner.to_string()),
+            SaleError::Db(_) | SaleError::Other(_) => {
+                AppError::Internal("Could not save or load sale".into())
+            }
         }
     }
 }
@@ -235,11 +253,12 @@ pub fn cart_total(lines: &[CartLine], bill_discount: i64) -> i64 {
 pub struct CartPreviewLine {
     pub line_value_paise: i64,
     pub line_subtotal_paise: i64,
+    pub unknown_cost: bool,
+    #[serde(flatten)]
+    pub snapshot: super::snapshot::LineSnapshot,
 }
 
-/// Authoritative cart totals computed by Rust's `line_value` / `cart_subtotal`
-/// / `cart_total`. Used by the frontend for read-only previewing so the UI
-/// cannot drift from the formulas Rust will apply when persisting the sale.
+/// Read-only quote of the same snapshots and totals saved by the write paths.
 #[derive(Debug, Clone, Serialize)]
 pub struct CartPreview {
     pub lines: Vec<CartPreviewLine>,
@@ -248,30 +267,24 @@ pub struct CartPreview {
     pub bill_discount_paise: i64,
 }
 
-/// Pure cart math exposed as a Tauri command so the frontend can render
-/// authoritative totals without duplicating the formula. No DB access; safe
-/// to call as often as the UI needs.
-///
-/// ACL note: commands.toml lists this as `cashier`, but the return type is a
-/// bare `CartPreview`, leaving no channel to report a denial. It is pure
-/// arithmetic over caller-supplied input with no DB or session access, so an
-/// unauthorized caller learns nothing it did not already send.
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_preview_cart_total(lines: Vec<CartLine>, bill_discount: i64) -> CartPreview {
-    let preview_lines = lines
-        .iter()
-        .map(|l| CartPreviewLine {
-            line_value_paise: (l.qty * l.price as f64).round() as i64,
-            line_subtotal_paise: line_value(l),
-        })
-        .collect();
-    let subtotal = cart_subtotal(&lines);
-    CartPreview {
-        lines: preview_lines,
-        cart_subtotal_paise: subtotal,
-        cart_total_paise: (subtotal - bill_discount).max(0),
-        bill_discount_paise: bill_discount,
-    }
+pub fn cmd_preview_cart_total(
+    state: tauri::State<'_, AppState>,
+    lines: Vec<CartLine>,
+    bill_discount: i64,
+    customer_id: Option<i64>,
+) -> crate::error::AppResult<CartPreview> {
+    let user = require_auth("cmd_preview_cart_total", state.inner())?;
+    require_role(&user, &[Role::Owner, Role::Cashier])?;
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
+    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    db.with_raw(|c| {
+        super::snapshot::preview_cart(c, &lines, bill_discount, customer_id, user.is_owner())
+    })
+    .map_err(AppError::from)
 }
 
 /// Returns Err(index of first mode with amount <= 0).
@@ -313,20 +326,20 @@ pub fn validate_paid(
 }
 
 pub(crate) fn load_items(c: &rusqlite::Connection, sale_id: i64) -> anyhow::Result<Vec<SaleItem>> {
-    let mut stmt = c.prepare(
-        "SELECT si.id, si.kind, si.item_id, si.formula_id,
-                COALESCE(si.display_name, COALESCE(b.name || ' · ' || i.name, i.name), f.id_code, '') AS display_name,
-                i.sku_code,
-                si.qty, si.price, si.unit_type, si.line_discount,
-                si.shade_note, si.line_order
+    let mut stmt = c.prepare(&format!(
+        "SELECT si.id, si.kind, si.item_id, si.formula_id, COALESCE(si.display_name,''),
+                i.sku_code, si.shade_note, si.line_order, {}
          FROM sale_items si
          LEFT JOIN items i ON i.id = si.item_id
-         LEFT JOIN brands b ON b.id = i.brand_id
-         LEFT JOIN formulas f ON f.id = si.formula_id
-         WHERE si.sale_id = ?1
+         WHERE si.sale_id = ?1 AND si.line_order>=0
          ORDER BY si.line_order, si.id",
-    )?;
+        snapshot_select("si"),
+    ))?;
     let rows = stmt.query_map(params![sale_id], |r| {
+        let snap = snapshot_row(r, 8)?;
+        let price = snap
+            .display_price()
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         Ok(SaleItem {
             id: r.get(0)?,
             kind: r.get(1)?,
@@ -334,23 +347,26 @@ pub(crate) fn load_items(c: &rusqlite::Connection, sale_id: i64) -> anyhow::Resu
             formula_id: r.get(3)?,
             display_name: r.get(4)?,
             sku_code: r.get(5)?,
-            qty: r.get(6)?,
-            price: r.get(7)?,
-            unit_type: r.get(8)?,
-            line_discount: r.get(9)?,
-            shade_note: r.get(10)?,
-            line_order: r.get(11)?,
+            qty: snap.entered_qty,
+            price,
+            unit_type: snap.entered_unit_code.clone(),
+            line_discount: snap.line_discount_paise,
+            shade_note: r.get(6)?,
+            line_order: r.get(7)?,
             returned_qty: 0.0,
             refund_net_paise: None,
             refunded_paise: None,
             refund_cap_unknown: None,
+            snapshot: snap,
+            returned_basis_qty: 0.0,
         })
     })?;
     let mut items = rows.collect::<Result<Vec<_>, _>>()?;
     let refunds = super::return_sale::load_refund_lines(c, sale_id)?;
     for item in &mut items {
         if let Some(line) = refunds.get(&item.id) {
-            item.returned_qty = line.returned_qty;
+            item.returned_basis_qty = line.returned_qty;
+            item.returned_qty = line.returned_qty * item.qty / item.snapshot.basis_qty;
             item.refund_net_paise = line.refund_net_paise;
             item.refunded_paise = line.refunded_paise;
             item.refund_cap_unknown = line.refunded_paise.is_none().then_some(true);
@@ -377,7 +393,8 @@ pub(crate) fn sale_header_select() -> String {
         "s.id, s.no, s.customer_id, s.date, s.status, s.subtotal, s.bill_discount, \
          s.total, s.paid_amount, s.payment_modes_json, s.validity_days, \
          s.converted_from_id, s.user_id, s.created_at, \
-         COALESCE(c.name, ''), COALESCE(bp.paid, s.paid_amount) AS effective_paid",
+         COALESCE(c.name, ''), COALESCE(bp.paid, s.paid_amount) AS effective_paid,
+         s.total-COALESCE(bp.net_total,s.total)",
     )
 }
 
@@ -395,6 +412,8 @@ pub(crate) fn row_to_sale_header(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sale
         subtotal: r.get(5)?,
         bill_discount: r.get(6)?,
         total: r.get(7)?,
+        refund_total_paise: r.get(16)?,
+        net_total_paise: r.get::<_, i64>(7)? - r.get::<_, i64>(16)?,
         paid_amount: r.get(8)?,
         effective_paid: r.get(15)?,
         payment_modes: modes,
@@ -464,82 +483,63 @@ impl<'a> From<&'a CartLine> for StockLineRef<'a> {
 /// below the smallest quantity this shop can physically sell.
 const QTY_EPSILON: f64 = 1e-9;
 
-pub(super) enum SaleUnitLines<'a> {
-    New(&'a [CartLine]),
-    Finalizing(i64),
-}
-
-/// Validate incoming codes against the catalog. A stored bill keeps its code;
-/// when finalizing it, check the quantity against the unit used by stock now.
-pub(super) fn validate_sale_units(
-    conn: &rusqlite::Connection,
-    lines: SaleUnitLines<'_>,
-) -> Result<(), SaleError> {
-    let (cart_json, source_id) = match lines {
-        SaleUnitLines::New(cart) => {
-            let input: Vec<_> = cart
-                .iter()
-                .map(|l| (l.item_id, l.formula_id, &l.kind, l.qty, &l.unit_type))
-                .collect();
-            (
-                Some(serde_json::to_string(&input).map_err(anyhow::Error::from)?),
-                None,
-            )
-        }
-        SaleUnitLines::Finalizing(id) => (None, Some(id)),
-    };
-    let mut stmt = conn.prepare(
-        "WITH lines(line_order, item_id, formula_id, kind, qty, unit_type) AS (
-             SELECT key, value->>0, value->>1, value->>2, value->>3, value->>4
-             FROM json_each(?1)
-             UNION ALL
-             SELECT line_order, item_id, formula_id, kind, qty, unit_type
-             FROM sale_items WHERE sale_id = ?2
-         )
-         SELECT l.line_order, l.qty, l.unit_type, supplied.quantity_precision, l.item_id,
-                COALESCE(stock.code, i.sell_unit),
-                COALESCE(stock.quantity_precision, legacy.quantity_precision)
-         FROM lines l
-         LEFT JOIN sale_units supplied ON supplied.code = l.unit_type
-         LEFT JOIN formulas f ON l.kind = 'formula' AND l.item_id IS NULL AND f.id = l.formula_id
-         LEFT JOIN items i ON i.id = COALESCE(l.item_id, f.base_item_id)
-         LEFT JOIN sale_units stock ON stock.id = i.sell_unit_id
-         LEFT JOIN sale_units legacy ON i.sell_unit_id IS NULL AND legacy.code = i.sell_unit
-         ORDER BY l.line_order",
+pub(super) fn plan_sale_picks(
+    c: &rusqlite::Connection,
+    item_id: i64,
+    requested: f64,
+    piece: Option<f64>,
+    item_name: &str,
+    used: Option<&std::collections::HashMap<i64, f64>>,
+) -> Result<Vec<(i64, f64)>, SaleError> {
+    use super::pricing::qty_milli;
+    let amount = qty_milli(requested).ok_or(SaleError::BadLinePrecision(item_id))?;
+    let step = piece
+        .map(qty_milli)
+        .unwrap_or(Some(1))
+        .filter(|q| *q > 0)
+        .ok_or(SaleError::BadLinePrecision(item_id))?;
+    let mut stmt = c.prepare_cached(
+        "SELECT sb.location_id,sb.qty,l.is_active,(sb.location_id IS i.primary_location_id)
+         FROM stock_balances sb JOIN locations l ON l.id=sb.location_id
+         JOIN items i ON i.id=sb.item_id WHERE sb.item_id=?1 AND sb.qty>0",
     )?;
-    let mut rows = stmt.query(params![cart_json, source_id])?;
-    while let Some(row) = rows.next()? {
-        let index: i64 = row.get(0)?;
-        let qty: f64 = row.get(1)?;
-        let code: String = row.get(2)?;
-        let supplied: Option<i64> = row.get(3)?;
-        let item_id: Option<i64> = row.get(4)?;
-        let stock_code: Option<String> = row.get(5)?;
-        let stock_precision: Option<i64> = row.get(6)?;
-        let matches_precision = |precision| match precision {
-            0 => qty.fract() == 0.0,
-            3 => qty >= 0.001 && (qty - (qty * 1000.0).round() / 1000.0).abs() <= QTY_EPSILON,
-            _ => false,
-        };
-        if source_id.is_none() {
-            let precision = supplied.ok_or(SaleError::BadLineUnit(index))?;
-            if item_id.is_some() && stock_code.as_deref() != Some(code.as_str()) {
-                return Err(SaleError::BadLineUnit(index));
-            }
-            if !matches_precision(precision) {
-                return Err(SaleError::BadLinePrecision(index));
-            }
+    let mut bins = stmt
+        .query_map([item_id], |r| {
+            let id = r.get::<_, i64>(0)?;
+            let available =
+                r.get::<_, f64>(1)? - used.and_then(|u| u.get(&id)).copied().unwrap_or(0.0);
+            Ok((id, available, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    bins.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| (b.1 >= requested).cmp(&(a.1 >= requested)))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut picks = Vec::new();
+    let mut remaining = amount;
+    for (location, available, _, _) in bins.into_iter().filter(|b| b.1 > QTY_EPSILON) {
+        let canonical = (available * 1000.0).round() as i64;
+        let mut take = remaining.min(canonical - canonical % step);
+        if (take as f64 / 1000.0) > available && (take as f64 / 1000.0 - available) > QTY_EPSILON {
+            take -= step;
         }
-        if let Some(stock_code) = stock_code {
-            let precision = stock_precision
-                .or_else(|| legacy_qty_precision(&stock_code))
-                .ok_or(SaleError::BadLineUnit(index))?;
-            if qty <= 0.0 || !matches_precision(precision) {
-                return Err(SaleError::BadLinePrecision(index));
+        if take > 0 {
+            picks.push((location, (take as f64 / 1000.0).min(available)));
+            remaining -= take;
+            if remaining == 0 {
+                return Ok(picks);
             }
         }
     }
-    Ok(())
+    Err(SaleError::InsufficientStock {
+        item_id,
+        item_name: item_name.into(),
+        available: (amount - remaining) as f64 / 1000.0,
+        requested,
+    })
 }
 
 /// Plan the bins a sale line of `requested` units is drawn from, in the shop's
@@ -561,106 +561,27 @@ pub(super) fn validate_sale_units(
 /// below — so skipping it would let a line clear that check and then land on a
 /// bin holding nothing, driving it negative.
 ///
-/// `fallback_location` carries the whole line when the item has no positive
-/// balance anywhere, which the availability check already refuses; it stays as
-/// the guard against indexing an empty plan.
-fn plan_stock_picks(
-    tx: &rusqlite::Connection,
-    item_id: i64,
-    requested: f64,
-    fallback_location: i64,
-) -> Result<Vec<(i64, f64)>, rusqlite::Error> {
-    let mut stmt = tx.prepare(
-        "SELECT sb.location_id, sb.qty
-           FROM stock_balances sb
-           JOIN locations l ON l.id = sb.location_id
-          WHERE sb.item_id = ?1 AND sb.qty > 0
-          ORDER BY l.is_active DESC,
-                   (sb.qty >= ?2) DESC,
-                   (sb.location_id = (SELECT primary_location_id FROM items WHERE id = ?1)) DESC,
-                   sb.qty DESC",
-    )?;
-    let bins: Vec<(i64, f64)> = stmt
-        .query_map(params![item_id, requested], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // Bounded by the bin list, so it cannot spin: every iteration either takes
-    // from one bin or skips it, and `remaining` never grows.
-    let mut picks: Vec<(i64, f64)> = Vec::new();
-    let mut remaining = requested;
-    for (location_id, qty) in bins {
-        if remaining <= QTY_EPSILON {
-            break;
-        }
-        let take = remaining.min(qty);
-        if take <= QTY_EPSILON {
-            continue;
-        }
-        picks.push((location_id, take));
-        remaining -= take;
-    }
-
-    // Anything still unplaced. Every bin holding a positive balance is a
-    // candidate now, and the availability check sums no more than those, so a
-    // line that clears the check is always coverable here and `remaining` can
-    // only be binary residue. Park it on the preferred bin so the item total
-    // stays honest if that ever stops holding.
-    if remaining > QTY_EPSILON {
-        if picks.is_empty() {
-            picks.push((fallback_location, remaining));
-        } else {
-            picks[0].1 += remaining;
-        }
-    }
-    Ok(picks)
-}
-
-/// Check availability for one item and write the deduction as one movement per
-/// bin drawn from. Shared by the plain-item and formula-base-item paths.
 fn deduct_item_stock(
     tx: &rusqlite::Connection,
     item_id: i64,
     requested: f64,
-    fallback_location: i64,
+    _fallback_location: i64,
     sale_id: i64,
     user_id: i64,
 ) -> Result<(), SaleError> {
-    let available: f64 = tx
-        .query_row(
-            "SELECT COALESCE(SUM(qty), 0.0) FROM stock_balances WHERE item_id = ?1",
-            params![item_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0.0);
-    if available < requested {
-        let item_name: String = tx
-            .query_row(
-                "SELECT COALESCE(b.name || ' · ' || i.name, i.name) FROM items i LEFT JOIN brands b ON b.id = i.brand_id WHERE i.id = ?1",
-                params![item_id], |r| r.get(0),
-            )
-            .unwrap_or_else(|_| "unknown".into());
-        return Err(SaleError::InsufficientStock {
-            item_id,
-            item_name,
-            available,
-            requested,
-        });
-    }
-    // One timestamp for the whole line: the split is a bookkeeping detail, not
-    // several picks at different moments.
-    let created_at = now_epoch_ms();
-    for (location_id, qty) in plan_stock_picks(tx, item_id, requested, fallback_location)? {
+    let cat = super::pricing::catalogue(tx, item_id)?;
+    let piece = cat.shape.whole.then_some(cat.shape.measure.unwrap_or(1.0));
+    let now = now_epoch_ms();
+    for (location, qty) in plan_sale_picks(tx, item_id, requested, piece, &cat.name, None)? {
         insert_stock_movement(
             tx,
             item_id,
-            location_id,
+            location,
             -qty,
             StockMovementKind::Sale,
             Some(sale_id),
             None,
-            created_at,
+            now,
             user_id,
         )?;
     }

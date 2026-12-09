@@ -8,15 +8,18 @@ import {
   ScanBarcode,
 } from "lucide-react";
 import { invalidateList } from "@/lib/query/invalidateList";
-import { createItem, listItems, lookupItem } from "../../domain/items/api";
+import { createItem, getItem, listItems, lookupItem } from "../../domain/items/api";
+import { getGroup, groupDetailKey, hasGroupedProjection } from "../../domain/items/groupedApi";
+import { rateLabel, wholePiecesAvailable, type SaleVariation } from "../../pos/sales/rates";
 import { listSaleUnits } from "../../domain/units/api";
 import { formatHitName } from "../../domain/items/display";
 import { listFormulas } from "../../domain/ipc";
 import { listLocations } from "../../domain/locations/api";
 import { useBarcodeScan } from "../../lib/hooks/useBarcodeScan";
-import { Badge, Button, MoneyInput } from "../ui";
+import { Badge, Button, LoadError, MoneyInput, Skeleton } from "../ui";
 import { cn } from "../ui/cn";
 import { useListboxNav } from "./Combobox";
+import { VariationPickerDialog } from "./VariationPickerDialog";
 import { toTitleCase } from "../../lib/format/titleCase";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { toast } from "../../lib/feedback/toast";
@@ -35,7 +38,8 @@ export interface SearchDisplayConfig {
 }
 
 interface Props {
-  onPick: (hit: ItemSearchHit | FormulaSearchHit) => void;
+  onPick: (hit: SaleItemSearchHit | FormulaSearchHit) => void;
+  groupedSale?: boolean;
   allowOutOfStock?: boolean;
   onCreateItem?: () => void;
   /** Quick-create refuses a ₹0 retail price (the sales picker, which can't sell an unpriced item). */
@@ -74,12 +78,17 @@ export interface ScopeItem {
   display_name: string;
 }
 
-type SearchHit = ItemSearchHit | FormulaSearchHit;
+export type SaleItemSearchHit = ItemSearchHit & { variation?: SaleVariation; projectionUnavailable?: boolean };
+type SearchHit = SaleItemSearchHit | FormulaSearchHit | { kind: "group"; id: number; name: string };
 
-function isFormula(hit: SearchHit): hit is FormulaSearchHit {
-  return "kind" in hit && hit.kind === "formula";
+function isItem(hit: SearchHit): hit is SaleItemSearchHit {
+  return !("kind" in hit);
 }
 
+function hasStock(variation: SaleVariation) {
+  return variation.current_qty > 0 && (variation.measure == null
+    || wholePiecesAvailable(variation.current_qty, variation.measure) > 0);
+}
 
 type StockStatus = "in-stock" | "low" | "out";
 
@@ -114,7 +123,7 @@ function stockLabel(item: ItemSearchHit, status: StockStatus): string {
   return `${item.current_qty} in stock`;
 }
 
-export function itemToSearchHit(item: Item): ItemSearchHit {
+export function itemToSearchHit(item: Item): SaleItemSearchHit {
   return {
     id: item.id,
     sku_code: item.sku_code,
@@ -128,11 +137,13 @@ export function itemToSearchHit(item: Item): ItemSearchHit {
     sell_unit: item.sell_unit || "pcs",
     current_qty: item.current_qty,
     min_stock: item.min_stock,
+    ...(hasGroupedProjection(item) && { variation: item }),
   };
 }
 
 export function ItemSearchInput({
   onPick,
+  groupedSale = false,
   allowOutOfStock = false,
   onCreateItem,
   requirePrice = false,
@@ -155,6 +166,16 @@ export function ItemSearchInput({
   const [results, setResults] = useState<SearchHit[]>([]);
   const [scanHint, setScanHint] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchAttempt, setSearchAttempt] = useState(0);
+  const [groupId, setGroupId] = useState<number | null>(null);
+  const group = useQuery({
+    queryKey: groupDetailKey(groupId ?? 0),
+    queryFn: () => getGroup(groupId!),
+    enabled: groupId != null,
+    staleTime: 0,
+    refetchOnMount: "always",
+  });
   const [quickName, setQuickName] = useState("");
   const [quickPrice, setQuickPrice] = useState(0);
   const [quickMinStock, setQuickMinStock] = useState(0);
@@ -175,33 +196,46 @@ export function ItemSearchInput({
       searchSeqRef.current++; // drop a search still in flight
       setResults([]);
       setSearching(false);
+      setSearchError(null);
       return;
     }
     setSearching(true);
+    setSearchError(null);
     const seq = ++searchSeqRef.current;
     const timer = setTimeout(() => {
       const trimmed = query.trim();
+      const itemSearch = listItems({ query: trimmed, limit: 20 });
+      const matches = groupedSale ? Promise.allSettled([itemSearch, listItems({ brand: trimmed, limit: 20 })]).then((pages) => {
+        const items = pages.flatMap((page) => page.status === "fulfilled" ? page.value : []);
+        if (pages.every((page) => page.status === "rejected")) throw new Error("Couldn't search products");
+        if (pages.some((page) => page.status === "rejected") && searchSeqRef.current === seq) {
+          setSearchError("Some search results couldn't load.");
+        }
+        return [...new Map(items.map((item) => [item.id, item])).values()];
+      }) : itemSearch;
       const promises: [
         Promise<unknown>,
         ((value: unknown) => void) | null,
       ][] = [
         [
-          listItems({ query: trimmed, limit: 20 }).then((items) => {
-            const hits: ItemSearchHit[] = items.map((item) => ({
-              id: item.id,
-              sku_code: item.sku_code,
-              barcode: item.barcode,
-              name: item.name,
-              brand: item.brand,
-              retail_price_paise: item.retail_price_paise,
-              cost_paise: item.cost_paise,
-              unit_code: item.unit_code ?? "",
-              unit_label: item.unit_label ?? "",
-              sell_unit: item.sell_unit,
-              current_qty: item.current_qty,
-              min_stock: item.min_stock ?? 0,
-            }));
-            return hits;
+          matches.then((items) => {
+            if (!groupedSale) return items.map(itemToSearchHit);
+            const groups = new Map<number, Extract<SearchHit, { kind: "group" }>>();
+            const hits = items.map(itemToSearchHit).filter((hit) => {
+              const v = hit.variation;
+              if (!v || v.is_default_variation) return true;
+              const suffix = ` · ${v.variation_label}`;
+              const name = v.name.endsWith(suffix) ? v.name.slice(0, -suffix.length) : v.name;
+              const term = trimmed.toLowerCase();
+              const exactVariation = [hit.sku_code, hit.barcode, v.variation_label, hit.name]
+                .some((text) => text?.toLowerCase() === term);
+              const groupMatch = [name, hit.brand].some((text) => text?.toLowerCase().includes(term));
+              if (exactVariation || !groupMatch) return true;
+              groups.set(v.group_id, { kind: "group", id: v.group_id, name });
+              return false;
+            });
+            return [...hits.filter((hit) => !hit.variation?.is_default_variation || !groups.has(hit.variation.group_id)
+              || [hit.sku_code, hit.barcode].some((code) => code?.toLowerCase() === trimmed.toLowerCase())), ...groups.values()];
           }),
           null,
         ],
@@ -232,30 +266,26 @@ export function ItemSearchInput({
           for (const r of settled) {
             if (r.status === "fulfilled") combined.push(...(r.value as SearchHit[]));
           }
+          if (settled.some((r) => r.status === "rejected")) setSearchError("Some search results couldn't load.");
           if (scope?.kind === "linked_invoices") {
             const allowed = scope.itemsByItemId;
             combined = combined.filter(
-              (h) => isFormula(h) || allowed.has(h.id),
+              (h) => !isItem(h) || allowed.has(h.id),
             );
           }
           combined.sort((a, b) => {
-            const aKind = isFormula(a) ? 1 : 0;
-            const bKind = isFormula(b) ? 1 : 0;
+            const aKind = !isItem(a) && a.kind === "formula" ? 1 : 0;
+            const bKind = !isItem(b) && b.kind === "formula" ? 1 : 0;
             return aKind - bKind;
           });
           setResults(combined);
-        })
-        .catch((e) => {
-          if (searchSeqRef.current !== seq) return;
-          console.error("[ItemSearchInput] failed to search", e);
-          setResults([]);
         })
         .finally(() => {
           if (searchSeqRef.current === seq) setSearching(false);
         });
     }, 200);
-    return () => clearTimeout(timer);
-  }, [query, acceptFormula]);
+    return () => { clearTimeout(timer); searchSeqRef.current++; };
+  }, [query, acceptFormula, groupedSale, searchAttempt]);
 
   useEffect(() => {
     let mounted = true;
@@ -342,17 +372,31 @@ export function ItemSearchInput({
   }
 
   const rowDisabled = (hit: SearchHit): boolean =>
-    !isFormula(hit) && ((!allowOutOfStock && stockStatus(hit) === "out") || !allowRow(hit.id));
+    isItem(hit) && (hit.projectionUnavailable === true
+      || (!allowOutOfStock && (groupedSale && hit.variation ? !hasStock(hit.variation) : stockStatus(hit) === "out"))
+      || !allowRow(hit.id));
 
   /** Exact barcode/SKU match for scan-and-Enter; prefers the listed row, which carries the full fields. */
   async function findExact(code: string): Promise<SearchHit | null> {
     const live = takeUiLease();
     const found = await lookupItem(code);
     if (!live() || !inputRef.current) return null;
+    if (found && groupedSale) {
+      const full = await getItem(found.id).catch(() => null);
+      if (!live() || !inputRef.current) return null;
+      if (!full) {
+        setScanHint(`Scanned: ${code} — couldn't load this variation. Scan again to retry.`);
+        const compact = lookupToHit(found);
+        return compact && { ...compact, projectionUnavailable: true };
+      }
+      const hit = itemToSearchHit(full);
+      if (rowDisabled(hit)) setScanHint(`Scanned: ${code} — insufficient stock`);
+      return hit;
+    }
     const hit = found ? lookupToHit(found) : null;
     if (!hit || (scope && !scope.itemsByItemId.has(hit.id))) return null;
     if (rowDisabled(hit)) setScanHint(`Scanned: ${code} — ${allowRow(hit.id) ? "out of stock" : "fully refunded"}`);
-    return results.find((r) => !isFormula(r) && r.id === hit.id) ?? hit;
+    return results.find((r) => isItem(r) && r.id === hit.id) ?? hit;
   }
 
   const options = searching ? [] : results;
@@ -368,7 +412,7 @@ export function ItemSearchInput({
   const { open, setOpen, activeIndex } = nav;
 
   useBarcodeScan({
-    enabled: scanEnabled,
+    enabled: scanEnabled && groupId == null,
     onScan: (barcode) => {
       const live = takeUiLease();
       const trimmed = barcode.trim();
@@ -405,7 +449,8 @@ export function ItemSearchInput({
 
   function handlePick(hit: SearchHit) {
     if (!inputRef.current) return;
-    onPick(hit);
+    if (!isItem(hit) && hit.kind === "group") setGroupId(hit.id);
+    else onPick(hit);
     // Focus first: any onFocus→setOpen(true) it triggers is overwritten by the
     // setOpen(false) below in the same batch, and `onFocus` is now gated on a
     // non-empty query anyway.
@@ -414,6 +459,17 @@ export function ItemSearchInput({
     setOpen(false);
     setQuickSuggestions([]);
   }
+
+  const groupData = groupId == null || group.isFetching ? undefined : group.data;
+  const variations = groupData?.variations.filter((v) => v.is_active || v.current_qty > 0) ?? [];
+  const oneDefault = variations.length === 1 && variations[0].is_default_variation ? variations[0] : null;
+  const basisCode = variations[0]?.stock_unit_code ?? "basis unit";
+  useEffect(() => {
+    if (!oneDefault) return;
+    setGroupId(null);
+    if (hasStock(oneDefault)) onPick(itemToSearchHit(oneDefault));
+    else setScanHint(`${oneDefault.name} — insufficient stock`);
+  }, [oneDefault, onPick]);
 
   async function handleQuickSave() {
     const name = quickName.trim();
@@ -476,6 +532,7 @@ export function ItemSearchInput({
             data-shortcut="scan"
             type="text"
             role="combobox"
+            aria-label={groupedSale ? "Scan or search products" : undefined}
             aria-expanded={nav.expanded}
             aria-controls={nav.listboxId}
             aria-autocomplete="list"
@@ -527,12 +584,25 @@ export function ItemSearchInput({
           role={options.length > 0 ? "listbox" : undefined}
           className="surface-overlay absolute z-50 mt-1 max-h-72 w-full overflow-auto rounded-lg border border-border shadow-overlay"
         >
+          {searchError && !searching && (
+            <LoadError compact title={searchError} error={searchError} onRetry={() => setSearchAttempt((n) => n + 1)} />
+          )}
           {searching ? (
-            <div className="p-3 text-xs text-muted-foreground">Searching…</div>
+            <Skeleton aria-label="Searching products" className="m-3 h-6" />
           ) : results.length > 0 ? (
             results.map((hit, index) => {
               const isActive = index === activeIndex;
-              if (isFormula(hit)) {
+              if (!isItem(hit) && hit.kind === "group") {
+                return (
+                  <button key={`g-${hit.id}`} id={nav.optionId(index)} type="button" role="option" aria-selected={isActive}
+                    onClick={() => handlePick(hit)}
+                    className={cn("flex w-full justify-between gap-3 border-b border-border px-3 py-2 text-left text-sm", isActive ? "bg-muted" : "hover:bg-muted")}>
+                    <span className="font-medium">{toTitleCase(hit.name)}</span>
+                    <span className="text-muted-foreground">Choose variation</span>
+                  </button>
+                );
+              }
+              if (!isItem(hit)) {
                 const display = hit.name ? `${hit.id_code} — ${hit.name}` : hit.id_code;
                 return (
                   <button
@@ -621,7 +691,10 @@ export function ItemSearchInput({
                     </div>
                   </div>
                   <span className="shrink-0 font-semibold tabular-nums text-foreground">
-                    {formatRupeesFromPaise(priceField === "cost" ? hit.cost_paise : hit.retail_price_paise)}
+                    {groupedSale && hit.variation
+                      ? hit.variation.catalogue_rate_milli == null ? "Enter price"
+                        : rateLabel(hit.variation.catalogue_rate_milli, hit.variation.stock_unit_code)
+                      : formatRupeesFromPaise(priceField === "cost" ? hit.cost_paise : hit.retail_price_paise)}
                   </span>
                 </button>
               );
@@ -741,6 +814,35 @@ export function ItemSearchInput({
           )}
         </div>
       ) : null}
+      {groupId != null && group.isFetching && <Skeleton aria-label="Loading variations" className="mt-2 h-8 w-48" />}
+      {groupId != null && group.isError && (
+        <LoadError compact title="Couldn't load variations" error={group.error} onRetry={() => void group.refetch()} />
+      )}
+      {groupData && !oneDefault && (
+        <VariationPickerDialog
+          isOpen onClose={() => setGroupId(null)} mode="sale" groupName={groupData.name}
+          sharedPriceLabel={groupData.retail_rate_milli == null || !variations.some((v) => v.rate_source === "group")
+            ? undefined : rateLabel(groupData.retail_rate_milli, basisCode)}
+          onSelect={(id) => {
+            const variant = variations.find((v) => v.id === id);
+            if (!variant) return;
+            handlePick(itemToSearchHit(variant));
+            setGroupId(null);
+          }}
+          variations={variations.map((v) => ({
+            id: v.id,
+            label: v.variation_label || v.name,
+            unitLabel: v.unit_label || v.sell_unit,
+            stockQty: v.current_qty,
+            stockDisplay: v.measure == null ? `${v.current_qty} ${v.stock_unit_code}`
+              : `${wholePiecesAvailable(v.current_qty, v.measure)} ${v.sell_unit} (${v.current_qty} ${v.stock_unit_code})`,
+            priceLabel: v.rate_source !== "variation" || v.catalogue_rate_milli == null
+              ? undefined : rateLabel(v.catalogue_rate_milli, v.stock_unit_code),
+            requiresPrice: !v.has_catalogue_rate,
+            canSelect: hasStock(v),
+          }))}
+        />
+      )}
     </div>
   );
 }

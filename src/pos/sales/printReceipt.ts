@@ -5,11 +5,11 @@ import { buildReceiptPdfBlob, downloadReceiptPdf, printReceipt as printReceiptPd
 import type { DiscoveredPrinter } from "../../shell/routes/settings/printing-types";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
-import { computeLineValue } from "@/lib/cartMath";
-import { formatQtyNumber } from "../../lib/format/qty";
+import { storedLineSubtotal } from "./cartMath";
 import { toTitleCase } from "../../lib/format/titleCase";
 import { savedRefundAmount } from "./refundable";
 import { takeUiLease } from "../../lib/security/state";
+import { saleNetTotal, snapshotQuantity, snapshotRate, type SaleTotals, type SnapshotSaleItem } from "./rates";
 
 export interface ReceiptPrintSettings {
   /** Saved printer object selected for receipts. Null/empty falls back to PDF. */
@@ -33,7 +33,7 @@ export interface PrintReceiptResult {
 }
 
 /** Build the ReceiptData payload the Rust ESC/POS backend expects. */
-export function buildReceiptData(sale: Sale, settings: ReceiptPrintSettings) {
+export function buildReceiptData(sale: SaleTotals, settings: ReceiptPrintSettings) {
   if (!sale) {
     return {
       shop_name: settings.shopName,
@@ -53,7 +53,8 @@ export function buildReceiptData(sale: Sale, settings: ReceiptPrintSettings) {
   const discount = sale.bill_discount ?? 0;
   // Everything paid toward the bill so far, so a reprint of a settled bill shows no due.
   const paid = sale.effective_paid ?? 0;
-  const due = sale.total - paid;
+  const net = saleNetTotal(sale);
+  const due = net - paid;
   return {
     shop_name: settings.shopName,
     shop_address: settings.shopAddress,
@@ -70,18 +71,26 @@ export function buildReceiptData(sale: Sale, settings: ReceiptPrintSettings) {
     // the whole command payload if this is a date string.
     created_at: sale.created_at ?? 0,
     customer_name: sale.customer_name ? toTitleCase(sale.customer_name) : null,
-    items: (sale.items ?? []).map((it) => ({
-      name: toTitleCase(it.display_name ?? "Item"),
-      sku: it.sku_code ?? null,
-      qty: formatQtyNumber(it.qty ?? 0),
-      unit: it.unit_type ?? "unit",
-      unit_price: formatRupeesForThermal(it.price ?? 0),
-      line_total: formatRupeesForThermal(computeLineValue(it.qty ?? 0, it.price ?? 0, it.line_discount ?? 0)),
-      line_discount: it.line_discount ? formatRupeesForThermal(it.line_discount) : undefined,
-    })),
+    items: (sale.items ?? []).map((it: SnapshotSaleItem) => {
+      const { qty, unit, basis } = snapshotQuantity(it);
+      const rate = snapshotRate(it);
+      return {
+        name: toTitleCase(it.display_name ?? "Item"),
+        sku: it.sku_code ?? null,
+        qty,
+        unit: basis ? `${unit} (${basis})` : unit,
+        unit_price: rate ? `Rs.${rate.rupees}/${rate.unit}` : formatRupeesForThermal(it.price ?? 0),
+        line_total: formatRupeesForThermal(it.net_paise ?? storedLineSubtotal(it)),
+        line_discount: it.line_discount ? formatRupeesForThermal(it.line_discount) : undefined,
+      };
+    }),
     subtotal: formatRupeesForThermal(subtotal),
     discount: formatRupeesForThermal(discount),
     total: formatRupeesForThermal(sale.total ?? 0),
+    ...(sale.refund_total_paise ? {
+      refund_total: formatRupeesForThermal(sale.refund_total_paise),
+      net_total: formatRupeesForThermal(net),
+    } : {}),
     paid: formatRupeesForThermal(paid),
     due: formatRupeesForThermal(due),
     payments: (sale.payment_modes ?? []).map((p) => ({
@@ -224,11 +233,12 @@ export function buildReturnReceiptData(ret: SaleReturn, settings: ReceiptPrintSe
     customer_name: ret.customer_name ? toTitleCase(ret.customer_name) : null,
     items: ret.lines.map((it) => {
       const amount = savedRefundAmount(it);
+      const { qty, unit, basis } = snapshotQuantity(it);
       return {
         name: toTitleCase(it.item_name),
         sku: null,
-        qty: formatQtyNumber(it.qty),
-        unit: it.unit_type,
+        qty,
+        unit: basis ? `${unit} (${basis})` : unit,
         unit_price: formatRupeesForThermal(it.refund_paise),
         line_total: amount === undefined ? "N/A" : formatRupeesForThermal(amount),
       };

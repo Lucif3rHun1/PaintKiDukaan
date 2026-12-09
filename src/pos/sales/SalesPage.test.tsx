@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { Unit } from "../../domain/units/api";
 import { HELD_BILLS_QUERY_KEY } from "../../lib/query/invalidateList";
 import type { CartLine, Sale } from "../types";
 
@@ -19,6 +20,7 @@ const ipc = vi.hoisted(() => ({
   getCustomer: vi.fn(),
   editSale: vi.fn(),
   listFormulas: vi.fn(),
+  previewCartTotal: vi.fn(),
 }));
 const customerApi = vi.hoisted(() => ({
   listCustomers: vi.fn(),
@@ -30,12 +32,17 @@ vi.mock("../api", () => api);
 vi.mock("../../domain/ipc", () => ipc);
 vi.mock("../../domain/customers/api", () => customerApi);
 vi.mock("../../domain/items/api", () => itemsApi);
-vi.mock("../../domain/units/api", () => ({ listSaleUnits: vi.fn().mockResolvedValue([]) }));
 vi.mock("../../domain/locations/api", () => ({ listLocations: vi.fn().mockResolvedValue([]) }));
 vi.mock("../../lib/hooks/useBarcodeScan", () => ({ useBarcodeScan: () => {} }));
 
 import SalesPage from "./SalesPage";
 import { saleBlockReason } from "./useSaleDraft";
+
+const units: Unit[] = [{
+  id: 1, code: "pc", label: "Piece", dimension: "count", dimension_class: "count",
+  base_code: "pc", factor_to_base: 1, quantity_precision: 0, is_sellable: true,
+  is_purchase_packaging: false, is_active: true, is_preset: true, created_at: 0, updated_at: 0,
+}];
 
 const ramesh = {
   id: 5,
@@ -71,6 +78,7 @@ async function addItemByKeyboard() {
   expect(await screen.findByLabelText(/qty of/i)).toBeInTheDocument();
   // The pick lands after that async lookup, outside act: let its effects (the cart's dirty mark) run.
   await act(() => new Promise((r) => setTimeout(r, 0)));
+  await waitFor(() => expect(ipc.previewCartTotal).toHaveBeenCalled());
 }
 
 /** F7 lands on the Cash tender; activating it fills the remainder and focuses its amount. */
@@ -87,6 +95,18 @@ describe("SalesPage", () => {
     window.location.hash = "#/sales/new";
     localStorage.clear();
     vi.clearAllMocks();
+    globalThis.__tauriInvokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_units") return units;
+      if (cmd === "cmd_resolve_sale_line_rate") return {
+        has_catalogue_rate: true, rate_milli_paise: 50_000_000, rate_basis: "per_basis",
+        basis_unit_id: 1, basis_unit_label: "Piece", basis_unit_code: "pc", measure: null,
+      };
+      return undefined;
+    });
+    ipc.previewCartTotal.mockResolvedValue({
+      lines: [{ line_value_paise: 50000, line_subtotal_paise: 50000, rate_milli_paise: 50_000_000 }],
+      cart_subtotal_paise: 50000, cart_total_paise: 50000,
+    });
     api.getDraft.mockResolvedValue(null);
     api.saveDraft.mockResolvedValue(undefined);
     api.deleteDraft.mockResolvedValue(undefined);
@@ -134,6 +154,7 @@ describe("SalesPage", () => {
     press("F3");
     expect(document.activeElement).toHaveTextContent("Change");
     expect(screen.getByText("Ledger →")).toBeInTheDocument();
+    await waitFor(() => expect(ipc.previewCartTotal).toHaveBeenLastCalledWith(expect.any(Array), 0, 5));
 
     payCashByKeyboard();
 
@@ -172,7 +193,9 @@ describe("SalesPage", () => {
 
     queryClient.setQueryDefaults(HELD_BILLS_QUERY_KEY, { gcTime: Infinity });
     queryClient.setQueryData(HELD_BILLS_QUERY_KEY, []);
-    fireEvent.click(screen.getByRole("button", { name: /^hold/i }));
+    const hold = screen.getByRole("button", { name: /^hold/i });
+    await waitFor(() => expect(hold).toBeEnabled());
+    fireEvent.click(hold);
     await waitFor(() => expect(api.parkSale).toHaveBeenCalledTimes(1));
     expect(api.parkSale.mock.calls[0][0]).toMatchObject({
       kind: "held",
@@ -261,7 +284,7 @@ describe("saleBlockReason", () => {
     [{ lines: [] }, "Add at least one item"],
     [{ lines: [line({ qty: 0 })] }, "Add at least one item with qty above 0"],
     [{ kind: "fbill" as const, lines: [line({ price: 0 })], total: 0 }, "Every FBill line needs a rate above ₹0"],
-    [{ total: 0 }, "The total must be above ₹0"],
+    [{ total: 0 }, null],
     [{ flaggedUnacknowledged: true }, "Acknowledge the flagged customer to save"],
     [{ balance: 50 }, "Walk-in customers must pay in full"],
     [{ balance: 50, hasCustomer: true }, null],

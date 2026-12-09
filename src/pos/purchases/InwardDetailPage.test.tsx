@@ -1,11 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { Purchase } from "../types";
+import type { InwardReceipt } from "../types";
 import { useSecurity } from "../../lib/security/state";
 
-const api = vi.hoisted(() => ({ getPurchase: vi.fn() }));
+const api = vi.hoisted(() => ({
+  getPurchase: vi.fn(), completeInward: vi.fn(), updateInwardHeader: vi.fn(),
+  voidInward: vi.fn(), reverseInwardPayment: vi.fn(),
+}));
 const vendors = vi.hoisted(() => ({ vendorOutstanding: vi.fn() }));
 const seed = vi.hoisted(() => ({ seedLabels: vi.fn() }));
 const items = vi.hoisted(() => ({ listBrands: vi.fn() }));
@@ -17,7 +20,7 @@ vi.mock("../../domain/items/api", () => items);
 
 import { InwardDetailPage } from "./InwardDetailPage";
 
-function purchase(over: Partial<Purchase> = {}): Purchase {
+function purchase(over: Partial<InwardReceipt> = {}): InwardReceipt {
   return {
     id: 9,
     purchase_number: "PINV-0142",
@@ -26,19 +29,28 @@ function purchase(over: Partial<Purchase> = {}): Purchase {
     bill_number: "AP/991",
     date: "2026-09-20",
     total: 54000,
+    status: "finalized",
+    receipt_kind: "purchase",
     created_by_name: "Ravi",
     created_at: new Date(2026, 8, 20, 10, 5).getTime(),
     location_name: "Main",
+    location_id: 1,
     notes: null,
     line_count: 1,
     items: [
-      { item_id: 1, item_name: "Red Paint 4L", brand_id: 5, sku_code: "RED-1", unit: "pcs", qty: 3, unit_price_paise: 18000, line_total_paise: 54000, purchase_unit_label: null, qty_per_purchase_unit: null },
+      {
+        id: 6, item_id: 1, item_name: "Red Paint 4L", brand_id: 5, sku_code: "RED-1",
+        unit: "pc", qty: 3, entered_qty: 3, entered_unit_id: 1, entered_unit_code: "pc", entered_unit_label: "Piece",
+        basis_qty: 3, basis_unit_id: 1, basis_unit_code: "pc", basis_unit_label: "Piece", piece_qty: 3,
+        measure: null, measure_unit_label: null, cost_known: true, cost_basis: "per_piece",
+        cost_rate_milli: 18_000_000, unit_price_paise: 18000, line_total_paise: 54000,
+      },
     ],
     ...over,
   };
 }
 
-function renderPage(role: "owner" | "cashier") {
+function renderPage(role: "owner" | "cashier" | "stocker") {
   useSecurity.getState().setSession({ user: { id: 1, name: "Ravi", role }, locked: false, pinRole: "real" });
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   render(
@@ -69,37 +81,42 @@ describe("InwardDetailPage", () => {
     const row = itemLink.closest("tr") as HTMLElement;
     expect(itemLink.getAttribute("href")).toBe("#/items/1");
     expect(within(row).getByText("RED-1")).toBeTruthy();
-    expect(within(row).getByText("3 pcs")).toBeTruthy();
-    expect(within(row).getByText("₹180.00")).toBeTruthy();
+    expect(screen.getByText("Finalized")).toBeInTheDocument();
+    expect(within(row).getByText("3 pc")).toBeTruthy();
+    expect(within(row).getByText("₹180.00 / piece")).toBeTruthy();
     expect(within(row).getByText("₹540.00")).toBeTruthy();
     expect(screen.getByText("AP/991")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /Print labels/ }));
-    expect(seed.seedLabels).toHaveBeenCalledWith(purchase().items, "PINV-0142");
+    fireEvent.click(screen.getByRole("button", { name: /Queue labels/ }));
+    expect(seed.seedLabels).toHaveBeenCalledWith([{ item_id: 1, qty: 3 }], "PINV-0142");
   });
 
-  it("hides cost columns from a cashier instead of showing ₹0", async () => {
+  it.each(["cashier", "stocker"] as const)("hides economics and mutations from %s even with a finance-bearing cache record", async (role) => {
     api.getPurchase.mockResolvedValue(
-      purchase({ items: [{ ...purchase().items[0], unit: "kg", qty: 0.1 + 0.2, unit_price_paise: 0, line_total_paise: 0 }] }),
+      purchase({ items: [{ ...purchase().items[0], entered_unit_code: "kg", entered_qty: 0.1 + 0.2, basis_qty: 0.1 + 0.2 }] }),
     );
-    renderPage("cashier");
+    renderPage(role);
 
     const row = (await screen.findByRole("link", { name: "Red Paint 4L" })).closest("tr") as HTMLElement;
     expect(within(row).getByText("0.3 kg")).toBeTruthy();
-    expect(screen.queryByText("Cost/u")).toBeNull();
+    expect(screen.queryByText("Cost rate")).toBeNull();
     expect(screen.queryByText("Amount")).toBeNull();
     expect(within(row).queryByText("₹0.00")).toBeNull();
+    expect(screen.queryByText("Economics")).toBeNull();
+    expect(screen.queryByText("Balance owed")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Void inward" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit header" })).toBeNull();
   });
 
-  it("shows the package the line was received in", async () => {
+  it("shows the entered unit and the stored stock-basis quantity", async () => {
     api.getPurchase.mockResolvedValue(
-      purchase({ items: [{ ...purchase().items[0], unit: "kg", qty: 50, purchase_unit_label: "Bag", qty_per_purchase_unit: 25 }] }),
+      purchase({ items: [{ ...purchase().items[0], entered_qty: 2, basis_unit_id: 2, basis_unit_code: "sqft", basis_qty: 64 }] }),
     );
     renderPage("owner");
 
     const row = (await screen.findByRole("link", { name: "Red Paint 4L" })).closest("tr") as HTMLElement;
-    expect(within(row).getByText("50 kg")).toBeTruthy();
-    expect(within(row).getByText("Bag · 2 × 25")).toBeTruthy();
+    expect(within(row).getByText("2 pc")).toBeTruthy();
+    expect(within(row).getByText("64 sqft in stock")).toBeTruthy();
   });
 
   it("says a missing inward doesn't exist", async () => {
@@ -117,5 +134,71 @@ describe("InwardDetailPage", () => {
     expect(await screen.findByText("No vendor")).toBeTruthy();
     expect(screen.queryByText("Ledger →")).toBeNull();
     expect(vendors.vendorOutstanding).not.toHaveBeenCalled();
+  });
+
+  it("costs the posted receipt with precise rates and deliberately finalizes once", async () => {
+    api.getPurchase.mockResolvedValueOnce(purchase({ status: "received", total: undefined }))
+      .mockResolvedValue(purchase());
+    api.completeInward.mockResolvedValue(purchase());
+    renderPage("owner");
+    fireEvent.click(await screen.findByRole("button", { name: "Complete costing" }));
+    const dialog = screen.getByRole("dialog");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Cost for line 1" }), { target: { value: "60.01235" } });
+    fireEvent.change(within(dialog).getByRole("combobox", { name: "Cost basis" }), { target: { value: "per_piece" } });
+    expect(within(dialog).getByRole("textbox", { name: "Cost for line 1" })).toHaveValue("60.01235");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Paid now" }), { target: { value: "50.00" } });
+    fireEvent.change(within(dialog).getByRole("combobox", { name: "Payment mode" }), { target: { value: "upi" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Finalize costing" }));
+    await waitFor(() => expect(api.completeInward).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      purchase_id: 9, lines: [{ line_id: 6, entered_qty: 3, cost: { rate_milli: 6_001_235, rate_basis: "per_piece" }, line_discount_paise: 0 }],
+      paid_now: { amount_paise: 5000, mode: "upi" },
+    })));
+    expect(await screen.findByText("Finalized")).toBeInTheDocument();
+  });
+
+  it("finalizes free goods without a manufactured cost or payment", async () => {
+    const free = purchase({ status: "received", receipt_kind: "free", vendor_id: null, total: undefined });
+    api.getPurchase.mockResolvedValue(free);
+    api.completeInward.mockResolvedValue(purchase({ receipt_kind: "free", total: 0 }));
+    renderPage("owner");
+    fireEvent.click(await screen.findByRole("button", { name: "Complete costing" }));
+    fireEvent.click(screen.getByRole("button", { name: "Finalize costing" }));
+    await waitFor(() => expect(api.completeInward).toHaveBeenCalledExactlyOnceWith({ purchase_id: 9, lines: [] }));
+  });
+
+  it("keeps reasons and shows paid void, insufficient stock and reversal errors", async () => {
+    api.getPurchase.mockResolvedValue(purchase({
+      payments: [{ id: 21, amount_paise: 1000, mode: "cash", reference: null, created_at: 0, reversed_at: null, reversed_by: null, reversal_reason: null }],
+    }));
+    api.voidInward.mockRejectedValueOnce(new Error("Reverse the payment first")).mockRejectedValueOnce(new Error("Insufficient available stock"));
+    api.reverseInwardPayment.mockRejectedValue(new Error("Payment period closed"));
+    renderPage("owner");
+    fireEvent.click(await screen.findByRole("button", { name: "Void inward" }));
+    const dialog = screen.getByRole("dialog");
+    const confirm = within(dialog).getByRole("button", { name: "Void inward" });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Reason" }), { target: { value: "Wrong inward" } });
+    fireEvent.click(confirm);
+    expect(await within(dialog).findByText("Reverse the payment first")).toBeInTheDocument();
+    fireEvent.click(confirm);
+    expect(await within(dialog).findByText("Insufficient available stock")).toBeInTheDocument();
+    expect(api.voidInward).toHaveBeenLastCalledWith(9, "Wrong inward");
+    fireEvent.click(within(dialog).getByRole("button", { name: /close/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Reverse payment" }));
+    const reversal = screen.getByRole("dialog");
+    fireEvent.change(within(reversal).getByRole("textbox", { name: "Reason" }), { target: { value: "Wrong payment" } });
+    fireEvent.click(within(reversal).getByRole("button", { name: "Reverse vendor payment" }));
+    expect(await within(reversal).findByText("Payment period closed")).toBeInTheDocument();
+    expect(api.reverseInwardPayment).toHaveBeenCalledWith(21, "Wrong payment");
+  });
+
+  it("edits only changed header fields without a mandatory reason", async () => {
+    api.getPurchase.mockResolvedValue(purchase());
+    api.updateInwardHeader.mockResolvedValue(purchase({ bill_number: "NEW" }));
+    renderPage("owner");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit header" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Vendor bill no" }), { target: { value: "NEW" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save header" }));
+    await waitFor(() => expect(api.updateInwardHeader).toHaveBeenCalledExactlyOnceWith(9, { bill_number: "NEW" }));
   });
 });

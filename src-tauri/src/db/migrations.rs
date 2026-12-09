@@ -1,507 +1,500 @@
 #[cfg(test)]
 mod tests {
-    use crate::db::{Db, SCHEMA_FINAL};
+    use crate::db::{Db, APP_VERSION, SCHEMA_ID_CURRENT, SCHEMA_VERSION_CURRENT};
     use rusqlite::Connection;
 
-    fn seed_sales_before_unit_migration(conn: &Connection, legacy_timestamp: bool) {
-        let old_schema = SCHEMA_FINAL.replace(
-            "unit_type     TEXT    NOT NULL DEFAULT 'pcs',",
-            "unit_type     TEXT    NOT NULL DEFAULT 'pcs' CHECK(unit_type IN ('pcs','mtr','kg')),",
-        );
-        let old_schema = if legacy_timestamp {
-            let (before, rebuild) = old_schema.split_once("-- N14.").unwrap();
-            let rebuild = rebuild.replacen(
-                "created_at    INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER) * 1000)",
-                "created_at    TEXT NOT NULL DEFAULT (datetime('now'))",
-                1,
-            );
-            format!("{before}-- N14.{rebuild}")
-        } else {
-            old_schema
-        };
-        conn.execute_batch(&old_schema).unwrap();
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             CREATE TABLE _schema_final_applied (dummy INTEGER);
-             INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at)
-             VALUES ('Owner', 'owner', x'00', x'00', 6, 0, 0);
-             INSERT INTO sales (id, no, status, user_id) VALUES (7, 'INV-7', 'final', 1);
-             INSERT INTO sale_items
-                 (id, sale_id, display_name, qty, price, unit_type, line_discount, shade_note,
-                  line_order, created_at, created_by)
-             VALUES (41, 7, 'Paint', 2.5, 100, 'mtr', 12, 'Ivory', 3, 1234, 1);
-             INSERT INTO sale_returns (id, sale_id, created_at) VALUES (8, 7, 1235);
-             INSERT INTO sale_return_lines (id, sale_return_id, sale_item_id, qty, refund_paise, created_at)
-             VALUES (9, 8, 41, 1.25, 100, 1235);
-             INSERT INTO sale_items (id, sale_id, qty, price) VALUES (900, 7, 1, 100);
-             DELETE FROM sale_items WHERE id = 900;",
-        )
-        .unwrap();
-        assert!(conn
-            .execute("UPDATE sale_items SET unit_type = 'unit' WHERE id = 41", [])
-            .is_err());
-    }
+    const TEST_DEK: [u8; 32] = [0x38; 32];
+    const ORIGINAL_MARKER: &str = "ALTER TABLE _schema_meta DROP COLUMN created_app_version;
+         ALTER TABLE _schema_meta DROP COLUMN last_compatible_app_version;
+         PRAGMA user_version = 0;";
 
-    #[test]
-    fn m050_preserves_sale_line_history_and_custom_unit_on_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sales.db");
-        let dek = [0x42; 32];
-        {
-            let conn = Connection::open(&path).unwrap();
-            Db::apply_key_and_cipher(&conn, &dek).unwrap();
-            seed_sales_before_unit_migration(&conn, false);
-        }
-        let db = Db::open_existing(&path, &dek).unwrap();
-        db.with_raw(|conn| {
-            conn.query_row(
-                "SELECT EXISTS (
-                    SELECT 1 FROM sale_items si JOIN sale_return_lines r ON r.sale_item_id = si.id
-                    WHERE si.id = 41 AND si.sale_id = 7 AND r.id = 9 AND si.display_name = 'Paint'
-                      AND si.qty = 2.5 AND si.price = 100 AND si.unit_type = 'mtr'
-                      AND si.line_discount = 12 AND si.shade_note = 'Ivory' AND si.line_order = 3
-                      AND si.created_at = 1234 AND si.created_by = 1
-                 )",
-                [], |row| {
-                    assert!(row.get::<_, bool>(0)?);
-                    Ok(())
-                },
-            ).unwrap();
-            let indexes: Vec<(String, String)> = conn.prepare(
-                "SELECT il.name, ii.name FROM pragma_index_list('sale_items') il,
-                 pragma_index_info(il.name) ii ORDER BY il.name"
-            ).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap().collect::<rusqlite::Result<_>>().unwrap();
-            assert_eq!(indexes, [
-                ("idx_sale_items_formula_id".into(), "formula_id".into()),
-                ("idx_sale_items_item_id".into(), "item_id".into()),
-                ("idx_sale_items_sale_id".into(), "sale_id".into()),
-            ]);
-            assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
-            assert!(conn.execute("DELETE FROM sale_items WHERE id = 41", []).is_err());
-            conn.execute_batch(
-                "INSERT INTO sale_units (code, label, quantity_precision) VALUES ('unit', 'Custom Unit', 3);
-                 INSERT INTO items
-                    (sku_code, name, unit_code, unit_label, sell_unit, sell_unit_id, retail_price_paise, cost_paise, created_at, updated_at)
-                 VALUES ('CUST-1', 'Custom', 'unit', 'Custom Unit', 'unit',
-                    (SELECT id FROM sale_units WHERE code = 'unit'), 100, 50, 0, 0);
-                 INSERT INTO sale_items (sale_id, item_id, qty, price, unit_type)
-                 VALUES (7, (SELECT id FROM items WHERE sku_code = 'CUST-1'), 1.234, 100, 'unit');",
-            ).unwrap();
-            assert_eq!(conn.last_insert_rowid(), 901);
-        });
-        drop(db);
-        for _ in 0..2 {
-            let db = Db::open_existing(&path, &dek).unwrap();
-            db.with_raw(|conn| {
-                let still_custom: bool = conn
-                    .query_row(
-                        "SELECT EXISTS (
-                        SELECT 1 FROM sale_items si JOIN items i ON i.id = si.item_id
-                        JOIN sale_units u ON u.id = i.sell_unit_id
-                        WHERE si.id = 901 AND si.qty = 1.234 AND si.unit_type = 'unit'
-                          AND i.sell_unit = 'unit' AND u.code = 'unit' AND u.quantity_precision = 3
-                     )",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap();
-                assert!(still_custom);
-            });
-        }
-    }
-
-    #[test]
-    fn m050_rolls_back_and_restores_foreign_keys_on_violation() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA key = 'test';").unwrap();
-        seed_sales_before_unit_migration(&conn, false);
-        conn.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-             UPDATE sale_return_lines SET sale_item_id = 999 WHERE id = 9;
-             PRAGMA foreign_keys = ON;",
-        )
-        .unwrap();
-        let err = Db::run_inline_migrations(&conn).unwrap_err();
-        assert!(err.to_string().contains("Foreign key check failed"));
-        assert!(conn.is_autocommit());
-        assert!(conn
-            .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))
-            .unwrap());
-        assert!(conn
-            .execute("UPDATE sale_items SET unit_type = 'unit' WHERE id = 41", [])
-            .is_err());
-        let sequence: i64 = conn
+    fn version_metadata(c: &Connection) -> (i64, Option<String>, String) {
+        let version = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let (created, last) = c
             .query_row(
-                "SELECT seq FROM sqlite_sequence WHERE name = 'sale_items'",
+                "SELECT created_app_version, last_compatible_app_version FROM _schema_meta",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(sequence, 900);
+        (version, created, last)
     }
 
     #[test]
-    fn m050_keeps_deleted_ids_when_timestamp_migration_also_runs() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA key = 'test';").unwrap();
-        seed_sales_before_unit_migration(&conn, true);
-        conn.execute(
-            "UPDATE sale_items SET created_at = '1970-01-01 00:00:04'",
-            [],
-        )
-        .unwrap();
-        Db::run_inline_migrations(&conn).unwrap();
-        let ts: i64 = conn
-            .query_row("SELECT created_at FROM sale_items WHERE id = 41", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(ts, 4000);
-        conn.execute(
-            "INSERT INTO sale_items (sale_id, qty, price, unit_type) VALUES (7, 1, 100, 'litre')",
-            [],
-        )
-        .unwrap();
-        assert_eq!(conn.last_insert_rowid(), 901);
-    }
-
-    #[test]
-    fn m051_reconciles_legacy_lines_or_requires_review_without_blocking_restock() {
-        use crate::commands::sales::{
-            create_sale_return, get, get_return, CreateSaleReturnLine, CreateSaleReturnPayload,
-            PaymentSplit, ReturnError,
-        };
-
+    fn app_version_changes_do_not_change_database_compatibility() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("returns.db");
-        let dek = [0x42; 32];
-        {
-            let conn = Connection::open(&path).unwrap();
-            Db::apply_key_and_cipher(&conn, &dek).unwrap();
-            conn.execute_batch(SCHEMA_FINAL).unwrap();
-            conn.execute_batch(
-                "ALTER TABLE sale_return_lines DROP COLUMN refund_line_paise;
-                 CREATE TABLE _schema_final_applied (dummy INTEGER);
-                 INSERT INTO users (id, name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at)
-                 VALUES (1, 'Owner', 'owner', X'00', X'00', 6, 0, 0);
-                 INSERT INTO locations (id, name, is_active, created_at, updated_at)
-                 VALUES (1, 'Shop', 1, 0, 0);
-                 INSERT INTO items (id, sku_code, name, unit_code, unit_label, sell_unit_id,
-                                    retail_price_paise, cost_paise, created_at, updated_at)
-                 SELECT 1, 'SKU-1', 'Paint', 'pcs', 'Pieces', id, 500, 50, 0, 0
-                 FROM sale_units WHERE code = 'pcs';
-                 INSERT INTO sales (id, no, status, date, subtotal, total, paid_amount, user_id)
-                 VALUES (1, 'INV-1', 'final', '2026-04-05', 1500, 1399, 1399, 1),
-                        (2, 'INV-2', 'final', '2026-04-05', 300, 150, 150, 1);
-                 INSERT INTO sale_items (id, sale_id, item_id, qty, price)
-                 VALUES (11, 1, 1, 2, 500), (12, 1, 1, 1, 500), (21, 2, 1, 3, 100);
-                 INSERT INTO sale_returns (id, no, sale_id, date, refund_total_paise, created_at, created_by)
-                 VALUES (1, 'OLD-RET-1', 1, '2026-04-05', 101, 0, 1),
-                        (2, 'OLD-RET-2', 2, '2026-04-05', 150, 0, 1);
-                 INSERT INTO sale_return_lines (sale_return_id, sale_item_id, qty, refund_paise, created_at)
-                 VALUES (1, 11, 0.75, 101, 0), (1, 12, 0.25, 101, 0), (2, 21, 1, 100, 0);",
-            )
-            .unwrap();
-        }
-        let db = Db::open_existing(&path, &dek).unwrap();
-        let known = get_return(&db, 1).unwrap().unwrap();
-        assert_eq!(known.refund_total, 101);
-        assert_eq!(known.lines[0].refund_line_paise, Some(76));
-        assert_eq!(known.lines[1].refund_line_paise, Some(25));
+        let path = dir.path().join("shop.db");
+        let db = Db::create_new(&path, &TEST_DEK).unwrap();
         assert_eq!(
-            get(&db, 1).unwrap().unwrap().items[0].refunded_paise,
-            Some(76)
+            db.with_raw(version_metadata),
+            (
+                SCHEMA_VERSION_CURRENT,
+                Some(APP_VERSION.into()),
+                APP_VERSION.into()
+            )
         );
-
-        let unknown = get_return(&db, 2).unwrap().unwrap();
-        assert_eq!(unknown.refund_total, 150);
-        assert_eq!(unknown.lines[0].refund_line_paise, None);
-        let sale = get(&db, 2).unwrap().unwrap();
-        let line = serde_json::to_value(&sale.items[0]).unwrap();
-        assert_eq!(line["refund_net_paise"], 300);
-        assert_eq!(line["refund_cap_unknown"], true);
-        assert!(line.get("refunded_paise").is_none());
-        let mut payload = CreateSaleReturnPayload {
-            sale_id: 2,
-            customer_id: None,
-            date: Some("2026-04-06".into()),
-            reason: None,
-            payment_modes: vec![PaymentSplit {
-                mode: "cash".into(),
-                amount: 100,
-            }],
-            owner_pin: String::new(),
-            lines: vec![CreateSaleReturnLine {
-                sale_item_id: 21,
-                item_id: Some(1),
-                qty: 2.0,
-                refund_paise: 0,
-                refund_line_paise: Some(100),
-                shade_note: None,
-            }],
-        };
-        assert!(matches!(
-            create_sale_return(&db, 1, payload.clone()),
-            Err(ReturnError::RefundCapUnknown(0))
-        ));
-        payload.lines[0].refund_line_paise = Some(0);
-        payload.payment_modes.clear();
-        let restock = create_sale_return(&db, 1, payload).unwrap();
+        db.with_raw(|c| c.execute(
+            "UPDATE _schema_meta SET created_app_version = '0.0.1', last_compatible_app_version = '999.0.0'",
+            [],
+        )).unwrap();
         drop(db);
 
-        let db = Db::open_existing(&path, &dek).unwrap();
+        let db = Db::open_existing(&path, &TEST_DEK).unwrap();
         assert_eq!(
-            get_return(&db, restock).unwrap().unwrap().lines[0].refund_line_paise,
-            Some(0)
-        );
-        assert_eq!(
-            get_return(&db, 2).unwrap().unwrap().lines[0].refund_line_paise,
-            None
-        );
-        let sale = get(&db, 2).unwrap().unwrap();
-        assert_eq!(
-            (sale.total, sale.paid_amount, sale.items[0].returned_qty),
-            (150, 150, 3.0)
-        );
-        let restocked = db.with_raw(|c| {
-            c.query_row(
-                "SELECT qty FROM stock_balances WHERE item_id = 1",
-                [],
-                |r| r.get::<_, f64>(0),
+            db.with_raw(version_metadata),
+            (
+                SCHEMA_VERSION_CURRENT,
+                Some("0.0.1".into()),
+                APP_VERSION.into()
             )
-            .unwrap()
-        });
-        assert_eq!(restocked, 2.0);
+        );
+        let read_only =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        Db::apply_key_and_cipher(&read_only, &TEST_DEK).unwrap();
+        let data_version = || -> i64 {
+            read_only
+                .pragma_query_value(None, "data_version", |r| r.get(0))
+                .unwrap()
+        };
+        let before = data_version();
+        assert!(Db::has_final_schema(&read_only).unwrap());
+        assert!(Db::open_existing(&path, &TEST_DEK).is_ok());
+        assert_eq!(
+            data_version(),
+            before,
+            "same-version reopen must not write metadata"
+        );
     }
 
     #[test]
-    fn test_migrations_idempotent() {
-        let conn = Connection::open_in_memory().unwrap();
-        // SQLCipher in-memory still needs a key pragma.
-        conn.execute_batch("PRAGMA key = 'test';").unwrap();
+    fn current_v2_adopts_only_release_metadata_and_preserves_original_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unversioned-v2.db");
+        let db = Db::create_new(&path, &TEST_DEK).unwrap();
+        db.with_raw(|c| {
+            c.execute_batch(ORIGINAL_MARKER).unwrap();
+            c.execute_batch(
+                "UPDATE _schema_meta SET applied_at = 1234;
+                 INSERT INTO customers (name) VALUES ('Existing customer');",
+            )
+            .unwrap();
+            assert!(Db::has_final_schema(c).unwrap());
+            assert_eq!(
+                c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        });
+        drop(db);
 
-        // Fresh DBs use schema_final.sql (the canonical final schema),
-        // which absorbs all migrations 001–009.
-        conn.execute_batch(crate::db::SCHEMA_FINAL)
-            .expect("schema_final.sql should apply");
-
-        // Second apply: running schema_final.sql again on an already-bootstrapped
-        // DB must be safe (tables already exist → no-op on CREATE TABLE IF NOT
-        // EXISTS — note: our schema uses CREATE TABLE, so this would fail).
-        // We deliberately re-run the same file to verify the DB doesn't corrupt.
-        // rusqlite_migration would report "already at latest" — here we just
-        // verify the DB is still usable.
-        let tables: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .filter_map(|r| r.ok())
-            .collect();
-        assert!(
-            tables.contains(&"sales".to_string()),
-            "sales table should exist after first apply"
-        );
-        assert!(
-            tables.contains(&"customers".to_string()),
-            "customers table should exist after first apply"
-        );
-        // Verifies the connection is still usable after re-running the schema.
-        conn.execute_batch("SELECT 1").unwrap();
+        let db = Db::open_existing(&path, &TEST_DEK).unwrap();
+        db.with_raw(|c| {
+            assert_eq!(
+                version_metadata(c),
+                (SCHEMA_VERSION_CURRENT, None, APP_VERSION.into())
+            );
+            let previous: (i64, String) = c
+                .query_row(
+                    "SELECT applied_at, (SELECT name FROM customers) FROM _schema_meta",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(previous, (1234, "Existing customer".into()));
+        });
     }
 
-    /// Every table documented in the canonical final schema must be present
-    /// after applying `schema_final.sql`. Catches drift between the schema
-    /// file and the actual DB shape (typos, accidental drops, etc.).
-    ///
-    /// Fresh DBs bypass the migration chain entirely (see `Db::is_fresh_database`
-    /// and `SCHEMA_FINAL` in `db/mod.rs`), so this test validates the fresh-DB
-    /// path rather than the old `schema.sql` → 009 chain (which has a pre-existing
-    /// bug in M009 that references `notes` before it was added).
+    #[test]
+    fn rejected_schema_versions_and_bad_metadata_preserve_encrypted_db_and_wal() {
+        for (label, sql, key, reason) in [
+            ("future", "PRAGMA user_version = 3;", TEST_DEK, Some("unsupported database schema")),
+            ("legacy-id", "UPDATE _schema_meta SET schema_id = 'schema_final/v1';",
+                TEST_DEK, Some("unsupported database schema")),
+            ("partial", "ALTER TABLE _schema_meta DROP COLUMN created_app_version; PRAGMA user_version = 0;",
+                TEST_DEK, Some("unsupported database schema")),
+            ("malformed", "UPDATE _schema_meta SET last_compatible_app_version = NULL;",
+                TEST_DEK, Some("unsupported database schema")),
+            ("missing-guard", "DROP TRIGGER sale_items_final_bi;",
+                TEST_DEK, Some("unsupported database schema")),
+            ("missing-source", "ALTER TABLE purchases RENAME COLUMN source_draft_id TO old_draft_id;",
+                TEST_DEK, Some("unsupported database schema")),
+            ("wrong-key", "", [0x15; 32], None),
+            ("integrity", "PRAGMA ignore_check_constraints = ON;
+                INSERT INTO settings (id, created_at, updated_at) VALUES (2, 0, 0);",
+                TEST_DEK, Some("database integrity check failed")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("shop.db");
+            let wal = dir.path().join("shop.db-wal");
+            drop(Db::create_new(&path, &TEST_DEK).unwrap());
+            let raw = Connection::open(&path).unwrap();
+            Db::apply_key_and_cipher(&raw, &TEST_DEK).unwrap();
+            raw.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).unwrap();
+            if label == "missing-guard" || label == "missing-source" {
+                raw.execute_batch(ORIGINAL_MARKER).unwrap();
+            }
+            raw.execute_batch(sql).unwrap();
+            raw.execute("INSERT INTO customers (name) VALUES ('Uncheckpointed customer')", []).unwrap();
+            drop(raw);
+
+            let before = std::fs::read(&path).unwrap();
+            let wal_before = std::fs::read(&wal).unwrap();
+            assert!(!before.starts_with(b"SQLite format 3\0") && !wal_before.is_empty());
+            let err = Db::open_existing(&path, &key).unwrap_err();
+            if let Some(reason) = reason {
+                assert!(err.to_string().contains(reason), "{label}: {err}");
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{label}: database changed");
+            assert_eq!(std::fs::read(&wal).unwrap(), wal_before, "{label}: WAL changed");
+        }
+    }
+
+    #[test]
+    fn rejecting_an_unknown_database_does_not_recover_its_hot_rollback_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("fixture.db");
+        let path = dir.path().join("previous.db");
+        let journal = dir.path().join("previous.db-journal");
+        let raw = Connection::open(&source).unwrap();
+        Db::apply_key_and_cipher(&raw, &TEST_DEK).unwrap();
+        raw.execute_batch(
+            "PRAGMA journal_mode = DELETE; PRAGMA cache_size = 1;
+             CREATE TABLE _schema_meta (schema_id TEXT NOT NULL PRIMARY KEY, applied_at INTEGER NOT NULL);
+             INSERT INTO _schema_meta VALUES ('schema_final/v1', 0);
+             CREATE TABLE ledger(id INTEGER PRIMARY KEY, data BLOB);
+             INSERT INTO ledger VALUES (1, zeroblob(1));
+             BEGIN IMMEDIATE;
+             WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<50)
+             INSERT INTO ledger SELECT i, zeroblob(4096) FROM n;",
+        ).unwrap();
+        // Copy the uncommitted file family without its process's write lock.
+        std::fs::copy(&source, &path).unwrap();
+        std::fs::copy(dir.path().join("fixture.db-journal"), &journal).unwrap();
+        raw.execute_batch("ROLLBACK").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let journal_before = std::fs::read(&journal).unwrap();
+        let err = Db::open_existing(&path, &TEST_DEK).unwrap_err();
+        assert_eq!(
+            err.sqlite_error().map(|err| err.extended_code),
+            Some(rusqlite::ffi::SQLITE_READONLY_ROLLBACK),
+            "{err}",
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read(&journal).unwrap(), journal_before);
+    }
+
     #[test]
     fn schema_loads_all_expected_tables() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA key = 'test';").unwrap();
-        conn.execute_batch(crate::db::SCHEMA_FINAL)
-            .expect("schema_final.sql should apply");
-
-        let expected = [
-            // Section A
-            "users",
-            "lockouts",
-            "devices",
-            "settings",
-            "kv_settings",
-            // Section B
-            "locations",
-            "sub_locations",
-            "units",
-            // Section C
-            "customer_types",
-            "customers",
-            "vendors",
-            // Section D
-            "brands",
-            "brand_sequences",
-            "sequences",
-            "daily_counters",
-            "items",
-            "formulas",
-            // Section E
-            "stock_movement_kinds",
-            "stock_movements",
-            "stock_balances",
-            // Section F
-            "purchases",
-            "purchase_items",
-            "vendor_payments",
-            // Section G
-            "sales",
-            "sale_items",
-            "sale_payments",
-            "customer_payments",
-            // Section H
-            "sale_returns",
-            "sale_return_lines",
-            "sale_return_payments",
-            // Section I
-            "day_close",
-            // Section J
-            "alerts",
-            "alert_roles",
-            "alert_reads",
-            // Label print log
-            "label_print_log",
-            "printers",
-            "printer_mappings",
-            // 3-unit system
-            "sale_units",
-            "purchase_units",
-            "item_purchase_packaging",
-        ];
-
-        let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-            .unwrap();
-        let actual: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .filter_map(|r| r.ok())
-            .collect();
-
-        for tbl in expected {
-            assert!(
-                actual.iter().any(|t| t == tbl),
-                "expected table `{tbl}` missing after migration; actual tables: {actual:?}"
-            );
-        }
-    }
-
-    /// M-039: timestamp columns must be INTEGER (unix epoch ms) instead of TEXT.
-    /// Default must use `strftime('%s','now') * 1000` and must NOT use
-    /// `datetime('now','localtime')` (legacy localtime TEXT default).
-    #[test]
-    fn m039_timestamps_are_integer_ms() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA key = 'test';").unwrap();
-        conn.execute_batch(crate::db::SCHEMA_FINAL)
-            .expect("schema_final.sql should apply");
-
-        let tables_with_created_at = [
-            ("customers", "created_at"),
-            ("customers", "updated_at"),
-            ("formulas", "created_at"),
-            ("sales", "created_at"),
-            ("sales", "updated_at"),
-            ("sale_items", "created_at"),
-            ("sale_units", "created_at"),
-            ("sale_units", "updated_at"),
-            ("purchase_units", "created_at"),
-            ("purchase_units", "updated_at"),
-            ("item_purchase_packaging", "created_at"),
-            ("item_purchase_packaging", "updated_at"),
-        ];
-
-        for (table, col) in &tables_with_created_at {
-            let col_type: String = conn
-                .query_row(
-                    &format!("SELECT type FROM pragma_table_info('{table}') WHERE name = ?1"),
-                    [col],
-                    |r| r.get(0),
-                )
-                .unwrap_or_else(|_| panic!("column {table}.{col} missing"));
+        Db::open_in_memory().unwrap().with_raw(|c| {
+            assert!(Db::has_final_schema(c).unwrap());
+            assert_eq!(SCHEMA_ID_CURRENT, "schema_final/v2");
+            let actual = c
+                .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
+                .unwrap();
+            let expected = [
+                "_schema_meta", "alert_reads", "alert_roles", "alerts", "brand_sequences", "brands",
+                "categories", "customer_payments", "customer_types", "customers", "daily_counters",
+                "day_close", "devices", "drafts", "formulas", "item_group_axes",
+                "item_group_axis_values", "item_group_template_axes", "item_group_templates",
+                "item_groups", "item_purchase_packaging", "item_variation_values", "items",
+                "kv_settings", "label_print_log", "locations", "lockouts", "printer_mappings",
+                "printers", "purchase_header_history", "purchase_items", "purchases", "sale_items",
+                "sale_payments", "sale_price_edits", "sale_return_lines", "sale_return_payments",
+                "sale_returns", "sales", "sequences", "settings", "stock_balances",
+                "stock_movement_kinds", "stock_movements", "sub_locations", "unit_presets", "units",
+                "users", "vendor_inward_prefs", "vendor_payments", "vendors",
+            ];
             assert_eq!(
-                col_type, "INTEGER",
-                "table `{table}` column `{col}` must be INTEGER, got: {col_type}"
+                actual,
+                expected.into_iter().map(str::to_owned).collect::<std::collections::BTreeSet<_>>()
             );
-        }
-
-        // CREATE TABLE SQL must use epoch ms default and never localtime.
-        for table in &[
-            "customers",
-            "formulas",
-            "sales",
-            "sale_items",
-            "sale_units",
-            "purchase_units",
-            "item_purchase_packaging",
-        ] {
-            let sql: String = conn
-                .query_row(
-                    "SELECT sql FROM sqlite_master WHERE type='table' AND name = ?1",
-                    [table],
-                    |r| r.get(0),
-                )
-                .unwrap_or_default();
-            assert!(
-                sql.contains("strftime('%s','now')"),
-                "table `{table}` should use epoch-seconds default; got: {sql}"
-            );
-            assert!(
-                !sql.contains("datetime('now','localtime')"),
-                "table `{table}` should not use localtime DEFAULT; got: {sql}"
-            );
-        }
+            assert!(!c.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+            let settings: (i64, i64) = c.query_row(
+                "INSERT INTO settings (id, created_at, updated_at) VALUES (1, 0, 0)
+                 RETURNING backup_interval_hours, backup_retention_count",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(settings, (6, 7));
+            let ts: i64 = c.query_row(
+                "INSERT INTO customers (name) VALUES ('Buyer') RETURNING created_at",
+                [], |r| r.get(0),
+            ).unwrap();
+            assert!((1_704_067_200_000..4_102_444_800_000).contains(&ts));
+        });
     }
 
-    /// M-039: schema_default produces a unix epoch millisecond value
-    /// (large integer, ~1.7e12 in 2025-2026).
-    #[test]
-    fn m039_default_is_ms_integer() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA key = 'test';").unwrap();
-        conn.execute_batch(crate::db::SCHEMA_FINAL)
-            .expect("schema_final.sql should apply");
+    fn seed_catalogue(c: &Connection) {
+        c.execute_batch(
+            "INSERT INTO users (id, name, role, pin_salt, pin_verifier, created_at, updated_at)
+               VALUES (1, 'Owner', 'owner', X'00', X'00', 0, 0);
+             INSERT INTO locations (id, name, created_at, updated_at) VALUES (1, 'Shop', 0, 0);
+             INSERT INTO vendors (id, name, created_at, updated_at) VALUES (1, 'Vendor', 0, 0);
+             INSERT INTO item_groups (id, name, stock_unit_id, sell_unit_id, price_basis, created_at, updated_at)
+               SELECT 1, 'Paint', id, id, 'per_unit', 0, 0 FROM units WHERE code = 'pc';
+             INSERT INTO items (id, group_id, sku_code, variation_label, combination_key, is_default_variation,
+                                is_unpriced, retail_price_paise, cost_paise, created_at, updated_at)
+               VALUES (1, 1, 'P1', '', '[]', 1, 1, 0, 0, 0, 0);",
+        ).unwrap();
+    }
 
-        let now: i64 = conn
-            .query_row(
-                "SELECT CAST(strftime('%s','now') AS INTEGER) * 1000",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        // 2024-01-01 00:00:00 UTC = 1704067200000; current ms must be >= that.
-        assert!(
-            now >= 1_704_067_200_000,
-            "now ms ({now}) should be >= 2024-01-01 epoch ms (1704067200000)"
-        );
-        // Sanity: must be < year 2100 epoch ms (4_102_444_800_000)
-        assert!(
-            now < 4_102_444_800_000,
-            "now ms ({now}) should be < 2100-01-01 epoch ms"
-        );
-        // Verify 1-second boundary: strftime('%s','now') * 1000 increments in 1000-steps.
-        let delta: i64 = conn
-            .query_row(
-                "SELECT CAST(strftime('%s','now') AS INTEGER) * 1000 - ?1",
-                [now],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(
-            (0..1500).contains(&delta),
-            "delta between two calls ({delta}) should be < 1500ms"
-        );
+    #[test]
+    fn units_and_catalogue_enforce_one_basis_and_one_priced_axis() {
+        Db::open_in_memory().unwrap().with_raw(|c| {
+            seed_catalogue(c);
+            let seeds: (i64, i64, f64) = c.query_row(
+                "SELECT (SELECT count(*) FROM unit_presets), (SELECT count(*) FROM item_group_templates),
+                        (SELECT factor_to_base FROM units WHERE code = 'sqm')",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(seeds, (24, 3, 10.7639104));
+            for bad in [
+                "UPDATE units SET base_code = 'kg' WHERE code = 'cm'",
+                "UPDATE units SET base_code = 'cm' WHERE code = 'mm'",
+                "UPDATE units SET quantity_precision = 2 WHERE code = 'cm'",
+                "UPDATE units SET factor_to_base = 1 WHERE code = 'box'",
+                "UPDATE units SET factor_to_base = NULL WHERE code = 'mm'",
+                "UPDATE units SET label = 'rename' WHERE code = 'm'",
+                "INSERT INTO items (group_id, sku_code, variation_label, combination_key, retail_price_paise,
+                   cost_paise, created_at, updated_at) VALUES (1, 'P2', '', '[]', 0, 0, 0, 0)",
+                "INSERT INTO items (group_id, sku_code, variation_label, combination_key, is_default_variation,
+                   retail_price_paise,cost_paise,created_at,updated_at) VALUES (1,'P2','','[[1,1]]',1,0,0,0,0)",
+                "UPDATE items SET combination_key = '[ ]' WHERE id = 1",
+                "UPDATE items SET measure = 1.2345 WHERE id = 1",
+                "UPDATE item_groups SET retail_rate_milli = 1.5 WHERE id = 1",
+            ] {
+                assert!(c.execute(bad, []).is_err(), "accepted {bad}");
+            }
+            c.execute_batch(
+                "INSERT INTO item_group_axes (id, group_id, position, name, created_at, updated_at)
+                   VALUES (1,1,1,'Shade',0,0), (2,1,2,'Pack',0,0);
+                 INSERT INTO item_group_axis_values (axis_id,value,retail_rate_milli,created_at,updated_at)
+                   VALUES (1,'Green',0,0,0), (1,'Blue',1000,0,0), (2,'4 L',NULL,0,0);",
+            ).unwrap();
+            assert!(c.execute("UPDATE item_group_axis_values SET retail_rate_milli=1000 WHERE axis_id=2", []).is_err());
+            assert!(c.execute(
+                "INSERT INTO item_group_axis_values (axis_id,value,retail_rate_milli,created_at,updated_at)
+                   VALUES (2,'1 L',1000,0,0)", [],
+            ).is_err());
+        });
+    }
+
+    #[test]
+    fn schema_snapshots_allow_missing_cost_but_do_not_rewrite_history() {
+        Db::open_in_memory().unwrap().with_raw(|c| {
+            seed_catalogue(c);
+            c.execute_batch(
+                "INSERT INTO sales (id,no,status,user_id,subtotal,bill_discount,total) VALUES (1,'S1','held',1,1000,100,900);
+                 INSERT INTO sale_items (id,sale_id,item_id,entered_qty,entered_unit_id,entered_unit_code,
+                     entered_unit_label,basis_unit_id,basis_unit_code,basis_unit_label,basis_qty,piece_qty,
+                     rate_milli_paise,rate_basis,rate_source,gross_paise,bill_discount_paise,net_paise)
+                   SELECT 1,1,1,2,id,code,label,id,code,label,2,2,500000,'per_piece','counter_edit',1000,100,900
+                     FROM units WHERE code='pc';
+                 UPDATE sales SET status='final' WHERE id=1;
+                 INSERT INTO sale_price_edits (sale_id,sale_item_id,item_id,piece_qty,basis_qty,
+                     after_rate_milli,after_rate_basis,after_total_paise,edited_by,edited_at)
+                   VALUES (1,1,1,2,2,500000,'per_piece',1000,1,0);
+                 INSERT INTO sale_returns (id,sale_id,refund_total_paise,created_at) VALUES (1,1,450,1);
+                 INSERT INTO sale_return_lines (sale_return_id,sale_item_id,entered_qty,entered_unit_id,
+                     entered_unit_code,entered_unit_label,basis_unit_id,basis_unit_code,basis_unit_label,
+                     basis_qty,piece_qty,rate_milli_paise,rate_basis,rate_source,gross_paise,bill_discount_paise,net_paise,
+                     refund_total_paise,created_at)
+                   SELECT 1,1,1,id,code,label,id,code,label,1,1,500000,'per_piece','counter_edit',500,50,450,450,1
+                     FROM units WHERE code='pc';
+                 UPDATE item_groups SET cost_rate_milli=200000, retail_rate_milli=900000 WHERE id=1;",
+            ).unwrap();
+            let sale: (bool, Option<i64>, i64) = c.query_row(
+                "SELECT cost_known, cost_rate_milli, net_paise FROM sale_items WHERE id=1",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(sale, (false, None, 900));
+            for bad in [
+                "UPDATE sale_items SET cost_known=1,cost_rate_milli=0,cost_basis='per_piece',cost_total_paise=0",
+                "UPDATE sale_return_lines SET refund_total_paise=0",
+                "UPDATE sale_price_edits SET after_rate_milli=0",
+                "DELETE FROM sale_price_edits",
+                "DELETE FROM sale_items",
+                "INSERT OR REPLACE INTO sale_price_edits SELECT * FROM sale_price_edits",
+                "INSERT INTO sale_return_lines (sale_return_id,sale_item_id,entered_qty,entered_unit_id,
+                     entered_unit_code,entered_unit_label,basis_unit_id,basis_unit_code,basis_unit_label,
+                     basis_qty,piece_qty,rate_milli_paise,rate_basis,rate_source,gross_paise,net_paise,
+                     refund_total_paise,created_at)
+                   SELECT 1,1,1,id,code,label,id,code,label,1,1,500000,'per_piece','counter_edit',500,500,451,1
+                     FROM units WHERE code='pc'",
+            ] {
+                assert!(c.execute(bad, []).is_err(), "accepted {bad}");
+            }
+        });
+    }
+
+    #[test]
+    fn final_sale_seal_rejects_reparent_unseal_and_snapshot_replacement() {
+        Db::open_in_memory().unwrap().with_raw(|c| {
+            seed_catalogue(c);
+            c.execute_batch(
+                "INSERT INTO sales (id,no,status,user_id,subtotal,bill_discount,total) VALUES
+                   (1,'S1','held',1,110,10,105), (2,'S2','held',1,100,0,100),
+                   (3,'F1','fbill',1,100,0,100), (4,'Q1','quotation',1,0,0,0);
+                 INSERT INTO sale_items (id,sale_id,item_id,entered_qty,entered_unit_id,entered_unit_code,
+                     entered_unit_label,basis_unit_id,basis_unit_code,basis_unit_label,basis_qty,piece_qty,
+                     rate_milli_paise,rate_basis,rate_source,gross_paise,line_discount_paise,bill_discount_paise,tax_paise,net_paise)
+                   SELECT 10,1,1,1,id,code,label,id,code,label,1,1,120000,'per_piece','counter_edit',120,10,10,5,105
+                     FROM units WHERE code='pc'
+                   UNION ALL
+                   SELECT 20,2,1,1,id,code,label,id,code,label,1,1,200000,'per_piece','counter_edit',200,0,0,0,200
+                     FROM units WHERE code='pc';",
+            ).unwrap();
+            let sale_line = "INSERT INTO sale_items (id,sale_id,item_id,entered_qty,entered_unit_id,entered_unit_code,
+                entered_unit_label,basis_unit_id,basis_unit_code,basis_unit_label,basis_qty,piece_qty,
+                rate_milli_paise,rate_basis,rate_source,gross_paise,net_paise)
+                SELECT ?1,?2,1,1,id,code,label,id,code,label,1,1,100000,'per_piece','counter_edit',100,100
+                  FROM units WHERE code='pc'";
+            let rejects = |sql: &str, args: &[i64], expected: &str| {
+                let err = c.execute(sql, rusqlite::params_from_iter(args)).unwrap_err();
+                assert!(err.to_string().contains(expected), "{sql}: {err}");
+            };
+            rejects(
+                "INSERT INTO sales (no,status,user_id) VALUES ('BAD','final',1)",
+                &[], "write sale snapshots before finalizing",
+            );
+            for sale_id in [2, 4] {
+                rejects("UPDATE sales SET status='final' WHERE id=?1", &[sale_id], "final sale totals must match");
+            }
+            c.execute("UPDATE sale_items SET net_paise=201 WHERE id=20", []).unwrap();
+            rejects(
+                "UPDATE sales SET status='final', subtotal=200, total=201 WHERE id=2",
+                &[], "final sale totals must match",
+            );
+            c.execute("UPDATE sale_items SET net_paise=200 WHERE id=20", []).unwrap();
+            c.execute("UPDATE sales SET status='final' WHERE id=1", []).unwrap();
+            c.execute("UPDATE sales SET paid_amount=50 WHERE id=1", []).unwrap();
+
+            rejects(sale_line, &[11, 1], "finished sale lines are immutable");
+            for sql in [
+                "UPDATE sale_items SET sale_id=1 WHERE id=20",
+                "UPDATE sale_items SET sale_id=2 WHERE id=10",
+                "UPDATE sale_items SET gross_paise=500, net_paise=500 WHERE id=10",
+                "DELETE FROM sale_items WHERE id=10",
+            ] {
+                rejects(sql, &[], "finished sale lines are immutable");
+            }
+            let replace_line = sale_line.replacen("INSERT INTO", "INSERT OR REPLACE INTO", 1);
+            rejects(&replace_line, &[10, 2], "finished sale lines are immutable");
+            for sql in [
+                "UPDATE sales SET status='held' WHERE id=1",
+                "UPDATE sales SET status='fbill' WHERE id=1",
+                "UPDATE sales SET total=500 WHERE id=1",
+                "INSERT OR REPLACE INTO sales (id,no,status,user_id) VALUES (1,'S1','held',1)",
+            ] {
+                rejects(sql, &[], "finished sale header is immutable");
+            }
+            let sealed: (String, i64, i64, i64, i64) = c.query_row(
+                "SELECT status, total, paid_amount, count(i.id), sum(i.net_paise)
+                 FROM sales s JOIN sale_items i ON i.sale_id=s.id WHERE s.id=1 GROUP BY s.id",
+                [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+            ).unwrap();
+            assert_eq!(sealed, ("final".into(), 105, 50, 1, 105));
+
+            // Provisional FBill replacement still works before recording a restrictive audit.
+            c.execute(sale_line, [30, 3]).unwrap();
+            c.execute("DELETE FROM sale_items WHERE id=30", []).unwrap();
+            c.execute(sale_line, [31, 3]).unwrap();
+            c.execute_batch(
+                "INSERT INTO sale_price_edits (id,sale_id,sale_item_id,item_id,piece_qty,basis_qty,
+                   after_rate_milli,after_rate_basis,after_total_paise,edited_by,edited_at)
+                 VALUES (1,3,31,1,1,1,100000,'per_piece',100,1,0);",
+            ).unwrap();
+            rejects(
+                "UPDATE sale_items SET sale_id=2 WHERE id=31",
+                &[], "cannot change the identity of an audited sale line",
+            );
+            rejects(
+                "UPDATE sale_price_edits SET sale_id=2,sale_item_id=20 WHERE id=1",
+                &[], "sale_price_edits is append-only",
+            );
+            rejects(
+                "INSERT OR REPLACE INTO sale_price_edits
+                 SELECT id,2,20,item_id,piece_qty,basis_qty,measure,measure_unit_label,
+                        before_rate_milli,before_rate_basis,after_rate_milli,after_rate_basis,
+                        before_total_paise,after_total_paise,reference_sale_item_id,edited_by,edited_at
+                 FROM sale_price_edits WHERE id=1",
+                &[], "sale_price_edits is append-only",
+            );
+            assert!(!c.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+        });
+    }
+
+    #[test]
+    fn receipt_completion_preserves_physical_snapshot_and_blocks_paid_void() {
+        Db::open_in_memory().unwrap().with_raw(|c| {
+            seed_catalogue(c);
+            c.execute_batch(
+                "INSERT INTO purchases (id,purchase_number,vendor_id,location_id,receipt_kind,received_at,created_at,updated_at)
+                   VALUES (1,'P1',1,1,'purchase',0,0,0), (2,'P2',1,1,'free',0,0,0), (3,'P3',NULL,1,'opening',0,0,0);
+                 INSERT INTO purchase_items (purchase_id,item_id,entered_qty,entered_unit_id,entered_unit_code,
+                     entered_unit_label,basis_unit_id,basis_unit_code,basis_unit_label,basis_qty,piece_qty,created_at)
+                   SELECT p.id,1,5,u.id,u.code,u.label,u.id,u.code,u.label,5,5,0
+                     FROM purchases p JOIN units u ON u.code='pc';",
+            ).unwrap();
+            assert!(c.execute("UPDATE purchase_items SET entered_qty=6 WHERE purchase_id=1", []).is_err());
+            assert!(c.execute("UPDATE purchases SET status='finalized', finalized_at=1,total_paise=1 WHERE id=1", []).is_err());
+            assert!(c.execute("UPDATE purchases SET status='finalized', finalized_at=1 WHERE id=2", []).is_err());
+            c.execute_batch(
+                "UPDATE purchase_items SET cost_known=1, cost_rate_milli=200000, cost_basis='per_basis',
+                     rate_source='vendor', gross_paise=1000,line_discount_paise=0,tax_paise=0,net_paise=1000 WHERE purchase_id=1;
+                 UPDATE purchase_items SET cost_known=1, cost_rate_milli=0, cost_basis='per_basis',
+                     rate_source='free', gross_paise=0,line_discount_paise=0,tax_paise=0,net_paise=0 WHERE purchase_id=2;
+                 UPDATE purchases SET status='finalized', finalized_at=1,subtotal_paise=1000,total_paise=1000,paid_paise=1000 WHERE id=1;
+                 UPDATE purchases SET status='finalized', finalized_at=1 WHERE id IN (2,3);
+                 INSERT INTO vendor_payments (vendor_id,purchase_id,mode,amount_paise,created_at)
+                   VALUES (1,1,'cash',1000,1);",
+            ).unwrap();
+            let costs: (Option<i64>, Option<i64>) = c.query_row(
+                "SELECT (SELECT cost_rate_milli FROM purchase_items WHERE purchase_id=2),
+                        (SELECT cost_rate_milli FROM purchase_items WHERE purchase_id=3)",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(costs, (Some(0), None));
+            assert!(c.execute("UPDATE purchase_items SET cost_rate_milli=0 WHERE purchase_id=1", []).is_err());
+            let void = "UPDATE purchases SET status='cancelled',voided_at=2,voided_by=1,void_reason='Wrong goods' WHERE id=1";
+            assert!(c.execute(void, []).is_err());
+            c.execute("UPDATE purchases SET paid_paise=0 WHERE id=1", []).unwrap();
+            assert!(c.execute(void, []).is_err());
+            c.execute("UPDATE vendor_payments SET reversed_at=2,reversed_by=1,reversal_reason='Refunded' WHERE purchase_id=1", []).unwrap();
+            c.execute(void, []).unwrap();
+        });
+    }
+
+    #[test]
+    fn fresh_schema_preserves_stock_guards_day_close_and_alert_gc() {
+        Db::open_in_memory().unwrap().with_raw(|c| {
+            seed_catalogue(c);
+            let movement = "INSERT INTO stock_movements (item_id,location_id,kind_id,qty,basis_unit_id,created_at)
+                SELECT 1,1,k.id,?1,u.id,0 FROM stock_movement_kinds k JOIN units u ON u.code='pc' WHERE k.code='adjustment'";
+            c.execute(movement, [1.0]).unwrap();
+            assert!(c.execute(movement, [-2.0]).is_err());
+            assert!(c.execute("UPDATE stock_movements SET qty=2", []).is_err());
+            assert!(c.execute("DELETE FROM stock_movements", []).is_err());
+            c.execute_batch(
+                "INSERT INTO day_close (day,location_id,cash_sales_paise,closing_cash_paise,created_at,updated_at)
+                   VALUES ('2026-01-01',1,-100,-100,0,0);
+                 INSERT INTO alerts (id,kind,severity,title,created_at,resolved_at)
+                   VALUES (1,'note','info','Resolved',0,1);
+                 INSERT INTO alert_roles (alert_id, role) VALUES (1,'owner');
+                 INSERT INTO alert_reads (alert_id, user_id, read_at) VALUES (1,1,0);
+                 DELETE FROM alerts WHERE resolved_at IS NOT NULL;",
+            ).unwrap();
+            let result: (i64, i64, f64) = c.query_row(
+                "SELECT (SELECT count(*) FROM alert_roles) + (SELECT count(*) FROM alert_reads),
+                        (SELECT closing_cash_paise FROM day_close), (SELECT qty FROM stock_balances)",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(result, (0, -100, 1.0));
+        });
     }
 }

@@ -11,6 +11,8 @@ import { formatRupeesFromPaise } from "../lib/money";
 import { amountInWords } from "../lib/amountInWords";
 import { toTitleCase } from "../lib/format/titleCase";
 import { savedRefundAmount } from "./sales/refundable";
+import { storedLineSubtotal } from "./sales/cartMath";
+import { saleNetTotal, snapshotQuantity, snapshotRate, type SaleTotals, type SnapshotSaleItem } from "./sales/rates";
 
 export const LOCKED_FORMAT = "CODE128" as const;
 const BARCODE_OPTIONS = {
@@ -201,13 +203,14 @@ export function buildReceiptPdf(spec: ReceiptSpec): jsPDF {
   doc.setFont("helvetica", "normal");
   doc.setTextColor(...DARK);
   let itemIdx = 0;
-  for (const it of spec.sale.items) {
+  for (const it of spec.sale.items as SnapshotSaleItem[]) {
     itemIdx++;
-    const qtyStr = `${it.qty}${it.unit_type ? " " + it.unit_type : ""}`;
-    const lineValue = Math.max(0, Math.round(it.qty * it.price) - it.line_discount);
+    const { qty, unit, basis } = snapshotQuantity(it);
+    const rate = snapshotRate(it);
+    const lineValue = it.net_paise ?? storedLineSubtotal(it);
     const nameLines: string[] = doc.splitTextToSize(toTitleCase(it.display_name), nameColW);
     const skuLine = it.sku_code ? 1 : 0;
-    const rowH = (nameLines.length + skuLine) * 4;
+    const rowH = Math.max(nameLines.length + skuLine, basis || rate?.unit ? 2 : 1) * 4;
     if (y + rowH > pageH - margin) {
       doc.addPage();
       y = margin;
@@ -228,10 +231,12 @@ export function buildReceiptPdf(spec: ReceiptSpec): jsPDF {
       doc.setTextColor(...DARK);
       textY += 4;
     }
-    doc.text(qtyStr, colQty, y, { align: "right" });
-    doc.text(paiseToPdfRupees(it.price), colRate, y, { align: "right" });
+    doc.text(`${qty} ${unit}`.trim(), colQty, y, { align: "right" });
+    if (basis) doc.text(`(${basis})`, colQty, y + 4, { align: "right" });
+    doc.text(rate?.rupees ?? paiseToPdfRupees(it.price), colRate, y, { align: "right" });
+    if (rate?.unit) doc.text(`/ ${rate.unit}`, colRate, y + 4, { align: "right" });
     doc.text(paiseToPdfRupees(lineValue), colAmt, y, { align: "right" });
-    y = textY;
+    y = Math.max(textY, y + rowH);
     if (it.shade_note) {
       doc.setFontSize(8);
       doc.setTextColor(...MUTED);
@@ -274,16 +279,25 @@ export function buildReceiptPdf(spec: ReceiptSpec): jsPDF {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(12);
   doc.setTextColor(...PRIMARY);
-  doc.text("Total Amount", labelX, y);
+  const sale: SaleTotals = spec.sale;
+  doc.text(sale.refund_total_paise ? "Original Total" : "Total Amount", labelX, y);
   doc.text(paiseToPdfRupees(spec.sale.total), valueX, y, { align: "right" });
   y += 7;
   doc.setFont("helvetica", "normal");
   doc.setFontSize(10);
   doc.setTextColor(...DARK);
+  if (sale.refund_total_paise) {
+    doc.text("Refunds", labelX, y);
+    doc.text(paiseToPdfRupees(sale.refund_total_paise), valueX, y, { align: "right" });
+    y += 5;
+    doc.text("Net Total", labelX, y);
+    doc.text(paiseToPdfRupees(saleNetTotal(sale)), valueX, y, { align: "right" });
+    y += 5;
+  }
   doc.text("Received Amount", labelX, y);
   doc.text(paiseToPdfRupees(spec.sale.effective_paid), valueX, y, { align: "right" });
   y += 5;
-  const balance = spec.sale.total - spec.sale.effective_paid;
+  const balance = saleNetTotal(sale) - spec.sale.effective_paid;
   doc.text(balance > 0 ? "Due Amount" : "Balance", labelX, y);
   doc.text(paiseToPdfRupees(Math.abs(balance)), valueX, y, { align: "right" });
   y += 7;
@@ -474,8 +488,9 @@ export function buildReturnReceiptPdf(spec: ReturnReceiptSpec): jsPDF {
   doc.setFont("helvetica", "normal");
   doc.setTextColor(...DARK);
   for (const line of ret.lines) {
+    const { qty, unit, basis } = snapshotQuantity(line);
     const nameLines: string[] = doc.splitTextToSize(toTitleCase(line.item_name), nameColW);
-    const rowH = nameLines.length * 4;
+    const rowH = Math.max(nameLines.length, basis ? 2 : 1) * 4;
     if (y + rowH > pageH - margin) {
       doc.addPage();
       y = margin;
@@ -495,7 +510,8 @@ export function buildReturnReceiptPdf(spec: ReturnReceiptSpec): jsPDF {
     for (let i = 0; i < nameLines.length; i++) {
       doc.text(nameLines[i], tableX + 2, y + i * 4);
     }
-    doc.text(String(line.qty), colQty, y, { align: "right" });
+    doc.text(`${qty} ${unit}`.trim(), colQty, y, { align: "right" });
+    if (basis) doc.text(`(${basis})`, colQty, y + 4, { align: "right" });
     const amount = savedRefundAmount(line);
     doc.text(amount === undefined ? "N/A" : paiseToPdfRupees(amount), colAmt, y, { align: "right" });
     y += rowH;

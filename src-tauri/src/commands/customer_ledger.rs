@@ -139,9 +139,10 @@ pub fn customer_ledger_impl(
         )?;
         let mut rows: Vec<LedgerRow> = Vec::new();
 
+        // Restore the original tender on the bill date; cash refunds post on their own dates below.
         let mut stmt = c.prepare(
             "SELECT s.id, s.no, NULLIF(s.date, ''), s.created_at,
-                    s.total + COALESCE((SELECT SUM(refund_total_paise) FROM sale_returns WHERE sale_id = s.id), 0),
+                    s.total,
                     s.paid_amount + COALESCE((SELECT SUM(p.amount_paise) FROM sale_return_payments p
                         JOIN sale_returns r ON r.id = p.sale_return_id
                         WHERE r.sale_id = s.id AND p.mode <> 'balance'), 0),
@@ -238,18 +239,19 @@ pub fn customer_ledger_impl(
 
 // ---- Outstanding balance ---------------------------------------------------
 
-/// All-time: opening + billed − counter − khata = outstanding. Billed and
-/// counter are net of returns (a return lowers `total` and, for cash handed
-/// back, `paid_amount`).
+/// All-time: opening + billed − counter − khata = outstanding. Deduct actual
+/// refunds from original billed totals; counter receipts are already net of
+/// cash handed back.
 pub fn customer_outstanding_impl(db: &Db, id: i64) -> AppResult<customers::CustomerOutstanding> {
     db.with_raw(|c| {
-        let (opening, billed_total, received_counter): (i64, i64, i64) = c.query_row(
-            "SELECT c.opening_balance_paise, COALESCE(SUM(s.total), 0), COALESCE(SUM(s.paid_amount), 0)
+        let sql = format!(
+            "SELECT c.opening_balance_paise, COALESCE(SUM({}), 0), COALESCE(SUM(s.paid_amount), 0)
              FROM customers c LEFT JOIN sales s ON s.customer_id = c.id AND s.status = 'final'
              WHERE c.id = ?1 GROUP BY c.id",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+            customers::FINAL_NET_SQL,
+        );
+        let (opening, billed_total, received_counter): (i64, i64, i64) =
+            c.query_row(&sql, params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let received_khata: i64 = c.query_row(
             "SELECT COALESCE(SUM(amount_paise), 0) FROM customer_payments WHERE customer_id = ?1",
             params![id],
@@ -469,11 +471,11 @@ mod tests {
                 "billed_total": billed_total, "received_counter": received_counter, "received_khata": received_khata
             })
         };
-        assert_eq!(read(), expected(600, 0, 0, 0, 0));
-        assert_eq!(pay(), expected(500, 0, 0, 0, 0));
+        assert_eq!(read(), expected(550, 0, 0, 0, 0));
+        assert_eq!(pay(), expected(450, 0, 0, 0, 0));
         state.session.lock().unwrap().as_mut().unwrap().role = "owner".into();
-        assert_eq!(read(), expected(500, 100, 1200, 400, 400));
-        assert_eq!(pay(), expected(400, 100, 1200, 400, 500));
+        assert_eq!(read(), expected(450, 100, 1130, 380, 400));
+        assert_eq!(pay(), expected(350, 100, 1130, 380, 500));
     }
 
     fn owner() -> User {
@@ -494,24 +496,29 @@ mod tests {
                 "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 0, 0);
                  INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('X', '9876543210', 100, 0, 0);
                  INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('Y', '9876543211', 0, 0, 0);
-                 -- INV-1: 1000 on credit, then a 200 return credited to dues (total 1000 -> 800).
-                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at)
-                   VALUES ('INV-1', 1, 'final', 1, 1000, 0, 800, 0, '2026-03-10', 10, 10);
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount, date, created_at, updated_at) VALUES
+                   ('INV-1', 1, 'held', 1, 1000, 1000, 0, '2026-03-10', 10, 10),
+                   ('INV-2', 1, 'held', 1, 500, 500, 500, '2026-04-02', 20, 20),
+                   ('QTN-1', 1, 'quotation', 1, 999, 999, 0, '2026-04-03', 25, 25),
+                   ('FB-1', 1, 'fbill', 1, 999, 999, 0, '2026-04-03', 26, 26),
+                   ('INV-9', 2, 'held', 1, 700, 700, 0, '2026-04-03', 27, 27);
+                 INSERT INTO sale_items (sale_id, entered_qty, entered_unit_id, entered_unit_code, entered_unit_label,
+                    basis_unit_id, basis_unit_code, basis_unit_label, basis_qty, piece_qty,
+                    rate_milli_paise, rate_basis, rate_source, gross_paise, net_paise)
+                   SELECT s.id, s.total / 10, u.id, u.code, u.label, u.id, u.code, u.label,
+                          s.total / 10, s.total / 10, 10000, 'per_piece', 'custom', s.total, s.total
+                   FROM sales s CROSS JOIN units u WHERE s.status = 'held' AND u.code = 'pc';
+                 UPDATE sales SET status = 'final' WHERE status = 'held';
+                 -- INV-1: 1000 on credit, then a 200 dues-only return.
                  INSERT INTO sale_returns (no, sale_id, refund_total_paise, date, created_at, created_by) VALUES ('RET-1', 1, 200, '2026-04-05', 30, 1);
                  INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at, created_by) VALUES (1, 'balance', 200, 30, 1);
-                 -- INV-2: 500 paid in cash, 100 of it handed back on return (500/500 -> 400/400).
-                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at)
-                   VALUES ('INV-2', 1, 'final', 1, 500, 0, 400, 400, '2026-04-02', 20, 20);
+                 -- INV-2: 500 cash, then two partial returns (100 cash; 20 cash and 50 credit).
                  INSERT INTO sale_payments (sale_id, mode, amount_paise, created_at, created_by) VALUES (2, 'cash', 500, 20, 1);
-                 INSERT INTO sale_returns (no, sale_id, refund_total_paise, date, created_at, created_by) VALUES ('RET-2', 2, 100, '2026-04-06', 40, 1);
-                 INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at, created_by) VALUES (2, 'cash', 100, 40, 1);
-                 -- Quotation, FBill and another customer's bill never show.
-                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at)
-                   VALUES ('QTN-1', 1, 'quotation', 1, 999, 0, 999, 0, '2026-04-03', 25, 25);
-                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at)
-                   VALUES ('FB-1', 1, 'fbill', 1, 999, 0, 999, 0, '2026-04-03', 26, 26);
-                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at)
-                   VALUES ('INV-9', 2, 'final', 1, 700, 0, 700, 0, '2026-04-03', 27, 27);",
+                 INSERT INTO sale_returns (no, sale_id, refund_total_paise, date, created_at, created_by) VALUES
+                   ('RET-2', 2, 100, '2026-04-06', 40, 1), ('RET-3', 2, 70, '2026-04-09', 50, 1);
+                 INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at, created_by) VALUES
+                   (2, 'cash', 100, 40, 1), (3, 'cash', 20, 50, 1), (3, 'balance', 50, 50, 1);
+                 UPDATE sales SET paid_amount = paid_amount - 120 WHERE id = 2;",
             )
             .unwrap();
         });
@@ -557,11 +564,12 @@ mod tests {
                 ("return", Some("RET-1"), 0, 200, 900),
                 ("return", Some("RET-2"), 100, 100, 900),
                 ("payment", None, 0, 300, 600),
+                ("return", Some("RET-3"), 20, 70, 550),
             ]
         );
         assert_eq!(ledger.opening_balance_paise, 100);
-        assert_eq!(ledger.closing_balance_paise, 600);
-        assert_eq!(customer_outstanding_impl(&db, 1).unwrap().outstanding, 600);
+        assert_eq!(ledger.closing_balance_paise, 550);
+        assert_eq!(customer_outstanding_impl(&db, 1).unwrap().outstanding, 550);
 
         let inv2 = &ledger.rows[1];
         assert_eq!(inv2.mode.as_deref(), Some("cash"));
@@ -576,6 +584,7 @@ mod tests {
         );
         assert_eq!(pay.recorded_by.as_deref(), Some("O"));
         assert_eq!(ret1.recorded_by, None);
+        assert_eq!(ledger.rows[5].date, "2026-04-09");
     }
 
     #[test]
@@ -590,8 +599,8 @@ mod tests {
 
         let empty = customer_ledger_impl(&db, 1, Some("2027-01-01"), Some("2027-12-31")).unwrap();
         assert!(empty.rows.is_empty());
-        assert_eq!(empty.opening_balance_paise, 600);
-        assert_eq!(empty.closing_balance_paise, 600);
+        assert_eq!(empty.opening_balance_paise, 550);
+        assert_eq!(empty.closing_balance_paise, 550);
     }
 
     #[test]
@@ -599,10 +608,67 @@ mod tests {
         let db = seeded();
         let out = customer_outstanding_impl(&db, 1).unwrap();
         assert_eq!(out.opening_balance_paise, 100);
-        assert_eq!(out.billed_total, 1200);
-        assert_eq!(out.received_counter, 400);
+        assert_eq!(out.billed_total, 1130);
+        assert_eq!(out.received_counter, 380);
         assert_eq!(out.received_khata, 300);
-        assert_eq!(out.outstanding, 600);
+        assert_eq!(out.outstanding, 550);
+    }
+
+    #[test]
+    fn refunded_bill_payment_is_capped_and_excess_settles_oldest_due() {
+        let db = seeded();
+        let sql = format!(
+            "{}SELECT s.total, s.paid_amount, bp.net_total, bp.paid
+             FROM sales s JOIN bill_paid bp ON bp.sale_id = s.id
+             WHERE s.customer_id = 1 ORDER BY s.id",
+            customers::bill_paid_cte()
+        );
+        let bills = || {
+            db.with_raw(|c| {
+                let mut stmt = c.prepare(&sql).unwrap();
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    })
+                    .unwrap();
+                rows.collect::<Result<Vec<_>, _>>().unwrap()
+            })
+        };
+
+        // INV-2 overage covers 50 of the opening balance; INV-1 has only its linked payment.
+        assert_eq!(bills(), vec![(1000, 0, 800, 300), (500, 380, 330, 330)]);
+        let out = record_customer_payment_impl(
+            &db,
+            &owner(),
+            RecordCustomerPayment {
+                customer_id: 1,
+                amount: 100,
+                mode: "cash".into(),
+                date: "2026-04-10".into(),
+                note: None,
+                reference: None,
+                sale_id: None,
+            },
+        )
+        .unwrap();
+        // The unlinked 100 settles the remaining opening 50, then 50 on INV-1.
+        let bills = bills();
+        assert_eq!(bills, vec![(1000, 0, 800, 350), (500, 380, 330, 330)]);
+        assert_eq!(out.outstanding, 450);
+        assert_eq!(
+            bills
+                .iter()
+                .map(|&(_, _, net, paid)| net - paid)
+                .sum::<i64>(),
+            customer_ledger_impl(&db, 1, None, None)
+                .unwrap()
+                .closing_balance_paise
+        );
     }
 
     #[test]

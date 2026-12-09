@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { getItem, listBrands, previewNextBarcode, recordLabelPrint, updateItem } from "@/domain/items/api";
+import { getItem, listBrands, recordLabelPrint } from "@/domain/items/api";
 import { formatItemName } from "@/domain/items/display";
 import type { Brand, Item } from "@/domain/types";
 import { extractError } from "@/lib/extractError";
@@ -9,7 +9,7 @@ import { routes } from "@/lib/routes";
 import { takeUiLease, useSecurity } from "@/lib/security/state";
 import type { LabelOperation } from "@/lib/security/idleCheckpoint";
 import { getSetting, loadString } from "@/lib/settings";
-import { itemGroup, labelCount, mergeGroups, plural, type BatchGroup } from "./labelJobs";
+import { itemGroup, labelCount, labelPrice, mergeGroups, plural, type BatchGroup } from "./labelJobs";
 
 export type HistoryRow = Parameters<typeof recordLabelPrint>[0];
 
@@ -65,18 +65,26 @@ useSecurity.subscribe((state, previous) => {
   }
 });
 
-/** An item's label text: its own label lines, else the shop name and the brand-prefixed item name. */
+/** The v2 name projection already includes the group and, for non-default variations, its label. */
 export function defaultLabelLines(
-  item: Pick<Item, "name" | "brand_id" | "label_line1" | "label_line2">,
+  item: Pick<Item, "name" | "brand_id" | "label_line1" | "label_line2"> &
+    Parameters<typeof labelPrice>[0] & { group_id?: number },
   shopName: string,
   brands: Brand[],
 ): { line1: string; line2: string } {
+  if (item.group_id != null || item.has_catalogue_rate != null) {
+    const brand = brands.find((entry) => entry.id === item.brand_id);
+    return {
+      line1: brand ? `${brand.name}-${item.name}` : item.name,
+      line2: [labelPrice(item), item.label_line1, item.label_line2].filter(Boolean).join(" · "),
+    };
+  }
   return { line1: item.label_line1 || shopName, line2: item.label_line2 || formatItemName(item, brands) };
 }
 
-/** Queue one label per whole base unit of each line (at least one) and open the
- *  labels page. An item without a barcode gets one generated; an item that can't
- *  be loaded or given a barcode is skipped and named in the toast. A reprint
+/** Queue copies from counts already in sell units (never basis quantities) and
+ *  open the labels page. An item without a minted barcode or that can't be
+ *  loaded is skipped and named in the toast. A reprint
  *  passes the lines it printed with (null prints that line blank). */
 export async function seedLabels(
   lines: readonly { item_id: number; qty: number; line1?: string | null; line2?: string | null }[],
@@ -100,13 +108,8 @@ export async function seedLabels(
         if (!live()) return null;
         if (!item) throw new Error("item not found");
         name = formatItemName(item, brands);
-        let barcode = item.barcode;
-        if (!barcode) {
-          barcode = await previewNextBarcode(item.brand_id ?? null, item.name);
-          if (!live()) return null;
-          await updateItem(id, { barcode });
-        }
-        return { ...item, barcode, displayName: name };
+        if (!item.barcode) throw new Error("no shop barcode");
+        return { ...item, barcode: item.barcode, displayName: name };
       } catch (e) {
         if (!live()) return null;
         console.warn(`[seedLabels] skipped ${name}:`, e);

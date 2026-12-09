@@ -336,44 +336,115 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     // Units (write)
     CommandAcl {
         name: "create_unit",
-        min_role: Role::Stocker,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "update_unit",
-        min_role: Role::Stocker,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "deactivate_unit",
-        min_role: Role::Stocker,
-    },
-    // Sale/Purchase Units (write)
-    CommandAcl {
-        name: "list_sale_units",
-        min_role: Role::Stocker,
+        min_role: Role::Owner,
     },
     CommandAcl {
-        name: "create_sale_unit",
+        name: "list_unit_presets",
         min_role: Role::Stocker,
     },
     CommandAcl {
-        name: "update_sale_unit",
+        name: "create_unit_preset",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "update_unit_preset",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "delete_unit_preset",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "list_item_groups",
         min_role: Role::Stocker,
     },
     CommandAcl {
-        name: "deactivate_sale_unit",
+        name: "get_item_group",
         min_role: Role::Stocker,
     },
     CommandAcl {
-        name: "list_purchase_units",
+        name: "create_item_group",
         min_role: Role::Stocker,
     },
     CommandAcl {
-        name: "create_purchase_unit",
+        name: "update_item_group",
         min_role: Role::Stocker,
     },
     CommandAcl {
-        name: "update_purchase_unit",
+        name: "create_item_axis",
         min_role: Role::Stocker,
+    },
+    CommandAcl {
+        name: "update_item_axis",
+        min_role: Role::Stocker,
+    },
+    CommandAcl {
+        name: "create_item_axis_value",
+        min_role: Role::Stocker,
+    },
+    CommandAcl {
+        name: "update_item_axis_value",
+        min_role: Role::Stocker,
+    },
+    CommandAcl {
+        name: "create_variation",
+        min_role: Role::Stocker,
+    },
+    CommandAcl {
+        name: "create_variations_bulk",
+        min_role: Role::Stocker,
+    },
+    CommandAcl {
+        name: "update_variation",
+        min_role: Role::Stocker,
+    },
+    CommandAcl {
+        name: "set_group_price",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "set_axis_value_price",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "set_variation_price",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "archive_item_group",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "archive_variation",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "cmd_list_needs_price",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "list_item_group_templates",
+        min_role: Role::Stocker,
+    },
+    CommandAcl {
+        name: "create_item_group_template",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "update_item_group_template",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "delete_item_group_template",
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "get_item_packaging",
@@ -438,6 +509,10 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Cashier,
     },
     CommandAcl {
+        name: "cmd_list_inward_vendors",
+        min_role: Role::Stocker,
+    },
+    CommandAcl {
         name: "cmd_list_vendors_paged",
         min_role: Role::Cashier,
     },
@@ -458,8 +533,12 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Owner,
     },
     CommandAcl {
+        name: "cmd_reverse_vendor_payment",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
         name: "vendor_outstanding",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_vendor_ledger",
@@ -473,6 +552,14 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     CommandAcl {
         name: "cmd_preview_cart_total",
         min_role: Role::Cashier,
+    },
+    CommandAcl {
+        name: "cmd_resolve_sale_line_rate",
+        min_role: Role::Cashier,
+    },
+    CommandAcl {
+        name: "cmd_list_price_edits",
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_create_sale_return",
@@ -545,7 +632,23 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     // Purchases
     CommandAcl {
         name: "cmd_create_inward",
-        min_role: Role::Cashier,
+        min_role: Role::Stocker,
+    },
+    CommandAcl {
+        name: "cmd_complete_inward",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "cmd_update_inward_header",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "cmd_void_inward",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "cmd_get_vendor_inward_pref",
+        min_role: Role::Stocker,
     },
     CommandAcl {
         name: "cmd_last_cost",
@@ -553,15 +656,15 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_list_purchases_paged",
-        min_role: Role::Cashier,
+        min_role: Role::Stocker,
     },
     CommandAcl {
         name: "cmd_purchase_period_summary",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_get_purchase",
-        min_role: Role::Cashier,
+        min_role: Role::Stocker,
     },
     CommandAcl {
         name: "cmd_item_ledger_paged",
@@ -569,7 +672,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_adjust_stock",
-        min_role: Role::Stocker,
+        min_role: Role::Owner,
     },
     // Day close
     CommandAcl {
@@ -603,7 +706,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     // Reports
     CommandAcl {
         name: "cmd_daily_sales",
-        min_role: Role::Owner,
+        min_role: Role::Cashier,
     },
     CommandAcl {
         name: "cmd_stock_report",
@@ -615,7 +718,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_sales_breakdown",
-        min_role: Role::Owner,
+        min_role: Role::Cashier,
     },
     CommandAcl {
         name: "cmd_outstanding_report",
@@ -624,6 +727,10 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     CommandAcl {
         name: "cmd_purchase_summary",
         min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "cmd_physical_receipt_report",
+        min_role: Role::Stocker,
     },
     CommandAcl {
         name: "cmd_expense_summary",
@@ -834,15 +941,15 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     // Drafts (autosave-as-draft for POS forms)
     CommandAcl {
         name: "cmd_save_draft",
-        min_role: Role::Cashier,
+        min_role: Role::Stocker,
     },
     CommandAcl {
         name: "cmd_get_draft",
-        min_role: Role::Cashier,
+        min_role: Role::Stocker,
     },
     CommandAcl {
         name: "cmd_delete_draft",
-        min_role: Role::Cashier,
+        min_role: Role::Stocker,
     },
     CommandAcl {
         name: "cmd_inventory_turnover",
@@ -1050,11 +1157,11 @@ mod tests {
 
     #[test]
     fn acl_covers_all_commands() {
+        let registered = registered_commands();
         assert_eq!(
             COMMAND_ACL.len(),
-            202,
-            "ACL has {} entries, expected 202",
-            COMMAND_ACL.len()
+            registered.len(),
+            "ACL count must match the number of registered commands"
         );
     }
 
@@ -1108,6 +1215,17 @@ mod tests {
     }
 
     #[test]
+    fn draft_acl_admits_stockers_to_the_form_specific_check() {
+        let state = make_state(Some("stocker"));
+        for name in ["cmd_save_draft", "cmd_get_draft", "cmd_delete_draft"] {
+            assert!(
+                authorize(name, &state).is_ok(),
+                "'{name}' checks form access in its handler"
+            );
+        }
+    }
+
+    #[test]
     fn stocker_can_logout_for_switch() {
         let state = make_state(Some("stocker"));
         assert!(authorize("logout_for_switch", &state).is_ok());
@@ -1154,13 +1272,23 @@ mod tests {
 
     #[test]
     fn dashboard_and_report_commands_are_owner_only() {
+        let stocker = make_state(Some("stocker"));
         let cashier = make_state(Some("cashier"));
         let owner = make_state(Some("owner"));
+        for name in ["cmd_daily_sales", "cmd_sales_breakdown"] {
+            assert!(matches!(
+                authorize_err(name, &stocker),
+                Err(AppError::Unauthorized(message)) if message.contains("insufficient role")
+            ));
+            assert!(
+                authorize(name, &cashier).is_ok(),
+                "cashier should run '{name}'"
+            );
+            assert!(authorize(name, &owner).is_ok(), "owner should run '{name}'");
+        }
         for name in [
-            "cmd_daily_sales",
             "cmd_stock_report",
             "cmd_stock_group_summary",
-            "cmd_sales_breakdown",
             "cmd_outstanding_report",
             "cmd_purchase_summary",
             "cmd_expense_summary",

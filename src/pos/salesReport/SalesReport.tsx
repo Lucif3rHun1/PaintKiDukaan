@@ -26,7 +26,7 @@ import {
   type PeriodRange,
 } from "../../components/ui";
 import { dailySales, salesBreakdown } from "../api";
-import type { DailySalesReport, DailySalesRow } from "../types";
+import type { DailySalesReport, DailySalesRow, SalesBreakdown, TopItemRow } from "../types";
 import { formatDateForDisplay, formatYyyymmdd, localYyyymmdd, shiftDaysLocal, todayLocalYyyymmdd } from "../../lib/date";
 import { formatQtyNumber } from "../../lib/format/qty";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
@@ -35,6 +35,18 @@ import { routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 import { toast } from "../../lib/feedback/toast";
 import { paymentModeLabel } from "../sales/SplitPayment";
+import { useSecurity } from "../../lib/security/state";
+import { GroupRollup } from "./GroupRollup";
+
+type SalesBreakdownWire = SalesBreakdown & {
+  by_group?: {
+    group_id: number | null; group: string; unit: string | null; total_qty: number | null;
+    total_value: number; variations: TopItemRow[];
+  }[];
+  margin?: {
+    unknown_cost_lines: number; unknown_cost_net_paise: number; known_cost_paise: number; known_cost_net_paise: number;
+  };
+};
 
 const QUERY_OPTS = { refetchOnMount: "always" } as const;
 
@@ -158,6 +170,7 @@ function TotalsRow({ columns, line }: { columns: ColumnDef<DayLine>[]; line: Day
 }
 
 export function SalesReport() {
+  const owner = useSecurity((s) => s.session.user?.role === "owner");
   const [period, setPeriod] = useHashQuery({ from: shiftDaysLocal(6), to: todayLocalYyyymmdd() });
   const { from, to } = resolvePeriod(period);
   const prev = previousPeriod(period);
@@ -170,6 +183,7 @@ export function SalesReport() {
     ...QUERY_OPTS,
   });
   const breakdown = useQuery({ queryKey: ["report", "breakdown", from, to], queryFn: () => salesBreakdown(from, to), ...QUERY_OPTS });
+  const salesGroups: SalesBreakdownWire | undefined = breakdown.data;
 
   const choose = (nextFrom: string, nextTo: string) => {
     if (nextFrom && nextTo && nextFrom > nextTo) {
@@ -321,7 +335,7 @@ export function SalesReport() {
               items={(breakdown.data?.by_brand ?? []).map((b) => ({
                 id: b.brand,
                 name: b.brand,
-                cells: [<span title="mixed units">{formatQtyNumber(b.total_qty)}</span>, <Money paise={b.total_value} />],
+                cells: [b.total_qty == null ? "—" : formatQtyNumber(b.total_qty), <Money paise={b.total_value} />],
               }))}
               emptyState={{ title: `No sales in ${shown}` }}
             />
@@ -339,6 +353,28 @@ export function SalesReport() {
           </>
         )}
       </div>
+      <GroupRollup
+        title="Sales by group"
+        subtitle="Net sales after discounts and refunds"
+        valueLabel="Net sales"
+        loading={breakdown.isLoading}
+        error={breakdown.isError ? breakdown.error : undefined}
+        onRetry={() => void breakdown.refetch()}
+        groups={(salesGroups?.by_group ?? []).map((g) => ({
+          id: g.group_id ?? g.group, name: g.group, qty: g.total_qty, unit: g.unit, value: g.total_value,
+          variants: g.variations.map((v) => ({ id: v.item_id, name: v.name, qty: v.total_qty, unit: g.unit ?? "", value: v.total_value })),
+        }))}
+      />
+      {owner && salesGroups?.margin && (
+        <Card as="section" depth="flat" className="space-y-2 p-4 text-sm">
+          <h3 className="font-semibold">Margin on sales with known cost</h3>
+          {salesGroups.margin.known_cost_net_paise !== 0 || salesGroups.margin.known_cost_paise !== 0 || !salesGroups.margin.unknown_cost_lines
+            ? <Money paise={salesGroups.margin.known_cost_net_paise - salesGroups.margin.known_cost_paise} /> : <span>Unavailable</span>}
+          {salesGroups.margin.unknown_cost_lines > 0 && <p className="text-muted-foreground">
+            Cost unknown on {salesGroups.margin.unknown_cost_lines} lines (<Money paise={salesGroups.margin.unknown_cost_net_paise} /> net sales). Excluded from margin.
+          </p>}
+        </Card>
+      )}
       {breakdown.isError && breakdown.data && (
         <LoadError compact error={breakdown.error} title="Couldn't refresh brand and customer-type sales" onRetry={() => void breakdown.refetch()} />
       )}

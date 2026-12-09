@@ -85,7 +85,6 @@ fn acl_pins_owner_only_commands() {
         "backup_status",
         "master_health",
         "cmd_trigger_day_close",
-        "cmd_daily_sales",
         "cmd_outstanding_report",
         "cmd_cash_sales_for",
         "cmd_last_opening_for",
@@ -93,7 +92,15 @@ fn acl_pins_owner_only_commands() {
         "cmd_list_day_close",
         "cmd_admin_reopen_day",
         "record_vendor_payment",
+        "vendor_outstanding",
+        "cmd_vendor_ledger",
         "cmd_last_cost",
+        "cmd_complete_inward",
+        "cmd_purchase_period_summary",
+        "cmd_purchase_summary",
+        "cmd_adjust_stock",
+        "set_group_price",
+        "set_variation_price",
         "cmd_create_formula",
         "cmd_update_formula",
         "cmd_deactivate_formula",
@@ -105,7 +112,7 @@ fn acl_pins_owner_only_commands() {
     }
 }
 
-/// Cashier operational surface: sales, returns, inward, customers, reports.
+/// Cashier operational surface: sales, returns, customers, vendors, reports.
 #[test]
 fn acl_pins_cashier_commands() {
     for cmd in [
@@ -117,7 +124,9 @@ fn acl_pins_cashier_commands() {
         "cmd_get_held_bill",
         "cmd_convert_held_to_final",
         "cmd_delete_held_bill",
-        "cmd_create_inward",
+        "cmd_daily_sales",
+        "cmd_sales_breakdown",
+        "list_vendors",
         "create_customer",
         "update_customer",
         "customer_outstanding",
@@ -149,7 +158,10 @@ fn acl_pins_stocker_commands() {
         "update_item",
         "create_vendor",
         "update_vendor",
-        "cmd_adjust_stock",
+        "cmd_create_inward",
+        "cmd_get_purchase",
+        "cmd_list_purchases_paged",
+        "cmd_list_inward_vendors",
         "cmd_item_ledger_paged",
         "get_setting",
         "cmd_update_check",
@@ -195,13 +207,15 @@ fn stocker_direct_ipc_denied_for_cashier_and_owner_commands() {
         "cmd_get_held_bill",
         "cmd_convert_held_to_final",
         "cmd_delete_held_bill",
-        "cmd_create_inward",
+        "cmd_daily_sales",
+        "cmd_sales_breakdown",
+        "list_vendors",
         "create_customer",
         "record_customer_payment",
     ] {
         assert_denied(&state, cmd);
     }
-    // Owner administration, money writes, and daily sales report.
+    // Owner administration and financial writes and reads.
     for cmd in [
         "unlock",
         "change_pin",
@@ -209,8 +223,14 @@ fn stocker_direct_ipc_denied_for_cashier_and_owner_commands() {
         "backup_now",
         "restore",
         "cmd_trigger_day_close",
-        "cmd_daily_sales",
         "cmd_cash_sales_for",
+        "cmd_complete_inward",
+        "cmd_purchase_period_summary",
+        "cmd_purchase_summary",
+        "cmd_adjust_stock",
+        "vendor_outstanding",
+        "cmd_last_cost",
+        "set_variation_price",
         "record_vendor_payment",
     ] {
         assert_denied(&state, cmd);
@@ -226,7 +246,10 @@ fn stocker_direct_ipc_allowed_for_reference_reads_and_writes() {
         "lookup_item",
         "create_item",
         "update_item",
-        "cmd_adjust_stock",
+        "cmd_create_inward",
+        "cmd_get_purchase",
+        "cmd_list_purchases_paged",
+        "cmd_list_inward_vendors",
         "get_setting",
         "logout_for_switch",
     ] {
@@ -247,13 +270,18 @@ fn cashier_direct_ipc_denied_for_owner_commands() {
         "backup_now",
         "restore",
         "cmd_trigger_day_close",
-        "cmd_daily_sales",
         "cmd_cash_sales_for",
         "cmd_last_opening_for",
         "cmd_list_day_close",
         "cmd_admin_reopen_day",
         "record_vendor_payment",
         "cmd_last_cost",
+        "cmd_complete_inward",
+        "cmd_purchase_period_summary",
+        "cmd_purchase_summary",
+        "cmd_adjust_stock",
+        "vendor_outstanding",
+        "set_group_price",
         "cmd_create_formula",
     ] {
         assert_denied(&state, cmd);
@@ -272,6 +300,9 @@ fn cashier_direct_ipc_allowed_for_operational_commands() {
         "cmd_convert_held_to_final",
         "cmd_delete_held_bill",
         "cmd_create_inward",
+        "cmd_daily_sales",
+        "cmd_sales_breakdown",
+        "list_vendors",
         "create_customer",
         "create_vendor",
         "customer_outstanding",

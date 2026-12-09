@@ -40,6 +40,7 @@ import { ITEM_LEDGER_PAGE, getItem, itemLedgerQuery, listBrands, listLabelPrints
 import { brandDisplayName, formatItemName } from "./display";
 import { StockAdjustDialog } from "./StockAdjustDialog";
 import { ArchiveItemDialog } from "./ArchiveItemDialog";
+import { hasGroupedProjection } from "./groupedApi";
 
 interface Props {
   id: number;
@@ -74,8 +75,12 @@ export function ItemDetailPage({ id, role }: Props) {
     enabled: primaryId !== null,
   }).data ?? [];
 
-  const unit = item?.sell_unit || "pcs";
-  const back = reportBack(query.ref, { label: "Items", href: withLastQuery(routes.items) });
+  const variation = item && hasGroupedProjection(item) ? item : null;
+  const sellUnit = item?.sell_unit || "pcs";
+  const unit = variation?.stock_unit_code ?? sellUnit;
+  const back = reportBack(query.ref, variation
+    ? { label: "Product group", href: routes.itemGroup(variation.group_id) }
+    : { label: "Items", href: withLastQuery(routes.items) });
   const printLabels = (line: { qty: number; line1?: string | null; line2?: string | null } = { qty: 1 }) => {
     if (item) void seedLabels([{ item_id: id, ...line }], `Item ${item.sku_code ?? item.name}`);
   };
@@ -83,7 +88,10 @@ export function ItemDetailPage({ id, role }: Props) {
   const hrefOf = (r: ItemLedgerRow) =>
     r.ref_kind && r.ref_id !== null && role !== "stocker" ? recordHref(r.ref_kind, r.ref_id) : null;
 
-  useShortcut({ key: "F4", scope: "page", description: "Edit item", onMatch: () => { if (canEdit) setHash(routes.editItem(id)); } });
+  useShortcut({ key: "F4", scope: "page", description: variation ? "Open product group" : "Edit item", onMatch: () => {
+    if (variation) setHash(routes.itemGroup(variation.group_id));
+    else if (canEdit) setHash(routes.editItem(id));
+  } });
   useShortcut({ key: "F7", scope: "page", description: "Adjust stock", onMatch: () => { if (item && isOwner) setAdjusting(true); } });
   useShortcut({ key: "p", ctrl: true, description: "Print labels", onMatch: () => printLabels() });
 
@@ -197,7 +205,8 @@ export function ItemDetailPage({ id, role }: Props) {
   const name = formatItemName(item, brands);
   const balances = ledgerQ.data?.balances;
   const total = ledgerQ.data?.total ?? 0;
-  const onHandTone = item.current_qty <= 0 ? "destructive" : item.current_qty <= item.min_stock ? "warning" : "success";
+  const reorderLevel = item.min_stock * (variation?.measure ?? 1);
+  const onHandTone = item.current_qty <= 0 ? "destructive" : item.current_qty <= reorderLevel ? "warning" : "success";
   const locationName = locations.find((l) => l.id === item.primary_location_id)?.name;
   const subName = subLocations.find((s) => s.id === item.sub_location_id)?.name;
   const locationPath = [locationName, subName, item.position].filter(Boolean).join(" › ");
@@ -208,10 +217,10 @@ export function ItemDetailPage({ id, role }: Props) {
   const details: [string, React.ReactNode][] = [
     ["Brand", brandDisplayName(item, brands)],
     ["Category", item.category || "—"],
-    ["Unit", item.units_per_pack ? `${unit} · ${item.units_per_pack} per pack` : unit],
+    ["Unit", item.units_per_pack ? `${sellUnit} · ${item.units_per_pack} per pack` : sellUnit],
     ["Location", locationPath || "—"],
     ["Label", [item.label_line1, item.label_line2].filter(Boolean).join(" / ") || "Shop name / item name"],
-    ["Min stock", formatQty(item.min_stock, unit)],
+    ["Min stock", formatQty(item.min_stock, sellUnit)],
     ["Created", formatDateTimeFull(item.created_at)],
     ["Updated", formatDateTimeFull(item.updated_at)],
   ];
@@ -221,11 +230,15 @@ export function ItemDetailPage({ id, role }: Props) {
       <PageHeader
         back={back}
         title={name}
-        titleAddon={<Badge variant={item.is_active ? "success" : "muted"} size="sm">{item.is_active ? "Active" : "Archived"}</Badge>}
+        titleAddon={<Badge variant={item.is_active ? "success" : "muted"} size="sm">{item.is_active ? "Active" : variation ? "Archived · sell-through" : "Archived"}</Badge>}
         description={item.sku_code ?? undefined}
         actions={
           <>
-            {canEdit ? (
+            {variation ? (
+              <Button type="button" size="sm" variant="outline" shortcut="F4" onClick={() => setHash(routes.itemGroup(variation.group_id))}>
+                Open product group
+              </Button>
+            ) : canEdit ? (
               <Button type="button" size="sm" variant="outline" icon={Pencil} shortcut="F4" onClick={() => setHash(routes.editItem(id))}>
                 Edit
               </Button>
@@ -238,7 +251,7 @@ export function ItemDetailPage({ id, role }: Props) {
                 <Button type="button" size="sm" icon={Scale} shortcut="F7" onClick={() => setAdjusting(true)}>
                   Adjust stock
                 </Button>
-                <ActionMenu
+                {!variation && <ActionMenu
                   label="More actions"
                   items={[
                     {
@@ -248,7 +261,7 @@ export function ItemDetailPage({ id, role }: Props) {
                       onSelect: () => setArchiving(true),
                     },
                   ]}
-                />
+                />}
               </>
             ) : null}
           </>
@@ -279,11 +292,12 @@ export function ItemDetailPage({ id, role }: Props) {
         >
           <span className="flex items-center gap-2">
             {formatQty(item.current_qty, unit)}
-            {item.current_qty <= item.min_stock ? <StockStatusBadge qty={item.current_qty} reorderLevel={item.min_stock} unit={unit} /> : null}
+            {item.current_qty <= reorderLevel ? <StockStatusBadge qty={item.current_qty} reorderLevel={reorderLevel} unit={unit} /> : null}
           </span>
         </MetricCard>
         <MetricCard icon={Tag} label="Retail" footer={item.promo_price_paise ? <>Promo <Money paise={item.promo_price_paise} /></> : undefined}>
-          {item.retail_price_paise ? <Money paise={item.retail_price_paise} /> : <Badge variant="warning">Unpriced</Badge>}
+          {(variation?.has_catalogue_rate ?? Boolean(item.retail_price_paise))
+            ? <Money paise={item.retail_price_paise} /> : <Badge variant="warning">{variation ? "Price at sale" : "Unpriced"}</Badge>}
         </MetricCard>
         {isOwner ? (
           <MetricCard icon={IndianRupee} label="Cost" tone="info" footer={margin}>

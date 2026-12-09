@@ -4,13 +4,17 @@
 //! returns different fields depending on the caller role. This is enforced
 //! server-side so a malicious frontend cannot see cost_paise as a cashier.
 
-use crate::commands::_util::{case_fold_lower, nullable};
-use crate::commands::auth::AppState;
+use super::_util::nullable;
+use super::auth::AppState;
+use super::item_groups::{
+    get_group, insert_variant, parse_basis, price_fields, read, store_group, store_variation,
+    write, Dimensions, GroupData, RateInputs, VariationData, AXIS_RATE,
+};
+use super::units::get_unit;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
 use crate::error::{AppError, AppResult};
 use crate::session::{require_auth, require_role, Role};
-use rusqlite::params;
-use rusqlite::OptionalExtension;
+use rusqlite::{params, Connection, OptionalExtension, Params, Row, ToSql};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -43,25 +47,46 @@ pub struct Item {
     pub created_at: i64,
     pub updated_at: i64,
     pub brand_id: Option<i64>,
+    pub category_id: Option<i64>,
+    pub group_id: i64,
+    pub stock_unit_id: i64,
+    pub stock_unit_code: String,
+    pub variation_label: String,
+    pub is_default_variation: bool,
+    pub dimensions: Option<Dimensions>,
+    pub axis_values: Vec<(i64, i64)>,
+    #[serde(flatten)]
+    pub rates: ItemRateView,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ItemRateView {
+    pub price_basis: String,
+    pub measure: Option<f64>,
+    pub whole_units_only: bool,
+    /// Quick-create pending flag. Not a sale prohibition. While pending,
+    /// inherited retail/cost are suppressed; explicitly set cost stays known.
+    pub is_unpriced: bool,
+    /// False means enter a sale price; true includes an explicit zero.
+    pub has_catalogue_rate: bool,
+    pub catalogue_rate_milli: Option<i64>,
+    pub rate_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_known: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_rate_milli: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_rate_override_milli: Option<i64>,
 }
 
 impl Item {
-    /// Zero out role-sensitive fields server-side.
-    /// - Owner: full access (no stripping)
-    /// - Cashier: no cost_paise (keeps current_qty for stock status display)
-    /// - Stocker: no cost_paise, keeps current_qty (needs exact qty for inventory)
+    /// Keep the legacy numeric cost slot redacted to zero and omit new cost fields.
     pub fn strip_sensitive_for_role(&mut self, role: &Role) {
-        match role {
-            Role::Owner => {}
-            Role::Cashier => {
-                self.cost_paise = 0;
-            }
-            Role::Stocker => {
-                self.cost_paise = 0;
-            }
-            Role::Public => {
-                self.cost_paise = 0;
-            }
+        if *role != Role::Owner {
+            self.cost_paise = 0;
+            self.rates.cost_known = None;
+            self.rates.cost_rate_milli = None;
+            self.rates.cost_rate_override_milli = None;
         }
     }
 }
@@ -171,46 +196,25 @@ pub struct ItemUpdate {
     pub is_active: Option<bool>,
 }
 
-/// Helper: convert a line quantity to base units.
-/// With the 3-unit system, sell_unit is always the base unit (unit/mtr/kg),
-/// so this is a passthrough. Purchase packaging is handled separately.
-pub fn to_base_units(qty: f64, _sell_unit: &str, _units_per_pack: Option<f64>) -> f64 {
-    qty
-}
-
-/// Only use this when there is no matching `sale_units` row.
-pub(crate) fn legacy_qty_precision(code: &str) -> Option<i64> {
-    match code {
-        "pcs" => Some(0),
-        "mtr" | "kg" => Some(3),
-        _ => None,
-    }
-}
-
-/// Mint the next SKU and return it. Called inside the create_item transaction
-/// so the sequence advances atomically.
+/// Mint the next SKU inside the transaction so the sequence advances atomically.
 ///
-/// SKU format is name-based for readability:
-///   With brand:  `{BRAND_PREFIX}-{NAME_ABBR}-{SEQ:03}`  e.g. `AP-WHT-001`
-///   Without brand: `{NAME_ABBR}-{SEQ:03}`               e.g. `WHT-001`
-fn mint_next_sku(
-    tx: &rusqlite::Connection,
+/// With brand: `{BRAND_PREFIX}-{NAME_ABBR}-{SEQ:03}`; otherwise `{NAME_ABBR}-{SEQ:03}`.
+pub(super) fn mint_next_sku(
+    c: &Connection,
     item_name: &str,
     brand_prefix: Option<&str>,
 ) -> AppResult<String> {
-    // Atomic: INSERT ON CONFLICT RETURNING avoids TOCTOU under concurrent creates
-    let n: i64 = tx.query_row(
-        "INSERT INTO sequences(name, value) VALUES ('sku', 1) 
-         ON CONFLICT(name) DO UPDATE SET value = value + 1 
-         RETURNING value",
+    let n: i64 = c.query_row(
+        "INSERT INTO sequences(name,value) VALUES ('sku',1)
+         ON CONFLICT(name) DO UPDATE SET value=value+1 RETURNING value",
         [],
         |r| r.get(0),
     )?;
-    let name_abbr = make_name_abbreviation(item_name);
-    match brand_prefix {
-        Some(prefix) => Ok(format!("{}-{}-{:03}", prefix.to_uppercase(), name_abbr, n)),
-        None => Ok(format!("{}-{:03}", name_abbr, n)),
-    }
+    let abbr = make_name_abbreviation(item_name);
+    Ok(match brand_prefix {
+        Some(prefix) => format!("{}-{abbr}-{n:03}", prefix.to_uppercase()),
+        None => format!("{abbr}-{n:03}"),
+    })
 }
 
 /// Extract a short uppercase abbreviation from an item name for SKU generation.
@@ -317,7 +321,6 @@ pub fn to_title_case(input: &str) -> String {
     }
 
     let mut words = Vec::new();
-
     for token in trimmed.split_whitespace() {
         if is_known_unit(token) {
             words.push(normalize_unit(token));
@@ -338,314 +341,448 @@ pub fn to_title_case(input: &str) -> String {
         }
         words.push(title_word(token));
     }
-
     words.join(" ")
+}
+
+fn legacy_units(c: &Connection, sell_id: Option<i64>) -> AppResult<(i64, i64, String)> {
+    let sell = match sell_id {
+        Some(id) => get_unit(c, id)?,
+        None => get_unit(
+            c,
+            c.query_row("SELECT id FROM units WHERE code='pc'", [], |r| r.get(0))?,
+        )?,
+    };
+    let (basis, base) = match sell.dimension_class.as_str() {
+        "length" => ("metre", "m"),
+        "mass" => ("kg", "kg"),
+        "area" => ("sqft", "sqft"),
+        _ => ("per_unit", sell.code.as_str()),
+    };
+    // The legacy API sends paise per sell unit and cannot edit a different basis.
+    if sell.code != base {
+        return Err(AppError::Validation(
+            "Use the group editor for converted sell units".into(),
+        ));
+    }
+    Ok((sell.id, sell.id, basis.into()))
+}
+
+fn named_id(c: &Connection, table: &str, name: Option<&str>) -> AppResult<Option<i64>> {
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(None);
+    };
+    c.query_row(
+        &format!("SELECT id FROM {table} WHERE name=?1 COLLATE NOCASE AND is_active"),
+        [name],
+        |r| r.get(0),
+    )
+    .optional()?
+    .map(Some)
+    .ok_or_else(|| AppError::Validation("Choose an existing brand or category".into()))
+}
+
+fn paise_to_milli(value: i64) -> AppResult<i64> {
+    value.checked_mul(1000).filter(|n| *n >= 0).ok_or_else(|| {
+        AppError::Validation("Price is negative or outside the supported range".into())
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn create_item(state: State<'_, AppState>, payload: NewItem) -> AppResult<Item> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     let user = require_auth("create_item", state.inner())?;
-    require_role(&user, &[Role::Owner, Role::Stocker])?;
-    if payload.name.trim().is_empty() {
-        return Err(AppError::Validation("name is required".into()));
-    }
-    let normalized_name = to_title_case(&payload.name);
-    if payload.retail_price_paise < 0 || payload.cost_paise < 0 {
-        return Err(AppError::Validation("prices must be >= 0".into()));
-    }
-    if payload.cost_paise > 0 {
-        require_role(&user, &[Role::Owner])?;
-    }
-    if payload.retail_price_paise != 0 || payload.promo_price_paise.is_some() {
-        require_role(&user, &[Role::Owner])?;
-    }
-    if payload.primary_location_id <= 0 {
-        return Err(AppError::Validation("primary location is required".into()));
-    }
-
-    // Read auto_generate_barcode setting before opening the txn so we
-    // don't hold both settings.lock and db.lock concurrently.
-    let auto_generate = {
-        let settings = state
-            .settings
-            .lock()
-            .map_err(|_| AppError::Internal("settings lock poisoned".into()))?;
-        settings
-            .get("auto_generate_barcode")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true)
-    };
-
-    // Resolve brand prefix for SKU generation (read before txn to avoid nested locks)
-    let brand_prefix: Option<String> = payload.brand_id.and_then(|bid| {
-        db.with_raw(|conn| {
-            conn.query_row(
-                "SELECT prefix FROM brands WHERE id = ?1",
-                params![bid],
-                |r| r.get::<_, String>(0),
-            )
-            .ok()
-        })
-    });
-
-    db.with_tx(|tx| {
-        let sku = mint_next_sku(tx, &normalized_name, brand_prefix.as_deref())?;
-        // Barcode resolution order:
-        // 1. caller-provided value
-        // 2. auto-generated: SKU as barcode (CODE128 supports alphanumeric)
-        // 3. fallback to SKU
-        let barcode = if let Some(b) = payload.barcode.clone() {
-            b
-        } else if auto_generate {
-            if let Some(_brand_id) = payload.brand_id {
-                // Still bump brand_sequences so the counter stays in sync
-                // even though we don't use the return value anymore.
-                #[allow(deprecated)]
-                let _ = crate::commands::brands::generate_brand_barcode(tx, _brand_id, &normalized_name);
-                sku.clone()
-            } else {
-                sku.clone()
-            }
-        } else {
-            sku.clone()
+    price_fields(
+        &user,
+        payload.retail_price_paise != 0
+            || payload.cost_paise != 0
+            || payload.promo_price_paise.is_some(),
+    )?;
+    write(&state, |c| {
+        let (stock, sell, basis) = legacy_units(c, payload.sell_unit_id)?;
+        let brand_id = match payload.brand_id {
+            Some(id) => Some(id),
+            None => named_id(c, "brands", payload.brand.as_deref())?,
         };
-        let barcode_format = payload.barcode_format.clone().unwrap_or_else(|| "CODE128".into());
-        // Resolve brand text from brand_id if brand is null (frontend only sends brand_id)
-        let brand_text = if payload.brand.is_some() {
-            payload.brand.clone()
-        } else if let Some(bid) = payload.brand_id {
-            tx.query_row(
-                "SELECT name FROM brands WHERE id = ?1",
-                params![bid],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .unwrap_or(None)
-        } else {
-            None
-        };
-        // Derive display unit fields from sale_unit_id
-        let (unit_code_val, unit_label_val) = if let Some(suid) = payload.sell_unit_id {
-            tx.query_row(
-                "SELECT code, label FROM sale_units WHERE id = ?1",
-                params![suid],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            ).unwrap_or_else(|_| ("pcs".into(), "Pcs".into()))
-        } else {
-            (payload.unit_code.clone().unwrap_or_else(|| "pcs".into()),
-             payload.unit_label.clone().unwrap_or_else(|| "Unit".into()))
-        };
-        tx.execute(
-            "INSERT INTO items (
-                sku_code, barcode, name, brand, brand_id, category,
-                unit_code, unit_label, unit, units_per_pack,
-                sell_unit, sell_unit_id, retail_price_paise, cost_paise, promo_price_paise,
-                label_line1, label_line2, primary_location_id,
-                sub_location_id, position, min_stock, barcode_format, is_active,
-                created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1, (unixepoch('now') * 1000), (unixepoch('now') * 1000))",
-            params![
-                sku,
-                barcode,
-                normalized_name,
-                brand_text,
-                payload.brand_id,
-                payload.category,
-                unit_code_val,
-                unit_label_val,
-                payload.unit.unwrap_or_else(|| "pcs".into()),
-                payload.units_per_pack.unwrap_or(1.0),
-                payload.sell_unit.clone().unwrap_or_else(|| "pcs".into()),
-                payload.sell_unit_id,
-                payload.retail_price_paise,
-                payload.cost_paise,
-                payload.promo_price_paise,
-                payload.label_line1,
-                payload.label_line2,
-                payload.primary_location_id,
-                payload.sub_location_id,
-                payload.position,
-                payload.min_stock.unwrap_or(0.0),
-                barcode_format,
-            ],
+        let group = store_group(
+            c,
+            None,
+            GroupData {
+                name: Some(to_title_case(&payload.name)),
+                brand_id: Some(brand_id),
+                category_id: Some(named_id(c, "categories", payload.category.as_deref())?),
+                stock_unit_id: Some(stock),
+                sell_unit_id: Some(sell),
+                price_basis: Some(basis),
+                whole_units_only: Some(get_unit(c, sell)?.quantity_precision == 0),
+                ..Default::default()
+            },
+            &user,
         )?;
-        let id = tx.last_insert_rowid();
-        fetch_item_stripped(tx, id, &user.role)
+        let id = insert_variant(
+            c,
+            &group,
+            VariationData {
+                retail_rate_override_milli: user
+                    .is_owner()
+                    .then(|| paise_to_milli(payload.retail_price_paise).map(Some))
+                    .transpose()?,
+                cost_rate_override_milli: user
+                    .is_owner()
+                    .then(|| paise_to_milli(payload.cost_paise).map(Some))
+                    .transpose()?,
+                promo_price_paise: payload.promo_price_paise.map(Some),
+                label_line1: payload.label_line1.map(Some),
+                label_line2: payload.label_line2.map(Some),
+                primary_location_id: Some(Some(payload.primary_location_id)),
+                sub_location_id: payload.sub_location_id.map(Some),
+                position: payload.position.map(Some),
+                min_stock: payload.min_stock,
+                ..Default::default()
+            },
+            &user,
+        )?;
+        fetch_item_stripped(c, id, &user.role)
     })
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn update_item(state: State<'_, AppState>, id: i64, patch: ItemUpdate) -> AppResult<Item> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     let user = require_auth("update_item", state.inner())?;
-    require_role(&user, &[Role::Owner, Role::Stocker])?;
-    if patch.cost_paise.is_some() {
-        require_role(&user, &[Role::Owner])?;
+    if matches!(
+        &patch,
+        ItemUpdate {
+            name: None,
+            brand: None,
+            brand_id: None,
+            category: None,
+            unit: None,
+            unit_code: None,
+            unit_label: None,
+            units_per_pack: None,
+            sell_unit: None,
+            sell_unit_id: None,
+            retail_price_paise: None,
+            cost_paise: None,
+            promo_price_paise: None,
+            label_line1: None,
+            label_line2: None,
+            primary_location_id: None,
+            sub_location_id: None,
+            position: None,
+            min_stock: None,
+            barcode_format: None,
+            barcode: None,
+            is_active: None,
+        }
+    ) {
+        return Err(AppError::Validation("no fields to update".into()));
     }
-    if patch.retail_price_paise.is_some() || patch.promo_price_paise.is_some() {
-        require_role(&user, &[Role::Owner])?;
-    }
+    price_fields(
+        &user,
+        patch.retail_price_paise.is_some()
+            || patch.cost_paise.is_some()
+            || patch.promo_price_paise.is_some(),
+    )?;
     if patch.is_active.is_some() {
         require_role(&user, &[Role::Owner])?;
     }
-    db.with_tx(|tx| {
-        // Build a dynamic SET clause from the non-None fields.
-        let mut sets: Vec<&'static str> = Vec::new();
-        let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        macro_rules! add {
-            ($col:literal, $val:expr) => {{
-                sets.push(concat!($col, " ?"));
-                values.push(Box::new($val));
-            }};
+    write(&state, |c| {
+        let item = fetch_item_stripped(c, id, &user.role)?;
+        if patch
+            .barcode
+            .as_ref()
+            .is_some_and(|v| Some(v) != item.barcode.as_ref())
+        {
+            return Err(AppError::Validation(
+                "The shop barcode is minted and cannot be replaced".into(),
+            ));
         }
-        if let Some(v) = &patch.name {
-            add!("name =", to_title_case(v))
+        let change_unit = patch.sell_unit_id.filter(|v| Some(*v) != item.sell_unit_id);
+        let group_fields = patch.brand_id.is_some()
+            || patch.brand.is_some()
+            || patch.category.is_some()
+            || change_unit.is_some();
+        if group_fields && !item.is_default_variation {
+            return Err(AppError::Validation(
+                "Edit shared variation fields on the group".into(),
+            ));
         }
-        if let Some(v) = &patch.brand {
-            add!("brand =", v.clone())
+        if group_fields || (item.is_default_variation && patch.name.is_some()) {
+            let units = change_unit
+                .map(|id| legacy_units(c, Some(id)))
+                .transpose()?;
+            let brand = match (&patch.brand_id, &patch.brand) {
+                (Some(id), _) => Some(Some(*id)),
+                (None, Some(name)) => Some(named_id(c, "brands", Some(name))?),
+                _ => None,
+            };
+            let category = patch
+                .category
+                .as_ref()
+                .map(|name| named_id(c, "categories", name.as_deref()))
+                .transpose()?;
+            store_group(
+                c,
+                Some(get_group(c, item.group_id)?),
+                GroupData {
+                    name: patch.name.as_deref().map(to_title_case),
+                    brand_id: brand,
+                    category_id: category,
+                    stock_unit_id: units.as_ref().map(|u| u.0),
+                    sell_unit_id: units.as_ref().map(|u| u.1),
+                    price_basis: units.map(|u| u.2),
+                    whole_units_only: change_unit
+                        .map(|id| get_unit(c, id).map(|u| u.quantity_precision == 0))
+                        .transpose()?,
+                    ..Default::default()
+                },
+                &user,
+            )?;
         }
-        if let Some(v) = patch.brand_id {
-            add!("brand_id =", v)
+        let item = if group_fields {
+            fetch_item_stripped(c, id, &user.role)?
+        } else {
+            item
+        };
+        if item.rates.measure.is_some_and(|m| m != 1.0)
+            && (patch.retail_price_paise.is_some() || patch.cost_paise.is_some())
+        {
+            return Err(AppError::Validation(
+                "Edit measured rates through catalogue pricing".into(),
+            ));
         }
-        if let Some(v) = &patch.category {
-            add!("category =", v.clone())
+        store_variation(
+            c,
+            &item,
+            VariationData {
+                variation_label: if item.is_default_variation {
+                    None
+                } else {
+                    patch.name
+                },
+                retail_rate_override_milli: patch
+                    .retail_price_paise
+                    .map(|v| paise_to_milli(v).map(Some))
+                    .transpose()?,
+                cost_rate_override_milli: patch
+                    .cost_paise
+                    .map(|v| paise_to_milli(v).map(Some))
+                    .transpose()?,
+                promo_price_paise: patch.promo_price_paise,
+                label_line1: patch.label_line1,
+                label_line2: patch.label_line2,
+                primary_location_id: patch.primary_location_id.map(Some),
+                sub_location_id: patch.sub_location_id,
+                position: patch.position,
+                min_stock: patch.min_stock,
+                ..Default::default()
+            },
+            &user,
+        )?;
+        if let Some(active) = patch.is_active {
+            c.execute(
+                "UPDATE items SET is_active=?2,updated_at=unixepoch()*1000,updated_by=?3 WHERE id=?1",
+                params![id,active,user.id],
+            )?;
         }
-        if let Some(v) = &patch.unit {
-            add!("unit =", v.clone())
-        }
-        if let Some(v) = patch.units_per_pack {
-            add!("units_per_pack =", v)
-        }
-        if let Some(v) = patch.sell_unit_id {
-            let (code, label): (String, String) = tx
-                .query_row(
-                    "SELECT code, label FROM sale_units WHERE id = ?1",
-                    params![v],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-                .ok_or_else(|| AppError::Validation("Unknown sale unit".into()))?;
-            add!("sell_unit_id =", v);
-            add!("sell_unit =", code.clone());
-            add!("unit_code =", code);
-            add!("unit_label =", label);
-        } else if let Some(v) = &patch.sell_unit {
-            add!("sell_unit =", v.clone())
-        }
-        if let Some(v) = patch.retail_price_paise {
-            add!("retail_price_paise =", v)
-        }
-        if let Some(v) = patch.cost_paise {
-            add!("cost_paise =", v)
-        }
-        if let Some(v) = patch.promo_price_paise {
-            add!("promo_price_paise =", v)
-        }
-        if let Some(v) = &patch.label_line1 {
-            add!("label_line1 =", v.clone())
-        }
-        if let Some(v) = &patch.label_line2 {
-            add!("label_line2 =", v.clone())
-        }
-        if let Some(v) = patch.primary_location_id {
-            add!("primary_location_id =", v)
-        }
-        if let Some(v) = patch.sub_location_id {
-            add!("sub_location_id =", v)
-        }
-        if let Some(v) = &patch.position {
-            add!("position =", v.clone())
-        }
-        if let Some(v) = patch.min_stock {
-            add!("min_stock =", v)
-        }
-        if let Some(v) = &patch.barcode_format {
-            add!("barcode_format =", v.clone())
-        }
-        if let Some(v) = &patch.barcode {
-            add!("barcode =", v.clone())
-        }
-        if let Some(v) = patch.is_active {
-            add!("is_active =", if v { 1_i64 } else { 0_i64 })
-        }
-        if sets.is_empty() {
-            return Err(AppError::Validation("no fields to update".into()));
-        }
-        sets.push("updated_at = CAST(strftime('%s','now') AS INTEGER) * 1000");
-        let sql = format!("UPDATE items SET {} WHERE id = ?", sets.join(", "));
-        let mut params_vec: Vec<&dyn rusqlite::ToSql> = values
-            .iter()
-            .map(|b| &**b as &dyn rusqlite::ToSql)
-            .collect();
-        params_vec.push(&id);
-        let n = tx.execute(&sql, params_vec.as_slice())?;
-        if n == 0 {
-            return Err(AppError::NotFound(format!("item {id}")));
-        }
-        fetch_item_stripped(tx, id, &user.role)
+        fetch_item_stripped(c, id, &user.role)
     })
+}
+
+const ACTIVE: &str = "(i.is_active AND g.is_active)";
+const SELLABLE: &str = "(i.is_active AND g.is_active OR coalesce(sb.qty,0)>0)";
+const QTY: &str = "coalesce(sb.qty,0)";
+const REORDER_MIN: &str = "(i.min_stock * coalesce(i.measure,1))";
+const NAME: &str = "(CASE WHEN i.is_default_variation OR i.variation_label='' THEN g.name ELSE g.name || ' · ' || i.variation_label END)";
+const ITEM_FROM: &str = "FROM items i JOIN item_groups g ON g.id=i.group_id
+    JOIN units u ON u.id=g.sell_unit_id JOIN units stock ON stock.id=g.stock_unit_id
+    LEFT JOIN brands b ON b.id=g.brand_id LEFT JOIN categories cat ON cat.id=g.category_id
+    LEFT JOIN (SELECT item_id,sum(qty) qty FROM stock_balances GROUP BY item_id) sb ON sb.item_id=i.id";
+
+fn item_select() -> String {
+    format!("SELECT i.id,i.sku_code,i.barcode,{NAME} AS name,b.name AS brand,cat.name AS category,
+      u.code,u.label,g.sell_unit_id,i.retail_price_paise,i.cost_paise,i.promo_price_paise,i.label_line1,i.label_line2,
+      i.primary_location_id,i.sub_location_id,i.position,i.min_stock,i.barcode_format,{ACTIVE} AS is_active,
+      {QTY} AS current_qty,i.created_at,i.updated_at,g.brand_id,g.category_id,g.id,g.stock_unit_id,stock.code,
+      i.variation_label,i.is_default_variation,i.dim_length,i.dim_width,i.dim_unit_id,i.combination_key,
+      g.price_basis,i.measure,g.whole_units_only,i.is_unpriced,g.retail_rate_milli,{AXIS_RATE},
+      i.retail_rate_override_milli,g.cost_rate_milli,i.cost_rate_override_milli {ITEM_FROM}")
+}
+
+fn bad_rate(e: AppError) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(34, rusqlite::types::Type::Text, Box::new(e))
+}
+
+fn row_to_item(r: &Row<'_>) -> rusqlite::Result<Item> {
+    let code: String = r.get(6)?;
+    let length = r.get::<_, Option<f64>>(30)?;
+    let dimensions = length
+        .map(|length| -> rusqlite::Result<Dimensions> {
+            Ok(Dimensions {
+                length,
+                width: r.get(31)?,
+                unit_id: r.get(32)?,
+            })
+        })
+        .transpose()?;
+    let axis_values = serde_json::from_str(&r.get::<_, String>(33)?).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(33, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let price_basis: String = r.get(34)?;
+    let basis = parse_basis(&price_basis).map_err(bad_rate)?;
+    let measure = r.get(35)?;
+    let pending: bool = r.get(37)?;
+    let cost_override = r.get(42)?;
+    let (retail, cost) = RateInputs {
+        basis,
+        measure,
+        pending,
+        group_retail: r.get(38)?,
+        axis_retail: r.get(39)?,
+        retail_override: r.get(40)?,
+        group_cost: r.get(41)?,
+        cost_override,
+    }
+    .resolve()
+    .map_err(bad_rate)?;
+    Ok(Item {
+        id: r.get(0)?,
+        sku_code: r.get(1)?,
+        barcode: r.get(2)?,
+        name: r.get(3)?,
+        brand: r.get(4)?,
+        category: r.get(5)?,
+        unit_code: code.clone(),
+        unit_label: r.get(7)?,
+        unit: code.clone(),
+        units_per_pack: None,
+        sell_unit: code,
+        sell_unit_id: r.get(8)?,
+        retail_price_paise: r.get(9)?,
+        cost_paise: r.get(10)?,
+        promo_price_paise: r.get(11)?,
+        label_line1: r.get(12)?,
+        label_line2: r.get(13)?,
+        primary_location_id: r.get(14)?,
+        sub_location_id: r.get(15)?,
+        position: r.get(16)?,
+        min_stock: r.get(17)?,
+        barcode_format: r.get(18)?,
+        is_active: r.get(19)?,
+        current_qty: r.get(20)?,
+        created_at: r.get(21)?,
+        updated_at: r.get(22)?,
+        brand_id: r.get(23)?,
+        category_id: r.get(24)?,
+        group_id: r.get(25)?,
+        stock_unit_id: r.get(26)?,
+        stock_unit_code: r.get(27)?,
+        variation_label: r.get(28)?,
+        is_default_variation: r.get(29)?,
+        dimensions,
+        axis_values,
+        rates: ItemRateView {
+            price_basis,
+            measure,
+            whole_units_only: r.get(36)?,
+            is_unpriced: pending,
+            has_catalogue_rate: retail.is_some(),
+            catalogue_rate_milli: retail.map(|v| v.rate_milli_paise),
+            rate_source: retail.map(|v| v.source.as_str().into()),
+            cost_known: Some(cost.is_some()),
+            cost_rate_milli: cost.map(|v| v.rate_milli_paise),
+            cost_rate_override_milli: cost_override,
+        },
+    })
+}
+
+pub(super) fn read_items(
+    c: &Connection,
+    suffix: &str,
+    params: impl Params,
+    role: &Role,
+) -> AppResult<Vec<Item>> {
+    let mut s = c.prepare(&format!("{} {suffix}", item_select()))?;
+    let rows = s.query_map(params, row_to_item)?;
+    Ok(rows
+        .map(|r| {
+            let mut item = r?;
+            item.strip_sensitive_for_role(role);
+            Ok(item)
+        })
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn fetch_item_stripped(c: &Connection, id: i64, role: &Role) -> AppResult<Item> {
+    read_items(c, "WHERE i.id=?1", [id], role)?
+        .pop()
+        .ok_or_else(|| AppError::NotFound("Variation not found".into()))
+}
+
+#[derive(Default)]
+struct ItemWhere {
+    clauses: Vec<String>,
+    args: Vec<Box<dyn ToSql>>,
+}
+
+impl ItemWhere {
+    fn active(&mut self, archived: bool, both: bool, sell_through: bool) {
+        if archived {
+            self.clauses.push(format!("NOT {ACTIVE}"));
+        } else if !both {
+            self.clauses
+                .push(if sell_through { SELLABLE } else { ACTIVE }.into());
+        }
+    }
+
+    fn search(&mut self, search: Option<&str>, brand: Option<&str>, category: Option<&str>) {
+        if let Some(term) = search.filter(|s| !s.is_empty()) {
+            let like = format!("%{term}%");
+            self.clauses.push(format!(
+                "({NAME} LIKE ? OR i.sku_code LIKE ? OR i.barcode LIKE ?)"
+            ));
+            for _ in 0..3 {
+                self.args.push(Box::new(like.clone()));
+            }
+        }
+        for (pred, value) in [("b.name = ?", brand), ("cat.name = ?", category)] {
+            if let Some(value) = value {
+                self.clauses.push(pred.into());
+                self.args.push(Box::new(value.to_owned()));
+            }
+        }
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn list_items(state: State<'_, AppState>, filter: ItemFilter) -> AppResult<Vec<Item>> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     let user = require_auth("list_items", state.inner())?;
-    let mut sql = String::from("SELECT i.id, i.sku_code, i.barcode, i.name, COALESCE(b.name, i.brand) AS brand, i.category, i.unit_code, i.unit_label, i.unit, i.units_per_pack, i.sell_unit, i.sell_unit_id, i.retail_price_paise, i.cost_paise, i.promo_price_paise, i.label_line1, i.label_line2, i.primary_location_id, i.sub_location_id, i.position, i.min_stock, i.barcode_format, i.is_active, i.created_at, i.updated_at, COALESCE(sb.qty, 0) AS current_qty, i.brand_id FROM items i LEFT JOIN brands b ON b.id = i.brand_id LEFT JOIN (SELECT item_id, SUM(qty) AS qty FROM stock_balances GROUP BY item_id) sb ON sb.item_id = i.id WHERE 1=1");
-    let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    if filter.archived_only {
-        sql.push_str(" AND i.is_active = 0");
-    } else if !filter.include_inactive {
-        sql.push_str(" AND i.is_active = 1");
-    }
-    if let Some(q) = &filter.query {
-        sql.push_str(
-            " AND (LOWER(i.name) LIKE ?1 OR LOWER(i.sku_code) LIKE ?1 OR LOWER(i.barcode) LIKE ?1)",
-        );
-        args.push(Box::new(format!("%{}%", case_fold_lower(q))));
-    }
-    if let Some(b) = &filter.brand {
-        sql.push_str(&format!(
-            " AND COALESCE(b.name, i.brand) = ?{}",
-            args.len() + 1
-        ));
-        args.push(Box::new(b.clone()));
-    }
-    if let Some(c) = &filter.category {
-        sql.push_str(&format!(" AND i.category = ?{}", args.len() + 1));
-        args.push(Box::new(c.clone()));
-    }
+    let mut f = ItemWhere::default();
+    f.active(filter.archived_only, filter.include_inactive, true);
+    f.search(
+        filter.query.as_deref(),
+        filter.brand.as_deref(),
+        filter.category.as_deref(),
+    );
     if filter.low_stock_only {
-        sql.push_str(" AND ");
-        sql.push_str(&crate::commands::reports::stock_reorder_sql(
-            "COALESCE(sb.qty, 0)",
-            "i.min_stock",
+        f.clauses.push(crate::commands::reports::stock_reorder_sql(
+            QTY,
+            REORDER_MIN,
         ));
     }
-    sql.push_str(" ORDER BY i.name COLLATE NOCASE");
-    let limit = filter.limit.unwrap_or(500).clamp(1, 500);
-    sql.push_str(&format!(" LIMIT {}", limit));
-    db.with_raw(|c| {
-        let mut stmt = c.prepare(&sql)?;
-        let dyn_args: Vec<&dyn rusqlite::ToSql> =
-            args.iter().map(|b| &**b as &dyn rusqlite::ToSql).collect();
-        let rows = stmt.query_map(dyn_args.as_slice(), row_to_item)?;
-        let mut items: Vec<Item> = rows.collect::<Result<Vec<_>, _>>()?;
-        for item in &mut items {
-            item.strip_sensitive_for_role(&user.role);
-        }
-        Ok(items)
+    let mut suffix = String::new();
+    if !f.clauses.is_empty() {
+        suffix = format!("WHERE {}", f.clauses.join(" AND "));
+    }
+    suffix.push_str(" ORDER BY name COLLATE NOCASE,i.id LIMIT ?");
+    f.args
+        .push(Box::new(filter.limit.unwrap_or(500).clamp(1, 500)));
+    read(&state, |c| {
+        read_items(
+            c,
+            &suffix,
+            rusqlite::params_from_iter(f.args.iter().map(|b| b.as_ref())),
+            &user.role,
+        )
     })
 }
 
@@ -669,350 +806,161 @@ pub fn cmd_list_items_paged(
     query: ListQuery,
 ) -> AppResult<ListPage<Item>> {
     let user = require_auth("cmd_list_items_paged", state.inner())?;
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let limit = query.limit.unwrap_or(25).clamp(1, 100);
-    let offset = query.offset.unwrap_or(0).max(0);
-    let sort_field = sanitize_sort(query.sort_field.as_deref(), ITEMS_SORT_WHITELIST, "name");
-    // Non-owners cannot sort by cost (C1 leak).
-    let sort_field = if user.role != Role::Owner && sort_field == "cost_paise" {
-        "name".to_string()
-    } else {
-        sort_field
+    let mut f = ItemWhere::default();
+    let filter_bool = |key| {
+        query
+            .filters
+            .get(key)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     };
-    let sort_dir = sanitize_dir(query.sort_dir.as_deref());
-
-    db.with_raw(|c| {
-        let mut wheres: Vec<String> = Vec::new();
-        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-
-        let include_inactive = query
-            .filters
-            .get("include_inactive")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let archived_only = query
-            .filters
-            .get("archived_only")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        if !include_inactive {
-            if archived_only {
-                wheres.push("i.is_active = 0".to_string());
-            } else {
-                wheres.push("i.is_active = 1".to_string());
-            }
-        }
-        if let Some(q) = query.search.as_ref().filter(|s| !s.is_empty()) {
-            let like = format!("%{}%", q);
-            wheres.push("(i.name LIKE ? OR i.sku_code LIKE ? OR i.barcode LIKE ?)".to_string());
-            params.push(Box::new(like.clone()));
-            params.push(Box::new(like.clone()));
-            params.push(Box::new(like));
-        }
-        if let Some(brand) = query.filters.get("brand").and_then(|v| v.as_str()) {
-            wheres.push("COALESCE(b.name, i.brand) = ?".to_string());
-            params.push(Box::new(brand.to_string()));
-        }
-        if let Some(category) = query.filters.get("category").and_then(|v| v.as_str()) {
-            wheres.push("i.category = ?".to_string());
-            params.push(Box::new(category.to_string()));
-        }
-        // Same buckets as `reports::stock_health_summary`; an item with no
-        // stock_balances rows has 0 on hand.
-        const QTY: &str = "COALESCE((SELECT SUM(qty) FROM stock_balances WHERE item_id = i.id), 0)";
-        match query.filters.get("stock_state").and_then(|v| v.as_str()) {
-            Some("low") => wheres.push(crate::commands::reports::stock_low_sql(QTY, "i.min_stock")),
-            Some("out") => wheres.push(format!("{QTY} = 0")),
-            Some("negative") => wheres.push(format!("{QTY} < 0")),
-            Some("reorder") => wheres.push(crate::commands::reports::stock_reorder_sql(
-                QTY,
-                "i.min_stock",
-            )),
-            _ => {}
-        }
-
-        let where_refs: Vec<&str> = wheres.iter().map(|s| s.as_str()).collect();
-        let sort_col = if sort_field == "current_qty" {
-            "COALESCE(sb.qty, 0)".to_string()
-        } else {
-            format!("i.{}", sort_field)
-        };
-        // NOCASE only helps text sorts; on numeric/timestamp columns it merely makes
-        // the BINARY indexes unusable and forces a temp b-tree over the catalogue.
-        let collate = match sort_field.as_str() {
-            "name" | "sku_code" | "barcode" | "category" | "brand" => " COLLATE NOCASE",
-            _ => "",
-        };
-        let order_by = format!(
-            " ORDER BY {}{} {} LIMIT ? OFFSET ?",
-            sort_col, collate, sort_dir
-        );
-        params.push(Box::new(limit));
-        params.push(Box::new(offset));
-
-        let base_select =
-            "SELECT i.id, i.sku_code, i.barcode, i.name, COALESCE(b.name, i.brand) AS brand, \
-                    i.category, i.unit_code, i.unit_label, i.unit, i.units_per_pack, \
-                    i.sell_unit, i.sell_unit_id, i.retail_price_paise, i.cost_paise, \
-                    i.promo_price_paise, i.label_line1, i.label_line2, \
-                    i.primary_location_id, i.sub_location_id, i.position, i.min_stock, \
-                    i.barcode_format, i.is_active, i.created_at, i.updated_at, \
-                    COALESCE(sb.qty, 0) AS current_qty, i.brand_id \
-             FROM items i \
-             LEFT JOIN brands b ON b.id = i.brand_id \
-             LEFT JOIN (SELECT item_id, SUM(qty) AS qty FROM stock_balances GROUP BY item_id) sb \
-                    ON sb.item_id = i.id";
-        let count_select = "SELECT COUNT(*) FROM items i \
-             LEFT JOIN brands b ON b.id = i.brand_id";
-
-        let (rows, total) = paged_query(
+    let filter_str = |key| query.filters.get(key).and_then(|v| v.as_str());
+    f.active(
+        filter_bool("archived_only"),
+        filter_bool("include_inactive"),
+        false,
+    );
+    f.search(
+        query.search.as_deref(),
+        filter_str("brand"),
+        filter_str("category"),
+    );
+    match filter_str("stock_state") {
+        Some("low") => f
+            .clauses
+            .push(crate::commands::reports::stock_low_sql(QTY, REORDER_MIN)),
+        Some("out") => f.clauses.push(format!("{QTY}=0")),
+        Some("negative") => f.clauses.push(format!("{QTY}<0")),
+        Some("reorder") => f.clauses.push(crate::commands::reports::stock_reorder_sql(
+            QTY,
+            REORDER_MIN,
+        )),
+        _ => {}
+    }
+    let sort = sanitize_sort(query.sort_field.as_deref(), ITEMS_SORT_WHITELIST, "name");
+    // Non-owners cannot sort by cost (C1 leak).
+    let sort = if !user.is_owner() && sort == "cost_paise" {
+        "name"
+    } else {
+        &sort
+    };
+    let sort_col = match sort {
+        "name" => format!("{NAME} COLLATE NOCASE"),
+        "brand" => "b.name COLLATE NOCASE".into(),
+        "category" => "cat.name COLLATE NOCASE".into(),
+        "current_qty" => QTY.into(),
+        "sku_code" | "barcode" => format!("i.{sort} COLLATE NOCASE"),
+        _ => format!("i.{sort}"),
+    };
+    let dir = sanitize_dir(query.sort_dir.as_deref());
+    let order = format!(" ORDER BY {sort_col} {dir},i.id LIMIT ? OFFSET ?");
+    f.args
+        .push(Box::new(query.limit.unwrap_or(25).clamp(1, 100)));
+    f.args
+        .push(Box::new(query.offset.unwrap_or_default().max(0)));
+    read(&state, |c| {
+        let where_refs = f.clauses.iter().map(String::as_str).collect::<Vec<_>>();
+        let (mut rows, total) = paged_query(
             c,
-            base_select,
-            count_select,
+            &item_select(),
+            &format!("SELECT count(*) {ITEM_FROM}"),
             &where_refs,
-            &order_by,
-            &params,
+            &order,
+            &f.args,
             row_to_item,
         )?;
-        let rows: Vec<Item> = rows
-            .into_iter()
-            .map(|mut item| {
-                item.strip_sensitive_for_role(&user.role);
-                item
-            })
-            .collect();
+        for item in &mut rows {
+            item.strip_sensitive_for_role(&user.role);
+        }
         Ok(ListPage { rows, total })
     })
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn get_item(state: State<'_, AppState>, id: i64) -> AppResult<Option<Item>> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     let user = require_auth("get_item", state.inner())?;
-    db.with_raw(|c| {
-        let mut stmt = c.prepare(
-            "SELECT i.id, i.sku_code, i.barcode, i.name, COALESCE(b.name, i.brand) AS brand, i.category, i.unit_code, i.unit_label, i.unit, i.units_per_pack, i.sell_unit, i.sell_unit_id, i.retail_price_paise, i.cost_paise, i.promo_price_paise, i.label_line1, i.label_line2, i.primary_location_id, i.sub_location_id, i.position, i.min_stock, i.barcode_format, i.is_active, i.created_at, i.updated_at, COALESCE(sb.qty, 0) AS current_qty, i.brand_id FROM items i LEFT JOIN brands b ON b.id = i.brand_id LEFT JOIN (SELECT item_id, SUM(qty) AS qty FROM stock_balances GROUP BY item_id) sb ON sb.item_id = i.id WHERE i.id = ?1",
-        )?;
-        let mut rows = stmt.query_map(params![id], row_to_item)?;
-        let Some(mut item) = rows.next().transpose()? else {
-            return Ok(None);
-        };
-        item.strip_sensitive_for_role(&user.role);
-        Ok(Some(item))
+    read(&state, |c| {
+        Ok(read_items(c, "WHERE i.id=?1", [id], &user.role)?.pop())
     })
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn lookup_item(state: State<'_, AppState>, code: String) -> AppResult<Option<ItemLookup>> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     let user = require_auth("lookup_item", state.inner())?;
-    // Search by barcode OR sku_code OR name match (best-effort).
-    db.with_raw(|c| {
-        let mut stmt = c.prepare(
-            "SELECT i.id, i.sku_code, i.barcode, i.name, COALESCE(b.name, i.brand) AS brand, i.category, i.unit_code, i.unit_label, i.unit, i.units_per_pack, i.sell_unit, i.sell_unit_id, i.retail_price_paise, i.cost_paise, i.promo_price_paise, i.label_line1, i.label_line2, i.primary_location_id, i.sub_location_id, i.position, i.min_stock, i.barcode_format, i.is_active, i.created_at, i.updated_at, COALESCE(sb.qty, 0) AS current_qty, i.brand_id FROM items i LEFT JOIN brands b ON b.id = i.brand_id LEFT JOIN (SELECT item_id, SUM(qty) AS qty FROM stock_balances GROUP BY item_id) sb ON sb.item_id = i.id WHERE (i.barcode = ?1 OR i.sku_code = ?1) AND i.is_active = 1 LIMIT 1",
-        )?;
-        let mut rows = stmt.query_map(params![code], row_to_item)?;
-        let item = match rows.next() {
-            Some(Ok(i)) => i,
-            Some(Err(e)) => return Err(e.into()),
-            None => return Ok(None),
-        };
-        // Build role-specific projection.
-        let result = match user.role {
+    read(&state, |c| {
+        let Some(item) = read_items(c, &format!(
+            "WHERE (i.barcode=?1 OR i.sku_code=?1) AND {SELLABLE} ORDER BY i.barcode=?1 DESC,i.id LIMIT 1"
+        ), [code], &user.role)?.pop() else { return Ok(None) };
+        Ok(Some(match user.role {
             Role::Owner => ItemLookup::Owner(Box::new(item)),
-            Role::Cashier => {
-                let in_stock: f64 = c.query_row(
-                    "SELECT COALESCE(SUM(qty), 0) FROM stock_balances WHERE item_id = ?1",
-                    params![item.id],
-                    |r| r.get(0),
-                )?;
-                ItemLookup::Cashier {
-                    id: item.id,
-                    sku_code: item.sku_code.clone(),
-                    name: item.name.clone(),
-                    retail_price_paise: item.retail_price_paise,
-                    sell_unit: item.sell_unit.clone(),
-                    unit: item.unit.clone(),
-                    units_per_pack: item.units_per_pack,
-                    in_stock,
-                }
-            }
+            Role::Cashier => ItemLookup::Cashier {
+                id: item.id,
+                sku_code: item.sku_code,
+                name: item.name,
+                retail_price_paise: item.retail_price_paise,
+                sell_unit: item.sell_unit,
+                unit: item.unit,
+                units_per_pack: item.units_per_pack,
+                in_stock: item.current_qty,
+            },
             Role::Stocker => {
-                let mut qstmt = c.prepare(
-                    "SELECT l.name, sb.qty FROM stock_balances sb JOIN locations l ON l.id = sb.location_id WHERE sb.item_id = ?1 ORDER BY l.name",
+                let mut s = c.prepare(
+                    "SELECT l.name,sb.qty FROM stock_balances sb JOIN locations l ON l.id=sb.location_id
+                     WHERE sb.item_id=?1 ORDER BY l.name"
                 )?;
-                let qty_per_loc: Vec<QtyPerLoc> = qstmt
-                    .query_map(params![item.id], |r| {
-                        Ok(QtyPerLoc { location: r.get(0)?, qty: r.get(1)? })
+                let qty_per_loc = s
+                    .query_map([item.id], |r| {
+                        Ok(QtyPerLoc {
+                            location: r.get(0)?,
+                            qty: r.get(1)?,
+                        })
                     })?
-                    .collect::<Result<_, _>>()?;
+                    .collect::<rusqlite::Result<_>>()?;
                 ItemLookup::Stocker {
                     id: item.id,
-                    sku_code: item.sku_code.clone(),
-                    name: item.name.clone(),
+                    sku_code: item.sku_code,
+                    name: item.name,
                     min_stock: item.min_stock,
                     qty_per_loc,
                 }
             }
-            Role::Public => return Err(crate::error::AppError::Unauthorized("public role cannot lookup items".into())),
-        };
-        Ok(Some(result))
+            Role::Public => {
+                return Err(AppError::Unauthorized(
+                    "Public role cannot lookup items".into(),
+                ))
+            }
+        }))
     })
 }
-
-// ---- Bulk normalisation ----
 
 #[derive(Debug, Serialize)]
 pub struct NormalizeResult {
     pub updated: i64,
 }
 
-/// Normalise every item name to title-case. Returns the count of rows changed.
+/// Normalise the item names to title-case. Returns the count of rows changed.
 #[tauri::command(rename_all = "snake_case")]
 pub fn normalize_item_names(state: State<'_, AppState>) -> AppResult<NormalizeResult> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-    let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     let user = require_auth("normalize_item_names", state.inner())?;
-    require_role(&user, &[Role::Owner])?;
-
-    db.with_raw(|c| {
-        let mut stmt = c.prepare(
-            "SELECT id, name FROM items WHERE is_active = 1",
-        )?;
-        let rows: Vec<(i64, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut updated: i64 = 0;
-        for (id, name) in &rows {
-            let normalised = to_title_case(name);
-            if normalised != *name {
-                c.execute(
-                    "UPDATE items SET name = ?1, updated_at = CAST(strftime('%s','now') AS INTEGER) * 1000 WHERE id = ?2",
-                    params![normalised, id],
-                )?;
-                updated += 1;
+    write(&state, |c| {
+        let mut updated = 0;
+        for (table, field) in [("item_groups", "name"), ("items", "variation_label")] {
+            let mut s = c.prepare(&format!(
+                "SELECT id,{field} FROM {table} WHERE is_active AND {field}<>''"
+            ))?;
+            let rows = s
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut update = c.prepare(&format!(
+                "UPDATE {table} SET {field}=?2,updated_at=unixepoch()*1000,updated_by=?3 WHERE id=?1"
+            ))?;
+            for (id, name) in rows {
+                let normalized = to_title_case(&name);
+                if normalized != name {
+                    updated += update.execute(params![id, normalized, user.id])? as i64;
+                }
             }
         }
         Ok(NormalizeResult { updated })
     })
-}
-
-// ---- internals ----
-
-fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
-    Ok(Item {
-        id: r.get(0)?,
-        sku_code: r.get(1)?,
-        barcode: r.get(2)?,
-        name: r.get(3)?,
-        brand: r.get(4)?,
-        category: r.get(5)?,
-        unit_code: r.get(6)?,
-        unit_label: r.get(7)?,
-        unit: r.get(8)?,
-        units_per_pack: r.get(9)?,
-        sell_unit: r.get(10)?,
-        sell_unit_id: r.get(11)?,
-        retail_price_paise: r.get(12)?,
-        cost_paise: r.get(13)?,
-        promo_price_paise: r.get(14)?,
-        label_line1: r.get(15)?,
-        label_line2: r.get(16)?,
-        primary_location_id: r.get(17)?,
-        sub_location_id: r.get(18)?,
-        position: r.get(19)?,
-        min_stock: r.get(20)?,
-        barcode_format: r.get(21)?,
-        is_active: r.get::<_, i64>(22)? != 0,
-        created_at: r.get::<_, i64>(23)?,
-        updated_at: r.get::<_, i64>(24)?,
-        current_qty: r.get(25)?,
-        brand_id: r.get(26)?,
-    })
-}
-
-fn fetch_item_tx(tx: &rusqlite::Connection, id: i64) -> AppResult<Item> {
-    let mut stmt = tx.prepare(
-        "SELECT i.id, i.sku_code, i.barcode, i.name, COALESCE(b.name, i.brand) AS brand, i.category, i.unit_code, i.unit_label, i.unit, i.units_per_pack, i.sell_unit, i.sell_unit_id, i.retail_price_paise, i.cost_paise, i.promo_price_paise, i.label_line1, i.label_line2, i.primary_location_id, i.sub_location_id, i.position, i.min_stock, i.barcode_format, i.is_active, i.created_at, i.updated_at, COALESCE(sb.qty, 0) AS current_qty, i.brand_id FROM items i LEFT JOIN brands b ON b.id = i.brand_id LEFT JOIN (SELECT item_id, SUM(qty) AS qty FROM stock_balances GROUP BY item_id) sb ON sb.item_id = i.id WHERE i.id = ?1",
-    )?;
-    let mut rows = stmt.query_map(params![id], row_to_item)?;
-    rows.next()
-        .ok_or_else(|| AppError::NotFound(format!("item {id}")))?
-        .map_err(Into::into)
-}
-
-pub(crate) fn fetch_item_stripped(
-    tx: &rusqlite::Connection,
-    id: i64,
-    role: &Role,
-) -> AppResult<Item> {
-    let mut item = fetch_item_tx(tx, id)?;
-    item.strip_sensitive_for_role(role);
-    Ok(item)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tauri::Manager;
-
-    #[test]
-    fn update_item_refreshes_sale_unit_display_fields() {
-        let db = crate::db::Db::open_in_memory().unwrap();
-        let unit_id = db.with_raw(|c| {
-            c.execute_batch(
-                "INSERT INTO items (sku_code, name, unit_code, unit_label, retail_price_paise, cost_paise, created_at, updated_at)
-                 VALUES ('SKU-1', 'Test item', 'pcs', 'Pcs', 100, 50, 0, 0);
-                 INSERT INTO sale_units (code, label, quantity_precision) VALUES ('litre', 'Litre', 3);",
-            )
-            .unwrap();
-            c.last_insert_rowid()
-        });
-        let app = tauri::test::mock_builder()
-            .manage(AppState::default())
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
-            .unwrap();
-        let state = app.state::<AppState>();
-        *state.db.lock().unwrap() = Some(db);
-        *state.session.lock().unwrap() = Some(crate::commands::auth::User {
-            id: 1,
-            name: "Owner".into(),
-            role: "owner".into(),
-            is_active: true,
-        });
-        let patch = serde_json::from_value(serde_json::json!({
-            "sell_unit_id": unit_id,
-            "sell_unit": "pcs"
-        }))
-        .unwrap();
-        let item = update_item(state, 1, patch).unwrap();
-        assert_eq!(item.sell_unit_id, Some(unit_id));
-        assert_eq!(item.sell_unit, "litre");
-        assert_eq!(item.unit_code, "litre");
-        assert_eq!(item.unit_label, "Litre");
-    }
-
-    #[test]
-    fn to_base_units_handles_box() {
-        assert_eq!(to_base_units(3.0, "box", Some(6.0)), 3.0);
-        assert_eq!(to_base_units(3.0, "pcs", Some(6.0)), 3.0);
-        assert_eq!(to_base_units(2.0, "box", None), 2.0);
-    }
 }

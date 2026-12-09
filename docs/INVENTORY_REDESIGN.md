@@ -1,21 +1,23 @@
 # Inventory redesign — consolidated design specification
 
-**Status: RECONCILED SPEC — PLANNING ONLY. This document has been reconciled against the
-Oracle and Verifier findings and is ready for final validation. A small set of genuine business
-decisions remains open and is listed in §16.3; they are flagged there as decisions, not as
-resolved.** Nothing is implemented: no code, schema, migration or UI change described in this
-document has been made, and no approval to build has been given. The session records for the
-Oracle (`ses_da5329649ffe4o8LbLWe2Uen61`) and Verifier (`ses_da53abc79ffehGaL9C9D8cpaKo`)
-reviews were not directly accessible from this session; their decisive findings were supplied
-in full and are reconciled here. Every file:line citation in this document was read out of the
-current working tree before it was written down; where a citation could not be verified it was
-dropped rather than guessed.
+**Status: RECONCILED SPEC — U1–U9 DECIDED. IMPLEMENTATION IS APPROVED, IN TESTED
+SLICES, WITH MAXIMAL SAFE PARALLELISM, AND IS UNDER WAY — NO SLICE IS COMPLETE YET.** The nine
+open owner business choices (U1–U9, previously §16.3) are now **decided**, and two further
+decisions (U10, U11) have been added; the answers are in §16.3. The owner has explicitly
+approved **implementation**, in **tested and verified slices**, with **maximal safe
+parallelism** between independent slices, and separate pricing and schema lanes are now open.
+That approval is **not** a claim that any code, schema, migration or UI change described here
+is finished: **this document reports no implementation check results** (§16.5).
+The session records for the Oracle (`ses_da5329649ffe4o8LbLWe2Uen61`) and Verifier
+(`ses_da53abc79ffehGaL9C9D8cpaKo`) reviews were not directly accessible from this session;
+their decisive findings were supplied in full and are reconciled here. Existing baseline
+citations may shift as implementation proceeds.
 
 The document is the single consolidated account of the inventory redesign: the group / axis /
 variation model, the unified units registry, the milli-paise pricing resolver, the inward
 workflow, the POS workflow, reports and labels, the final schema shapes, the legacy deletion
 list, the phase plan, the RBAC matrix, the risks, and the resolved decisions. It is written to
-be read top to bottom by someone deciding whether to build it.
+guide implementation and acceptance.
 
 **Design principle (owner).** This is a small business where the owner does most of the work,
 but **role segregation is required** so a wrong-hands login cannot get all access and all
@@ -27,7 +29,7 @@ books are three different views of the same shop, and the roles keep them apart.
 This principle is the reason the specification is strict about several things that would
 otherwise look fussy: a stocker may build the catalogue but never touch money (§14), a cashier
 may never see a cost (§14), every financial and cost report is owner-only (§14), and the
-server — not the UI — enforces the rule that a non-owner writes a zero cost (§8.8). It is also
+server — not the UI — keeps economics out of the physical receipt (§8.8). It is also
 why the roles are drawn as **named capabilities in one matrix** (§14) rather than scattered
 per command: the matrix is the single statement of what each role may do. A future manager role
 is **deferred** and would require its own change across the database, the frontend role maps,
@@ -118,11 +120,14 @@ the stock and the price.
    mode, real bill economics, and an owner-only void. **Physical receipt and financial
    completion are separate operations**: a stocker physically receives goods and posts stock
    first; the owner completes cost and payment afterwards. There is **no silent zeroing of paid
-   goods in a finalized purchase** (§8.5; free/opening classification pending U9).
+   goods in a finalized purchase** (§8.5; free goods and opening stock are their own receipt
+   classifications — U9, decided).
 7. **POS** gets a variation pop-up, cashier price editing with an audit trail (either a
    **per-sheet price or a per-square-foot rate**, clearly labelled, converting and previewing
    the exact total), whole-sheet enforcement, and reports that roll up by group with a drill-down
-   to variations.
+   to variations. A variation with **no catalogue price is visible**, and the counter supplies
+   the price (U11, §9.1). The counter also offers a **customer price suggestion** derived from
+   that customer's own completed purchases (U10, §9.6).
 8. **Stock, entry and basis units are kept separate.** A variation has a stock/basis unit, an
    entry/sell unit, and a basis-units-per-piece measure; no area is ever multiplied twice, and
    the per-sheet cache is display-only (§3, §5).
@@ -175,7 +180,7 @@ given. "Code today" is the verified current behaviour, so a reader can see the d
 | D9 | What happens to `items.retail_price_paise` / `cost_paise`? | They **stay**, as an **effective per-sell-unit cache**, written by **one** resolver and nothing else. | They are written by `create_item` (`src-tauri/src/commands/items.rs:646`), by `update_item` (`:715-719`) and by inward MRP (`src-tauri/src/commands/purchases.rs:427-432`). Three writers today. |
 | D10 | How is a line total computed? | **Exactly one rounding, in the rate's own basis.** Catalogue and measured sale lines are priced **per basis unit**: `round(basis_qty × basis_rate_milli / 1000)`. A cashier price edit may instead be **per piece** (D59): then `round(piece_qty × piece_rate_milli / 1000)`. The authoritative `rate_basis` mode — `per_piece` or `per_basis` — and its milli-paise rate are stored on the snapshot; the other form is a converted display only. | `line_value` rounds `qty × price` (`src-tauri/src/commands/sales/helpers.rs:196-199`). |
 | D11 | Which sites must change together? | Rust `line_value` (`helpers.rs:196`), `cmd_preview_cart_total` (`helpers.rs:240`), `return_sale.rs` (`:281-283`, `:321`) and `src/pos/print.ts:206`. | All four confirmed at those lines. |
-| D12 | Is the price floor still enforced? | **No floor block and no warning.** Price edits are **log-only**: the cashier may change any price, nothing warns them, nothing blocks them, and every edit is written to the audit trail. | Price editing is owner-only on final bills in the UI (`src/pos/sales/Cart.tsx:48`). The superseded `docs/measurement-pricing/PLAN.md` §1.4 and §6 required a floor plus owner approval below it; that rule is **replaced** by this document (see the supersession note at the top). |
+| D12 | Is the price floor still enforced? | **No floor block or warning.** Audit saved price changes; the explicit zero role rule still applies (§9.1). | The current final bill UI locks rates for non-owners (`src/pos/sales/Cart.tsx`, `priceLocked`). |
 
 ### 2.3 Plywood
 
@@ -185,7 +190,7 @@ given. "Code today" is the verified current behaviour, so a reader can see the d
 | D14 | How does a variation get its size? | From **dimensions** (L × W with a unit); `measure` = square feet per sheet, rounded to **3 decimals**; a match tolerance of **0.5 mm**, **orientation-insensitive**. | No dimension columns exist. |
 | D15 | What does the rate depend on? | **Thickness only** (an axis value), not size. | n/a |
 | D16 | Can a fraction of a sheet be sold? | **No.** Whole sheets only, at sale **and** at returns. Partial-sheet damage goes through **stock adjust**. | `stock_balances.qty` is `REAL` (`schema_final.sql:422`); returns refuse fractional qty only for units that are not `mtr`/`kg` (`src-tauri/src/commands/sales/return_sale.rs:268-274`). |
-| D17 | What if a vendor bills a quantity that is not a whole sheet? | **Inward rejects it.** For a `whole_units_only` group, a quantity that is not a whole multiple of the variation's `measure` is refused — including a **square-foot-only bill** that is not a whole-sheet multiple, which must be **re-entered in pieces**. An odd vendor size creates the variation inline via **quick-create at zero price** — any signed-in role may do this (D48), and the new variation is **hidden from sale until the owner prices it** (D52). | No quick-create path exists; inward accepts any `qty > 0` (`src-tauri/src/commands/purchases.rs:334-353`). |
+| D17 | What if a vendor bills a quantity that is not a whole sheet? | Reject posting and retain the draft until quantity or bill is corrected (U7). Any signed-in role may quick-create an odd size with a missing catalogue price; it is visible at POS (U11). | No variation quick-create path exists. |
 | D18 | How do vendors bill? | In **mixed units**: pieces, square feet, or dimensions in in / ft / cm / m. Inward therefore has **three entry modes**, remembered **per vendor in a database table** (`vendor_inward_prefs`). | `InwardLine.unit_type` is one of three fixed strings (`src-tauri/src/commands/purchases.rs:147`, validated `:344`). |
 
 ### 2.4 Paint and the rest of the catalogue
@@ -213,7 +218,7 @@ given. "Code today" is the verified current behaviour, so a reader can see the d
 | D27 | What happens when the cashier picks an item that has variations? | A **pop-up of cards**. Each card shows variation name, unit and stock. | `handleItemPick` adds a flat item row (`src/pos/sales/useSaleDraft.ts:337-396`). |
 | D28 | When is a price shown on the card? | **Only when it is a per-variation price.** Not when the price comes from the group or the axis. | n/a |
 | D29 | What happens to an out-of-stock card? | It is **greyed out and cannot be added**, consistent with the existing negative-stock guard. | Negative stock is blocked by the `stock_movements_ai` trigger (`schema_final.sql:460-463`). |
-| D30 | Who may edit a price at the counter? | **The cashier may.** Price editing is **log-only**: **no floor block, no warning, no approval step.** | Owner-only on final bills (`src/pos/sales/Cart.tsx:48`); `Cart.tsx:128` is where the rate `MoneyInput` lives. |
+| D30 | Who may edit a price at the counter? | **Owner or cashier; explicit zero is owner-only.** No floor, warning or approval step for a permitted price. Audit saved changes. | The final-bill `MoneyInput` is locked for non-owners (`src/pos/sales/Cart.tsx`, `priceLocked`). |
 | D31 | What is recorded when a price is edited? | **Original price vs edited price, the user and the time, on the sale line**, reviewable by the owner. | No price-audit table or column exists anywhere. |
 | D32 | How do reports aggregate? | **Group total by default, with a drill-down to variations.** | `stock_groups_query` rolls up by brand or category (`src-tauri/src/commands/reports.rs:174-190`); the UI calls it "By group" (`src/pos/salesReport/StockReport.tsx:142`). |
 
@@ -226,21 +231,21 @@ given. "Code today" is the verified current behaviour, so a reader can see the d
 | D35 | What is on the bill header? | **Bill discount**, **freight in its own column**, and **tax as a plain amount**. GST is handled outside the app, so **no GST** here. | `purchases` already has `subtotal_paise`, `discount_paise`, `tax_paise`, `total_paise`, `paid_paise`, `balance_paise` (`schema_final.sql:490-495`) but only `total_paise` is written (`purchases.rs:413`). |
 | D36 | What does "paid now" do? | It **writes a vendor payment row**, and it requires a **vendor** and a **validated amount/tender**. Paid-now is available only at the owner's financial completion (D58). | `vendor_payments` exists (`schema_final.sql:538-548`) but `vendor_ledger.rs:213` always writes `purchase_id = NULL`. |
 | D37 | Who computes the grand total? | **The server.** | The server computes `total` today (`purchases.rs:400`), but there is no freight and no real discount. |
-| D38 | What bill statuses exist? | **States are `received` (physically received, awaiting costing), `finalized` (financially complete) and `cancelled`.** A purchase for paid goods may never sit in a financially finalized state with a silently zeroed payable (free/opening classification pending U9). | CHECK allows `open`, `finalized`, `cancelled` (`schema_final.sql:496-497`); the insert never sets a status, so every bill is `open` today (`purchases.rs:412-417`) and nothing anywhere reads `purchases.status`. `received` replaces `open`. |
+| D38 | What bill statuses exist? | **States are `received` (physically received, awaiting costing), `finalized` (financially complete) and `cancelled`.** A purchase for paid goods may never sit in a financially finalized state with a silently zeroed payable; free goods and opening stock are separate receipt classifications (U9, decided — §8.5). | CHECK allows `open`, `finalized`, `cancelled` (`schema_final.sql:496-497`); the insert never sets a status, so every bill is `open` today (`purchases.rs:412-417`) and nothing anywhere reads `purchases.status`. `received` replaces `open`. |
 | D39 | What is a void? | **Owner-only, mandatory reason.** It reverses stock and is **excluded from vendor outstanding**. | No void path exists for purchases. |
 | D40 | What can be edited on a bill header? | **Owner-only:** bill number, bill date, notes. | Bill number and date are written at insert (`purchases.rs:413-416`); there is no edit command. |
 | D41 | How are wrong lines fixed? | **Void and re-enter.** No line-level edit. | No line edit exists. |
 | D42 | How many locations per bill? | **One.** | Lines carry their own `location_id` (`purchases.rs:151`) and the header takes the first line's (`purchases.rs:367`). |
 | D43 | Is there a "similar bill" matcher? | **No.** | None exists. |
-| D44 | May a stocker do inward? | **Yes**, with **cost and MRP forced to 0 by the server**. | `cmd_create_inward` is **cashier**-level (`commands.toml:141`); MRP on an inward already requires owner (`purchases.rs:551-553`); cost is not gated at all today. |
+| D44 | May a stocker do inward? | **Yes**, for physical receipt only. No cost, MRP, payable or payment in that operation. | `cmd_create_inward` is **cashier**-level (`commands.toml:141`). |
 | D45 | May a cashier see the last cost? | **No.** `cmd_last_cost` **stays owner-only**. | It already is (`commands.toml:142`, `src-tauri/src/security/acl_generated.rs:124`). |
 | D46 | Who may set group, axis and variation prices and costs? | **Owner only.** Building the catalogue is open to any signed-in role (D48); **pricing it is not**. | `create_item` / `update_item` are stocker-level in the ACL but require owner when a price or cost is non-zero (`items.rs:361-365`, `:490-497`). |
 | D47 | How is MRP entered at inward? | **Per piece or per square foot, owner-only, routed through the resolver.** | MRP is a flat paise figure on the line (`purchases.rs:157`) and it is written straight onto the item (`purchases.rs:427-432`). |
-| D48 | Who may build the catalogue — create groups, axes and variations? | **Any signed-in role, including stocker** — but **always at zero price**. A stocker creates the product line and its variations; the owner sets the prices afterwards. | `create_item` and `update_item` are stocker-level in the ACL (`commands.toml:82-83`) and require owner when a price or cost is non-zero (`items.rs:361-365`, `:490-497`), so the zero-price rule already exists in the code. One gap: today they allow **Owner and Stocker only** (`items.rs:353`, `:489`), so a cashier cannot quick-create a variation at inward — D48 requires the role gate on the new variation command to include cashier while keeping its price fields owner-only. |
-| D49 | What may a stocker or cashier never do? | **Set any price or cost. Archive anything.** Archiving is owner-only. | `archive_item` is already an owner-only frontend op (`src/lib/security/acl.ts:31`); the price and cost gates are in the item commands (`items.rs:361-365`, `:490-497`). |
+| D48 | Who may build the catalogue — create groups, axes and variations? | **Any signed-in role.** Only the owner supplies price or cost fields. | The current item form sends zero for a new stocker-created item (`src/domain/items/ItemForm.tsx`). The redesign must preserve missing separately. |
+| D49 | What may a stocker or cashier never do? | **Set a catalogue price or cost, or archive anything.** Cashier sale-line pricing is a separate capability (§9.2). | `archive_item` is an owner-only frontend operation (`src/lib/security/acl.ts`). |
 | D50 | What does a cashier never see? | **Cost, margin and vendor prices.** Not in a list, not in a report, not in a price field. | `strip_sensitive_for_role` zeroes `cost_paise` for cashier and stocker (`items.rs:53-64`); no margin or vendor-price projection exists today. |
 | D51 | Which reports may a cashier keep? | **Sales reports only.** All financial and cost reports are **owner-only**: margins, cost, valuation, vendor outstanding, the price-edit log and void history. | `cmd_stock_report`, `cmd_stock_group_summary`, `cmd_sales_breakdown` and `cmd_top_items_sold` are all **cashier**-level today (`commands.toml:156-158`, `:163`), and the nav gates the report pages to owner (`src/shell/access.ts:25-27`) — so the pages are already owner-only while the commands behind them are not. This decision closes that gap. |
-| D52 | What happens to a variation that has no price yet? | It is **hidden from sale in the POS** until the owner prices it, and the owner gets a **"needs price" list**. | No such list exists today. |
+| D52 | What happens to a variation that has no price yet? | **It is visible in the POS, and the counter supplies the price.** A variation with no catalogue price (**missing price**) is a normal state, not a defect: the POS shows it and requires an **explicitly entered price before the sale can be saved**. An **explicit zero** catalogue price is a different state, and a zero-rate sale line is **owner-only**. The two are distinct (U11, §9.1). | The pick-time toast refuses a zero-priced pick (`src/pos/sales/useSaleDraft.ts:373-378`), and there is no separate missing-price state today. |
 | D53 | May a future "manager" role be added later? | **Deferred — no free manager role. This is not a redesign and does not claim to be free.** Adding a role requires a DB role CHECK change, frontend role maps/projections/gates re-examination (§14.5). | The role enum is a four-value ordered ladder (`src-tauri/src/security/roles.rs:14-23`), the ACL is one table keyed by command name (`commands.toml`, mirrored into `acl_generated.rs` by `src-tauri/build.rs:18-70`), and the drift test compares the two (`ipc_auth.rs:1400`). |
 
 ### 2.8 Data, rollout and workflow
@@ -249,9 +254,9 @@ given. "Code today" is the verified current behaviour, so a reader can see the d
 |---|---|---|---|
 | D54 | Is there production data? | **No — greenfield.** | — |
 | D55 | How is the schema changed? | **Rewrite `schema_final.sql` in place**; delete the entire M-INLINE chain, `migrate_text_timestamps_to_ms` and `run_inline_migrations`; delete the N-section rebuild blocks. | M-INLINE chain: `src-tauri/src/db/mod.rs:272-1789`; `migrate_text_timestamps_to_ms` at `:1855`; N-section at `schema_final.sql:1065-1299`. |
-| D56 | How is the schema marked? | Replace `_schema_final_applied` with **`_schema_meta(schema_id='schema_final/v2')`**; `has_final_schema` must verify the marker and **fail closed with a message telling the developer to delete the dev DB**. | Marker created at `db/mod.rs:231`, checked by `has_final_schema` at `:1824-1831`; `SCHEMA_ID_CURRENT` is `"schema_final/v1"` at `:27`; the current refusal message is generic (`:41-45`). |
+| D56 | How is the schema marked? | Compatibility uses **`_schema_meta.schema_id = 'schema_final/v2'`** and **`PRAGMA user_version = 2`**. App release versions are diagnostic only. Unsupported databases are refused and preserved (§11.4). | `src-tauri/src/db/mod.rs`, `src-tauri/src/db/schema_final.sql` |
 | D57 | What happens to old databases and backups? | **Refused.** | Backups already carry and check `schema_id` (`src-tauri/src/backup_v2/format.rs:75`, `src-tauri/src/commands/backup.rs:334`, `:774`, `:836`), so bumping the constant refuses them automatically. |
-| D58 | Receipt and costing order | **RECEIVE FIRST, OWNER COSTS LATER.** A stocker physically receives goods and posts stock; the owner completes the financial cost and payment afterwards, as a separate operation. There is **no silent zeroing of paid goods** — a bill for paid goods cannot be financially finalized until its costs and payable are real (free/opening classification pending U9). | Today one transaction does both (`purchases.rs:467` inserts the header, `:477` the lines, `:487`/`:548` the stock movements, and `total` is computed from the lines at `:454`). |
+| D58 | Receipt and costing order | **RECEIVE FIRST, OWNER COSTS LATER.** A stocker physically receives goods and posts stock; the owner completes the financial cost and payment afterwards, as a separate operation. There is **no silent zeroing of paid goods** — a bill for paid goods cannot be financially finalized until its costs and payable are real (free goods and opening stock are separate classifications — U9, decided). | Today one transaction does both (`purchases.rs:467` inserts the header, `:477` the lines, `:487`/`:548` the stock movements, and `total` is computed from the lines at `:454`). |
 | D59 | How may the cashier edit a price for a measured item? | **Either a per-sheet price or a per-square-foot rate**, each **clearly labelled**. The other form converts, and the **exact total previews** before the edit is saved. | Today one rate field (`Cart.tsx:128`). |
 | D60 | What does a finished document keep? | An **immutable snapshot**: entered quantity and unit, basis quantity, the conversion measure and unit labels in force, the rate in milli-paise, and the gross/net/refund totals and discounts. History, receipts and reports read the **stored** totals. | Lines store qty, price and unit only (`schema_final.sql:612`); totals are recomputed on read (`reports.rs:894`). |
 | D61 | What is the stock unit versus the sell unit? | **Separate concepts.** The **stock/basis unit** is what stock is held in and what the rate is per; the **entry/sell unit** is what the operator types; `measure` relates them. No area is multiplied twice, and the per-sheet cache is **display-only**. | One `sell_unit_id` serves both roles today (`purchases.rs:415-419`). |
@@ -327,7 +332,7 @@ A group is a product line. It owns:
 | `price_basis` | One of `per_unit`, `sqft`, `metre`, `kg`. Decides what the rate is *per*. |
 | `whole_units_only` | When set, a sale or return quantity must be a whole multiple of the sell unit. Set for plywood (whole sheets) and for paint (whole cans). |
 | `retail_rate_milli`, `cost_rate_milli` | The group-level default rate, in milli-paise per basis unit. |
-| `is_active` | Archive flag. Archiving a group does **not** stop its remaining stock from selling (D26). **Owner only** (D49). |
+| `is_active` | Archive flag. Owner only. Archived groups and variations can sell through remaining stock but cannot receive new stock (U6). |
 
 **`min_stock` is entered in sell units and compared in basis units (O5, decided).** The
 variation's `min_stock` column stores the threshold in the group's sell unit — for plywood, in
@@ -353,13 +358,12 @@ value carries its own square-foot rate, and the size values carry none (D15).
 group default or a variation override (D7). This is deliberate: cost is a buying fact about a
 specific article, while a thickness rate is a price list fact about a product line.
 
-**At most one priced axis per group (minimal constraint, proposed but not yet owner-confirmed —
-§16.3 U5).** Resolution order (D7) has no defined answer for two axes that both carry rates,
-and an ambiguous price is worse than a rejected one. The minimal rule: a group may have **at
-most one** axis whose values carry a retail rate; adding a rate to a second priced axis is
-rejected. Paint has no priced axis (the rate is per variation); plywood has one (Thickness).
-The alternative — rank axes and take the first priced one — is more flexible and is recorded as
-the alternative in §16.3.
+**At most one priced axis per group (DECIDED — U5).** Resolution order (D7) has no defined answer
+for two axes that both carry rates, and an ambiguous price is worse than a rejected one. The
+rule: a group may have **at most one** axis whose values carry a retail rate; adding a rate to
+a second priced axis is rejected. Paint has no priced axis (the rate is per variation); plywood
+has one (Thickness). The alternative — rank axes and take the first priced one — was **not
+adopted**; it stays recorded here only so a future reader knows the option existed.
 
 ### 3.4 Variation
 
@@ -513,7 +517,7 @@ in `src-tauri/src/lib.rs` and once in `commands.toml`.
 | volume | `L` | `ml` (0.001), `L` (1) |
 | mass | `kg` | `g` (0.001), `kg` (1) |
 | count | `pc` | `pc` (1) |
-| packaging | — (none) | `Carton`, `Roll`, `Sack`, `Piece`, `Box`, `Bundle` — all `is_purchase_packaging = 1`, `is_sellable = 0`, `base_code` and `factor_to_base` **NULL** |
+| packaging | — (none) | `carton`, `roll`, `sack`, `piece`, `box`, `bundle` — all `is_purchase_packaging = 1`, `is_sellable = 0`, `base_code` and `factor_to_base` **NULL** |
 
 Packaging rows have **no base and no factor**: a carton is a container, not a quantity. Their
 seed therefore differs from the dimensional rows — `dimension_class` is `count` and
@@ -579,11 +583,11 @@ axis value that is not in the preset list, and the preset list itself is editabl
 
 ### 5.1 The rate unit
 
-Every rate, on every group, axis value, variation override and cached price, is stored in
-**milli-paise per basis unit**. One unit for all bases (D8).
+Catalogue rates use **milli-paise per basis unit**. A price snapshot uses milli-paise in its
+recorded rate mode. The item display caches are in **paise**, not milli-paise (D8, D9).
 
-Why a thousandth of a paise: a square-foot rate of ₹60.005 per square foot is 600.05 paise, and
-a square-foot rate of ₹60.0049 is 600.049 paise. A per-square-foot rate that cannot be written
+Why a thousandth of a paise: ₹60.005 per square foot is 6,000.5 paise, and
+₹60.0049 per square foot is 6,000.49 paise. A per-square-foot rate that cannot be written
 down exactly is a rate that cannot be multiplied by an area without a rounding decision at every
 step. Storing the rate in milli-paise lets the **rate** be exact and pushes **one** rounding to
 the line boundary.
@@ -602,13 +606,13 @@ pub struct ResolvedRate {
     pub source: RateSource,
 }
 
-pub fn resolve_rate(
+pub fn resolve_optional_rate(
     basis: PriceBasis,
-    group_rate_milli: i64,
+    group_rate_milli: Option<i64>,
     axis_rate_milli: Option<i64>,
     variation_rate_milli: Option<i64>,
     measure: Option<f64>,
-) -> AppResult<ResolvedRate>;
+) -> AppResult<Option<ResolvedRate>>;
 
 /// Mode-aware line pricing — SEPARATE from resolve_rate. resolve_rate picks the
 /// catalogue rate by basis; price_line applies the snapshot's rate_basis mode.
@@ -629,11 +633,16 @@ and genuinely custom (non-catalogue, non-counter) lines must likewise set an exp
 path uses the shared `price_line` arithmetic module, not the catalogue `resolve_rate`, and does
 not re-resolve against the catalogue.
 
+Keep the explicit `PriceBasis` in optional cost resolution so a missing measured factor is
+rejected even when cost is unknown. Use `has_catalogue_rate` and `cost_known` in projections
+(redact cost for non-owners); never infer availability from cache truthiness.
+
 Resolution order (D7), applied to the **retail** rate:
 
 1. `variation_rate_milli` — the variation's own override. Source `Variation`.
 2. `axis_rate_milli` — the axis value's rate, **retail only**. Source `Axis`.
-3. `group_rate_milli` — the group default. Source `Group`.
+3. `group_rate_milli` — the group default. Source `Group`. If no applicable rate exists,
+   return missing, not zero.
 
 The **cost** rate resolves with the axis step skipped, because cost is never on an axis (D7):
 variation override, else group default. The resolver's single `axis_rate_milli` parameter is
@@ -745,8 +754,8 @@ reaches.
 |---|---|---|---|
 | Rust `line_value` | `src-tauri/src/commands/sales/helpers.rs:196-199` | `round(qty × price)` then subtract the line discount | Branch on the line's stored `rate_basis`: `round(basis_qty × basis_rate_milli / 1000)` or `round(piece_qty × piece_rate_milli / 1000)`, then subtract the line discount |
 | Rust `cmd_preview_cart_total` | `helpers.rs:240-255` | Recomputes `round(qty × price)` per line for the preview | Same rule, so the preview cannot drift from the saved bill |
-| Rust return path | `src-tauri/src/commands/sales/return_sale.rs:281-283` and `:321` | `round(qty × price)` for the refund cap and the refund total | Same rule; a refund of a measured line must be computed from the retained rate |
-| PDF receipt | `src/pos/print.ts:206` | `Math.max(0, Math.round(it.qty * it.price) - it.line_discount)` | Same rule, in the same order, or the printed total disagrees with the bill |
+| Rust return path | `src-tauri/src/commands/sales/return_sale.rs`, `load_refund_lines`, `create_sale_return` | Allocates bill discount by prefix difference and applies a cumulative cap | Preserve the behavior using original stored net and return snapshots (§9.4) |
+| PDF receipt | `src/pos/print.ts:206` | Recomputes a line value | Read stored sale and return totals for posted documents |
 
 **Additional sites the same rule reaches, which the frozen list did not name.** These were found
 while reading the code and must be in the same change or the arithmetic will drift between
@@ -757,7 +766,7 @@ surfaces:
 | Frontend cart mirror | `src/lib/cartMath.ts:27-34` | `computeLineValue` mirrors `line_value` today. It stays a mirror, but it has to mirror the *new* rule. |
 | Thermal receipt | `src/pos/sales/printReceipt.ts:76` | Uses `computeLineValue`, so it follows the mirror. |
 | Thermal receipt, return lines | `src/pos/sales/printReceipt.ts:239` | `Math.round(it.qty * it.refund_paise)` — a separate expression of the same formula. |
-| Return cap helper | `src/pos/sales/refundable.ts:16-17` | `netUnitRate` floors the per-unit rate (`Math.floor(lineValue / qty)`). A floor on a measured rate loses up to a paisa per unit and must not be reused for measured lines. |
+| Return cap helper | `src/pos/sales/refundable.ts`, `refundQuote` | Already mirrors cumulative entitlement using `refund_net_paise` and `refunded_paise` when available. Keep the preview aligned with the snapshot-based server cap. |
 | Sale detail / return detail pages | `src/pos/sales/SaleDetailPage.tsx:259`, `src/pos/sales/ReturnDetailPage.tsx:151`, `src/pos/sales/ReturnPage.tsx:140`, `:476` | All read through `computeLineValue`. |
 
 ### 5.5 Where the cache is written, and where it is not
@@ -767,10 +776,8 @@ surfaces:
 `create_item` (`src-tauri/src/commands/items.rs:646`), `update_item` (`:715-719`) and the inward
 MRP write (`src-tauri/src/commands/purchases.rs:427-432`). All three become resolver calls.
 
-The cache is used for display and for labels. It is **not** used to compute a line total
-(section 5.3) and it is **not** used for valuation, which branches on the price basis (§10.2) —
-except where the basis **is** the sell unit (`per_basis` with basis == sell unit), where the
-cache quantity and the basis quantity are the same and valuation from the cache coincides.
+The cache is for display and labels only. Do not use it for line totals or valuation.
+Keep missing separate from explicit zero; a display default is not a pricing input.
 
 **Cache recomputation is one transaction.** When a group rate, an axis-value rate or a variation
 override changes, **every affected variation's cache is recomputed in the same transaction** as
@@ -785,7 +792,8 @@ One consequence has to be handled explicitly: `stock_health_summary` values stoc
 per-unit group, `total_qty` is pieces and the cache is per piece — fine. For a measured group,
 `total_qty` is square feet and the cache is **per sheet** — so the valuation is wrong by the
 sheet factor. Valuation therefore **branches on the price basis** (O3, decided; §10.2): a
-measured group is valued from its basis-unit rate, a per-unit group from the cache. This is
+measured group is valued using its basis quantity and rate, a per-unit group using its piece
+quantity and per-unit rate. This is
 risk R7 and it is a required change, not an optional one.
 
 **Every `qty × cache` expression site must be found and classified.** The same
@@ -813,7 +821,7 @@ Every price a cashier changes on a sale line is recorded. The record holds the o
 the edited price, the user and the time, and it is attached to the sale line so the owner can
 review it.
 
-This trail is the **only** control on price editing (section 9.2): there is no floor, no warning
+For permitted prices (§9.1), this trail is the **only** control on price editing: there is no floor, no warning
 and no approval step, so the log is what makes the change attributable and therefore
 reviewable.
 
@@ -829,11 +837,11 @@ CREATE TABLE sale_price_edits (
   basis_qty               REAL    NOT NULL CHECK(basis_qty > 0),
   measure                 REAL,                       -- NULL for per-unit
   measure_unit_label      TEXT,
-  before_rate_milli       INTEGER NOT NULL CHECK(before_rate_milli >= 0),
-  before_rate_basis       TEXT    NOT NULL CHECK(before_rate_basis IN ('per_piece','per_basis')),
+  before_rate_milli       INTEGER CHECK(before_rate_milli >= 0),
+  before_rate_basis       TEXT    CHECK(before_rate_basis IN ('per_piece','per_basis')),
   after_rate_milli        INTEGER NOT NULL CHECK(after_rate_milli >= 0),
   after_rate_basis        TEXT    NOT NULL CHECK(after_rate_basis IN ('per_piece','per_basis')),
-  before_total_paise      INTEGER NOT NULL,
+  before_total_paise      INTEGER,
   after_total_paise       INTEGER NOT NULL,
   edited_by               INTEGER REFERENCES users(id) ON DELETE NO ACTION,
   edited_at               INTEGER NOT NULL
@@ -853,21 +861,22 @@ The alternative — three columns on `sale_items` — was rejected because it re
 auditable.
 
 **The audit write is atomic with the sale.** For an **edited** line, the server resolves the
-before-rate from the catalogue (or from the previous edit), then writes the sale line and its
+before-rate from the price offered on the line (or from the previous saved edit), then writes the sale line and its
 `sale_price_edits` row **in the same transaction**, with the before/after **milli-paise**
 values, the mode, the measure snapshot, the actor and the time. A price-edit row without its
-sale cannot exist; a sale whose line was edited and lacks its row cannot exist. **Every later
-sale edit** (the edit path for an already-saved bill) writes another row in the same
-transaction as the edit.
+sale cannot exist; a posted sale whose line was edited and lacks its row cannot exist.
+Append-only audit rows reference the sealed final snapshots, not the replaceable provisional
+line IDs. If no before-price existed, leave the before-rate, mode and total
+`NULL`; do not fabricate a zero before-price.
 
 "Every edit" means every **committed saved change** — it does not mean every keystroke in the
-price field. That reading — **committed saved change, not keystroke** — is this document's
-**proposal**, conditional on **U8** (§16.3); it is not decided and not presented as approved.
+price field. **DECIDED (U8): committed saved change, not keystroke.** One row per saved edit,
+with milli before/after, the mode and the measure snapshot.
 
 **Append-only, no cascade.** `sale_price_edits` has **no `ON DELETE CASCADE`** from `sales` or
-`sale_items` in the audit-meaning sense: deleting a sale — which this design never does — would
+`sale_items` in the audit-meaning sense: deleting a posted sale — which this design forbids — would
 destroy the audit. The foreign keys exist for integrity and are `ON DELETE RESTRICT` in effect
-(because the sale is never deleted), so the trail outlives any later catalogue change and any
+(for the sealed sale), so the trail outlives any later catalogue change and any
 later price. The trail is append-only by convention and by review; no command updates or
 deletes a row in it.
 
@@ -875,14 +884,20 @@ deletes a row in it.
 
 A finalized sale, purchase or return keeps a **snapshot** of what was true when it was made:
 
+Only `sales.status = 'final'` is a posted, returnable sale. `held`, `quotation` and `fbill`
+remain provisional, not sealed by the final-sale guards. In particular, the provisional
+FBill edit in `src-tauri/src/commands/sales/edit.rs` deletes and reinserts lines; B4 must
+adapt its fields without banning that operation.
+
 | Snapshot field | Meaning |
 |---|---|
 | `entered_qty`, `entered_unit_id` (+ entered unit code/label) | exactly what the operator typed, in the unit they typed it in |
 | `basis_unit_id` (+ basis unit code/label), `basis_qty`, `piece_qty` | the basis unit FK and the quantity in basis units and the piece count at commit time |
 | `measure`, measure unit label | the conversion measure and unit labels in force on that day |
-| `rate_milli_paise`, `rate_basis` (`per_piece` / `per_basis`), `rate_source` | the authoritative rate and its mode, with where it came from (variation, axis, group, `counter_edit`, `formula`, or `custom` — always explicit and truthful, never defaulted to `group`) |
-| `gross_paise`, `line_discount_paise`, `net_paise` | the computed totals as committed. A **refund is not on this line** — it lives on `sale_return_lines` with its own snapshot (`entered_qty`, `entered_unit_id` FK + code/label, `basis_unit_id` FK + code/label, basis/piece qty, measure, the original milli-paise rate and mode, and the actual refund total). |
-| bill discount | as committed |
+| `rate_milli_paise`, `rate_basis` (`per_piece` / `per_basis`), `rate_source` | the authoritative rate, mode and source. Applying a higher customer reference uses `counter_edit` with separate history provenance (§9.6), not a catalogue source. |
+| `cost_rate_milli` (nullable), `cost_basis` | the **cost known at commit time**, in the same milli-paise unit and the same one-rounding rule as every other rate (§5.2). **`NULL` means the cost is unknown** — never zero (U1, decided): goods sold before the owner costed them carry an unknown cost, and **later costing never rewrites this snapshot** (§8.5). A cost of **zero** is a real cost (`0` with `cost_basis` set) — the shape free goods carry (U9, decided) — and is not the same thing as `NULL` |
+| `gross_paise`, `line_discount_paise`, `net_paise` | the computed totals as committed. A **refund is not on this line** — it lives on `sale_return_lines` with its own quantity, unit, measure, original rate/mode/source and actual refund total. |
+| bill discount and allocated line share | Store the committed bill discount and preserve each line’s allocated share for its original refundable net (§9.4). |
 
 The physical receipt's snapshot is written **at receipt, before any owner costing**, and is
 **immutable afterwards**: owner completion adds only the economics columns (cost rates, payable,
@@ -892,9 +907,8 @@ completion unchanged, which is how the shop can prove what arrived on the day it
 **History, receipts and reports read the stored totals.** Nothing re-resolves a historical line
 against the current catalogue: a later price change, a later axis change, a later unit change
 must not alter what an old bill shows. A **refund is computed from the stored snapshot**, never
-from the current rate — the refund cap and the refund total (`return_sale.rs:281-283`, `:321`)
-read the line's stored milli-paise rate and the quantity already returned, so a price changed
-after the sale cannot change what the shop owes the customer.
+from the current rate. The cap uses the original stored net and previously returned quantities
+and amounts (§9.4), so a later price change cannot change what the shop owes the customer.
 
 ---
 
@@ -972,8 +986,8 @@ Stock is booked in **square feet** (D13). Receiving 50 sheets of 8x4 ft:
 The UI shows both forms: **"50 pcs = 1600 sqft"** — the derived piece count next to the stored
 square footage, exactly as the owner specified.
 
-A stock adjust is how partial damage is handled (D16): square footage is adjusted down by
-the damaged area — **who may adjust is conditional on U6** (not decided as “the owner adjusts”).
+A stock adjust is how partial damage is handled (D16): **only the owner** may adjust the
+square footage down by the damaged area, with a **non-blank reason** (U6).
 No sale, return or inward ever creates a fraction of a sheet.
 
 ### 6.4 Dimension matching (D14)
@@ -1093,9 +1107,8 @@ either way.
 2. **Financial completion** — the owner enters the cost rates, the economics and any payment,
    moving the bill to `finalized`.
 
-There is **no silent zeroing of paid goods**: a bill for paid goods cannot be financially finalized
-until its costs and payable are real (§16.3 U1 — the
-goods-sold-before-costing policy is an open business decision this document does not invent).
+There is **no silent zeroing of paid goods**: a purchase cannot be finalized until its costs
+and payable are complete. Stock may sell before costing (U1; §8.5).
 
 ### 8.1 Three entry modes (D18)
 
@@ -1135,16 +1148,30 @@ it (D17's sqft rejection is the measured case above). A group with the flag off 
 item, a weighed item) accepts any quantity its unit's precision allows.
 
 **Inward rejects a non-conforming line.** In `sqft` mode, a bill of 1 610 square feet against an
-8x4 ft variation (32.000 square feet per sheet) is refused: 1 610 ÷ 32 = 50.3125, not whole. The
-operator **re-enters the line in pieces**. This is the owner's chosen behaviour — reject, do not
-round, and do not silently truncate the vendor's bill.
+8x4 ft variation (32.000 square feet per sheet) is refused: 1 610 ÷ 32 = 50.3125, not whole.
+
+**What the operator must do before posting (U7, decided).** The line is **not postable** until
+the mismatch is **corrected**:
+
+- **Correct the quantity or vendor bill first.** Re-entering a verified quantity in pieces
+  is not permission to ignore a mismatch on the vendor bill.
+- **The draft is retained.** A rejected line does **not** discard the operator's work. The
+  inward draft keeps the entered quantity, the entered unit, the vendor, the bill number and
+  every other field, and the operator returns to the **same draft** to make the correction. A
+  rejection never silently empties the form and never silently drops a line.
+- **Nothing is rounded.** The vendor's figure is never rounded, truncated or absorbed into the
+  nearest whole number. The measure precision rule handles numerical tolerance only, not a
+  vendor discrepancy.
+
+This is the owner's chosen behaviour — reject, do not round, do not silently truncate the
+vendor's bill, and do not lose the operator's draft while they fix it.
 
 The rejection applies to every entry mode, not only `sqft`:
 
 | Mode | What is rejected | What the operator does |
 |---|---|---|
 | `pieces` | a fractional sheet count (2.5 sheets) | re-enter a whole count |
-| `sqft` | a square-foot total that is not a whole multiple of `measure` (1 610 sqft of 32.000 sqft sheets) | **re-enter in pieces** |
+| `sqft` | a square-foot total that is not a whole multiple of `measure` (1 610 sqft of 32.000 sqft sheets) | correct the quantity or bill before posting; re-enter the verified whole count in pieces where appropriate |
 | `dimensions` | a sheet count that is not whole | re-enter a whole count |
 
 The **quick-create path** (section 8.3) is the escape hatch for a size the shop does not stock:
@@ -1157,30 +1184,36 @@ risk R6.
 ### 8.3 Quick-create for an odd vendor size (D17)
 
 If a vendor sells a size the shop does not stock (a 5x5 ft sheet, say), the operator can create
-the variation inline from the inward screen, **at zero price**. Stocker and cashier may do this.
+the variation inline from the inward screen **without setting a price**. Stocker and cashier may do this.
 
 - The new variation gets its SKU and barcode from the existing sequence rules.
-- It is created with **`is_unpriced = 1` and an explicit `retail_rate_override_milli = 0`** —
-  not merely a NULL override. A NULL override would inherit the group or axis rate and expose
-  the variation at a price nobody chose; the explicit zero plus the marker is what keeps it
-  hidden (§8.3, D52). The commands (`create_variation`, the inward quick-create) **require**
-  the explicit zero; a quick-create that omits the override is rejected.
-- Its cost is **zero** unless the owner sets one, and a stocker or cashier cannot set a cost
-  (D44, D46).
+- It starts with a **missing catalogue price**, distinct from an explicit zero and from an
+  inherited rate. The stocker or cashier supplies no price or cost (D44, D46).
+- Unknown cost stays unknown, not zero.
 - Its `measure` comes from the entered dimensions, rounded to 3 decimals, and is computed
   **only here** — never on a match (§6.4).
 
-A zero-priced variation is **hidden from sale in the POS** until the owner prices it (O6,
-decided). It does not appear in the pop-up at all — it is not greyed out, because greyed out
-would still invite the cashier to ask about it. The existing pick-time rule that blocks an
-unpriced item (`src/pos/sales/useSaleDraft.ts:340-345`) covers the case of a variation priced
-after the fact, and the pop-up must keep it.
+**A variation with a missing price is visible in the POS and the counter supplies the price
+(U11, decided).** It appears in the pop-up like any other variation. When it is added to the
+cart, the line carries a visible **"enter price"** prompt, and the bill **cannot be saved** until
+a price is entered. A **cashier's** entered price must be **positive**; only the **owner** may
+enter an explicit **zero** price (§9.1). This supersedes the earlier rule that hid a
+zero-priced variation from the POS and the earlier server-side rejection of a sale line for an
+`is_unpriced` variation.
 
-The owner needs to notice work waiting, so there is a **"needs price" list** (D52): every
-variation whose effective price is zero, grouped by its group, ordered by when it was created.
-A stocker who quick-creates an odd size at zero price can finish the inward immediately and
-still leave a visible, owned task for the owner instead of a silent catalogue hole. The list is
-owner-only (§14).
+**The owner's "needs price" list is a worklist, not a gate.** It lists variations with a
+quick-create pending marker or no resolved catalogue rate, grouped by group and ordered by
+creation time. A stocker can finish the inward; a cashier or owner can sell at a
+counter-entered price. No owner sale approval is required (§9.1).
+
+**B2 catalogue price application** (`src-tauri/src/commands/item_groups.rs`, `store_group`,
+`store_axis_value`, `store_variation`, `cmd_list_needs_price`): applying a concrete retail
+rate at group level clears pending markers across that group. Applying one to an axis value
+clears markers only on its member variations. Explicit zero is concrete; clearing a group
+or axis rate with `null` does not clear markers. On a variation, explicitly setting the
+retail override to `null` clears its marker and opts into inheritance. If no inherited rate
+resolves, the variation still appears on the worklist. These are owner catalogue operations,
+not permission checks on counter-entered prices.
 
 ### 8.4 Cost entry (D33, D34)
 
@@ -1224,11 +1257,24 @@ bill sits at the `open` default and nothing anywhere reads it).
 **Zero payable, qualified.** "No zero-payable finalized purchase" means **no silent zeroing of
 paid goods**: a bill for goods that cost money may not be finalized with a zero payable by
 omission or by overwriting an existing cost. It does **not** mean every finalized payable must
-be non-zero. **Free goods and opening stock** are a separate classification — whether they are
-finalized at zero, held in a distinct state, or excluded from payables entirely is **pending
-owner classification (§16.3 U9)** and is not decided by this document. Until then, no command
-may finalize a bill at zero for goods that have a cost, and no path may treat a free-goods bill
-as an ordinary purchase.
+be non-zero. **Free goods and opening stock are their own receipt classifications** (U9,
+decided — §8.5a), so those receipts are not purchases silently priced at zero.
+
+### 8.5a The three receipt classifications (U9, decided)
+
+Every inward record carries one `receipt_kind`, separate from lifecycle status. The kind
+determines which economics the owner must complete:
+
+| Classification | What it means | Cost the owner completes | Payable |
+|---|---|---|---|
+| `purchase` | Ordinary goods bought from a vendor | **Complete.** Every line has an owner-entered cost before the bill may be finalized. | Actual bill economics, never a silent zero from missing costing. |
+| `free` | Goods received free of charge | **True zero.** Every line's cost is genuinely `0`. | No vendor payable. |
+| `opening` | Stock the shop already had when the books started | **Owner value, or explicitly unknown.** The owner enters a value per line, or marks the line's cost explicitly unknown. | No vendor payable. |
+
+**"Explicitly unknown" is a value, not an absence.** An opening-stock line whose cost the owner
+declines to state is recorded as **unknown** — the same `NULL`-means-unknown shape as an
+uncosted sale line (§5.8) — and **not** as zero. A zero cost and an unknown cost are different
+facts and the schema keeps them different (§11.3).
 
 **Owner completion does not repost stock.** When the owner finalizes a `received` bill, only the
 financial columns change (line costs, economics, payable, payment rows). The stock movements
@@ -1237,25 +1283,63 @@ and a zeroing pass would be the silent cost wipe D58 forbids. **An existing cost
 payable is never silently zeroed**: a correction to an already-finalized bill is a void and a
 re-entry (§8.7), not an in-place zeroing.
 
-**Received-but-not-costed goods and sale — mechanism, not a rule.** A `received` bill has stock
-on the shelf, so it *can* be sold. Whether it *may* is **not decided** (§16.3 U1), and the
-difficulty is mechanical, not just policy:
+**Goods sold before they are costed (U1, decided).** A `received` bill has stock on the shelf, so
+it **may be sold**. The rule is decided, not open:
 
-- The sale's snapshot records the **cost known at sale time** (§5.8). If the goods were not
-  yet costed, that snapshot field is **NULL with a status flag** (`cost_known = 0`), not zero —
-  zero would be a cost, and a wrong one.
-- When the owner later completes the costing, the purchase line gains a real cost, but the
-  sale's snapshot does not change. A margin report must therefore choose, retroactively, between
-  **(a)** reading the sale's snapshot cost (NULL → the sale has no margin, ever), and
-  **(b)** joining to the now-finalized purchase line to attribute a cost to a sale that was
-  made before the cost existed. Those give different margins for the same period.
-- Stock itself is mixed: the shelf holds costed and un-costed units of the same variation, and
-  there is no cost-layer tracking in this design, so "which cost did this sale carry" has no
-  exact answer until the owner picks (a) or (b).
+- **The sale is allowed.** Receiving goods and selling them are independent operations; the
+  counter is not blocked by an incomplete bill behind the stock.
+- **The cost snapshot is `NULL` = unknown, never zero.** The sale line records the cost it knew
+  at commit time (§5.8). If the goods were not yet costed, that field is `NULL`. Zero would be
+  a cost, and a wrong one.
+- **Reports show the missing cost.** A margin report over a period containing such sales
+  **shows them as cost-unknown** — the line is present, its revenue counts, and its cost is
+  displayed as unknown rather than silently dropped or silently zeroed.
+- **Later costing never rewrites the sale's recorded margin.** When the owner later completes
+  the costing, the purchase line gains a real cost; the **sale's snapshot does not change** and
+  the sale's recorded margin stays as it was recorded. There is **no retroactive join** from a
+  sale to a later-finalized purchase line, and no re-attribution of cost to a sale that was made
+  before the cost existed. A sale made before its cost existed has **no margin, ever** — and the
+  report says so explicitly rather than hiding the sale or inventing a number.
 
-This spec carries **no default that pretends the problem away**. Excluding un-costed sales from
-margin reports is the least-wrong single choice, but it is a **proposal** (§16.3 U1), and the
-retroactive-report choice must be made explicitly.
+**Mixed stock: determine cost availability from the picked bins.** In the sale write
+transaction, before each deduction, replay the existing signed stock ledger for the picked
+variation and location. Replay forward in movement-ID order, matching the floating-point
+addition order in `stock_movements_ai` (`src-tauri/src/db/schema_final.sql`). The replay must
+match both the stored balance and `last_movement_id`; if it
+does not, the picked bin's cost is unknown.
+
+The latest **exact** running-balance zero is a potential reset for unknown-cost stock. After
+the reset (or from the beginning if there is no reset), a pending or unknown-cost inbound
+source makes the bin's cost unknown. Unknown-cost returns, imports and adjustments can
+reintroduce that condition. A partial withdrawal cannot prove unknown-cost stock was exhausted.
+Do not use an epsilon to infer depletion: a nonzero residue stays conservative. If any
+selected bin has unknown cost, the whole sale line snapshots unknown cost. Unpicked bins
+do not affect the line.
+
+Completion can resolve a source for **future sales only**; prior sale snapshots do not change.
+Even when all picked sources are known, a sale needs the latest finalized, non-cancelled cost
+reference. Header discount, freight and tax stay out of that reference. This is not lot
+costing. Use the existing ledger; defer a schema watermark unless profiling shows a need.
+
+**Integration cases:** Check single-bin and split-bin picks, exact depletion versus a nonzero
+residue, replay mismatch, and unknown inbound sources after depletion. Exercise repeated sale
+rows against the same bin in one transaction and verify rollback leaves neither deductions nor
+sale snapshots. Cover `free` (known zero), `opening` (owner value or explicit unknown), and
+completion that resolves only future sales.
+
+**Current cost and landed cost (U3, decided).** Two rules, both about what the variation's cost
+means:
+
+- **The variation's cost updates to the latest finalized line cost.** When the owner completes
+  the costing of a purchase line, that line's cost rate becomes the variation's current cost.
+  The next sale of that variation snapshots the new cost. The write path is the same one the
+  resolver uses (§5.5): the purchase completion writes the cost source, the resolver recomputes
+  the affected variation's cache in the same transaction.
+- **Header discount, freight and tax are never landed into the unit cost.** The bill's discount,
+  freight and tax stay **header economics** (§8.6). The cost of a line is the cost of the goods
+  in that line, in that line's basis. There is **no landed-cost allocation** in this design: no
+  per-unit share of freight, no per-unit share of tax, no discount amortised into the unit
+  cost.
 
 ### 8.6 Bill economics (D35, D36, D37)
 
@@ -1279,7 +1363,7 @@ of it.
 
 | Action | Who | Effect |
 |---|---|---|
-| **Void** | **Owner only**, with a **mandatory, non-blank reason** | Reverses the stock movements and the payment rows **atomically**: stock, payment and ledger are one transaction, and if the stock reversal would drive a bin negative the **whole void is rejected** — a partial void that leaves stock reversed but the payment standing is not allowed. The bill becomes `cancelled` and is **excluded from vendor outstanding** |
+| **Void** | **Owner only**, with a **mandatory, non-blank reason** | Blocks while payment stands. For an unpaid bill, reverse stock and cancel the bill **atomically**. If stock would go negative, do not change stock, bill or ledger. A cancelled bill is excluded from vendor outstanding. |
 | **Header edit** (bill number, bill date, notes) | **Owner only** | Amends the header and writes a **header history row** — old value, new value, user, time — so an amended bill number can always be traced |
 | **Line fix** | — | **Void and re-enter.** There is no line-level edit, so a wrong line can never leave a half-corrected ledger behind. |
 
@@ -1292,14 +1376,15 @@ replacement bill without tripping the duplicate guard. Today the check exists
 (`purchases.rs:387-398`) but no bill is ever cancelled, so the exclusion has never been
 exercised.
 
-**Paid receipts and void.** Whether a bill that has already been **paid** may be voided — and
-what happens to the money (refund to the vendor, advance against the next bill, or blocked) —
-is an **open business decision** (§16.3 U4), and no disposition is decided by this document.
-The **proposed** default is: **a paid receipt cannot be voided until the payment is first
-reversed by the owner** — blocking is safer than inventing a refund disposition the owner never
-chose, but it is not decided (**conditional on U4**). Separately and **unconditionally**, the
-stock reversal of an *unpaid* void still happens atomically: unpaid stock reversal is not
-conditional on U4.
+**Paid receipts and void (U4, decided).** A bill that has already been **paid** may **not** be
+voided until the owner **explicitly reverses the payment**. Void does not itself reverse payment
+or choose a payment disposition.
+
+- **The void is blocked, not deferred.** The void command refuses a paid bill and says so. The
+  owner first performs an explicit **payment reversal** on that bill, which writes the
+  reversing entry against the vendor payment; only then does the void become available.
+- **An unpaid void reverses stock atomically.** If reversal would drive a bin negative,
+  the whole void fails without changing stock, bill status or ledger.
 
 ### 8.8 Roles at inward (D44, D45, D46, D47, D48, D58)
 
@@ -1350,6 +1435,13 @@ Three ways to pick, and they must not be confused:
 | **Search by variation** (SKU, variation label) | Returns **variations** directly. Picking one adds it to the cart — no pop-up. |
 | **Scan an exact barcode** | Resolves to **one variation** and adds it directly. No pop-up, no group step. |
 
+**Exact scan needs the B2 full item projection.** The cashier `ItemLookup` returned by
+`lookup_item` is intentionally compact; its paise display cache cannot distinguish missing
+from explicit zero and it does not include the measure. Before adding an exact-scan hit to
+the POS cart, load `get_item(id)` or use an equivalent full resolver projection. Use
+`rates.has_catalogue_rate`, the resolved rate and the measure, not cache truthiness
+(`src-tauri/src/commands/items.rs`, `lookup_item`, `get_item`, `row_to_item`).
+
 Picking a group opens the pop-up of cards, in the existing `InlineDialog`
 (`src/components/ui/InlineDialog.tsx`) — no new dialog pattern. The pop-up is **keyboard
 operable**: **ArrowUp/ArrowDown** move between cards, **Home/End** jump to the first/last card,
@@ -1367,9 +1459,10 @@ Each card shows:
 Out-of-stock cards are **greyed out and cannot be added** (D29), which matches the existing
 negative-stock guard (`schema_final.sql:460-463`) instead of fighting it.
 
-A variation whose effective price is zero is **not shown at all** (D52) — it is hidden from
-sale until the owner prices it, and it appears on the owner's "needs price" list instead
-(§8.3).
+A missing catalogue price does not hide a variation in group search, direct search or barcode
+lookup. Show **“Enter price”** for the selected line, even if customer history can suggest a
+rate (§9.6). Only the owner can set or change a catalogue price. A counter entry does not
+change the catalogue or clear the owner’s needs-price worklist (§8.3).
 
 **Inward does not inherit the POS stock rule.** The inward screen must **not** block a
 zero-stock card or a zero-stock variation: receiving goods into an empty bin is the normal
@@ -1378,20 +1471,19 @@ is a POS rule only. **Insufficient whole-sheet stock blocks the POS card** — a
 variation with 1 600 sqft in stock cannot take a 51-sheet (1 632 sqft) sale line, and the card
 says so.
 
-**Sale finalization rejects an unpriced variation regardless of the submitted rate (J).**
-Hiding a zero-priced variation from the POS (§9.1) is a UI rule; the server must independently
-reject a sale line whose variation has `is_unpriced = 1`, **even if the request submits a
-non-zero rate**. Otherwise a stale frontend or a hand-built command could sell an unpriced
-article and the "needs price" list would mean nothing. The owner prices a variation by setting
-its rate **and clearing `is_unpriced`** in the same transaction — a price with the marker still
-set is still unsellable, and a cleared marker with a zero rate is not a price.
+**Save requires explicit price entry when catalogue price is missing (U11).** The server
+rejects a missing entry rather than defaulting it to zero or accepting a suggestion silently.
+A cashier must supply a positive rate; only the owner may sell at an explicit zero rate.
+Enforce this on every finalization path, not just in the picker. Record the entered rate as
+`counter_edit`, with a missing before-price in the audit if no price existed (§5.7).
 
 A group with a single hidden default variation never opens the pop-up — the item is added
 directly, which keeps the simple-item path exactly as fast as it is today.
 
 ### 9.2 Price editing by the cashier (D30, D31, D59)
 
-The cashier may edit a price on a cart line. Price editing is **log-only**:
+The owner and cashier may edit a price on a cart line. Within the role and price-entry rules
+in §9.1, price editing is **log-only**:
 
 - **no floor block** — no minimum rate, no minimum margin, nothing that refuses the edit;
 - **no warning** — no toast, no inline caution, no confirmation step;
@@ -1399,8 +1491,8 @@ The cashier may edit a price on a cart line. Price editing is **log-only**:
 - **every edit is logged** (section 5.7) and the log is reviewable by the owner.
 
 This is a deliberate loosening of today's rule, which locks the rate for non-owner users on
-final bills (`src/pos/sales/Cart.tsx:48`, the `priceLocked` flag). The only control that
-remains is the audit trail: original price, edited price, user, time, on the sale line. The
+final bills (`src/pos/sales/Cart.tsx`, `priceLocked`). For a permitted edit, the audit trail
+records original price, edited price, user and time, on the sale line. The
 owner can therefore see **what** was changed and **who** changed it, even though the owner
 cannot prevent it and the cashier gets no signal that the change was unusual.
 
@@ -1436,7 +1528,13 @@ currently refuses fractional quantities only for units that are not `mtr` or `kg
 which is the old unit-string rule. The new rule applies whether the return is expressed in
 pieces or in square feet.
 
-The refund cap and the refund total both move to the one-rounding rule (`:281-283`, `:321`).
+**Discounts and cumulative cap (U2).** Preserve the live prefix-difference allocation of bill
+discount across lines and the cumulative pro-rata refund logic
+(`return_sale.rs`, `load_refund_lines` and `create_sale_return`; `refundable.ts`, `refundQuote`).
+Use the original stored net after line and allocated bill discounts, not a recomputed current
+rate. The server applies the pro-rata entitlement through the cumulative returned quantity,
+less refunds already recorded, and never permits cumulative refunds above the original stored
+net. Persist each actual refund with its own snapshot so subsequent returns and receipts agree.
 
 ### 9.5 Receipt display
 
@@ -1459,6 +1557,32 @@ the basis quantity in brackets. This is the same two-form display the stock scre
 The PDF receipt line arithmetic changes with section 5.4 — `src/pos/print.ts:206` and
 `src/pos/sales/printReceipt.ts:239` are both in the set.
 
+### 9.6 Customer price remembrance (U10)
+
+For the selected customer and exact variation, suggest the **higher of the current catalogue
+rate and the customer’s highest-ever eligible actual price**. Compare both on the variation’s
+basis (`sqft` for plywood); do not compare per-sheet cache amounts with per-square-foot rates.
+Use the catalogue alone if there is no eligible history, including for a walk-in. If the
+catalogue has no price, any historical suggestion is advisory; §9.1 still requires explicit
+entry. Refresh the suggestion when customer or variation changes; do not overwrite a manual edit.
+
+An eligible candidate comes from a **finalized sale** for that customer and variation. Exclude
+quotations, held or provisional bills, fully returned lines and lines whose actual net amount
+cannot be verified. Use the stored line net **after discounts**. On partial returns, subtract
+the stored refunds and divide by the **remaining** quantity in the same basis. Do not use gross
+rate, payment tender, vendor cost, the latest sale alone or a current-catalogue reprice of
+history. The new bill may have its own discounts. A manual price edit is allowed, logged on
+save, and does not trigger a floor warning or approval.
+
+**Read and storage contract.** Derive the suggestion server-side from committed sale and return
+snapshots keyed by customer and variation (§11.3). The cashier/owner POS read returns the
+current suggestion with its basis and source, not the customer’s full history or cost data.
+Do not add a writable customer price catalogue or broaden the owner-only `cmd_customer_history`
+ACL. Keep the suggestion separate from the committed rate. Applying a higher historical
+reference commits as `counter_edit` with an audit entry. The POS lane must retain history
+provenance (for example, `reference_customer_history`); it does not need a new `rate_source`
+enum value. This is an integration requirement, not a claim that a provenance column exists.
+
 ---
 
 ## 10. Reports and labels
@@ -1480,18 +1604,24 @@ dashboard group summary (`cmd_stock_group_summary`) and the sales breakdown
 
 ### 10.1b Reports read stored totals
 
-**Net sales are the stored line totals minus the stored refund totals.** A report never
+**Net sales are the original stored totals of posted sales minus the stored refunds.** A report never
 recomputes a historical line's value from its quantity and a current price, and it never
 re-derives a refund from a current rate. The analytics aggregates must therefore change shape
 in two ways:
 
 - **Refunds are stored, not recomputed.** The refund total on a return is the refund actually
   paid for that return, and the net figure is the stored sale total minus the stored refund
-  totals — not a fresh multiplication against today's catalogue.
+  totals — not a fresh multiplication against today's catalogue. The baseline
+  `create_sale_return` (`src-tauri/src/commands/sales/return_sale.rs`, around line 549) reduces
+  `sales.total`. B4 must remove that reduction and update readers that assumed it; never
+  subtract a refund twice or add it back to reconstruct an already-original total.
 - **Cancelled documents are excluded from aggregates.** A cancelled sale or purchase contributes
   nothing to a financial aggregate; a cancelled inward receipt still counts in a **physical
   receipt** report for the period it was received, which is a different report from the
   financial one.
+- **Unknown cost is visible in owner margin reports.** Include the sale’s revenue but mark its
+  cost and margin unknown. Do not treat missing costs as zero or fill them from later receipts
+  (§8.5).
 
 **Physical receipt reports are separate from financial purchase reports.** "What arrived" is a
 stock report over every bill with **`received_at IS NOT NULL`** — which includes bills later
@@ -1509,7 +1639,7 @@ zero-payable-finalized state D58 forbids.
 | Basis | Valuation |
 |---|---|
 | measured (`sqft`, `metre`, `kg`) | stock in basis units × the **per-basis-unit rate** — for plywood, square feet × the per-square-foot rate |
-| `per_unit` | quantity × `retail_price_paise` (the effective per-sell-unit cache) |
+| `per_unit` | piece quantity × the authoritative per-unit rate, not the item display cache |
 
 `stock_health_summary` (`src-tauri/src/commands/reports.rs:894`) computes
 `SUM(total_qty * i.retail_price_paise)` today, which is correct only for a per-unit group. For
@@ -1611,8 +1741,8 @@ CREATE TABLE item_groups (
   price_basis       TEXT    NOT NULL
                       CHECK(price_basis IN ('per_unit','sqft','metre','kg')),
   whole_units_only  INTEGER NOT NULL DEFAULT 0 CHECK(whole_units_only IN (0,1)),
-  retail_rate_milli INTEGER NOT NULL DEFAULT 0 CHECK(retail_rate_milli >= 0),
-  cost_rate_milli   INTEGER NOT NULL DEFAULT 0 CHECK(cost_rate_milli >= 0),
+  retail_rate_milli INTEGER CHECK(retail_rate_milli >= 0),
+  cost_rate_milli   INTEGER CHECK(cost_rate_milli >= 0),
   is_active         INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1)),
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL,
@@ -1729,6 +1859,10 @@ CREATE TABLE item_group_template_axes (
 );
 ```
 
+`is_unpriced` is the quick-create pending marker (§8.3), not a complete test for missing price
+or a sale prohibition. Project resolved catalogue availability explicitly; neither display
+cache is a source of truth.
+
 The three seeded templates (Paint with Shade × Pack and a per-variation rate, Plywood with
 Thickness × Size and a rate by thickness, Simple item with no axes) are **rows** in
 `item_group_templates`, not code. A template is editable — its axes, its price basis and its
@@ -1748,7 +1882,7 @@ computed. **O9, decided.**
 ```sql
 -- line snapshots (D60, §5.8): what was true at commit time, frozen forever.
 -- sale_items: entered quantity/unit, basis + piece quantities, conversion snapshot,
--- authoritative rate + mode, gross/discount/net totals. NO refund column: a refund is
+-- authoritative rate + mode + source, cost snapshot, gross/discount/net totals. NO refund column: a refund is
 -- not a property of the sale line (see sale_return_lines below).
 sale_items.entered_qty          REAL    NOT NULL CHECK(entered_qty > 0),
 sale_items.entered_unit_id      INTEGER NOT NULL REFERENCES units(id) ON DELETE NO ACTION,
@@ -1765,15 +1899,19 @@ sale_items.rate_milli_paise     INTEGER NOT NULL CHECK(rate_milli_paise >= 0),
 sale_items.rate_basis           TEXT    NOT NULL DEFAULT 'per_basis'
                                   CHECK(rate_basis IN ('per_piece','per_basis')),
 sale_items.rate_source          TEXT    NOT NULL
-                                  CHECK(rate_source IN ('variation','axis','group','counter_edit','formula','custom')), -- explicit truthful source; no DEFAULT 'group'
+                                  CHECK(rate_source IN ('variation','axis','group','counter_edit','formula','custom')),
+sale_items.cost_known           INTEGER NOT NULL DEFAULT 0 CHECK(cost_known IN (0,1)),
+sale_items.cost_rate_milli      INTEGER CHECK(cost_rate_milli IS NULL OR cost_rate_milli >= 0),
+sale_items.cost_basis           TEXT    CHECK(cost_basis IS NULL OR cost_basis IN ('per_piece','per_basis')),
+sale_items.cost_total_paise     INTEGER CHECK(cost_total_paise >= 0),
 sale_items.gross_paise          INTEGER NOT NULL CHECK(gross_paise >= 0),
 sale_items.line_discount_paise  INTEGER NOT NULL DEFAULT 0 CHECK(line_discount_paise >= 0),
 sale_items.net_paise            INTEGER NOT NULL CHECK(net_paise >= 0),
 -- (replaces: unit_type TEXT NOT NULL DEFAULT 'pcs' CHECK(unit_type IN ('pcs','mtr','kg')),
 --            price, line_discount)
 
--- sale_return_lines: the refund's own snapshot. The refund is computed from the ORIGINAL
--- line's stored milli-paise rate and mode, never from the current catalogue (§5.8).
+-- sale_return_lines: retain the original rate, mode and source for traceability.
+-- Refund entitlement uses the original stored net (§9.4).
 CREATE TABLE sale_return_lines (
   id                    INTEGER PRIMARY KEY AUTOINCREMENT,
   sale_return_id        INTEGER NOT NULL REFERENCES sale_returns(id) ON DELETE RESTRICT,
@@ -1791,6 +1929,7 @@ CREATE TABLE sale_return_lines (
   measure_unit_label    TEXT,
   rate_milli_paise      INTEGER NOT NULL CHECK(rate_milli_paise >= 0),
   rate_basis            TEXT    NOT NULL CHECK(rate_basis IN ('per_piece','per_basis')),
+  rate_source           TEXT    NOT NULL,
   refund_total_paise    INTEGER NOT NULL CHECK(refund_total_paise >= 0),
   created_at            INTEGER NOT NULL,
   created_by            INTEGER REFERENCES users(id) ON DELETE NO ACTION
@@ -1812,11 +1951,14 @@ purchase_items.measure              REAL,
 purchase_items.measure_unit_label   TEXT,
 purchase_items.cost_rate_milli      INTEGER CHECK(cost_rate_milli IS NULL OR cost_rate_milli >= 0),
 purchase_items.cost_basis           TEXT    CHECK(cost_basis IS NULL OR cost_basis IN ('per_piece','per_basis')),
+purchase_items.cost_known           INTEGER NOT NULL DEFAULT 0 CHECK(cost_known IN (0,1)),
+purchase_items.rate_source          TEXT    CHECK(rate_source IN ('vendor','free','opening')),
 
 stock_movements.basis_unit_id INTEGER NOT NULL REFERENCES units(id) ON DELETE NO ACTION,
 
 -- purchases: two states then cancelled (D38, D58). `received` = physically in, not costed.
--- A `finalized` bill for paid goods has real costs/payable: no silent zeroing of paid goods (U9 pending).
+-- Receipt classification is separate from lifecycle status (U9).
+purchases.receipt_kind TEXT NOT NULL CHECK(receipt_kind IN ('purchase','free','opening'))
 purchases.freight_paise INTEGER NOT NULL DEFAULT 0 CHECK(freight_paise >= 0)
 purchases.received_at   INTEGER
 purchases.finalized_at  INTEGER
@@ -1851,7 +1993,7 @@ CREATE TABLE item_purchase_packaging (
   UNIQUE(item_id, purchase_unit_id)
 );
 
--- the price-edit trail: a separate table, one row per edit (O4 decided: one row/edit; granularity pending U8 per section 5.7 — not 'decided committed edit').
+-- the price-edit trail: one row per committed saved price change (O4, U8).
 -- Milli-paise, with the rate mode and the measure snapshot; restrictive FKs, append-only.
 CREATE TABLE sale_price_edits (
   id                      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1862,11 +2004,11 @@ CREATE TABLE sale_price_edits (
   basis_qty               REAL    NOT NULL CHECK(basis_qty > 0),
   measure                 REAL,                       -- NULL for per-unit
   measure_unit_label      TEXT,
-  before_rate_milli       INTEGER NOT NULL CHECK(before_rate_milli >= 0),
-  before_rate_basis       TEXT    NOT NULL CHECK(before_rate_basis IN ('per_piece','per_basis')),
+  before_rate_milli       INTEGER CHECK(before_rate_milli >= 0),
+  before_rate_basis       TEXT    CHECK(before_rate_basis IN ('per_piece','per_basis')),
   after_rate_milli        INTEGER NOT NULL CHECK(after_rate_milli >= 0),
   after_rate_basis        TEXT    NOT NULL CHECK(after_rate_basis IN ('per_piece','per_basis')),
-  before_total_paise      INTEGER NOT NULL,
+  before_total_paise      INTEGER,
   after_total_paise       INTEGER NOT NULL,
   edited_by               INTEGER REFERENCES users(id) ON DELETE NO ACTION,
   edited_at               INTEGER NOT NULL
@@ -1887,23 +2029,24 @@ CREATE TABLE vendor_inward_prefs (
 
 ### 11.4 Schema marker and open path
 
-```sql
-CREATE TABLE _schema_meta (
-  schema_id TEXT NOT NULL,
-  applied_at INTEGER NOT NULL
-);
--- one row: schema_id = 'schema_final/v2'
-```
+Schema compatibility is independent of app releases. The current pair is the
+`_schema_meta` ID `schema_final/v2` and SQLite `PRAGMA user_version = 2`. A patch
+release does not bump either value unless the supported schema actually changes.
+On creation, `created_app_version` and `last_compatible_app_version` both record
+Cargo's package version. Later compatible opens update only the latter, and an
+open on the same app version does not rewrite it.
 
-`SCHEMA_ID_CURRENT` becomes `"schema_final/v2"` (`db/mod.rs:27`). `has_final_schema` verifies the
-marker **and** the schema id, and refuses with a message that tells the developer to delete the
-dev database — today the refusal is the generic `"unknown or unsupported database schema;
-database left untouched"` (`db/mod.rs:41-45`), which is deliberately path-free and therefore
-says nothing actionable.
+A pre-metadata v2 database (`user_version = 0`) can gain these fields atomically
+only when its current schema capabilities and integrity checks pass. Its
+creator version remains `NULL` because it was never recorded. This is metadata
+adoption, not a migration for older inventory shapes. PKB2 keeps the same schema
+ID; restore can stamp the verified staging copy before installation. The final
+hash-bound check is read-only.
 
-Because `commands/backup.rs` stamps `SCHEMA_ID_CURRENT` into the backup header and manifest
-(`:334`, `:362`) and compares it on restore (`:774`, `:836`), old backups are refused
-automatically by the version bump.
+Unsupported, malformed or unreadable databases are refused, not reset. Use a
+compatible app release or backup. There is no automatic production wipe. Any
+destructive reset is a separate, authorized operation on the isolated Windows
+test server only.
 
 ### 11.5 What is deleted from the schema file
 
@@ -1978,9 +2121,10 @@ still works — it validates whatever is in the file.
 
 ## 13. Phase plan
 
-Five phases. Each phase names its files, its tests and its verification commands. A phase
-starts only when the previous phase's contracts are in place, and no two phases edit the same
-file concurrently.
+Five phases. Each phase names its files, tests and verification commands. Run independent
+lanes in parallel when their contracts are ready and write scopes do not overlap. Keep shared
+contracts and dependent integration ordered. Pricing lane A and schema lane B1 have started;
+this start is not an exit-gate pass.
 
 **Atomicity.** Each phase lands as one change across the database, the Rust wire types, the
 TypeScript types and every caller that reads them. Money arithmetic, the refund path and the
@@ -2014,19 +2158,20 @@ Phase 4.
 cargo test suites, and the version-sync check. `pnpm run check:sql` requires the `sqlite3` CLI on
 PATH and **fails closed** if it is missing (`scripts/check-sql-schema.cjs:24-32`).
 
-### Phase dependency matrix (U1–U9 undecided)
+### Phase decision coverage
 
-Dependent behaviour is **blocked pending owner choice**; no proposal below is automatically approved.
+| Phase | Acceptance additions |
+|---|---|
+| 1–2 | Distinguish missing catalogue rate and explicit zero. Reject a second priced axis. Deny cashier/stocker catalogue pricing; verify owner-only damage adjustment with a reason. |
+| 3 | Retain a mismatched vendor draft without posting or rounding. Verify all three receipt kinds, reject receipts into archived stock, and do not repost stock at completion. Check latest finalized line cost without landed header amounts. Verify paid void denial before explicit reversal and unpaid insufficient-stock rollback. |
+| 4 | Sell received-but-uncosted stock; preserve `NULL` and report missing cost after later costing. Preserve cumulative discounted refund behavior using snapshots. Verify visible missing-price lines, missing entry denial, cashier positive entry, owner-only zero and archive sell-through. Check history maximum versus catalogue in both directions and catalogue-only fallback, variation/customer isolation, same-basis normalization, ineligible candidates and partial returns. Verify logged saved overrides, no keystroke audit, separate new bill discounts and no floor warning. |
 
-| Phase | Depends on | Dependent behaviour blocked until decided |
-|---|---|---|
-| Phase 2 | U5, U6 (respective catalogue paths) | Priced-axis rule (U5) and archived-variation / stock-adjust catalogue paths (U6) |
-| Phase 3 | U1, U4, U9 (receipt paths) | Goods sold before costing (U1), paid-bill void payment treatment (U4), free/opening-stock classification (U9) |
-| Phase 4 | U1 (margin), U2 (refund), U8 (audit) | Margin attribution (U1), refund allocation/cap (U2), audit granularity (U8) |
-
-Generic consequences: void-of-paid-bill payment treatment is conditional on U4; stock-adjust
-permission is conditional on U6. No rule in this document authorises silent zeroing of paid goods;
-free/opening-stock finalization at zero awaits U9 classification.
+**B2 → B4 acceptance:** Test group-wide and axis-member-only marker clearing on concrete
+writes (including zero), marker retention on group/axis `null`, and variation `null` with and
+without an inherited rate. Verify a cashier can supply a price while the marker is set.
+For cashier exact scans with no matching preloaded search row, distinguish missing from
+explicit zero and preserve a measured variation’s measure. B4 backend work on sales and
+reports is under way; this dependency and its checks are not a release claim.
 
 ### Phase 1 — Schema, units, groups, resolver, ACL (backend only)
 
@@ -2060,25 +2205,36 @@ or fixtures (already Phase 1).
 | **Files** | new `src/domain/item_groups/` (api.ts, GroupList, GroupEditor, AxesEditor, VariationGrid), `src/domain/items/ItemForm.tsx`, `ItemList.tsx`, `ItemDetailPage.tsx`, `ArchiveItemDialog.tsx`, `api.ts`, `display.ts`, `src/domain/units/api.ts` (rewritten over the unified table), `src/lib/unitPrecision.ts` (drop `fallbackPrecision`), `src/shell/routes/settings/CatalogSettings.tsx` (unit editor `:395-522`, `:566-640`), `src/domain/types.ts` and `src/domain/types.generated.ts` (regenerated by ts-rs), `src/App.tsx` (RoleGuard), `src/shell/access.ts` and `src/shell/nav.ts` (nav entries and roles) |
 | **Tests** | Vitest for the group editor's axis/variation grid generation, the template pre-fill, the quick-create variation form, and the units editor's precision field; the existing `CatalogSettings.test.tsx` and `item-detail-page.test.tsx` updated |
 | **Verification (focused only)** | Focused Vitest only: `CatalogSettings.test.tsx`, `item-detail-page.test.tsx` + new group-editor/grid/template/quick-create tests (named files above); `tsc -b`/`lint` on changed files as report-only — whole-tree `tsc`/`lint`/`pnpm test` results are **UNVERIFIED / expected broken, not exit requirements until Phase 4** |
-| **Exit condition** | An owner can create a group, add up to three axes with values, generate the variation grid, and set prices; **a stocker can create a group, its axes and its variations at zero price, and the price fields are not offered to them**. **Inventory UI slice check only — NOT a release gate, not a shippable product**: sales, money and receipt behaviour move together in Phase 4, and this phase's exit claims nothing about the POS. The zero-priced-absent-from-POS behaviour is a Phase 4 exit criterion, not a Phase 2 one. |
+| **Exit condition** | Owner creates and prices groups and variations, with at most one priced axis. Stocker builds catalogue structure without setting prices or costs. **Inventory UI slice check only — NOT a release gate.** POS price entry is verified in Phase 4. |
 
 ### Phase 3 — Inward (receive first, costs later)
 
 | | |
 |---|---|
 | **Files** | `src/pos/purchases/InwardPage.tsx`, `useInwardDraft.ts`, `InwardDetailPage.tsx`, `InwardDialogs.tsx`, `InwardListPage.tsx`, `src/pos/api.ts`, `src-tauri/src/commands/purchases.rs` (three entry modes, `vendor_inward_prefs`, the whole-unit rejection, the physical-receipt command, the financial-completion command, bill economics, void, header history, cancelled-bill duplicate exclusion), `src-tauri/src/commands/vendors.rs`, `src-tauri/src/commands/vendor_ledger.rs` (the `purchase_id`-bearing payment row, vendor outstanding raised to owner per D51), `src-tauri/src/security/ipc_auth.rs` and `commands.toml` (receipt command at stocker, completion command at owner, `cmd_create_inward` down to stocker) |
-| **Tests** | Vitest for the entry-mode switch, the per-vendor mode memory, the whole-unit rejection in all three modes (including a square-foot bill that is not a whole-sheet multiple, which must send the operator back to pieces), the inline quick-create form, and the received-vs-finalized states; Rust tests for the three modes, the whole-unit rejection before any cost arithmetic, the receipt posting stock with **no payment row and no zero payable**, owner completion posting **no new stock movements**, the economics arithmetic, the void's atomic stock+payment+ledger reversal (including insufficient-stock rejection), the duplicate-bill exclusion of cancelled bills, the owner-only gates, and **received→finalized report continuity** (a physical receipt report total is the same before and after completion) |
+| **Tests** | Vitest for entry mode, per-vendor memory, retained invalid drafts, quick-create and received/finalized states. Rust tests for all modes, whole-unit rejection before cost arithmetic, stock-only receipt, owner completion without reposting stock, bill economics, paid void denial, unpaid void rollback, cancelled-bill duplicate exclusion, owner gates and physical report continuity. Apply the Phase 3 acceptance additions above. |
 | **Verification (focused only)** | Focused Vitest only: inward entry-mode/memory/rejection/quick-create/received-vs-finalized test files; focused inward Rust tests + `cargo check`. Whole-tree `tsc`/`pnpm test`/`cargo test` are **UNVERIFIED / expected broken, not exit requirements until Phase 4**. **Full `cargo test` NOT claimed green** — sales writers remain UNVERIFIED until Phase 4. |
-| **Exit condition** | A stocker can physically receive goods in all three modes with no economics in the payload, a non-whole-unit bill is rejected in every mode and a square-foot bill that is not a whole-sheet multiple must be re-entered in pieces, an odd size can be quick-created, the owner completes cost and payment without reposting stock, a bill can be voided atomically by the owner, and **no finalized purchase ever has a silent zero payable**. **Slice check only — NOT a release gate.** **Gated on U1 and U4:** the exit condition is conditional on the goods-sold-before-costing policy (U1) and the paid-void disposition (U4) — if the owner has not decided them, this phase's exit is provisional for those two behaviours. |
+| **Exit condition** | Stocker can receive without economics and quick-create odd sizes. Correct mismatches before posting without losing the draft. Owner completes cost without reposting stock or silently zeroing a purchase. Paid void is blocked until reversal; unpaid void is atomic. **Slice check only — NOT a release gate.** |
 
 ### Phase 4 — POS and reports
 
+**B4 required integration: seal sales atomically.** Direct final-sale creation
+(`final_sale.rs`, `post_final_bill`), held conversion (`held.rs`, `finalize_held`) and quotation
+conversion (`quotation.rs`, `convert_quotation_scoped`) must create a nonfinal target header,
+insert the complete line snapshots and post stock and payments in the same write transaction,
+then seal the header as `final` before commit. A failure rolls back the target and all posting
+effects, including any change to the source document. Do not regress `final` to a provisional
+status or reparent a line into or out of a finalized sale. Test all three posting paths, rollback,
+status regression and line reparenting, editable provisional FBill, and returns that leave the
+original `sales.total` intact while reports read the separate refund records. B1 owns schema and
+PDE seed fixes; neither those fixes nor B4 integration are accepted by this document.
+
 | | |
 |---|---|
-| **Files** | `src/pos/sales/useSaleDraft.ts`, `Cart.tsx`, `SalesPage.tsx`, `ReturnPage.tsx`, `ReturnDetailPage.tsx`, `SaleDetailPage.tsx`, `printReceipt.ts`, `src/pos/print.ts` (`:206`), `src/pos/salesReport/StockReport.tsx`, `SalesReport.tsx`, `src/lib/cartMath.ts` (`:27-34`), `src/pos/sales/refundable.ts` (`:16-17`), `src-tauri/src/commands/sales/helpers.rs`, `final_sale.rs`, `return_sale.rs`, `edit.rs`, `held.rs`, `quotation.rs`, `fbill.rs`, `src-tauri/src/commands/reports.rs`, `src-tauri/src/commands/analytics.rs`, `sale_price_edits` (one row per edit, O4 decided; granularity pending U8) |
+| **Files** | `src/pos/sales/useSaleDraft.ts`, `Cart.tsx`, `SalesPage.tsx`, `ReturnPage.tsx`, `ReturnDetailPage.tsx`, `SaleDetailPage.tsx`, `printReceipt.ts`, `src/pos/print.ts`, `src/pos/salesReport/StockReport.tsx`, `SalesReport.tsx`, `src/lib/cartMath.ts`, `src/pos/sales/refundable.ts`, `src-tauri/src/commands/sales/helpers.rs`, `final_sale.rs`, `return_sale.rs`, `edit.rs`, `held.rs`, `quotation.rs`, `fbill.rs`, `src-tauri/src/commands/reports.rs`, `src-tauri/src/commands/analytics.rs`, POS suggestion read (§9.6), `sale_price_edits` (U8). |
 | **Tests** | Vitest for the variation pop-up (card contents, price visibility rule, greyed-out out-of-stock card), **both price-edit forms with their labels and the exact total preview, including the non-integer conversion case** (a per-sheet price with no exact per-sqft milli rate), the cashier price edit with **no floor, no warning and no approval prompt**, its audit record, the whole-unit refusal at the counter, the two-form receipt line, and the group-rollup drill-down; Rust tests for the price-edit audit write, the whole-unit check at sale and at return, the measured-group valuation branch, **Phase 4 owns ALL cargo test targets** before the full gate — not sales-only: every affected Rust/frontend test target is repaired or deliberately removed with coverage justification, including `commands/sales/mod.rs`, `commands/formulas.rs` fixtures, `src-tauri/tests/**` (`tests/rust/returns.rs`, `sale_return_balance_mode.rs`, `tests/rust/db_migration_roundtrip.rs`, `db_migrations_rebuild.rs`), all other integration fixtures updated by Phase 4; legacy rebuild tests are obsolete and deleted in Phase 1 only after caller/equivalent fresh-schema coverage exists, a **catalogue PRICE-change test** (change catalogue price after a sale; historical bill/receipt/refund unchanged) and a **measure structural-edit REJECTED test** (editing `measure`/dimensions of a referenced variation is rejected, not allowed — archive and create new) |
-| **Verification (full suite)** | `pnpm exec tsc -b`; `pnpm test`; `( cd src-tauri && cargo check && cargo test )` — first phase where full-suite green may be claimed |
-| **Exit condition** | The pop-up picks a variation, a cashier can edit a price with nothing blocking or warning them and the edit is reviewable by the owner, a fractional sheet is refused, a zero-priced variation is absent from the POS, and a report rolls up by group with a drill-down. **RECEIPT TOTAL EQUALS STORED BILL TOTAL** — including edited-rate (`per_piece`/`per_basis`) lines and refunds: the printed receipt total is asserted equal to the stored bill total, not merely showing both unit forms. **Full-app gate (cumulative phases 1–4)**: this is the first phase that is a usable product and the only release gate, because sales money, refund and receipt behaviour move here together. |
+| **Verification (full suite)** | `pnpm exec tsc -b`; `pnpm test`; `( cd src-tauri && cargo check && cargo test )`; `pnpm pre-push` — first phase where full-suite green may be claimed |
+| **Exit condition** | Pass the Phase 4 acceptance additions above, whole-sheet validation and report drill-down. **RECEIPT TOTAL EQUALS STORED BILL TOTAL**, including edited-rate (`per_piece`/`per_basis`) lines and refunds. **Full-app gate (cumulative phases 1–4)**: this is the first usable product and the release gate; sales money, refunds and receipts move together. |
 
 ### Phase 5 — Hardening
 
@@ -2108,7 +2264,7 @@ Roles are `owner > cashier > stocker` (`src/lib/security/roleGuard.tsx`,
 | Capability | Owner | Cashier | Stocker | Today | Decision |
 |---|---|---|---|---|---|
 | List groups / variations / axes | ✅ | ✅ | ✅ | `list_items` stocker (`commands.toml:55`) | unchanged |
-| Build the catalogue: create/edit a **group** and its **axes** | ✅ | ✅ | ✅ | new commands; `create_item` already stocker (`commands.toml:82`) | **D48** — any signed-in role, **always at zero price** |
+| Build the catalogue: create/edit a **group** and its **axes** | ✅ | ✅ | ✅ | new commands; `create_item` already stocker (`commands.toml:82`) | D48 — building does not grant pricing |
 | Create a **variation** (quick-create) | ✅ | ✅ | ✅ | new | D17, D48 |
 | Set any **price or cost** — group, axis value or variation | ✅ | ❌ | ❌ | `create_item`/`update_item` require owner for a non-zero price or cost (`items.rs:361-365`, `:490-497`) | **D46, D49** — owner only |
 | **Archive** a group or a variation | ✅ | ❌ | ❌ | `archive_item` owner-only (`src/lib/security/acl.ts:31`) | D26, D49 |
@@ -2119,12 +2275,15 @@ Roles are `owner > cashier > stocker` (`src/lib/security/roleGuard.tsx`,
 | **Complete financially** an inward (costs, payable, payment) | ✅ | ❌ | ❌ | new, separate command | D58; **owner only**, never reposts stock |
 | Inward **cost** entry | ✅ | — | — | not gated today | D44; entered at completion, per piece or per sqft |
 | Inward **MRP** entry | ✅ | — | — | owner-only when present (`purchases.rs:551-553`) | D47 |
-| **Void** an inward bill (reason required) | ✅ | ❌ | ❌ | new | D39; atomic stock+payment+ledger reversal, insufficient stock rejects the whole void |
+| **Void** an inward bill (reason required) | ✅ | ❌ | ❌ | new | D39, U4; blocked until payment reversal; unpaid void is atomic |
+| Adjust stock for damage (reason required) | ✅ | ❌ | ❌ | `cmd_adjust_stock` is stocker (`commands.toml:147`) | U6; enforce on server and UI |
 | Edit an inward **header** | ✅ | ❌ | ❌ | new | D40; header history row written |
 | Create/edit/deactivate a **unit** (registry) | ✅ | ❌ | ❌ | `create_unit`/`update_unit`/`deactivate_unit` are **stocker** (`commands.toml:90-92`) | **raised to owner** (§4.1); presets cannot be renamed or deleted even by the owner |
 | View **vendor outstanding** | ✅ | ❌ | ❌ | **cashier** (`commands.toml:120-121`) | **D51 — raised to owner** |
 | Create a sale / process a return | ✅ | ✅ | ❌ | `cmd_create_sale` cashier (`commands.toml:122`), `cmd_create_sale_return` cashier (`:124`) | unchanged |
-| Edit a price at the counter | ✅ | ✅ | ❌ | owner-only on final bills (`src/pos/sales/Cart.tsx:48`) | **D30 — cashier may edit, log-only, no floor, no warning** |
+| Enter or edit a positive price at the counter | ✅ | ✅ | ❌ | owner-only on final bills (`src/pos/sales/Cart.tsx`, `priceLocked`) | D30, U11 — log saved changes, no floor or warning |
+| Sell at an explicit zero rate | ✅ | ❌ | ❌ | redesign rule | U11; missing is not zero |
+| Read customer price suggestion at POS | ✅ | ✅ | ❌ | new narrow read | U10; no cost or full history projection |
 | Review the **price-edit log** | ✅ | ❌ | ❌ | new | D31 |
 | View **sales** reports | ✅ | ✅ | ❌ | `cmd_sales_breakdown` cashier (`commands.toml:158`) | D51 — the cashier keeps these |
 | View **financial / cost** reports — margins, cost, valuation, vendor outstanding, price-edit log, void history, "needs price" | ✅ | ❌ | ❌ | `cmd_category_mix` owner (`:217`); `cmd_stock_report`, `cmd_stock_group_summary`, `cmd_top_items_sold`, `cmd_top_items_purchased` cashier (`:156-157`, `:163`, `:165`) | **D51 — all owner-only** |
@@ -2140,11 +2299,8 @@ Three rules do the real work, and each of them needs a server-side check, not a 
 
 1. **A stocker can build, never price.** The new group and axis commands are **stocker-level**
    in the ACL, but their price and cost fields are **owner-only**: a stocker or cashier may call
-   them with a zero rate and nothing more. The pattern already exists in `create_item` and
-   `update_item`, which require owner when a price or cost is non-zero
-   (`items.rs:361-365`, `:490-497`) — the same `require_role(&user, &[Role::Owner])?` gate,
-   applied per field rather than per command. A new command that accepted a price field from a
-   stocker would be a defect.
+   them without setting those fields. Enforce ownership per field, including explicit zero.
+   This does not restrict cashier sale-line pricing (§9.2).
 2. **A cashier never sees money behind the price.** Cost is already stripped server-side for
    cashier and stocker (`items.rs:53-64`). Margin and vendor prices must never enter a
    cashier-readable projection in the first place (D50) — hiding a field in the UI after the
@@ -2171,7 +2327,7 @@ needs, with the minimum role each one carries:
 | `set_group_price` (retail/cost on the group) | **owner** | pricing is not (D46) |
 | `create_item_axis`, `update_item_axis`, `create_item_axis_value`, `update_item_axis_value` | stocker | building axes and values (D48) |
 | `set_axis_value_price` | **owner** | the rate on a value is a price (D46) |
-| `create_variation`, `update_variation` | stocker | quick-create at zero price (D17, D48) |
+| `create_variation`, `update_variation` | stocker | structure only for non-owners (D17, D48) |
 | `set_variation_price` | **owner** | D46 |
 | `create_item_group_template`, `update_item_group_template`, `create_unit_preset`, `update_unit_preset` | **owner** | template and preset admin — the catalogue's own structure (O11) |
 | `archive_item_group`, `archive_variation` | **owner** | archiving is owner-only (D26, D49) |
@@ -2180,6 +2336,8 @@ needs, with the minimum role each one carries:
 | `cmd_create_inward` (physical receipt) | **stocker** (was cashier, `commands.toml:141`) | D44, D58 |
 | `cmd_complete_inward` (financial completion) | **owner** | D58 |
 | `cmd_void_inward`, `cmd_update_inward_header` | **owner** | D39, D40 |
+| Damage adjustment | **owner** | U6; `cmd_adjust_stock` currently admits stocker. Do not use a generic adjustment to bypass the damage gate or opening-receipt contract. |
+| POS customer price suggestion | **cashier** | U10; narrow read, not a grant of history access |
 | `cmd_list_needs_price` ("needs price" list) | **owner** | D52 |
 | `cmd_list_price_edits` | **owner** | D31 |
 | `cmd_stock_report`, `cmd_stock_group_summary`, `cmd_top_items_sold`, `cmd_top_items_purchased`, `cmd_purchase_summary` | **owner** (were cashier, `commands.toml:156-157`, `:163`, `:165`) | D51 |
@@ -2249,31 +2407,28 @@ exclusion.
 
 | # | Risk | Why it matters | Mitigation |
 |---|---|---|---|
-| R1 | **Existing dev databases stop opening.** | Intended (D56-D57), but it will surprise every developer and every dev machine mid-project. The refusal message must say what to do. | The marker check refuses with a clear "delete the dev database and start over" message. Announce it in the phase-1 handoff. Old backups are refused too, automatically, through the `schema_id` comparison (`commands/backup.rs:774`, `:836`). |
+| R1 | **Unsupported dev databases stop opening.** | A previous inventory shape cannot be opened safely. | Refuse and preserve files; use a compatible app release or backup. Never reset production data (§11.4). |
 | R2 | **The migration safety net is gone.** | After the M-INLINE chain is deleted (D55), the next schema change has no catch-up path and must break existing databases. | Accept it knowingly for this greenfield generation. The *next* change re-introduces a versioned migration mechanism from the start, with `SCHEMA_ID_CURRENT` as the anchor. |
 | R3 | **The milli-paise 1000× bug.** | One misplaced `/1000` produces a price that is wrong by a factor of a thousand, and it looks plausible on screen. | `src-tauri/src/pricing.rs` is **the only conversion site** in the codebase. No other module divides or multiplies by 1000 against a rate. The resolver's own tests pin every row of the binding table in §5.2. A lint-style review rule should forbid a literal `/ 1000` outside that file. |
 | R4 | **The line-total rule touches thirteen expression sites, not four.** | The frozen list names four sites, holding five expressions of the formula. Reading the code finds **eight** more (§5.4): the frontend mirror, the thermal receipt (twice), the return cap helper, and four detail pages. Missing one produces a bill that does not match its receipt or its refund. | All of §5.4 is in the Phase 4 file list, and the phase exit condition includes the receipt agreeing with the bill. |
 | R5 | **Unit factor correctness.** | A wrong `factor_to_base` silently mis-sizes every sheet of a product. The `sqm` factor is truncated (§4.2). | One seeded table, one place to change it, and a test that converts a known sheet (8 ft = 2 438.4 mm, 32.000 sqft) and a known area. |
 | R6 | **Dimension tolerance consistency.** | The 0.5 mm tolerance (D14), the 3-decimal `measure` rounding (D14), and the whole-sheet check against a rounded measure must agree, or the same physical sheet is matched by one operator and rejected by another. | All three live in one module and share one epsilon constant. The tolerance and the measure rounding are stated here so they cannot drift between the match step and the whole-sheet check. |
-| R7 | **Measured-group valuation is wrong if the per-sheet cache is used.** | `stock_health_summary` multiplies stock quantity by `retail_price_paise` (`reports.rs:894`). For plywood, quantity is square feet and the cache is per sheet — a factor-of-32 error in the shop's stock valuation. | Valuation **branches on the price basis** (O3, decided; §10.2): measured groups from the per-basis-unit rate, per-unit groups from the cache. A required change in Phase 4, not an optional refinement. |
+| R7 | **Measured-group valuation is wrong if the per-sheet cache is used.** | `stock_health_summary` multiplies stock quantity by `retail_price_paise` (`reports.rs`, baseline). For plywood, quantity is square feet and the cache is per sheet. | Match authoritative rates to their quantities (§10.2); do not use display caches. |
 | R8 | **Cashier price edits weaken price control.** | D30 lets any cashier change any price with **no floor, no warning and no approval step** (D12). | The audit trail (D31) makes every change attributable, one row per edit in `sale_price_edits` (O4, decided), and the owner reviews it. It does not prevent the change, and the cashier gets no signal that it was unusual — the owner has accepted that trade (A1). |
 | R9 | **`min_stock` must be converted before it can be compared.** | The reorder threshold is compared against stock in the group's unit (`reports.rs:879-884`). For plywood stock is square feet but the owner thinks in sheets, so a threshold stored as sheets would be off by the sheet factor. | The threshold is **entered in sell units (sheets) and converted to basis units with `measure` for the comparison** (O5, decided; §3.2). Measured groups without a threshold ship at 0, meaning no reorder warning. |
-| R10 | **The zero-price quick-created variation must not be sellable.** | A variation created at zero price by a stocker sits in the catalogue until the owner prices it; if the zero-price guard is missing, it can be sold for nothing. | A zero-priced variation is **hidden from sale in the POS** (O6, decided; D52) — never shown, not greyed out — and it appears on the owner's **"needs price" list**. The existing pick-time guard (`src/pos/sales/useSaleDraft.ts:340-345`) is the backstop, not the mechanism. |
+| R10 | **A missing price can be mistaken for zero.** | A stocker-created variation may have no catalogue price. | Keep it visible; require explicit entry before saving. Only the owner may sell at explicit zero. |
 | R11 | **The unit registry replaces three tables that three command sets and five frontend call sites depend on.** | `units`, `sale_units` and `purchase_units` are read by the item form, the search box, the inward page, the sales page and the settings page. A partial migration leaves two sources of truth for a unit's precision. | The registry lands in Phase 1 as one atomic change, with its frontend mirror in Phase 2. No phase may leave both tables live. |
-| R12 | **A stocker-level command that accepts a price field is a privilege leak.** | The catalogue commands are stocker-level so a stocker can build the product line (D48), but the same commands carry price and cost fields. If the field is not gated inside the command, a stocker or cashier can set a price — which is the single thing the design says they cannot do. | Every price and cost field on a stocker-level command is gated with `require_role(&user, &[Role::Owner])?` and **forced to zero otherwise**, exactly as `create_item` does today (`items.rs:361-365`, `:490-497`). Phase 1 includes a test that calls each new catalogue command as stocker with a non-zero price and asserts denial. |
+| R12 | **Catalogue pricing can leak through structural commands.** | Stocker-level commands build the catalogue but do not grant pricing. | Test that cashier and stocker cannot write catalogue rates or costs, including explicit zero. |
 | R13 | **Raising report commands to owner breaks the cashier's screens if a page still calls them.** | `cmd_stock_report`, `cmd_stock_group_summary`, `cmd_top_items_sold` and the vendor-outstanding commands move to owner (D51); the reports pages that call them are already owner-only in the nav matrix, but a page or widget that calls a report command outside that matrix would break for the cashier. | The ACL raise and the UI gate ship **in the same phase** (Phase 4), and the phase tests assert both directions: a cashier is denied a financial report and still reaches a sales report. |
-| R14 | **Receive-first can post stock twice or finalize a zero payable.** | The physical receipt and the financial completion are two operations on one bill (D58). If completion reposts the stock movements, stock doubles; if completion can finalize without real costs, the shop gets a zero-payable purchase with a zero margin. | Completion writes **no stock movements** (Phase 3 test asserts the movement count is unchanged), and finalization never silently zeroes a paid bill's payable. Free goods and opening stock are a separate pending classification (§16.3 U9). The goods-sold-before-costing policy itself is open (§16.3 U1). |
-| R15 | **A void that reverses stock but not the payment.** | The void must reverse stock, payment and ledger as one transaction (D39). A partial void leaves the shop owing money it has already reversed, or stock it has already paid for. | The void transaction reverses all three or none; insufficient stock to reverse rejects the **whole** void. A paid receipt is **blocked from voiding** until the payment is reversed (proposed default, §16.3 U4). |
+| R14 | **Receive-first can double stock or conflate unknown and zero.** | Completion and receipt are separate operations. | Do not repost stock, finalize incomplete purchases or rewrite unknown sale cost after later costing. Keep `purchase`, `free` and `opening` distinct. |
+| R15 | **Void can leave stock and ledger inconsistent.** | Paid and unpaid bills require different guards. | Block paid void until explicit reversal. Insufficient stock rejects an unpaid void without changing stock, bill status or ledger. |
 
 ---
 
 ## 16. Decided points
 
-Every design question the owner was asked has been answered: §16.1 records the supersession of
-the measurement-pricing plan, §16.2 the decisions on the O-items and the design, and §16.2a the
-scope deltas decided by this document rather than by the owner. **Nine genuine business choices
-remain open** and are listed separately in §16.3 — they are decisions, not gaps in the design,
-and every dependent rule in this document is written as conditional on them.
+§16.1 records the superseded plan, §16.2 records the O-items, and §16.2a records scope deltas.
+§16.3 records the resolved U-items and the latest POS decisions.
 
 ### 16.1 The measurement-pricing plan is superseded
 
@@ -2281,7 +2436,7 @@ and every dependent rule in this document is written as conditional on them.
 is **replaced** by this specification (see the supersession note at the top). The floor, the
 owner-approval handshake, the one-time approval token and the minimum-rate rules are **not**
 part of this design. Price editing is **log-only**: no floor block, **no warning**, no approval
-step (D12, D30, §5.7, §9.2). Nothing in Phase 4 grows.
+step (D12, D30, §5.7, §9.2). The owner-only explicit zero rule is separate (§9.1).
 
 **A2 — The units design, the money model and the measured-line columns are replaced (was flags
 F9 and F10).** *Resolved.* This specification governs the units registry (§4), the pricing math
@@ -2314,8 +2469,8 @@ decision log, the body and this section stay traceable to one another.
 | **O3** | What `effective_paise` means, and the valuation rule | **Valuation branches on the price basis:** measured groups are valued as square feet × the per-square-foot rate, other groups as quantity × price. | §5.2, §5.5, §10.2 |
 | **O4** | Price-edit log shape: last edit or every edit | **A separate table, `sale_price_edits`, one row per edit.** | §5.7, §11.3 |
 | **O5** | `min_stock` for a measured group | **Entered in sheets, converted to square feet for the comparison.** | §3.2 |
-| **O6** | Whether a zero-priced variation is hidden or greyed out | **Hidden from sale in the POS** until priced; the owner gets a **"needs price" list**. | §8.3, §9.1, §14 |
-| **O7** | Who may build the catalogue (groups, axes, variations) | **Stockers (and cashiers) may create groups, axes and variations at zero price; they cannot set any price or cost and cannot archive. The owner prices.** Least privilege everywhere (design principle, top of this document). | §14, D46–D53 |
+| **O6** | Visibility of a variation without catalogue price | **Superseded by U11:** visible, manual price required; owner needs-price worklist remains. | §8.3, §9.1, §14 |
+| **O7** | Who may build the catalogue (groups, axes, variations) | **Any signed-in role may build the catalogue; only the owner may price, cost or archive it.** Cashier counter pricing is separate. | §14, D46–D53 |
 | **O8** | Timestamp column naming | **Repository convention: `created_at` / `updated_at`**, both INTEGER epoch-ms. | §11.1, §11.2 |
 | **O9** | Item wire name | **The wire name stays `name`, derived by join; the stored column is `variation_label`.** | §11.2 |
 | **O10** | `quantity_precision` range | **Stays 0 or 3.** The wider 0..=9 range came from the superseded plan and is not adopted. | §4.1 |
@@ -2335,23 +2490,21 @@ so a reviewer can see them, but they need no owner answer.
 | The `items.category` / `items.brand` strings need real FK targets, not just deletion | `item_groups.category_id` and `item_groups.brand_id` | §12 L7, L8 |
 | The `Rat` module gains no caller under this design | Left in the tree; **deletion is not part of this document** | §16.1 A2 |
 
-### 16.3 Remaining business decisions (open — not chosen by this document)
+### 16.3 Owner decisions — U1–U11
 
-The reconciliation surfaced nine genuinely open **business** choices. Each is stated with the
-default this spec carries until the owner decides otherwise. **None of these is decided; the
-defaults are proposals, clearly marked, and changing one does not reopen the design.**
-
-| # | Decision | Why it is open | Proposal (conditional — owner decides; nothing here is decided) |
-|---|---|---|---|
-| **U1** | **Goods sold before owner costing.** A `received` bill has stock on the shelf but no cost, so it can be sold. May it be, and how is its cost attributed afterwards? | Receive-first (D58) creates the window, and the mechanism has no clean answer today: the sale snapshot's cost is NULL with a status flag, stock is mixed costed/un-costed, and a margin report must choose between the snapshot (never any margin) and a retroactive join to the later-finalized purchase (§8.5). | **Sellable, with the cost snapshot NULL/`cost_known = 0`, and excluded from margin reports until the owner picks the retroactive rule.** A later change of mind does not reopen the design. |
-| **U2** | **Refund discount allocation and the cumulative refund cap.** When a discounted line is partially returned, how much of the line discount is allocated to the returned part, and what caps the cumulative refund across several partial returns? | The current cap is per-line net value (`return_sale.rs:281-283`) and there is no cross-return accumulation rule in the frozen decisions. | **If the owner adopts it:** allocate the discount pro-rata by quantity and cap the cumulative refund at the line's stored net value minus refunds already paid. Not adopted until decided. |
-| **U3** | **Current cost update and landed-cost policy.** When a later inward for the same variation carries a different cost, does the variation's cost update, and do freight/tax/discount land in the cost? | D34 fixes the line rate as authoritative but says nothing about updating the variation's cost or about landed cost. **Until decided, cost reporting is dimensional only** (O3): valuation branches on the price basis, and no landed-cost rule is applied. | **If the owner adopts it:** the variation's cost updates to the latest finalized line cost; freight, tax and discount stay header economics, never part of the unit cost. |
-| **U4** | **Disposition of a payment when a paid bill is voided.** | D39 requires an atomic void, but what happens to money already paid to the vendor is a business choice, not an arithmetic one. | **Safest proposal: block the void** until the owner first reverses the payment (§8.7). Not decided; a refund or an advance would be equally implementable. |
-| **U5** | **One priced axis per group, or ranked axes?** | Two axes carrying rates makes resolution ambiguous (D7 has no answer). | **Proposal: at most one priced axis per group; a second priced axis is rejected** (§3.3). The alternative is ranking axes and taking the first priced one. Not decided. |
-| **U6** | **Damaged stock adjustment permissions, and whether an archived variation may still be sold.** | Partial-sheet damage is handled by stock adjust (D16) and an archived variation keeps its stock sellable (D26), but who may adjust, and whether archiving stops new sales, is not stated. | **Proposal: owner-only stock adjust with a reason; an archived variation may still be sold while stock remains but may not be received into.** Not decided. |
-| **U7** | **A vendor bills an area that is not a whole-sheet multiple.** | Inward rejects it (D17), but the vendor's bill is still a real number the shop owes. Difference handling is a business rule and is **not solved** by re-entering in pieces — re-entering changes what the shop records, not what the vendor billed. | **Proposal: the line is rejected and the operator re-enters in pieces; the difference is never silently absorbed.** If the owner wants a tolerance, it is a stated number. Not decided. |
-| **U8** | **Does "every edit" mean every committed saved change, or every keystroke?** | The trail exists to make price editing auditable under a log-only rule (§5.7), but "every edit" is ambiguous. | **Proposal: every committed saved change** — one row per saved edit, with milli before/after, mode and measure snapshots. Not decided. |
-| **U9** | **Free goods and opening stock classification.** | A finalized zero payable is forbidden for paid goods (§8.5), but free goods and opening stock legitimately cost zero and need a classification. | **Proposal: a distinct classification** (not an ordinary purchase at zero) so they never appear as a zero-payable purchase. Not decided. |
+| ID | Decided | Contract |
+|---|---|---|
+| U1 | Allow sales before costing. Snapshot unknown cost as `NULL`; report missing costs, and never rewrite recorded sale margin on later costing. | §5.8, §8.5 |
+| U2 | Preserve pro-rata discount allocation and cap cumulative refunds at the original stored net. | §9.4 |
+| U3 | Current variation cost comes from the latest finalized line cost. Do not land header discount, freight or tax in that cost. | §8.5 |
+| U4 | Block paid purchase void until explicit payment reversal. Unpaid void fails atomically on insufficient stock. | §8.7 |
+| U5 | At most one priced axis per group. | §3.3 |
+| U6 | Owner-only damage adjustment with reason. Archive permits sell-through but no new receipts. | §3.2, §6.3, §14 |
+| U7 | Correct quantity or vendor bill before posting a mismatch. Keep the draft; do not round. | §8.2 |
+| U8 | Audit committed saved price changes, not keystrokes. | §5.7 |
+| U9 | Receipt kinds are `purchase`, `free`, `opening`: complete owner cost, true zero, and owner value or explicit unknown, respectively. | §8.5a, §11.3 |
+| U10 | Suggest the higher of current catalogue or highest-ever eligible actual price for that customer and variation, on one basis. Use finalized net after discounts and refunds; partial returns use remaining net and quantity. Exclude fully returned, provisional and unverifiable candidates. Separate bill discounts and logged overrides remain allowed. | §9.6 |
+| U11 | Missing price is distinct from zero. Show “Enter price” and require explicit counter entry before saving. Cashiers supply a positive rate; only owners may sell at explicit zero. Only owners price the catalogue. | §8.3, §9.1, §14 |
 
 ### 16.4 Non-goals
 
@@ -2361,27 +2514,23 @@ Explicitly **out of scope** for this redesign:
 |---|---|
 | **GST** | Handled outside the app. Inward tax is a plain amount (D35). |
 | **Purchase orders** | No reorder workflow, no suggested-order generation. |
-| **Customer-specific pricing** | No per-customer price lists. |
+| **Per-customer price catalogues** | No maintained price lists; history-derived POS suggestions are in scope (§9.6). |
 | **Vendor price lists** | No per-vendor price books. A vendor's rate arrives on the bill. |
 | **Godown transfers** | The `transfer_in` / `transfer_out` movement kinds stay deleted (L10). No multi-location transfer flow. |
 | **Quotation changes** | Quotations keep today's behaviour; they are not re-modelled onto the variation structure in this project. |
 | **Price floor and below-floor owner approval** | Superseded with the measurement-pricing plan (A1). Price edits are log-only (D12, D30). |
 | **Exact rational arithmetic** | Superseded with the measurement-pricing plan (A2). This spec uses milli-paise with `f64` and one rounding. |
-| **Customer rate memory** | Was the measured-line feature's companion in the superseded plan. Not carried into this redesign; it would be a separate spec against this catalogue. |
 
 ### 16.5 What this document does not claim
 
-- It does not claim any code has been written. Nothing in the tree implements any of it.
+- It does not claim a completed slice. Pricing A and schema B1 have started; implementation
+  was approved in tested and verified slices with maximal safe parallelism.
 - It does not claim the superseded plan's file has been edited. `docs/measurement-pricing/PLAN.md`
   is unchanged; marking it superseded is the owner's separate action (§16.2, **O1**).
 - It does not claim the legacy `units` table is dead. It is live, writable and has registered
   stocker-level commands (`src-tauri/src/commands/units.rs:28-168`,
   `commands.toml:63`, `:90-92`). It is replaced by the new registry, not by nothing.
-- It does not claim a green run. No test in this repository was executed for this document; the
-  verification commands in section 13 are the ones the project already runs, not results.
+- It does not claim a green run. The commands in §13 are acceptance checks, not results.
 - It does not claim the `Rat` module is removed. `src-tauri/src/units/rat.rs` is unchanged by
   this document and simply gains no caller under this design (A2).
-- It does not claim every question is closed. The nine business choices in **§16.3** are open and
-  are not decided by this document; the proposals there are conditional and none of them is
-  automatically approved. The remaining work is building, which is not approved by this
-  document, and **final review is required again** before any build is authorized.
+- It does not claim that the planned implementation or cumulative verification gates have passed.

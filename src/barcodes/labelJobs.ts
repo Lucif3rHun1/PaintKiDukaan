@@ -8,6 +8,31 @@
 import { buildTsplBytes, type calcLabelCapacity } from "../pos/tspl";
 import type { BatchLabel } from "../pos/print";
 import type { TsplConfig } from "../pos/tsplConfig";
+import type { Item } from "../domain/types";
+import { formatRupeesFromPaise } from "../lib/money";
+
+type LabelRate = Partial<Pick<Item, "retail_price_paise" | "sell_unit" | "unit_label">> & {
+  has_catalogue_rate?: boolean;
+  catalogue_rate_milli?: number | null;
+  price_basis?: string;
+};
+
+export function labelPrice(item: LabelRate): string {
+  if (item.has_catalogue_rate !== true || item.catalogue_rate_milli == null ||
+      item.retail_price_paise == null || !Number.isSafeInteger(item.retail_price_paise)) return "";
+  const unit = item.price_basis === "sqft" && item.sell_unit === "pc"
+    ? "sheet"
+    : item.sell_unit || item.unit_label || "piece";
+  // The paise cache is already per sell unit. Keep the currency prefix printable by bitmap fonts.
+  return `${formatRupeesFromPaise(item.retail_price_paise).replace("₹", "Rs ")} /${unit}`;
+}
+
+/** Whole sell units in a stock balance, not a count of square feet or other basis units. */
+export function stockLabelCopies(item: Pick<Item, "current_qty"> & { measure?: number | null }): number {
+  const measureMilli = Math.round((item.measure ?? 1) * 1000);
+  if (!Number.isFinite(item.current_qty) || !Number.isFinite(measureMilli) || measureMilli <= 0) return 0;
+  return Math.max(0, Math.floor(Math.round(item.current_qty * 1000) / measureMilli));
+}
 
 /** One batch entry: an item's label, a free-text label or a sequence run. Each label prints `copies` times. */
 export interface BatchGroup {

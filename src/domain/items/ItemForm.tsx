@@ -39,7 +39,7 @@ import { BarcodeThumb } from "../../components/ui/BarcodeThumb";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
 import { withLastQuery } from "../../lib/hooks/useHashQuery";
-import { invalidateStockViews } from "../../lib/query";
+import { hasGroupedProjection, invalidateGroupedInventory } from "./groupedApi";
 import type { Brand, Category, Item, SaleUnit, NewItem, Location, SubLocation } from "../types";
 import { listSaleUnits } from "../units/api";
 import { invalidateUnitViews } from "../../lib/query/invalidateList";
@@ -648,6 +648,16 @@ export function ItemFormPage({ id, role }: { id?: number; role: Role }) {
       </div>
     );
   }
+  if (item && hasGroupedProjection(item)) {
+    return (
+      <div className="space-y-3">
+        <PageHeader back={back} title="Edit stock record" />
+        <EmptyState title="Edit this record from its product group"
+          description="The group owns the shared structure and prices for its stock records."
+          primary={<Button variant="outline" onClick={() => setHash(routes.itemGroup(item.group_id))}>Open product group</Button>} />
+      </div>
+    );
+  }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto">
@@ -659,7 +669,7 @@ export function ItemFormPage({ id, role }: { id?: number; role: Role }) {
         onCancel={() => setHash(back.href)}
         onSaved={(saved, openingError) => {
           resetDirty();
-          void invalidateStockViews(qc);
+          void invalidateGroupedInventory(qc);
           const href = routes.item(saved.id);
           setHash(openingError ? `${href}?opening=${encodeURIComponent(openingError)}` : href);
         }}

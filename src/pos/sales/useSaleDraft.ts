@@ -1,18 +1,20 @@
 // The sale cart state machine: lines, discounts, totals, autosave and draft
 // restore. Extracted from SalesPage so the money math is testable without
 // mounting the page. Money is authoritative in Rust
-// (`src-tauri/src/commands/sales/helpers.rs`); the mirror lives in
-// `src/lib/cartMath.ts` and is composed here, never reimplemented.
+// (`src-tauri/src/commands/sales/helpers.rs`); the estimates here never
+// authorize a save or supply a receipt total.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { cartSubtotal, cartTotal, type CartMathLine } from "@/lib/cartMath";
+import { cartLineSubtotal, quantityForms, wholeQuantityError } from "./cartMath";
+import { variationQuantity, type SaleCartLine, type SnapshotSaleItem } from "./rates";
+import type { SaleItemSearchHit } from "../../components/ui/ItemSearchInput";
 import { useAutosave, useDirtyForm } from "../hooks";
 import { getHeldBill, getSale, saveDraft } from "../api";
 import { getCustomer } from "../../domain/ipc";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
-import { fallbackPrecision, useUnitPrecision, type PrecisionOf } from "../../lib/unitPrecision";
+import { stepForPrecision, useUnitPrecision, type PrecisionOf, type UnitPrecision } from "../../lib/unitPrecision";
 import { formatHitName } from "../../domain/items/display";
-import type { CartLine, ItemSearchHit, PaymentSplit } from "../types";
+import type { CartLine, PaymentSplit } from "../types";
 import type { Customer, Formula, FormulaSearchHit } from "../../domain/types";
 import { takeUiLease } from "../../lib/security/state";
 import { useCommitIdleCheckpoint, useIdleCheckpoint, useIdleWrite, useRawMoney } from "../../lib/security/useIdleCheckpoint";
@@ -21,15 +23,33 @@ import type { SaleEditorDialog, SaleMoneyField } from "../../lib/security/idleCh
 export type SaleKind = "quotation" | "final" | "fbill";
 
 // ---- Unit-aware helpers ----
-export function isDecimalUnit(unitType: string, precisionOf: PrecisionOf = fallbackPrecision): boolean {
-  return precisionOf(unitType) > 0;
+export function usePosUnitPrecision() {
+  const { ready, error, precisionOf: registryPrecision } = useUnitPrecision();
+  const precisionOf = useCallback<PrecisionOf>(
+    // Older item projections and bills use pcs/mtr; their precision still comes from the registry.
+    (code) => registryPrecision(code) ?? (
+      code === "pcs" ? registryPrecision("pc") : code === "mtr" ? registryPrecision("m") : undefined
+    ),
+    [registryPrecision],
+  );
+  const unitBlockReason = useCallback((code: string) => {
+    if (!ready) return error ? "Unit precision unavailable. Try again once units can be loaded." : "Loading unit precision…";
+    return precisionOf(code) === undefined ? `Unit precision unavailable for ${code || "an item with no unit"}.` : null;
+  }, [ready, error, precisionOf]);
+  return { precisionOf, unitBlockReason };
 }
 
-export function clampQty(unitType: string, raw: number, precisionOf: PrecisionOf = fallbackPrecision): number {
-  if (isDecimalUnit(unitType, precisionOf)) {
-    return Math.max(0.001, Math.round(raw * 1000) / 1000);
+export function clampQty(raw: number, precision: UnitPrecision): number {
+  const factor = 10 ** precision;
+  return Math.max(stepForPrecision(precision), Math.round(raw * factor) / factor);
+}
+
+export function quantityPrecisionError(qty: number, precision: UnitPrecision | undefined): string | null {
+  if (precision === 0 && !Number.isInteger(qty)) return "Quantity must be a whole number.";
+  if (precision === 3 && !(Math.abs(qty - Math.round(qty * 1000) / 1000) <= 1e-9)) {
+    return "Quantity can have at most three decimal places.";
   }
-  return Math.max(1, Math.round(raw));
+  return null;
 }
 
 export function hasMeaningfulDraftContent(lines: readonly CartLine[]): boolean {
@@ -66,14 +86,6 @@ export function canConvertQuotation(q: {
   return true;
 }
 
-function toMathLine(l: CartLine): CartMathLine {
-  return {
-    qty: l.qty,
-    unitPricePaise: l.price,
-    lineDiscountPaise: l.line_discount,
-  };
-}
-
 function formulaLabel(f: { id_code: string; name: string | null }): string {
   return f.name ? `${f.id_code} — ${f.name}` : f.id_code;
 }
@@ -90,11 +102,15 @@ export function saleBlockReason(s: {
   hasCustomer: boolean;
   flaggedUnacknowledged: boolean;
   splits?: readonly PaymentSplit[];
+  canOwner?: boolean;
 }): string | null {
   if (s.lines.length === 0) return "Add at least one item";
   if (s.lines.every((l) => l.qty <= 0)) return "Add at least one item with qty above 0";
-  if (s.kind === "fbill" && s.lines.some((l) => l.price <= 0)) return "Every FBill line needs a rate above ₹0";
-  if (s.total <= 0) return "The total must be above ₹0";
+  if (s.kind === "fbill" && !s.canOwner && s.lines.some((l: SaleCartLine) => (l.rate_milli_paise ?? l.price) <= 0)) {
+    return "Every FBill line needs a rate above ₹0";
+  }
+  if (s.total < 0) return "The total cannot be negative";
+  if (s.balance < 0) return "Payments cannot exceed the total";
   if (s.flaggedUnacknowledged) return "Acknowledge the flagged customer to save";
   if (s.splits?.some((p) => p.amount <= 0)) return "Set every payment amount above ₹0 or remove it";
   if (s.kind !== "quotation" && !s.hasCustomer && s.balance > 0) return "Walk-in customers must pay in full";
@@ -115,18 +131,18 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
   const memory = resume?.fields;
   const write = useIdleWrite(memory?.interruptedWrite);
   const raw = useRawMoney<SaleMoneyField>(memory?.raw);
-  const precisionOf = useUnitPrecision();
+  const { precisionOf, unitBlockReason } = usePosUnitPrecision();
   const [kind, setKind] = useState<SaleKind>(memory?.kind ?? "final");
   const [customer, setCustomer] = useState<Customer | null>(null);
   const [resumeCustomerId, setResumeCustomerId] = useState(memory?.customerId ?? null);
   const [customerError, setCustomerError] = useState<string | null>(null);
-  const [lines, setLines] = useState<CartLine[]>(memory?.lines ?? []);
+  const [lines, setLines] = useState<SaleCartLine[]>(memory?.lines ?? []);
   const [billDiscount, setBillDiscount] = useState(memory?.billDiscount ?? 0);
   const [splits, setSplits] = useState<PaymentSplit[]>(memory?.splits ?? []);
   const [validityDays, setValidityDays] = useState(memory?.validityDays ?? 7);
   const [walkIn, setWalkIn] = useState(memory?.walkIn ?? true);
   const [ackFlag, setAckFlag] = useState(memory?.ackFlag ?? false);
-  const [lastUsedUnit, setLastUsedUnit] = useState(memory?.lastUsedUnit ?? "pcs");
+  const [lastUsedUnit, setLastUsedUnit] = useState(memory?.lastUsedUnit ?? "pc");
 
   // ---- Edit mode hydration ----
   const [editLoad, setEditLoad] = useState({ loading: editSaleId != null || heldId != null, error: null as string | null });
@@ -169,7 +185,7 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
       if (cancelled || !live()) return;
       setKind(source.status as SaleKind);
       setLines(
-        source.items.map((item) => ({
+        source.items.map((item: SnapshotSaleItem) => ({
           kind: item.kind as "item" | "formula",
           item_id: item.item_id,
           formula_id: item.formula_id,
@@ -180,6 +196,17 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
           unit_type: item.unit_type,
           line_discount: item.line_discount,
           shade_note: item.shade_note ?? null,
+          ...(item.entered_unit_id != null && {
+            entered_unit_id: item.entered_unit_id,
+            sale_item_id: item.id,
+            basis_unit_id: item.basis_unit_id,
+            basis_unit_code: item.basis_unit_code,
+            basis_unit_label: item.basis_unit_label,
+            measure: item.measure,
+            rate_basis: item.rate_basis,
+            rate_milli_paise: item.rate_milli_paise,
+            explicit_rate: false,
+          }),
         })),
       );
       setBillDiscount(source.bill_discount);
@@ -217,9 +244,7 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
       kind, customerId, billDiscount, validityDays, walkIn, ackFlag, lastUsedUnit, interruptedWrite,
       raw: raw.current.current, dialog,
       splits: splits.map(({ mode, amount }) => ({ mode, amount })),
-      lines: lines.map(({ kind, item_id, formula_id, item_name, display_name, qty, price, unit_type, line_discount, shade_note }) => (
-        { kind, item_id, formula_id, item_name, display_name, qty, price, unit_type, line_discount, shade_note }
-      )),
+      lines,
     };
   });
 
@@ -248,7 +273,9 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
     try {
       const data = JSON.parse(draft.data_json);
       if (data.kind) setKind(data.kind);
-      if (data.lines) setLines(data.lines);
+      if (data.lines) setLines((data.lines as SaleCartLine[]).map((line) => ({
+        ...line, ...(line.item_id != null && { require_resolved_rate: true }),
+      })));
       if (data.billDiscount != null) setBillDiscount(data.billDiscount);
       if (data.splits) setSplits(data.splits);
       if (data.validityDays != null) setValidityDays(data.validityDays);
@@ -295,18 +322,20 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
   }, [draftData, draftKey, lines]);
 
   // ---- Computed totals ----
-  const mathLines = useMemo(() => lines.map(toMathLine), [lines]);
-  const subtotal = useMemo(() => cartSubtotal(mathLines), [mathLines]);
-  const total = useMemo(() => cartTotal(mathLines, billDiscount), [mathLines, billDiscount]);
+  const subtotal = useMemo(() => lines.reduce((sum, line) => sum + cartLineSubtotal(line), 0), [lines]);
+  const total = Math.max(0, subtotal - billDiscount);
   const lineDiscountTotal = useMemo(
     () => lines.reduce((s, l) => s + l.line_discount, 0),
     [lines],
   );
   const paid = useMemo(() => splits.reduce((s, p) => s + p.amount, 0), [splits]);
   const balance = total - paid;
+  const unitIssue = lines.map((line) => unitBlockReason(line.unit_type)
+    ?? quantityPrecisionError(line.qty, precisionOf(line.unit_type))
+    ?? wholeQuantityError(line, line.qty, line.unit_type)).find(Boolean) ?? null;
 
   // ---- Per-line mutations ----
-  const updateLine = useCallback((index: number, patch: Partial<CartLine>) => {
+  const updateLine = useCallback((index: number, patch: Partial<SaleCartLine>) => {
     setLines((prev) => prev.map((l, i) => (i === index ? { ...l, ...patch } : l)));
   }, []);
 
@@ -334,16 +363,23 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
 
   const handleQtyChange = useCallback((index: number, rawQty: number) => {
     setLines((prev) =>
-      prev.map((l, i) => (i === index ? { ...l, qty: clampQty(l.unit_type, rawQty, precisionOf) } : l)),
+      prev.map((l, i) => {
+        if (i !== index) return l;
+        const precision = precisionOf(l.unit_type);
+        return precision === undefined ? l : { ...l, qty: l.measure != null ? rawQty : clampQty(rawQty, precision) };
+      }),
     );
   }, [precisionOf]);
 
-  const handleAmountChange = useCallback((index: number, amountPaise: number) => {
+  const handleAmountChange = useCallback((index: number, amountPaise: number, rateMilli?: number | null) => {
     setLines((prev) =>
       prev.map((l, i) => {
         if (i !== index) return l;
-        if (!isDecimalUnit(l.unit_type, precisionOf) || l.price <= 0) return l;
-        return { ...l, qty: clampQty(l.unit_type, amountPaise / l.price, precisionOf) };
+        const precision = precisionOf(l.unit_type);
+        const milli = rateMilli ?? l.rate_milli_paise;
+        const rate = milli == null ? l.price : milli / 1000;
+        if (precision !== 3 || rate <= 0 || l.measure != null) return l;
+        return { ...l, qty: clampQty(amountPaise / rate, precision) };
       }),
     );
   }, [precisionOf]);
@@ -359,7 +395,7 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
         display_name: formulaLabel(f),
         qty: 1,
         price: f.retail_price_paise,
-        unit_type: "pcs",
+        unit_type: "pc",
         line_discount: 0,
         shade_note: null,
       },
@@ -368,11 +404,11 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
 
   // ponytail: uses functional setLines to avoid stale closure on rapid picks
   const handleItemPick = useCallback(
-    (hit: ItemSearchHit | FormulaSearchHit) => {
+    (hit: SaleItemSearchHit | FormulaSearchHit) => {
       const isFormula = "kind" in hit && hit.kind === "formula";
       // Q29: an unpriced item (a stocker create saves retail ₹0) can't be picked until the owner prices it.
       // Checked at pick only: save still takes a ₹0 line on a non-FBill bill (older bills, drafts).
-      if (!isFormula && hit.retail_price_paise <= 0) {
+      if (!isFormula && !("variation" in hit) && hit.retail_price_paise <= 0) {
         toast.warning("No retail price yet: the owner must price this item before it can be sold");
         return;
       }
@@ -392,20 +428,25 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
             display_name: label,
             qty: 1,
             price: hit.retail_price_paise,
-            unit_type: "pcs",
+            unit_type: "pc",
             line_discount: 0,
             shade_note: null,
           },
         ]);
         return;
       }
-      const item = hit as ItemSearchHit;
+      const item = hit as SaleItemSearchHit;
+      const v = item.variation;
       setLines((prev) => {
         const existing = prev.findIndex(
           (l) => l.kind === "item" && l.item_id === item.id,
         );
         if (existing !== -1) {
-          return prev.map((l, i) => (i === existing ? { ...l, qty: l.qty + 1 } : l));
+          return prev.map((l, i) => {
+            if (i !== existing) return l;
+            const one = l.measure != null && l.unit_type === l.basis_unit_code && l.unit_type !== l.sell_unit_code ? l.measure : 1;
+            return { ...l, qty: Math.round((l.qty + one) * 1000) / 1000 };
+          });
         }
         return [
           ...prev,
@@ -420,15 +461,28 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
             min_stock_at_add: item.min_stock,
             qty: 1,
             price: item.retail_price_paise,
-            unit_type: item.sell_unit || "pcs",
+            unit_type: item.sell_unit,
             line_discount: 0,
             shade_note: null,
+            ...(v && {
+              ...variationQuantity(v),
+              entered_unit_id: v.sell_unit_id ?? undefined,
+              has_catalogue_rate: v.has_catalogue_rate,
+              rate_milli_paise: v.catalogue_rate_milli,
+              rate_basis: "per_basis" as const,
+              require_resolved_rate: true,
+            }),
           },
         ];
       });
     },
     [kind],
   );
+
+  function changeEnteredUnit(index: number, unit: string, id: number, shape: SaleCartLine) {
+    const { pieces, basis } = quantityForms(shape, shape.qty, shape.unit_type);
+    updateLine(index, { unit_type: unit, entered_unit_id: id, qty: unit === shape.basis_unit_code ? basis : pieces });
+  }
 
   // ---- Bulk resets ----
   /** Esc / post-save: back to an empty walk-in cart, customer cleared. */
@@ -468,10 +522,10 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
     ackFlag, setAckFlag,
     lastUsedUnit, setLastUsedUnit,
     // totals
-    subtotal, lineDiscountTotal, total, paid, balance,
+    subtotal, lineDiscountTotal, total, paid, balance, unitIssue,
     // line ops
     updateLine, removeLine, addCustomLine, addFormulaLine,
-    handleQtyChange, handleAmountChange, handleItemPick,
+    handleQtyChange, handleAmountChange, handleItemPick, changeEnteredUnit,
     resetCart, clearLines, dropCustomLines,
     // draft / dirty
     resetDraft, saveDraftNow,

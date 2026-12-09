@@ -546,6 +546,7 @@ fn cash_sales_subtracts_cash_refunds_for_the_same_day() {
                 sale_item_id: 1,
                 item_id: Some(ITEM_RED_ID),
                 qty: 3.0,
+                entered_unit_id: None,
                 refund_paise: 100,
                 refund_line_paise: None,
                 shade_note: None,

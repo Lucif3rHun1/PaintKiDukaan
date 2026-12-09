@@ -20,8 +20,8 @@
 //!
 //! | command                  | owner | cashier | stocker | extras                              |
 //! |--------------------------|-------|---------|---------|-------------------------------------|
-//! | create_item              | ok    | reject  | ok(0)   | negative / blank / promo-cost gate  |
-//! | update_item              | ok    | reject  | ok      | archive only owner; partial patch   |
+//! | create_item              | ok    | ok(0)   | ok(0)   | negative / blank / promo-cost gate  |
+//! | update_item              | ok    | no rates| no rates| archive only owner; partial patch   |
 //! | get_item (cmd_get_item)  | full  | strip   | strip   | not-found for all roles             |
 //! | lookup_item              | full  | cashier | stocker | per-role envelope shape             |
 //! | list_items               | full  | strip   | strip   | archive filter, archived_only flag  |
@@ -33,7 +33,9 @@ use std::collections::HashMap;
 
 use crate::common::*;
 use paintkiduakan_lib::commands::auth::{AppState, User as AuthUser};
-use paintkiduakan_lib::commands::items::{self, Item, ItemFilter, ItemLookup, ItemUpdate, NewItem};
+use paintkiduakan_lib::commands::items::{
+    self, Item, ItemFilter, ItemLookup, ItemRateView, ItemUpdate, NewItem,
+};
 use paintkiduakan_lib::db::list::ListQuery;
 use paintkiduakan_lib::error::AppError;
 use paintkiduakan_lib::session::Role;
@@ -89,10 +91,10 @@ fn blank_item() -> Item {
         category: None,
         unit_code: "pc".into(),
         unit_label: "Piece".into(),
-        unit: "pcs".into(),
-        units_per_pack: Some(1.0),
-        sell_unit: "pcs".into(),
-        sell_unit_id: None,
+        unit: "pc".into(),
+        units_per_pack: None,
+        sell_unit: "pc".into(),
+        sell_unit_id: Some(1),
         retail_price_paise: 0,
         cost_paise: 0,
         promo_price_paise: None,
@@ -108,6 +110,26 @@ fn blank_item() -> Item {
         created_at: 0,
         updated_at: 0,
         brand_id: None,
+        category_id: None,
+        group_id: 1,
+        stock_unit_id: 1,
+        stock_unit_code: "pc".into(),
+        variation_label: "Default".into(),
+        is_default_variation: true,
+        dimensions: None,
+        axis_values: vec![],
+        rates: ItemRateView {
+            price_basis: "per_unit".into(),
+            measure: None,
+            whole_units_only: true,
+            is_unpriced: false,
+            has_catalogue_rate: true,
+            catalogue_rate_milli: Some(10_000_000),
+            rate_source: Some("variation".into()),
+            cost_known: Some(true),
+            cost_rate_milli: Some(5_000_000),
+            cost_rate_override_milli: Some(5_000_000),
+        },
     }
 }
 
@@ -186,6 +208,8 @@ fn projection_owner_keeps_cost_and_retail() {
     item.retail_price_paise = 10_000;
     item.strip_sensitive_for_role(&Role::Owner);
     assert_eq!(item.cost_paise, 5_000);
+    assert_eq!(item.rates.cost_known, Some(true));
+    assert_eq!(item.rates.cost_rate_milli, Some(5_000_000));
     assert_eq!(item.retail_price_paise, 10_000);
 }
 
@@ -196,6 +220,9 @@ fn projection_cashier_zeroes_cost_keeps_retail() {
     item.retail_price_paise = 10_000;
     item.strip_sensitive_for_role(&Role::Cashier);
     assert_eq!(item.cost_paise, 0, "cashier must not see cost");
+    assert_eq!(item.rates.cost_known, None);
+    assert_eq!(item.rates.cost_rate_milli, None);
+    assert_eq!(item.rates.cost_rate_override_milli, None);
     assert_eq!(item.retail_price_paise, 10_000);
 }
 
@@ -206,6 +233,9 @@ fn projection_stocker_zeroes_cost_keeps_retail() {
     item.retail_price_paise = 10_000;
     item.strip_sensitive_for_role(&Role::Stocker);
     assert_eq!(item.cost_paise, 0, "stocker must not see cost");
+    assert_eq!(item.rates.cost_known, None);
+    assert_eq!(item.rates.cost_rate_milli, None);
+    assert_eq!(item.rates.cost_rate_override_milli, None);
     assert_eq!(item.retail_price_paise, 10_000);
 }
 
@@ -225,12 +255,15 @@ fn create_item_owner_with_cost_and_retail_succeeds_and_preserves_both() {
 }
 
 #[test]
-fn create_item_cashier_rejected_with_forbidden() {
+fn create_item_cashier_can_create_unpriced_but_cannot_set_catalogue_rates() {
     let app = app_with_role("cashier");
-    let res = items::create_item(app.state::<AppState>(), sample_new_item(0, 0));
+    let item = items::create_item(app.state::<AppState>(), sample_new_item(0, 0)).unwrap();
+    assert!(!item.rates.has_catalogue_rate);
+    assert_eq!(item.rates.cost_known, None);
+    let res = items::create_item(app.state::<AppState>(), sample_new_item(1000, 2000));
     assert!(
         matches!(res, Err(AppError::Forbidden(_))),
-        "cashier must be rejected from create_item, got: {res:?}"
+        "cashier must not create catalogue rates, got: {res:?}"
     );
 }
 
@@ -471,19 +504,30 @@ fn update_item_stocker_can_change_name() {
 }
 
 #[test]
-fn update_item_cashier_rejected_with_forbidden() {
+fn update_item_cashier_can_change_name_but_not_catalogue_rates() {
     let app = app_with_role("owner");
     let created = items::create_item(app.state::<AppState>(), sample_new_item(0, 0)).unwrap();
     reauth(&app, "cashier");
+    let updated = items::update_item(
+        app.state::<AppState>(),
+        created.id,
+        ItemUpdate {
+            name: Some("New Name".into()),
+            ..blank_update()
+        },
+    )
+    .unwrap();
+    assert_eq!(updated.name, "New Name");
     let res = items::update_item(
         app.state::<AppState>(),
         created.id,
         ItemUpdate {
-            name: Some("x".into()),
+            retail_price_paise: Some(2000),
+            cost_paise: Some(1000),
             ..blank_update()
         },
     );
-    assert!(matches!(res, Err(AppError::Forbidden(_))));
+    assert!(matches!(res, Err(AppError::Forbidden(_))), "{res:?}");
 }
 
 #[test]
@@ -505,7 +549,10 @@ fn update_item_empty_patch_rejected_with_validation() {
     let app = app_with_role("owner");
     let created = items::create_item(app.state::<AppState>(), sample_new_item(0, 0)).unwrap();
     let res = items::update_item(app.state::<AppState>(), created.id, blank_update());
-    assert!(matches!(res, Err(AppError::Validation(_))));
+    assert!(
+        matches!(res, Err(AppError::Validation(_))),
+        "empty item patch must be rejected, got {res:?}"
+    );
 }
 
 // ============================================================================
@@ -614,9 +661,9 @@ fn lookup_item_cashier_returns_limited_envelope_without_cost() {
             assert!(!sku_code.is_empty());
             assert_eq!(name, "Test Brush");
             assert_eq!(retail_price_paise, 10_000);
-            assert_eq!(sell_unit, "pcs");
-            assert_eq!(unit, "pcs");
-            assert_eq!(units_per_pack, Some(1.0));
+            assert_eq!(sell_unit, "pc");
+            assert_eq!(unit, "pc");
+            assert_eq!(units_per_pack, None);
             assert!(in_stock >= 0.0);
         }
         other => panic!("expected Cashier envelope, got: {other:?}"),

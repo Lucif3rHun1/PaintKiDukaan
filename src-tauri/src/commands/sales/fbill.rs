@@ -12,124 +12,7 @@ use rusqlite::OptionalExtension;
 /// Supports payments, customer, all fields. Not returnable. Re-open editable
 /// via `edit_fbill`. Status = "fbill".
 pub fn create_fbill(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, SaleError> {
-    if sale.kind != "fbill" {
-        return Err(SaleError::InvalidKind(sale.kind));
-    }
-    if sale.lines.is_empty() {
-        return Err(SaleError::EmptyCart);
-    }
-    for (i, l) in sale.lines.iter().enumerate() {
-        if l.qty <= 0.0 || !l.qty.is_finite() {
-            return Err(SaleError::BadLineQty(i));
-        }
-        if l.price < 0 {
-            return Err(SaleError::BadLinePrice(i));
-        }
-        if l.line_discount < 0 {
-            return Err(SaleError::Other(anyhow::anyhow!(
-                "line {}: line_discount cannot be negative",
-                i
-            )));
-        }
-    }
-    if sale.bill_discount < 0 {
-        return Err(SaleError::Other(anyhow::anyhow!(
-            "bill_discount cannot be negative"
-        )));
-    }
-    // Validate payments (same as final bill). The `customer` argument is what
-    // `validate_paid` uses to decide whether credit is allowed, so passing
-    // `None` unconditionally forced every fbill to be paid in full even with a
-    // customer attached. Load the customer exactly like `create_final_bill`.
-    let customer = match sale.customer_id {
-        Some(id) => Some(
-            db.with_raw(|c| crate::commands::customers::get_by_id(c, id))
-                .map_err(|e| SaleError::Other(anyhow::anyhow!("{e}")))?
-                .ok_or_else(|| SaleError::Other(anyhow::anyhow!("customer {} not found", id)))?,
-        ),
-        None => None,
-    };
-    validate_paid(
-        sale.paid_amount,
-        cart_total(&sale.lines, sale.bill_discount),
-        customer.as_ref(),
-    )?;
-    let paid_sum = modes_sum(&sale.payment_modes);
-    if paid_sum != sale.paid_amount {
-        return Err(SaleError::ModesSumMismatch {
-            got: paid_sum,
-            want: sale.paid_amount,
-        });
-    }
-    for (i, m) in sale.payment_modes.iter().enumerate() {
-        if m.amount <= 0 {
-            return Err(SaleError::Other(anyhow::anyhow!(
-                "payment split {}: amount must be > 0",
-                i
-            )));
-        }
-    }
-    let payment_json = serde_json::to_string(&sale.payment_modes).unwrap_or_else(|_| "[]".into());
-    let total = cart_total(&sale.lines, sale.bill_discount);
-    let validity_days: Option<i64> = None; // fbills don't expire
-    let no =
-        sequences::mint_next_sale_no(db, sequences::Kind::SaleFbk).map_err(SaleError::Other)?;
-    let date = sale.date.unwrap_or_else(today);
-
-    let id = db.with_conn_immediate(|c| -> Result<i64, SaleError> {
-        validate_sale_units(c, SaleUnitLines::New(&sale.lines))?;
-        let id: i64 = c.query_row(
-            "INSERT INTO sales
-                (no,customer_id,date,status,subtotal,bill_discount,total,
-                 paid_amount,payment_modes_json,validity_days,user_id)
-             VALUES (?1,?2,?3,'fbill',?4,?5,?6,?7,?8,?9,?10)
-             RETURNING id",
-            params![
-                no,
-                sale.customer_id,
-                date,
-                cart_subtotal(&sale.lines),
-                sale.bill_discount,
-                total,
-                sale.paid_amount,
-                payment_json,
-                validity_days,
-                user_id,
-            ],
-            |r| r.get(0),
-        )?;
-        for (i, l) in sale.lines.iter().enumerate() {
-            c.execute(
-                "INSERT INTO sale_items
-                    (sale_id,kind,item_id,formula_id,display_name,qty,price,unit_type,line_discount,shade_note,line_order)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![
-                    id,
-                    l.kind,
-                    l.item_id,
-                    l.formula_id,
-                    l.display_name,
-                    l.qty,
-                    l.price,
-                    l.unit_type,
-                    l.line_discount,
-                    l.shade_note,
-                    i as i64,
-                ],
-            )?;
-        }
-        // Record payment splits (no stock deduction — that's the only difference from final bill).
-        let now_epoch = chrono::Utc::now().timestamp_millis();
-        for pm in &sale.payment_modes {
-            c.execute(
-                "INSERT INTO sale_payments (sale_id, mode, amount_paise, created_at, created_by) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, pm.mode, pm.amount, now_epoch, user_id],
-            )?;
-        }
-        Ok(id)
-    })?;
-    Ok(id)
+    super::snapshot::create_provisional(db, user_id, sale, "fbill", sequences::Kind::SaleFbk)
 }
 
 // ----- Convert to FBill -----
@@ -153,7 +36,8 @@ fn convert_to_fbill_scoped(
         // Load source sale
         let (customer_id, subtotal, bill_discount, total, paid_amount, status, payment_json) = c
             .query_row(
-                "SELECT customer_id, subtotal, bill_discount, total, paid_amount, \
+                "SELECT customer_id, subtotal, bill_discount, total,
+                  COALESCE((SELECT SUM(amount_paise) FROM sale_payments WHERE sale_id=sales.id),0),
                  status, payment_modes_json FROM sales WHERE id = ?1
                     AND (?2 IS NULL OR date = ?2)",
                 params![source_id, allowed_day],
@@ -184,6 +68,13 @@ fn convert_to_fbill_scoped(
             )));
         }
 
+        let owner = super::snapshot::actor_is_owner(c, user_id)?;
+        if !owner && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sale_items WHERE sale_id=?1 AND line_order>=0 AND rate_milli_paise=0)",
+            [source_id], |r|r.get::<_,bool>(0),
+        )? {
+            return Err(super::pricing::invalid("Only the owner may post a zero rate"));
+        }
         let no = sequences::mint_next_sale_no_with_conn(c, sequences::Kind::SaleFbk)
             .map_err(SaleError::Other)?;
         // Create new fbill — copy all financials, no stock effect, no expiry.
@@ -212,16 +103,7 @@ fn convert_to_fbill_scoped(
         )?;
 
         // Copy recorded unit codes unchanged; an FBill never moves stock.
-        c.execute(
-            "INSERT INTO sale_items
-                (sale_id, kind, item_id, formula_id, display_name, qty, price,
-                 unit_type, line_discount, shade_note, line_order)
-             SELECT ?1, si.kind, si.item_id, si.formula_id, si.display_name,
-                    si.qty, si.price, si.unit_type, si.line_discount, si.shade_note, si.line_order
-             FROM sale_items si WHERE si.sale_id = ?2
-             ORDER BY si.line_order",
-            params![new_id, source_id],
-        )?;
+        super::snapshot::copy_lines(c,source_id,new_id,user_id)?;
 
         // Copy payment splits from source
         c.execute(

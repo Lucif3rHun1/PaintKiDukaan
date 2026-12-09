@@ -24,16 +24,20 @@ vi.mock("../../src/pos/api", () => ({
 vi.mock("../../src/domain/ipc", () => ({
   getCustomer: vi.fn().mockResolvedValue(null),
 }));
-vi.mock("../../src/domain/units/api", () => ({
-  listSaleUnits: vi.fn().mockResolvedValue([]),
-}));
 vi.mock("../../src/lib/feedback/toast", () => ({
   toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn(), info: vi.fn() },
 }));
 
 import { canConvertQuotation, useSaleDraft } from "../../src/pos/sales/useSaleDraft";
 import { saveDraft } from "../../src/pos/api";
+import type { Unit } from "../../src/domain/units/api";
 import type { ItemSearchHit } from "../../src/pos/types";
+
+const units: Unit[] = [{
+  id: 1, code: "pc", label: "Piece", dimension: "count", dimension_class: "count",
+  base_code: "pc", factor_to_base: 1, quantity_precision: 0, is_sellable: true,
+  is_purchase_packaging: false, is_active: true, is_preset: true, created_at: 0, updated_at: 0,
+}];
 
 function hit(over: Partial<ItemSearchHit> = {}): ItemSearchHit {
   return {
@@ -54,6 +58,7 @@ function hit(over: Partial<ItemSearchHit> = {}): ItemSearchHit {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  globalThis.__tauriInvokeMock.mockImplementation(async (cmd: string) => cmd === "list_units" ? units : undefined);
   window.location.hash = "";
 });
 

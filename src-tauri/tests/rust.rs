@@ -35,20 +35,11 @@ mod customer_ledger;
 #[path = "rust/vendor_ledger.rs"]
 mod vendor_ledger;
 
-#[path = "rust/db_timestamp_migration.rs"]
-mod db_timestamp_migration;
-
 #[path = "rust/import_validation.rs"]
 mod import_validation;
 
 #[path = "rust/backup_scheduler.rs"]
 mod backup_scheduler;
-
-#[path = "rust/db_migration_roundtrip.rs"]
-mod db_migration_roundtrip;
-
-#[path = "rust/db_migrations_rebuild.rs"]
-mod db_migrations_rebuild;
 
 #[path = "rust/items_stock_regressions.rs"]
 mod items_stock_regressions;

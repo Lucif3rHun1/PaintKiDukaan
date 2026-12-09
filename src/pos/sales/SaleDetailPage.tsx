@@ -6,6 +6,7 @@ import {
   Badge,
   Button,
   Card,
+  DataTable,
   EmptyState,
   LoadError,
   Money,
@@ -21,7 +22,10 @@ import { PartyPaymentDialog, useIdlePaymentTarget } from "../../domain/customers
 import { paymentModeLabel } from "./SplitPayment";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { toTitleCase } from "../../lib/format/titleCase";
-import { computeLineValue } from "@/lib/cartMath";
+import { storedLineSubtotal } from "./cartMath";
+import { listSalePriceEdits, saleNetTotal, snapshotQuantity, snapshotRate, type SaleTotals, type SnapshotSaleItem } from "./rates";
+import { rateInput } from "../../domain/items/groupedApi";
+import { useSecurity } from "../../lib/security/state";
 import { formatDateTime, formatDateTimeFull } from "../../lib/date";
 import { useShortcut } from "../../lib/shortcuts";
 import { setHash } from "../../lib/navigate";
@@ -71,12 +75,40 @@ export function SaleDetailPage({ id }: { id: number }) {
   );
 }
 
+function PriceEdits({ sale }: { sale: Sale }) {
+  const [open, setOpen] = useState(false);
+  const edits = useQuery({
+    queryKey: ["sale-price-edits", sale.id],
+    queryFn: () => listSalePriceEdits(sale.id),
+    enabled: open,
+  });
+  return (
+    <Card as="section" depth="flat" className="space-y-3 p-4">
+      <Button variant="ghost" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>Price edits</Button>
+      {open && (
+        <DataTable caption="Price edit history" data={edits.data ?? []} keyExtractor={(row) => row.id}
+          loading={edits.isPending} error={edits.isError ? "Couldn't load price edits" : undefined} onRetry={() => void edits.refetch()}
+          emptyState={<EmptyState title="No price edits recorded" />}
+          columns={[
+            { header: "Line", cell: (r) => sale.items.find((item) => item.id === r.sale_item_id || (r.item_id != null && item.item_id === r.item_id))?.display_name ?? `#${r.sale_item_id}` },
+            { header: "Before", cell: (r) => r.before_rate_milli == null ? "No rate" : `₹${rateInput(r.before_rate_milli)} ${r.before_rate_basis === "per_piece" ? "per piece" : "per basis unit"}` },
+            { header: "After", cell: (r) => `₹${rateInput(r.after_rate_milli)} ${r.after_rate_basis === "per_piece" ? "per piece" : "per basis unit"}` },
+            { header: "Editor", cell: (r) => `User #${r.edited_by}` },
+            { header: "Time", cell: (r) => formatDateTime(r.edited_at) },
+            { header: "Source", cell: (r) => r.reference_sale_item_id == null ? "Counter edit" : `Customer history · line #${r.reference_sale_item_id}` },
+          ]}
+        />
+      )}
+    </Card>
+  );
+}
+
 function SaleDetail({
   sale,
   back,
   refreshError,
 }: {
-  sale: Sale;
+  sale: SaleTotals;
   back: { label: string; href: string };
   refreshError: ReactNode;
 }) {
@@ -84,7 +116,8 @@ function SaleDetail({
   const isBill = sale.status === "final";
   const isQuotation = sale.status === "quotation";
   const status = saleStatus(sale);
-  const due = sale.total - sale.effective_paid;
+  const due = saleNetTotal(sale) - sale.effective_paid;
+  const owner = useSecurity((s) => s.session.user?.role === "owner");
   // Walk-in bills are paid in full at the counter, so only a customer's bill can be owed.
   const customerId = isBill && due > 0 ? sale.customer_id : null;
   const host = routes.sale(sale.id);
@@ -235,7 +268,10 @@ function SaleDetail({
                       </td>
                     </tr>
                   ) : null}
-                  {sale.items.map((line, idx) => (
+                  {sale.items.map((line: SnapshotSaleItem, idx) => {
+                    const { qty, unit, basis } = snapshotQuantity(line);
+                    const rate = snapshotRate(line);
+                    return (
                     <tr key={line.id} className="border-b border-border align-middle">
                       <td className="py-2 pr-3 text-center text-xs text-muted-foreground tabular-nums">{idx + 1}</td>
                       <td className="py-2 pr-3">
@@ -249,23 +285,23 @@ function SaleDetail({
                         ) : null}
                       </td>
                       <td className="py-2 pr-3 text-right whitespace-nowrap tabular-nums">
-                        {line.qty}
-                        {line.unit_type && line.unit_type !== "pcs" ? ` ${line.unit_type}` : ""}
+                        {qty} {unit}{basis && ` (${basis})`}
                       </td>
                       {hasReturnedLines ? (
                         <td className="py-2 pr-3 text-right whitespace-nowrap tabular-nums">{line.returned_qty > 0 ? line.returned_qty : "—"}</td>
                       ) : null}
                       <td className="py-2 pr-3 text-right whitespace-nowrap">
-                        <Money paise={line.price} />
+                        {rate ? `₹${rate.rupees} / ${rate.unit}` : <Money paise={line.price} />}
                       </td>
                       <td className="py-2 pr-3 text-right whitespace-nowrap">
                         {line.line_discount > 0 ? <Money paise={line.line_discount} /> : <span className="text-muted-foreground">—</span>}
                       </td>
                       <td className="py-2 pr-3 text-right whitespace-nowrap">
-                        <Money paise={computeLineValue(line.qty, line.price, line.line_discount)} />
+                        <Money paise={line.net_paise ?? storedLineSubtotal(line)} />
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -273,6 +309,7 @@ function SaleDetail({
 
           {isBill ? <ReturnsSection saleId={sale.id} /> : null}
           {isBill && sale.customer_id !== null ? <PaymentsSection sale={sale} /> : null}
+          {owner && <PriceEdits sale={sale} />}
         </div>
 
         <div className="space-y-4">
@@ -288,9 +325,15 @@ function SaleDetail({
             {lineDiscounts > 0 ? <TotalRow label="Line discounts" paise={-lineDiscounts} /> : null}
             {sale.bill_discount > 0 ? <TotalRow label="Bill discount" paise={-sale.bill_discount} /> : null}
             <div className="flex items-center justify-between gap-3 border-t border-border pt-2 font-medium">
-              <span className="text-foreground">Total</span>
+              <span className="text-foreground">{sale.refund_total_paise ? "Original total" : "Total"}</span>
               <Money paise={sale.total} className="text-foreground" />
             </div>
+            {!!sale.refund_total_paise && (
+              <>
+                <TotalRow label="Refunds" paise={-sale.refund_total_paise} />
+                <TotalRow label="Net total" paise={saleNetTotal(sale)} />
+              </>
+            )}
             {isQuotation ? null : (
               <>
                 <TotalRow label="Paid at counter" paise={sale.paid_amount} />

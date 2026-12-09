@@ -16,9 +16,6 @@ vi.mock("../../src/pos/api", () => ({
 vi.mock("../../src/domain/ipc", () => ({
   getCustomer: vi.fn().mockResolvedValue(null),
 }));
-vi.mock("../../src/domain/units/api", () => ({
-  listSaleUnits: vi.fn().mockResolvedValue([]),
-}));
 vi.mock("../../src/lib/feedback/toast", () => ({
   toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
 }));
@@ -27,6 +24,7 @@ import { useSaleDraft } from "../../src/pos/sales/useSaleDraft";
 import { toast } from "../../src/lib/feedback/toast";
 import type { ItemSearchHit } from "../../src/pos/types";
 import type { FormulaSearchHit } from "../../src/domain/types";
+import { unitRegistryQuery } from "../../src/domain/units/api";
 
 function hit(over: Partial<ItemSearchHit> = {}): ItemSearchHit {
   return {
@@ -46,7 +44,12 @@ function hit(over: Partial<ItemSearchHit> = {}): ItemSearchHit {
 }
 
 function setup() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  client.setQueryData(unitRegistryQuery.queryKey, [
+    { code: "pc", quantity_precision: 0 },
+    { code: "m", quantity_precision: 3 },
+    { code: "kg", quantity_precision: 3 },
+  ]);
   const wrapper = ({ children }: { children: ReactNode }) =>
     createElement(QueryClientProvider, { client }, children);
   return renderHook(() => useSaleDraft({}), { wrapper });

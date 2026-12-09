@@ -1,8 +1,8 @@
 //! Typed helper for appending rows to `stock_movements`.
 //!
 //! Replaces 10 hand-rolled `INSERT INTO stock_movements` SQL sites with one
-//! call that resolves `kind_id` from `stock_movement_kinds.code` and falls back
-//! on `sale_unit_id` from `items.sell_unit_id` (then `pcs`).
+//! call that resolves `kind_id` from `stock_movement_kinds.code` and
+//! `basis_unit_id` from the item's group stock unit.
 //!
 //! `created_at` and `created_by` are caller-supplied rather than computed
 //! here because some sites (sale return in `sales.rs`) commit a date decided
@@ -47,8 +47,8 @@ impl StockMovementKind {
 /// codebase.
 ///
 /// Column ordering matches the `stock_movements` schema
-/// (`db/schema_final.sql:1106-1118`). The two subqueries resolve `kind_id`
-/// and `sale_unit_id` so callers never compute either.
+/// The two subqueries resolve `kind_id` and `basis_unit_id` so callers
+/// never compute either.
 // One argument per `stock_movements` column; a struct would just restate the
 // table schema.
 #[allow(clippy::too_many_arguments)]
@@ -65,11 +65,11 @@ pub fn insert_stock_movement(
 ) -> Result<i64, rusqlite::Error> {
     tx.execute(
         "INSERT INTO stock_movements \
-            (item_id, location_id, kind_id, qty, sale_unit_id, ref_kind, ref_id, note, created_at, created_by) \
+            (item_id, location_id, kind_id, qty, basis_unit_id, ref_kind, ref_id, note, created_at, created_by) \
          VALUES (?1, ?2, \
             (SELECT id FROM stock_movement_kinds WHERE code = ?4), \
             ?3, \
-            COALESCE((SELECT sell_unit_id FROM items WHERE id = ?1), (SELECT id FROM sale_units WHERE code = 'pcs')), \
+            (SELECT g.stock_unit_id FROM items i JOIN item_groups g ON g.id=i.group_id WHERE i.id=?1), \
             ?4, ?5, ?6, ?7, ?8)",
         params![
             item_id,

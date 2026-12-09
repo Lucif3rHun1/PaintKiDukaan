@@ -191,6 +191,111 @@ export interface PurchaseCreated {
   purchase_number: string;
 }
 
+export type ReceiptKind = "purchase" | "free" | "opening";
+export type InwardStatus = "received" | "finalized" | "cancelled";
+export type InwardEntryMode = "pieces" | "sqft" | "dimensions";
+export type InwardDimensions = { length: number; width: number; unit_id: number };
+export type VendorInwardPreference = { entry_mode: InwardEntryMode; dim_unit_id?: number | null };
+
+export interface ReceiveInwardLine {
+  item_id: number;
+  qty: number;
+  entered_unit_id: number;
+  dimensions?: InwardDimensions;
+}
+
+export interface ReceiveInward {
+  vendor_id?: number | null;
+  location_id: number;
+  receipt_kind: ReceiptKind;
+  date?: string | null;
+  notes?: string | null;
+  bill_number?: string | null;
+  vendor_preference?: VendorInwardPreference;
+  lines: ReceiveInwardLine[];
+}
+
+export interface InwardRate {
+  rate_milli: number;
+  rate_basis: "per_piece" | "per_basis";
+}
+
+export type InwardPaymentMode = "cash" | "upi" | "card" | "bank" | "cheque";
+
+export interface CompleteInward {
+  purchase_id: number;
+  lines: Array<{
+    line_id: number;
+    entered_qty: number;
+    cost: InwardRate | null;
+    line_discount_paise?: number;
+    mrp?: InwardRate;
+  }>;
+  discount_paise?: number;
+  freight_paise?: number;
+  tax_paise?: number;
+  paid_now?: { amount_paise: number; mode: InwardPaymentMode; reference?: string };
+}
+
+export type InwardHeaderPatch = { bill_number?: string | null; date?: string | null; notes?: string | null };
+export type InwardVendor = { id: number; name: string };
+
+export interface InwardReceiptItem {
+  id: number;
+  item_id: number;
+  item_name: string;
+  brand_id: number | null;
+  sku_code: string;
+  unit: string;
+  qty: number;
+  entered_qty: number;
+  entered_unit_id: number;
+  entered_unit_code: string;
+  entered_unit_label: string;
+  basis_qty: number;
+  basis_unit_id: number;
+  basis_unit_code: string;
+  basis_unit_label: string;
+  piece_qty: number;
+  measure: number | null;
+  measure_unit_label: string | null;
+  cost_known?: boolean;
+  cost_rate_milli?: number | null;
+  cost_basis?: InwardRate["rate_basis"] | null;
+  rate_source?: string | null;
+  gross_paise?: number | null;
+  line_discount_paise?: number | null;
+  tax_paise?: number | null;
+  line_total_paise?: number | null;
+  unit_price_paise?: number | null;
+}
+
+export interface InwardReceiptPayment {
+  id: number;
+  amount_paise: number;
+  mode: InwardPaymentMode;
+  reference: string | null;
+  created_at: number;
+  reversed_at: number | null;
+  reversed_by: number | null;
+  reversal_reason: string | null;
+}
+
+export interface InwardReceipt extends Omit<Purchase, "total" | "items"> {
+  status: InwardStatus;
+  receipt_kind: ReceiptKind;
+  location_id: number;
+  items: InwardReceiptItem[];
+  subtotal_paise?: number;
+  discount_paise?: number;
+  freight_paise?: number;
+  tax_paise?: number;
+  total?: number;
+  paid_paise?: number;
+  balance_paise?: number;
+  payments?: InwardReceiptPayment[];
+}
+
 export interface PurchaseItem {
   item_id: number;
   item_name: string;

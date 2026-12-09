@@ -3,7 +3,7 @@ use tauri::State;
 
 use crate::commands::auth::AppState;
 use crate::error::{AppError, AppResult};
-use crate::security::ipc_auth;
+use crate::session::{require_auth, Role, User};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Draft {
@@ -21,12 +21,28 @@ pub struct SaveDraftPayload {
     pub data_json: String,
 }
 
+fn authorize_draft(command: &str, state: &AppState, form_type: &str) -> AppResult<User> {
+    let actor = require_auth(command, state)?;
+    if actor.role == Role::Stocker && form_type != "purchase" {
+        return Err(AppError::Unauthorized(format!(
+            "command '{command}' denied: insufficient role"
+        )));
+    }
+    Ok(actor)
+}
+
+fn same_actor(user: &crate::commands::auth::User, actor: &User) -> bool {
+    user.is_active && user.id == actor.id && user.role == actor.role.as_db()
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_save_draft(state: State<'_, AppState>, payload: SaveDraftPayload) -> AppResult<Draft> {
-    ipc_auth::authorize_err("cmd_save_draft", state.inner())?;
+    let actor = authorize_draft("cmd_save_draft", state.inner(), &payload.form_type)?;
     // ponytail: 1 MiB cap on draft JSON to prevent memory DoS.
     if payload.data_json.len() > 1_048_576 {
-        return Err(AppError::Validation("draft data exceeds 1 MiB limit".into()));
+        return Err(AppError::Validation(
+            "draft data exceeds 1 MiB limit".into(),
+        ));
     }
     let guard = state
         .db
@@ -37,7 +53,10 @@ pub fn cmd_save_draft(state: State<'_, AppState>, payload: SaveDraftPayload) -> 
         .session
         .lock()
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
-    let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
+    let user = session
+        .as_ref()
+        .filter(|user| same_actor(user, &actor))
+        .ok_or(AppError::NotUnlocked)?;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -77,7 +96,7 @@ pub fn cmd_save_draft(state: State<'_, AppState>, payload: SaveDraftPayload) -> 
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_get_draft(state: State<'_, AppState>, form_type: String) -> AppResult<Option<Draft>> {
-    ipc_auth::authorize_err("cmd_get_draft", state.inner())?;
+    let actor = authorize_draft("cmd_get_draft", state.inner(), &form_type)?;
     let guard = state
         .db
         .lock()
@@ -87,7 +106,10 @@ pub fn cmd_get_draft(state: State<'_, AppState>, form_type: String) -> AppResult
         .session
         .lock()
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
-    let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
+    let user = session
+        .as_ref()
+        .filter(|user| same_actor(user, &actor))
+        .ok_or(AppError::NotUnlocked)?;
 
     let draft = db.with_conn(|conn| -> AppResult<Option<Draft>> {
         let mut stmt = conn.prepare(
@@ -116,7 +138,7 @@ pub fn cmd_get_draft(state: State<'_, AppState>, form_type: String) -> AppResult
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_delete_draft(state: State<'_, AppState>, form_type: String) -> AppResult<()> {
-    ipc_auth::authorize_err("cmd_delete_draft", state.inner())?;
+    let actor = authorize_draft("cmd_delete_draft", state.inner(), &form_type)?;
     let guard = state
         .db
         .lock()
@@ -126,7 +148,10 @@ pub fn cmd_delete_draft(state: State<'_, AppState>, form_type: String) -> AppRes
         .session
         .lock()
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
-    let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
+    let user = session
+        .as_ref()
+        .filter(|user| same_actor(user, &actor))
+        .ok_or(AppError::NotUnlocked)?;
 
     db.with_conn(|conn| -> AppResult<()> {
         conn.execute(
@@ -137,4 +162,142 @@ pub fn cmd_delete_draft(state: State<'_, AppState>, form_type: String) -> AppRes
     })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use tauri::{test::MockRuntime, App, Manager};
+
+    fn app() -> App<MockRuntime> {
+        let db = Db::open_in_memory().unwrap();
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO users(id,name,role,pin_salt,pin_verifier,created_at,updated_at) VALUES
+               (1,'Stocker','stocker',x'00',x'00',0,0),
+               (2,'Other stocker','stocker',x'00',x'00',0,0),
+               (3,'Cashier','cashier',x'00',x'00',0,0),
+               (4,'Owner','owner',x'00',x'00',0,0)",
+            )
+        })
+        .unwrap();
+        let app = tauri::test::mock_app();
+        let state = AppState::default();
+        *state.db.lock().unwrap() = Some(db);
+        app.manage(state);
+        app
+    }
+
+    fn sign_in(app: &App<MockRuntime>, id: i64, role: &str) {
+        *app.state::<AppState>().session.lock().unwrap() = Some(crate::commands::auth::User {
+            id,
+            name: role.into(),
+            role: role.into(),
+            is_active: true,
+        });
+    }
+
+    fn payload(form_type: &str) -> SaveDraftPayload {
+        SaveDraftPayload {
+            form_type: form_type.into(),
+            data_json: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn stocker_can_save_restore_and_delete_purchase_draft() {
+        let app = app();
+        sign_in(&app, 1, "stocker");
+        let saved = cmd_save_draft(app.state(), payload("purchase")).unwrap();
+        assert_eq!(saved.user_id, 1);
+        assert_eq!(
+            cmd_get_draft(app.state(), "purchase".into())
+                .unwrap()
+                .unwrap()
+                .id,
+            saved.id
+        );
+        cmd_delete_draft(app.state(), "purchase".into()).unwrap();
+        assert!(cmd_get_draft(app.state(), "purchase".into())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn stocker_cannot_access_any_non_purchase_draft() {
+        let app = app();
+        sign_in(&app, 1, "stocker");
+        let denied = |e| {
+            assert!(
+                matches!(e, AppError::Unauthorized(message) if message.ends_with("insufficient role"))
+            )
+        };
+        for form_type in [
+            "sale",
+            "sale-final",
+            "sale-fbill",
+            "sale-quotation",
+            "return",
+            "day_close:2026-01-01",
+            "Purchase",
+            "purchase ",
+            "",
+        ] {
+            denied(cmd_save_draft(app.state(), payload(form_type)).unwrap_err());
+            denied(cmd_get_draft(app.state(), form_type.into()).unwrap_err());
+            denied(cmd_delete_draft(app.state(), form_type.into()).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn stocker_cannot_read_or_delete_another_actors_purchase_draft() {
+        let app = app();
+        sign_in(&app, 1, "stocker");
+        let saved = cmd_save_draft(app.state(), payload("purchase")).unwrap();
+        sign_in(&app, 2, "stocker");
+        assert!(cmd_get_draft(app.state(), "purchase".into())
+            .unwrap()
+            .is_none());
+        cmd_delete_draft(app.state(), "purchase".into()).unwrap();
+        sign_in(&app, 1, "stocker");
+        assert_eq!(
+            cmd_get_draft(app.state(), "purchase".into())
+                .unwrap()
+                .unwrap()
+                .id,
+            saved.id
+        );
+    }
+
+    #[test]
+    fn cashier_and_owner_keep_all_existing_draft_forms() {
+        let app = app();
+        for (id, role) in [(3, "cashier"), (4, "owner")] {
+            sign_in(&app, id, role);
+            for form_type in [
+                "sale",
+                "sale-final",
+                "sale-fbill",
+                "sale-quotation",
+                "purchase",
+                "return",
+                "day_close:2026-01-01",
+            ] {
+                let saved = cmd_save_draft(app.state(), payload(form_type)).unwrap();
+                assert_eq!(saved.user_id, id);
+                assert_eq!(
+                    cmd_get_draft(app.state(), form_type.into())
+                        .unwrap()
+                        .unwrap()
+                        .id,
+                    saved.id
+                );
+                cmd_delete_draft(app.state(), form_type.into()).unwrap();
+                assert!(cmd_get_draft(app.state(), form_type.into())
+                    .unwrap()
+                    .is_none());
+            }
+        }
+    }
 }

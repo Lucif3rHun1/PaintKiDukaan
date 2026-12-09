@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { Unit } from "../../domain/units/api";
 import { useSecurity } from "../../lib/security/state";
 import type { Sale, SaleItem } from "../types";
 
@@ -31,6 +32,17 @@ vi.mock("@/components/ui/ItemSearchInput", () => ({
 }));
 
 import ReturnPage from "./ReturnPage";
+
+const piece: Unit = {
+  id: 1, code: "pc", label: "Piece", dimension: "count", dimension_class: "count",
+  base_code: "pc", factor_to_base: 1, quantity_precision: 0, is_sellable: true,
+  is_purchase_packaging: false, is_active: true, is_preset: true, created_at: 0, updated_at: 0,
+};
+const units: Unit[] = [
+  piece,
+  { ...piece, id: 2, code: "m", label: "Metre", dimension: "length", dimension_class: "length", base_code: "m", quantity_precision: 3 },
+  { ...piece, id: 3, code: "kg", label: "Kilogram", dimension: "mass", dimension_class: "mass", base_code: "kg", quantity_precision: 3 },
+];
 
 function monthsAgo(n: number): string {
   const d = new Date();
@@ -99,6 +111,7 @@ function renderPage(hash: string) {
 describe("ReturnPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    globalThis.__tauriInvokeMock.mockImplementation(async (cmd: string) => cmd === "list_units" ? units : undefined);
     localStorage.clear();
     useSecurity.getState().setSession({ user: { id: 1, name: "Owner", role: "owner" }, locked: false, pinRole: "real" });
     api.getDraft.mockResolvedValue(null);

@@ -6,3 +6,5 @@
 mod rat;
 
 pub use rat::{ParseError, Rat, RatError};
+
+pub mod pricing;

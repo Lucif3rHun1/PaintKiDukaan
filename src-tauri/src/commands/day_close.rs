@@ -303,15 +303,22 @@ fn cash_sales_in(c: &rusqlite::Connection, date: &str) -> Result<CashSalesSummar
     let cash = cash.saturating_add(credit_settlements);
     // B6: cash handed back over the counter leaves the same drawer. Without
     // this every day with a cash return reports a false cashier shortage.
-    let cash_refunds: i64 = c.query_row(
-        "SELECT COALESCE(SUM(srp.amount_paise), 0)
-         FROM sale_return_payments srp
-         JOIN sale_returns sr ON sr.id = srp.sale_return_id
-         WHERE sr.date = ?1
-           AND srp.mode = 'cash'",
-        params![date],
-        |r| r.get(0),
+    let mut refunds = c.prepare(
+        "SELECT srp.mode,SUM(srp.amount_paise) FROM sale_return_payments srp
+         JOIN sale_returns sr ON sr.id=srp.sale_return_id JOIN sales s ON s.id=sr.sale_id
+         WHERE sr.date=?1 AND s.status='final' AND srp.mode<>'balance' GROUP BY srp.mode",
     )?;
+    let mut rows = refunds.query([date])?;
+    let mut cash_refunds = 0_i64;
+    while let Some(r) = rows.next()? {
+        let amount = r.get(1)?;
+        match r.get::<_, String>(0)?.as_str() {
+            "cash" => cash_refunds = amount,
+            "card" => card = card.saturating_sub(amount),
+            "upi" => upi = upi.saturating_sub(amount),
+            _ => other = other.saturating_sub(amount),
+        }
+    }
     let cash = cash.saturating_sub(cash_refunds);
     let total = cash
         .saturating_add(card)
@@ -855,11 +862,10 @@ mod tests {
                  VALUES ('Owner','owner',X'00',X'00',6,0,0)",
                 [],
             )?;
-            c.execute(
-                "INSERT INTO items (sku_code, barcode, name, unit_code, unit_label, retail_price_paise, cost_paise, is_active, created_at, updated_at)
-                 VALUES ('TEST-001','1234567890','Red','pc','Piece',10000,5000,1,0,0)",
-                [],
-            )?;
+            c.execute_batch("INSERT INTO item_groups(name,stock_unit_id,sell_unit_id,price_basis,created_at,updated_at)
+                SELECT 'Red',id,id,'per_unit',0,0 FROM units WHERE code='pc';
+                INSERT INTO items(group_id,sku_code,barcode,variation_label,combination_key,retail_price_paise,cost_paise,created_at,updated_at)
+                VALUES (1,'TEST-001','1234567890','','[]',10000,5000,0,0);")?;
             c.execute(
                 "INSERT INTO locations (name, zone, is_default, is_active, created_at, updated_at) VALUES ('Main',NULL,1,1,0,0)",
                 [],
@@ -985,9 +991,13 @@ mod tests {
                     display_name: None,
                     qty: 1.0,
                     price: 300,
-                    unit_type: "pcs".into(),
+                    rate_milli_paise: Some(300_000),
+                    rate_basis: Some("per_basis".into()),
+                    explicit_rate: true,
+                    unit_type: "pc".into(),
                     line_discount: 0,
                     shade_note: None,
+                    ..CartLine::default()
                 }],
             },
         )
@@ -1015,9 +1025,13 @@ mod tests {
                     display_name: None,
                     qty: 1.0,
                     price: 50,
-                    unit_type: "pcs".into(),
+                    rate_milli_paise: Some(50_000),
+                    rate_basis: Some("per_basis".into()),
+                    explicit_rate: true,
+                    unit_type: "pc".into(),
                     line_discount: 0,
                     shade_note: None,
+                    ..CartLine::default()
                 }],
             },
         )
@@ -1060,9 +1074,13 @@ mod tests {
                         display_name: None,
                         qty: 1.0,
                         price: amt,
-                        unit_type: "pcs".into(),
+                        rate_milli_paise: Some(amt * 1000),
+                        rate_basis: Some("per_basis".into()),
+                        explicit_rate: true,
+                        unit_type: "pc".into(),
                         line_discount: 0,
                         shade_note: None,
+                        ..CartLine::default()
                     }],
                 },
             )

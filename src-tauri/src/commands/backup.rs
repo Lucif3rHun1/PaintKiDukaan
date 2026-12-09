@@ -821,10 +821,9 @@ fn verify_db_against_meta(
 }
 
 /// Read-only twin of [`verify_db_against_meta`] for POST-INSTALL checks: the
-/// strict opener runs migrations/ANALYZE and would mutate the just-installed
-/// file, breaking the staged-hash binding `mark_committed` enforces. A
-/// read-only keyed handle cannot write by construction; the byte-identity
-/// proof stays with `mark_committed`.
+/// strict opener applies runtime PRAGMAs and could mutate the just-installed
+/// file, breaking the staged-hash binding `mark_committed` enforces. Keep the
+/// keyed handle read-only; the byte-identity proof stays with `mark_committed`.
 fn verify_db_against_meta_ro(
     path: &std::path::Path,
     dek: &[u8; 32],
@@ -849,17 +848,7 @@ fn verify_db_against_meta_ro(
     .map_err(|_| format!("{what} failed: database unreadable"))?;
     let b64 = base64::engine::general_purpose::STANDARD;
     let ok = (|| -> bool {
-        // Baseline marker: a read-only handle runs no migrations, so the
-        // marker must already be there from the verified staged copy.
-        let marked: i64 = match conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_schema_final_applied'",
-            [],
-            |r| r.get(0),
-        ) {
-            Ok(n) => n,
-            Err(_) => return false,
-        };
-        if marked != 1 {
+        if !matches!(crate::db::Db::has_final_schema(&conn), Ok(true)) {
             return false;
         }
         let counts = match table_counts(&conn) {

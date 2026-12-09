@@ -80,6 +80,89 @@ fn list_paged_low_stock_compares_each_item_to_its_own_min_stock() {
     assert_eq!(res.total, 1, "the count query must use the same predicate");
 }
 
+#[test]
+fn archived_variation_sells_through_but_cannot_receive_or_adjust_up() {
+    use paintkiduakan_lib::commands::{drafts, item_groups, purchases, sales};
+    use paintkiduakan_lib::error::AppError;
+
+    let fx = setup();
+    let resupply = receipt(
+        None,
+        LOCATION_ID,
+        vec![inward_line(&fx.db, ITEM_RED_ID, 1.0, "pc")],
+    );
+    let app = app_with_db(fx.db, STOCKER_ID, "stocker");
+    let state = app.state::<AppState>();
+    let adjustment = |qty, notes: Option<&str>| purchases::AdjustStockRequest {
+        item_id: ITEM_RED_ID,
+        location_id: LOCATION_ID,
+        qty,
+        notes: notes.map(str::to_owned),
+    };
+    assert_app_error(
+        purchases::cmd_adjust_stock(state.clone(), adjustment(-1.0, Some("count"))),
+        |e| matches!(e, AppError::Unauthorized(_)),
+    );
+    {
+        let mut session = state.session.lock().unwrap();
+        let user = session.as_mut().unwrap();
+        user.id = OWNER_ID;
+        user.role = "owner".into();
+    }
+    assert_app_error(
+        purchases::cmd_adjust_stock(state.clone(), adjustment(-1.0, None)),
+        |e| matches!(e, AppError::Validation(_)),
+    );
+    item_groups::archive_variation(state.clone(), ITEM_RED_ID).unwrap();
+    let draft_id = save_purchase_draft(
+        state.clone(),
+        serde_json::json!({
+            "kind": "opening", "vendorId": null, "locationId": LOCATION_ID, "billDate": TEST_DAY,
+            "draftLines": [{ "itemId": ITEM_RED_ID, "groupId": null, "rowId": "red", "mode": "pieces", "qty": 1.0 }]
+        }),
+    );
+    assert_app_error(
+        purchases::cmd_create_inward(state.clone(), resupply, draft_id),
+        |e| matches!(e, AppError::Validation(_)),
+    );
+    assert_eq!(
+        drafts::cmd_get_draft(state.clone(), "purchase".into())
+            .unwrap()
+            .unwrap()
+            .id,
+        draft_id
+    );
+    assert_app_error(
+        purchases::cmd_adjust_stock(state.clone(), adjustment(1.0, Some("count"))),
+        |e| matches!(e, AppError::Conflict(_)),
+    );
+    assert_eq!(
+        purchases::cmd_adjust_stock(state.clone(), adjustment(-1.0, Some("count")))
+            .unwrap()
+            .new_qty,
+        99.0
+    );
+    let sale_id = sales::cmd_create_sale(
+        state.clone(),
+        final_sale(
+            None,
+            TEST_DAY,
+            0,
+            vec![],
+            vec![item_line(ITEM_RED_ID, 1.0, 0)],
+        ),
+    )
+    .expect("owner may sell archived stock through at an explicit zero rate");
+    let db = state.db.lock().unwrap().take().unwrap();
+    assert_eq!(
+        (
+            sale_total(&db, sale_id),
+            stock_qty(&db, ITEM_RED_ID, LOCATION_ID)
+        ),
+        (0, 98.0)
+    );
+}
+
 // ============================================================================
 // Multi-bin stock deduction (`sales::deduct_stock_for_line`)
 // ============================================================================
@@ -92,7 +175,6 @@ fn list_paged_low_stock_compares_each_item_to_its_own_min_stock() {
 // is what makes `stock_balances.qty >= 0` unenforceable. A line must now draw
 // from as many bins as it needs, one movement each.
 
-use paintkiduakan_lib::commands::purchases::{self, InwardLine, NewPurchase};
 use paintkiduakan_lib::commands::sales::{deduct_stock_for_line, SaleError, StockLineRef};
 use paintkiduakan_lib::db::Db;
 
@@ -116,51 +198,7 @@ fn new_location(db: &Db, name: &str) -> i64 {
 /// A third item with NO seeded stock, so each test owns its bin layout
 /// outright instead of unwinding the fixture's 100 units at location 1.
 fn new_item(db: &Db, sku: &str) -> i64 {
-    db.with_raw(|c| {
-        c.execute(
-            "INSERT INTO items \
-                (sku_code, name, unit_code, unit_label, retail_price_paise, cost_paise, \
-                 is_active, created_at, updated_at) \
-             VALUES (?1, 'Split Test', 'pc', 'Piece', 10000, 5000, 1, 0, 0)",
-            rusqlite::params![sku],
-        )
-        .expect("insert item");
-        c.last_insert_rowid()
-    })
-}
-
-/// Put `qty` units into one bin through the production inward path, so the
-/// `stock_movements` trigger maintains `stock_balances` exactly as it does in
-/// the shop.
-fn stock_in(db: &Db, item_id: i64, location_id: i64, qty: f64) {
-    let unit_type = db.with_raw(|c| {
-        c.query_row(
-            "SELECT sell_unit FROM items WHERE id = ?1",
-            [item_id],
-            |r| r.get(0),
-        )
-        .expect("read stock unit")
-    });
-    purchases::create_inward(
-        db,
-        OWNER_ID,
-        NewPurchase {
-            vendor_id: None,
-            date: Some(TEST_DAY.into()),
-            notes: Some("bin seed".into()),
-            bill_number: None,
-            allow_duplicate_bill: false,
-            lines: vec![InwardLine {
-                item_id,
-                qty,
-                unit_type,
-                unit_price_paise: 0,
-                location_id,
-                ..Default::default()
-            }],
-        },
-    )
-    .expect("seed bin");
+    seed_stock_item(db, sku, "pc", "per_unit")
 }
 
 /// `(location_id, qty)` of every movement this sale wrote, in insertion order.
@@ -339,16 +377,7 @@ fn fractional_bins_split_without_emitting_a_float_residue_movement() {
     // 0.2 + 0.1 is not 0.3 in binary. Draining by subtraction must not leave a
     // ~1e-17 remainder that becomes a third movement row.
     let fx = setup();
-    let item = new_item(&fx.db, "SPLIT-5");
-    fx.db.with_raw(|c| {
-        c.execute(
-            "UPDATE items SET sell_unit = 'kg', unit_code = 'kg', unit_label = 'Kg',
-                 sell_unit_id = (SELECT id FROM sale_units WHERE code = 'kg')
-             WHERE id = ?1",
-            [item],
-        )
-        .expect("set decimal stock unit");
-    });
+    let item = seed_stock_item(&fx.db, "SPLIT-5", "kg", "kg");
     let bin_a = new_location(&fx.db, "A");
     let bin_b = new_location(&fx.db, "B");
     stock_in(&fx.db, item, bin_a, 0.2);

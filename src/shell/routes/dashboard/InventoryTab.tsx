@@ -16,6 +16,7 @@ import {
 } from "../../../pos/api";
 import { listBrands, listItems } from "../../../domain/items/api";
 import { formatItemName } from "../../../domain/items/display";
+import { hasGroupedProjection } from "../../../domain/items/groupedApi";
 import type { Brand, Item } from "../../../domain/types";
 import type { StockGroupRow } from "../../../pos/types";
 import { formatDateForDisplay, todayLocalYyyymmdd, shiftDaysLocal } from "../../../lib/date";
@@ -61,9 +62,13 @@ function ReorderCard({
         name: formatItemName(i, brands),
         href: routes.item(i.id),
         cells: [
-          <span key="qty" className={i.current_qty < 0 ? "text-destructive" : undefined}>{formatQty(i.current_qty, i.sell_unit || "pcs")}</span>,
-          formatQtyNumber(i.min_stock),
-          <Badge key="status" variant={i.current_qty <= 0 ? "danger" : "warning"} size="sm">{reorderStatus(i.current_qty, i.min_stock)}</Badge>,
+          <span key="qty" className={i.current_qty < 0 ? "text-destructive" : undefined}>
+            {formatQty(i.current_qty, hasGroupedProjection(i) ? i.stock_unit_code : i.sell_unit || "pcs")}
+          </span>,
+          hasGroupedProjection(i) ? formatQty(i.min_stock, i.sell_unit) : formatQtyNumber(i.min_stock),
+          <Badge key="status" variant={i.current_qty <= 0 ? "danger" : "warning"} size="sm">
+            {reorderStatus(i.current_qty, i.min_stock * (hasGroupedProjection(i) ? i.measure ?? 1 : 1))}
+          </Badge>,
         ],
       }))}
       {...regionState(query)}
@@ -79,7 +84,10 @@ export function InventoryTab() {
   const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands });
   const reorder = useQuery({
     queryKey: ["dashboard", "reorder"],
-    queryFn: async () => sortReorder(await listItems({ low_stock_only: true })),
+    queryFn: async () => sortReorder((await listItems({ low_stock_only: true })).map((item) => ({
+      item, current_qty: item.current_qty,
+      min_stock: item.min_stock * (hasGroupedProjection(item) ? item.measure ?? 1 : 1),
+    }))).map(({ item }) => item),
     ...DASH_QUERY_OPTS,
   });
 
@@ -98,7 +106,7 @@ export function InventoryTab() {
           query={reorder}
           brands={brands.data ?? []}
           rows={15}
-          headerAction={<a href={routes.items} className={HEADER_LINK_CLASS}>View all items</a>}
+          headerAction={<a href={routes.items} className={HEADER_LINK_CLASS}>Open inventory</a>}
         />
       </section>
     );
@@ -208,6 +216,7 @@ function InventoryAnalytics({ reorder, brands }: { reorder: UseQueryResult<Item[
   return (
     <div className="w-full min-w-0 space-y-3">
       <div className="flex items-center justify-end gap-2">
+        <a href={routes.needsItemPrice} className={HEADER_LINK_CLASS}>Needs price</a>
         <PeriodDropdown value={period} onChange={(f, t) => setPeriod({ from: f, to: t })} />
       </div>
 
@@ -230,7 +239,7 @@ function InventoryAnalytics({ reorder, brands }: { reorder: UseQueryResult<Item[
           query={reorder}
           brands={brands}
           rows={10}
-          headerAction={<a href={`${routes.items}?stock=reorder`} className={HEADER_LINK_CLASS}>View all</a>}
+          headerAction={<a href={`${routes.itemVariations}?stock=reorder`} className={HEADER_LINK_CLASS}>View all</a>}
           className="lg:col-span-2"
         />
 

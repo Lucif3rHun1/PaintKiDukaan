@@ -531,10 +531,23 @@ mod tests {
             "INSERT INTO users (id, name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at)
              VALUES (1, 'Owner', 'owner', X'00', X'00', 6, 0, 0);
              INSERT INTO locations (id, name, created_at, updated_at) VALUES (1, 'Main', 0, 0);
-             INSERT INTO items (sku_code, name, unit_code, unit_label, retail_price_paise, cost_paise, is_active, created_at, updated_at)
-             VALUES ('1', 'Active', 'pc', 'Piece', 1, 1, 1, 0, 0),
-                    ('2', 'Inactive', 'pc', 'Piece', 1, 1, 0, 0, 0);
-             INSERT INTO sales (no, status, user_id) VALUES ('1', 'held', 1), ('2', 'final', 1);
+             INSERT INTO item_groups
+               (id, name, stock_unit_id, sell_unit_id, price_basis, whole_units_only, created_at, updated_at)
+             SELECT 1, 'Active', id, id, 'per_unit', 1, 0, 0 FROM units WHERE code = 'pc'
+             UNION ALL
+             SELECT 2, 'Inactive', id, id, 'per_unit', 1, 0, 0 FROM units WHERE code = 'pc';
+             INSERT INTO items (id, group_id, sku_code, variation_label, combination_key,
+                is_default_variation, retail_price_paise, cost_paise, is_active, created_at, updated_at)
+             VALUES (1, 1, '1', '', '[]', 1, 1, 1, 1, 0, 0),
+                    (2, 2, '2', '', '[]', 1, 1, 1, 0, 0, 0);
+             INSERT INTO sales (id, no, status, user_id, subtotal, total, paid_amount)
+             VALUES (1, '1', 'held', 1, 0, 0, 0), (2, '2', 'quotation', 1, 1, 1, 1);
+             INSERT INTO sale_items (sale_id, item_id, entered_qty, entered_unit_id, entered_unit_code,
+                entered_unit_label, basis_unit_id, basis_unit_code, basis_unit_label, basis_qty, piece_qty,
+                rate_milli_paise, rate_basis, rate_source, gross_paise, net_paise)
+             SELECT 2, 1, 1, id, code, label, id, code, label, 1, 1, 1000, 'per_piece', 'variation', 1, 1
+             FROM units WHERE code = 'pc';
+             UPDATE sales SET status = 'final' WHERE id = 2;
              INSERT INTO day_close (day, location_id, created_at, updated_at, reopened_at)
              VALUES ('2026-01-01', 1, 3600000, 3600000, NULL),
                     ('2026-01-02', 1, 7200000, 7200000, 7200001);

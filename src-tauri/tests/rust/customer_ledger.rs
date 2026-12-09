@@ -132,13 +132,19 @@ fn create_sale_for_customer(f: &Fixture, no: &str, total: i64, paid: i64) {
     // newest-first ordering is deterministic; a fixed literal would tie.
     static TICK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     let at = now_ms() + TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // Direct SQL insert — no CartLine needed for ledger tests.
     f.db.with_raw(|c| {
-        c.execute(
-            "INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, date, created_at, updated_at) VALUES (?1, ?2, 'final', ?3, ?4, 0, ?4, ?5, '2026-07-24', ?6, ?6)",
-            rusqlite::params![no, CUSTOMER_ID, OWNER_ID, total, paid, at],
-        )
-        .unwrap();
+        seed_sale_without_movements(
+            c,
+            no,
+            final_sale(
+                Some(CUSTOMER_ID),
+                "2026-07-24",
+                paid,
+                vec![],
+                vec![item_line(ITEM_RED_ID, 1.0, total)],
+            ),
+            at,
+        );
     });
 }
 

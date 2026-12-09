@@ -9,12 +9,12 @@ import { Button, Field, InlineDialog, LoadError, Radio, Select } from "../../com
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { formatQty } from "../../lib/format/qty";
-import { invalidateStockViews } from "../../lib/query";
 import { useShortcut } from "../../lib/shortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { seedLabels } from "../../barcodes/seed";
 import { listLocations } from "../locations/api";
 import { adjustStock, itemLedgerQuery } from "./api";
+import { hasGroupedProjection, invalidateGroupedInventory } from "./groupedApi";
 import type { Item } from "../types";
 
 type AdjustMode = "add" | "remove" | "set";
@@ -47,7 +47,8 @@ function AdjustForm({ item, onDone }: { item: Item; onDone: () => void }) {
   const qc = useQueryClient();
   const formRef = useRef<HTMLFormElement>(null);
   const reasonRef = useRef<HTMLSelectElement>(null);
-  const unit = item.sell_unit || "pcs";
+  const variation = hasGroupedProjection(item) ? item : null;
+  const unit = variation?.stock_unit_code ?? (item.sell_unit || "pcs");
   const ledgerQ = useQuery(itemLedgerQuery(item.id, null));
   const locationsQ = useQuery({ queryKey: ["locations"], queryFn: () => listLocations(false) });
   const locations = locationsQ.data ?? [];
@@ -69,7 +70,7 @@ function AdjustForm({ item, onDone }: { item: Item; onDone: () => void }) {
   const qty = Number(qtyText);
   const delta = qtyText.trim() === "" || !Number.isFinite(qty) ? null : adjustDelta(mode, qty, here);
   const shown = delta === null ? 0 : Number(delta.toFixed(3));
-  const printCount = Math.floor(shown);
+  const printCount = Math.floor(shown / (variation?.measure ?? 1));
 
   function check(): boolean {
     let q: string | null = null;
@@ -92,7 +93,7 @@ function AdjustForm({ item, onDone }: { item: Item; onDone: () => void }) {
         notes: note.trim() ? `${reason}: ${note.trim()}` : reason,
       });
       toast.success(`${item.name} ${formatQty(total, unit)} → ${formatQty(new_qty, unit)} (${reason})`);
-      void invalidateStockViews(qc);
+      void invalidateGroupedInventory(qc);
       onDone();
       if (printLabels) {
         await seedLabels([{ item_id: item.id, qty: printCount }], `Item ${item.sku_code ?? item.name}`);

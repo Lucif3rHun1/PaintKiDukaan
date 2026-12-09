@@ -254,6 +254,8 @@ fn receipt_print_generates_esc_pos_bytes() {
         subtotal: "1000.00".into(),
         discount: "0.00".into(),
         total: "1000.00".into(),
+        refund_total: None,
+        net_total: None,
         paid: "1000.00".into(),
         due: "0.00".into(),
         payments: vec![ReceiptPayment {

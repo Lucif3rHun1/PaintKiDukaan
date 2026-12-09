@@ -60,96 +60,10 @@ pub enum ConvertHeldRequest {
     Parked(ConvertHeld),
 }
 
-fn validate_cart_lines(lines: &[CartLine]) -> Result<(), SaleError> {
-    if lines.is_empty() {
-        return Err(SaleError::EmptyCart);
-    }
-    for (i, l) in lines.iter().enumerate() {
-        if l.qty <= 0.0 || !l.qty.is_finite() {
-            return Err(SaleError::BadLineQty(i));
-        }
-        if l.price < 0 {
-            return Err(SaleError::BadLinePrice(i));
-        }
-        if l.line_discount < 0 {
-            return Err(SaleError::Other(anyhow::anyhow!(
-                "line {}: line_discount cannot be negative",
-                i
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Park the cart as a held bill. No stock movement, no tender, no paid
 /// validation beyond "held bills take no payment yet".
 pub fn park_sale(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, SaleError> {
-    if sale.kind != "held" {
-        return Err(SaleError::InvalidKind(sale.kind));
-    }
-    validate_cart_lines(&sale.lines)?;
-    if sale.bill_discount < 0 {
-        return Err(SaleError::Other(anyhow::anyhow!(
-            "bill_discount cannot be negative"
-        )));
-    }
-    // The counter takes no money for a parked bill; the tender lands when the
-    // bill is resumed to final.
-    if sale.paid_amount != 0 || !sale.payment_modes.is_empty() {
-        return Err(SaleError::Other(anyhow::anyhow!(
-            "held bills take no payment: park with paid_amount 0 and no payment modes"
-        )));
-    }
-    let total = cart_total(&sale.lines, sale.bill_discount);
-    let no =
-        sequences::mint_next_sale_no(db, sequences::Kind::SaleHld).map_err(SaleError::Other)?;
-    let date = sale.date.unwrap_or_else(today);
-    let now = now_epoch_ms();
-
-    let id = db.with_conn_immediate(|c| -> Result<i64, SaleError> {
-        validate_sale_units(c, SaleUnitLines::New(&sale.lines))?;
-        let id: i64 = c.query_row(
-            "INSERT INTO sales
-                (no,customer_id,date,status,subtotal,bill_discount,total,
-                 paid_amount,payment_modes_json,validity_days,user_id,created_at,updated_at)
-             VALUES (?1,?2,?3,'held',?4,?5,?6,0,'[]',?7,?8,?9,?9)
-             RETURNING id",
-            params![
-                no,
-                sale.customer_id,
-                date,
-                cart_subtotal(&sale.lines),
-                sale.bill_discount,
-                total,
-                sale.validity_days.unwrap_or(7).max(1),
-                user_id,
-                now,
-            ],
-            |r| r.get(0),
-        )?;
-        for (i, l) in sale.lines.iter().enumerate() {
-            c.execute(
-                "INSERT INTO sale_items
-                    (sale_id,kind,item_id,formula_id,display_name,qty,price,unit_type,line_discount,shade_note,line_order)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![
-                    id,
-                    l.kind,
-                    l.item_id,
-                    l.formula_id,
-                    l.display_name,
-                    l.qty,
-                    l.price,
-                    l.unit_type,
-                    l.line_discount,
-                    l.shade_note,
-                    i as i64,
-                ],
-            )?;
-        }
-        Ok(id)
-    })?;
-    Ok(id)
+    super::snapshot::create_provisional(db, user_id, sale, "held", sequences::Kind::SaleHld)
 }
 
 pub fn list_held_bills(db: &Db) -> AppResult<Vec<HeldBill>> {
@@ -159,7 +73,7 @@ pub fn list_held_bills(db: &Db) -> AppResult<Vec<HeldBill>> {
                     s.updated_at, s.total, COUNT(si.id)
              FROM sales s
              LEFT JOIN customers c ON c.id = s.customer_id
-             LEFT JOIN sale_items si ON si.sale_id = s.id
+             JOIN sale_items si ON si.sale_id = s.id AND si.line_order>=0
              WHERE s.status = 'held'
              GROUP BY s.id
              ORDER BY s.id DESC
@@ -231,6 +145,9 @@ pub fn get_held_bill(db: &Db, id: i64) -> Result<Option<HeldBillDetail>, SaleErr
                 r.get(0)
             })?;
         let items = load_items(c, hid).map_err(SaleError::Other)?;
+        if items.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(HeldBillDetail {
             id: hid,
             no,
@@ -252,78 +169,35 @@ pub fn convert_held_to_final(db: &Db, user_id: i64, req: ConvertHeld) -> Result<
 }
 
 fn finalize_held(db: &Db, user_id: i64, req: ConvertHeldRequest) -> Result<i64, SaleError> {
+    use super::snapshot::*;
     let held_id = match &req {
         ConvertHeldRequest::Edited { held_id, .. } => *held_id,
         ConvertHeldRequest::Parked(req) => req.held_id,
     };
     db.with_conn_immediate(|c| {
-        let can_finalize: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM users
-                           WHERE id = ?1 AND is_active = 1 AND role IN ('owner', 'cashier'))",
-            [user_id],
-            |r| r.get(0),
-        )?;
-        if !can_finalize {
-            return Err(SaleError::InvalidHeldActor);
-        }
-        let (status, customer_id, bill_discount): (String, Option<i64>, i64) = c
-            .query_row(
-                "SELECT status, customer_id, bill_discount FROM sales WHERE id = ?1",
-                [held_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-            .ok_or(SaleError::HeldNotFound(held_id))?;
-        if status != "held" {
-            return Err(SaleError::NotAHeldBill(held_id, status));
-        }
-        let (sale, parked_source) = match req {
-            ConvertHeldRequest::Edited { sale, .. } => (sale, None),
-            ConvertHeldRequest::Parked(req) => {
-                let mut stmt = c.prepare(
-                    "SELECT kind, item_id, formula_id, display_name, qty, price, unit_type,
-                            line_discount, shade_note
-                     FROM sale_items WHERE sale_id = ?1 ORDER BY line_order",
-                )?;
-                let rows = stmt.query_map([held_id], |r| {
-                    Ok(CartLine {
-                        kind: r.get(0)?,
-                        item_id: r.get(1)?,
-                        formula_id: r.get(2)?,
-                        display_name: r.get(3)?,
-                        qty: r.get(4)?,
-                        price: r.get(5)?,
-                        unit_type: r.get(6)?,
-                        line_discount: r.get(7)?,
-                        shade_note: r.get(8)?,
-                    })
-                })?;
-                let sale = NewSale {
-                    customer_id,
-                    kind: "final".into(),
-                    date: None,
-                    bill_discount,
-                    paid_amount: req.paid_amount,
-                    payment_modes: req.payment_modes,
-                    validity_days: None,
-                    acknowledge_flag: req.acknowledge_flag,
-                    lines: rows.collect::<Result<_, _>>()?,
-                };
-                (sale, Some(held_id))
+        let owner = actor_is_owner(c,user_id)?;
+        let (status,customer_id,bill_discount): (String,Option<i64>,i64) = c.query_row(
+            "SELECT status,customer_id,bill_discount FROM sales WHERE id=?1", [held_id],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        ).optional()?.ok_or(SaleError::HeldNotFound(held_id))?;
+        if status != "held" { return Err(SaleError::NotAHeldBill(held_id,status)); }
+        let active: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sale_items WHERE sale_id=?1 AND line_order>=0)", [held_id], |r|r.get(0))?;
+        if !active { return Err(SaleError::HeldNotFound(held_id)); }
+        let sale = match req {
+            ConvertHeldRequest::Edited { sale,.. } => {
+                if sale.kind!="final" { return Err(SaleError::InvalidKind(sale.kind)); }
+                let (lines,subtotal)=prepare_lines(c,&sale.lines,sale.customer_id,owner,Some(held_id),sale.bill_discount)?;
+                save_lines(c,held_id,user_id,&lines,true)?;
+                c.execute("UPDATE sales SET subtotal=?2,bill_discount=?3,total=?2-?3,customer_id=?4,updated_at=?5,updated_by=?6 WHERE id=?1",
+                    params![held_id,subtotal,sale.bill_discount,sale.customer_id,now_epoch_ms(),user_id])?;
+                sale
             }
+            ConvertHeldRequest::Parked(req) => NewSale { customer_id,kind:"final".into(),date:None,bill_discount,paid_amount:req.paid_amount,
+                payment_modes:req.payment_modes,validity_days:None,acknowledge_flag:req.acknowledge_flag,lines:Vec::new() },
         };
-        let new_id = post_final_bill(c, user_id, sale, parked_source)?;
-        // Consume the parked bill: a resume that already ran leaves no row, so
-        // a retry fails with HeldNotFound instead of minting a second bill.
-        c.execute("DELETE FROM sale_items WHERE sale_id = ?1", [held_id])?;
-        if c.execute(
-            "DELETE FROM sales WHERE id = ?1 AND status = 'held'",
-            [held_id],
-        )? != 1
-        {
-            return Err(SaleError::HeldNotFound(held_id));
-        }
-        Ok(new_id)
+        let final_id=post_final_bill(c,user_id,sale,Some(held_id))?;
+        discard_held(c,held_id)?;
+        Ok(final_id)
     })
 }
 
@@ -341,10 +215,23 @@ pub fn delete_held_bill(db: &Db, id: i64) -> Result<(), SaleError> {
             Some("held") => {}
             Some(other) => return Err(SaleError::NotAHeldBill(id, other.to_string())),
         }
-        c.execute("DELETE FROM sale_items WHERE sale_id = ?1", params![id])?;
-        c.execute("DELETE FROM sales WHERE id = ?1", params![id])?;
+        discard_held(c, id)?;
         Ok(())
     })
+}
+
+fn discard_held(c: &rusqlite::Connection, id: i64) -> Result<(), SaleError> {
+    c.execute(
+        "DELETE FROM sale_items WHERE sale_id=?1 AND NOT EXISTS
+        (SELECT 1 FROM sale_price_edits a WHERE a.sale_item_id=sale_items.id)",
+        [id],
+    )?;
+    c.execute(
+        "UPDATE sale_items SET line_order=-id WHERE sale_id=?1 AND line_order>=0",
+        [id],
+    )?;
+    c.execute("DELETE FROM sales WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM sale_price_edits WHERE sale_id=?1)", [id])?;
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -456,12 +343,7 @@ mod tests {
                 [],
             )
             .unwrap();
-            c.execute(
-                "INSERT INTO items (sku_code, name, unit_code, unit_label, retail_price_paise, cost_paise, created_at, updated_at) \
-                 VALUES ('SK001', 'Test Item', 'L', 'Liter', 10000, 5000, 0, 0)",
-                [],
-            )
-            .unwrap();
+            super::super::test_fixtures::item(c,1,"SK001","Test Item",10000).unwrap();
             c.execute(
                 "INSERT INTO stock_balances (item_id, location_id, qty, updated_at) \
                  VALUES (1, 1, 100, 0)",
@@ -480,9 +362,10 @@ mod tests {
             display_name: Some("Test Item".into()),
             qty: 2.0,
             price: 10000,
-            unit_type: "pcs".into(),
+            unit_type: "pc".into(),
             line_discount: 0,
             shade_note: None,
+            ..CartLine::default()
         }]
     }
 
@@ -546,9 +429,14 @@ mod tests {
                 "INSERT INTO users (name, role, pin_salt, pin_verifier, created_at, updated_at)
                  VALUES ('Next Shift', 'cashier', X'00', X'00', 0, 0);
                  INSERT INTO customers (name, phone, is_flagged) VALUES ('Buyer', '9000000000', 1);
-                 INSERT INTO sale_units (code, label, quantity_precision) VALUES ('tin', 'Tin', 3);
-                 UPDATE items SET sell_unit_id = (SELECT id FROM sale_units WHERE code = 'tin')
-                 WHERE id = 1;",
+                  INSERT INTO units(code,label,dimension_class,base_code,factor_to_base,quantity_precision,created_at,updated_at)
+                    VALUES ('tin','Custom length','length','m',1,3,0,0);
+                  INSERT INTO item_groups(id,name,stock_unit_id,sell_unit_id,price_basis,retail_rate_milli,created_at,updated_at)
+                    SELECT 2,'Length',m.id,tin.id,'metre',10000000,0,0
+                    FROM units m CROSS JOIN units tin WHERE m.code='m' AND tin.code='tin';
+                  INSERT INTO items(id,group_id,sku_code,variation_label,combination_key,measure,retail_price_paise,cost_paise,created_at,updated_at)
+                    VALUES(2,2,'LENGTH','','[]',1,10000,0,0,0);
+                  INSERT INTO stock_balances(item_id,location_id,qty,updated_at) VALUES(2,1,100,0);",
             )
             .unwrap();
         });
@@ -579,7 +467,7 @@ mod tests {
                     "bill_discount": 100,
                     "acknowledge_flag": acknowledge_flag,
                     "lines": [{
-                        "kind": "item", "item_id": 1, "qty": qty, "price": 10000,
+                         "kind": "item", "item_id": 2, "qty": qty, "price": 10000,
                         "unit_type": "tin", "line_discount": 250,
                     }],
                 },
@@ -610,7 +498,13 @@ mod tests {
             );
         };
         rejects(2.345, false, SaleError::MustAcknowledgeFlag);
-        rejects(2.3456, true, SaleError::BadLinePrecision(0));
+        rejects(
+            2.3456,
+            true,
+            super::super::pricing::invalid(
+                "Quantity must be positive and match the entered unit's precision",
+            ),
+        );
         let id = post(2.345, true).unwrap().deserialize::<i64>().unwrap();
         rejects(2.345, true, SaleError::HeldNotFound(held_id));
         let state = app.state::<AppState>();
@@ -628,7 +522,17 @@ mod tests {
         assert_eq!(sale.items[0].qty, 2.345);
         assert_eq!(sale.items[0].unit_type, "tin");
         assert_eq!(sale.items[0].line_discount, 250);
-        assert!((stock(db) - 97.655).abs() < 1e-9);
+        let qty = db
+            .with_raw(|c| {
+                c.query_row(
+                    "SELECT SUM(qty) FROM stock_balances WHERE item_id=2",
+                    [],
+                    |r| r.get::<_, f64>(0),
+                )
+            })
+            .unwrap();
+        assert!((qty - 97.655).abs() < 1e-9);
+        assert_eq!(stock(db), 100.0);
         assert!(get_held_bill(db, held_id).unwrap().is_none());
         assert_eq!(posting_counts(db), (1, 1, 1, 1));
     }

@@ -2,7 +2,7 @@
 //!
 //! R31–R36 (docs/measurement-pricing/REQUIREMENTS.md §4.7):
 //! - R31: spend is net of returns under ONE rule — the `daily_sales` rule:
-//!   a bill counts at its original value (`total` + its refunds) on the bill
+//!   a bill counts at its original value (`total`) on the bill
 //!   date; a return counts negative on the return date. Both shop-wide
 //!   queries below use it, so they agree with `daily_sales` per period.
 //! - R32: payments received stay separate from outstanding — the ranking
@@ -110,17 +110,17 @@ pub fn customer_spend_ranking(
     check_range(from_date, to_date)?;
     let limit = limit.clamp(1, 100);
     db.with_conn(|c| {
-        let mut stmt = c.prepare(
+        let mut stmt = c.prepare(&format!(
             "SELECT x.customer_id, COALESCE(c.name, 'Walk-in') AS name,
                     CAST(COALESCE(SUM(x.value), 0) AS INTEGER) AS net_spend,
                     COALESCE(SUM(x.bills), 0) AS bills,
                     MAX(x.day) AS last_day,
                     COALESCE((SELECT SUM(p.amount_paise) FROM customer_payments p
-                              WHERE p.customer_id = x.customer_id), 0) AS khata
+                               WHERE p.customer_id = x.customer_id), 0) AS khata,
+                     CASE WHEN c.id IS NOT NULL THEN {outstanding} ELSE 0 END
              FROM (
                  SELECT s.customer_id AS customer_id, 1 AS bills,
-                        s.total + COALESCE((SELECT SUM(sr.refund_total_paise) FROM sale_returns sr
-                                            WHERE sr.sale_id = s.id), 0) AS value,
+                         s.total AS value,
                         s.date AS day
                  FROM sales s
                  WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
@@ -134,7 +134,8 @@ pub fn customer_spend_ranking(
              GROUP BY x.customer_id
              ORDER BY net_spend DESC, name
              LIMIT ?3",
-        )?;
+            outstanding = crate::commands::customers::OUTSTANDING_SQL,
+        ))?;
         let rows = stmt.query_map(params![from_date, to_date, limit], |r| {
             Ok((
                 r.get::<_, Option<i64>>(0)?,
@@ -143,23 +144,20 @@ pub fn customer_spend_ranking(
                 r.get::<_, i64>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (customer_id, name, net_spend_paise, bill_count, last_purchase_date, khata) = r?;
-            // All-time outstanding for a named customer; walk-in owes nothing.
-            let outstanding_paise = match customer_id {
-                Some(id) => c.query_row(
-                    &format!(
-                        "SELECT {} FROM customers c WHERE c.id = ?1",
-                        crate::commands::customers::OUTSTANDING_SQL
-                    ),
-                    params![id],
-                    |row| row.get(0),
-                )?,
-                None => 0,
-            };
+            let (
+                customer_id,
+                name,
+                net_spend_paise,
+                bill_count,
+                last_purchase_date,
+                khata,
+                outstanding_paise,
+            ) = r?;
             out.push(CustomerSpendRow {
                 customer_id,
                 name,
@@ -181,40 +179,24 @@ pub fn customer_spend_ranking(
 #[derive(Debug, Clone, Serialize)]
 pub struct CategoryMixRow {
     pub category: String,
-    pub total_qty: f64,
+    pub total_qty: Option<f64>,
     pub total_value: i64,
 }
 
 pub fn category_mix(db: &Db, from_date: &str, to_date: &str) -> AppResult<Vec<CategoryMixRow>> {
     check_range(from_date, to_date)?;
     db.with_conn(|c| {
-        // Same net-line rule as `sales_breakdown`: round(qty × price) less
-        // the line discount, floored at zero; returns come off on the
-        // return date. Formula/custom lines (item_id NULL) land in
-        // '(uncategorised)' rather than vanishing. Unverified legacy return
-        // amounts cannot be attributed to a category.
-        let mut stmt = c.prepare(
-            "SELECT COALESCE(NULLIF(i.category, ''), '(uncategorised)') AS category,
-                    COALESCE(SUM(x.qty), 0) AS total_qty,
-                    CAST(COALESCE(SUM(x.value), 0) AS INTEGER) AS total_value
-             FROM (
-                 SELECT si.item_id, si.qty,
-                        MAX(0, CAST(ROUND(si.qty * si.price) AS INTEGER) - si.line_discount) AS value
-                 FROM sale_items si
-                 JOIN sales s ON s.id = si.sale_id
-                 WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
-                 UNION ALL
-                  SELECT si.item_id, -rl.qty, -rl.refund_line_paise
-                 FROM sale_return_lines rl
-                 JOIN sale_returns sr ON sr.id = rl.sale_return_id
-                 JOIN sales s ON s.id = sr.sale_id
-                 JOIN sale_items si ON si.id = rl.sale_item_id
-                 WHERE s.status = 'final' AND sr.date BETWEEN ?1 AND ?2
-             ) x
+        let mut stmt = c.prepare(&format!(
+            "{} SELECT COALESCE(cat.name, '(uncategorised)') AS category,
+                    CASE WHEN COUNT(DISTINCT x.basis_unit_id)=1 THEN SUM(x.qty) END,
+                    SUM(x.value) AS total_value
+             FROM line_events x
              LEFT JOIN items i ON i.id = x.item_id
-             GROUP BY category
+             LEFT JOIN item_groups g ON g.id=i.group_id LEFT JOIN categories cat ON cat.id=g.category_id
+             GROUP BY cat.id,category
              ORDER BY total_value DESC, category",
-        )?;
+            super::reports::SALE_LINE_EVENTS,
+        ))?;
         let rows = stmt.query_map(params![from_date, to_date], |r| {
             Ok(CategoryMixRow {
                 category: r.get(0)?,
@@ -278,16 +260,13 @@ pub fn customer_history(
         // No cost_paise anywhere in this SELECT — rates only.
         let mut stmt = c.prepare(
             "SELECT s.date, s.no,
-                    COALESCE(b.name || ' · ' || i.name, i.name,
-                             f.name, 'Custom line') AS item_name,
-                    si.qty, si.price,
-                    MAX(0, CAST(ROUND(si.qty * si.price) AS INTEGER) - si.line_discount),
-                    si.shade_note, si.unit_type
+                    COALESCE(si.display_name,'Custom line') AS item_name,
+                    si.entered_qty,CAST(ROUND(si.rate_milli_paise *
+                       CASE si.rate_basis WHEN 'per_piece' THEN si.piece_qty ELSE si.basis_qty END
+                       / si.entered_qty / 1000.0) AS INTEGER),
+                    si.net_paise,si.shade_note,si.entered_unit_code
              FROM sale_items si
              JOIN sales s ON s.id = si.sale_id
-             LEFT JOIN items i ON i.id = si.item_id
-             LEFT JOIN brands b ON b.id = i.brand_id
-             LEFT JOIN formulas f ON f.id = si.formula_id
              WHERE s.customer_id = ?1 AND s.status = 'final'
                AND (?2 IS NULL OR s.date >= ?2)
                AND (?3 IS NULL OR s.date <= ?3)
@@ -389,14 +368,15 @@ mod tests {
                 [],
             )?;
             // Two categories: Interior (item 1) and Exterior (item 2).
-            c.execute(
-                "INSERT INTO items (sku_code, barcode, name, brand_id, category, unit_code, unit_label,
-                                    retail_price_paise, cost_paise, is_active, sell_unit, sell_unit_id,
-                                    min_stock, created_at, updated_at)
-                 VALUES ('SK1','b1','Red 4L',(SELECT id FROM brands LIMIT 1),'Interior','L','Liter',10000,5000,1,'pcs',NULL,0,0,0),
-                        ('SK2','b2','Blue 4L',(SELECT id FROM brands LIMIT 1),'Exterior','L','Liter',15000,8000,1,'pcs',NULL,0,0,0)",
-                [],
-            )?;
+            c.execute_batch("INSERT INTO categories(name,created_at,updated_at)
+               VALUES ('Interior',0,0),('Exterior',0,0);
+               INSERT INTO item_groups(name,brand_id,category_id,stock_unit_id,sell_unit_id,price_basis,created_at,updated_at)
+                 SELECT CASE cat.name WHEN 'Interior' THEN 'Red 4L' ELSE 'Blue 4L' END,
+                   (SELECT id FROM brands WHERE name='Asian'),cat.id,u.id,u.id,'metre',0,0
+                   FROM categories cat CROSS JOIN units u WHERE u.code='m' AND cat.name IN ('Interior','Exterior')
+                   ORDER BY CASE cat.name WHEN 'Interior' THEN 0 ELSE 1 END;
+               INSERT INTO items(group_id,sku_code,barcode,variation_label,combination_key,measure,retail_price_paise,cost_paise,created_at,updated_at)
+                 VALUES (1,'SK1','b1','','[]',1,10000,5000,0,0),(2,'SK2','b2','','[]',1,15000,8000,0,0);")?;
             c.execute(
                 "INSERT INTO customers (name, phone, opening_balance_paise, is_active, created_at, updated_at)
                  VALUES ('Asha','9000000001',100,1,0,0), ('Bilal','9000000002',0,1,0,0)",
@@ -408,24 +388,25 @@ mod tests {
                 [],
             )?;
             // INV-1: Asha, 2026-03-10, 1 × 1000 (Interior), with a 200
-            // dues-credited return already shrunk into total (800), as
-            // `create_sale_return` writes it. INV-2: Bilal,
+            // dues-credited return on a later day. INV-2: Bilal,
             // 2026-03-11, 1 × 1500 (Exterior). INV-3: Asha quotation (ignored).
             c.execute(
                 "INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total,
                                     paid_amount, date, created_at, updated_at)
-                 VALUES ('INV-1',1,'final',1,1000,0,800,800,'2026-03-10',10,10),
-                        ('INV-2',2,'final',1,1500,0,1500,0,'2026-03-11',11,11),
+                 VALUES ('INV-1',1,'held',1,1000,0,1000,800,'2026-03-10',10,10),
+                        ('INV-2',2,'held',1,1500,0,1500,0,'2026-03-11',11,11),
                         ('QTN-9',1,'quotation',1,999,0,999,0,'2026-03-12',12,12)",
                 [],
             )?;
-            c.execute(
-                "INSERT INTO sale_items (sale_id, kind, item_id, qty, price, unit_type, line_discount, shade_note)
-                 VALUES (1,'item',1,1.0,1000,'pcs',0,'Shade-A'),
-                        (2,'item',2,1.0,1500,'pcs',0,NULL),
-                        (3,'item',1,1.0,999,'pcs',0,NULL)",
-                [],
-            )?;
+            c.execute_batch("INSERT INTO sale_items(sale_id,item_id,display_name,entered_qty,entered_unit_id,
+                   entered_unit_code,entered_unit_label,basis_unit_id,basis_unit_code,basis_unit_label,basis_qty,
+                   piece_qty,measure,measure_unit_label,rate_milli_paise,rate_basis,rate_source,gross_paise,net_paise,shade_note)
+                 SELECT s.id,CASE s.id WHEN 2 THEN 2 ELSE 1 END,
+                   CASE s.id WHEN 2 THEN 'Asian · Blue 4L' ELSE 'Asian · Red 4L' END,
+                   1,u.id,u.code,u.label,u.id,u.code,u.label,1,1,1,'Metre / Metre',s.total*1000,'per_basis','group',
+                   s.total,s.total,CASE s.id WHEN 1 THEN 'Shade-A' END
+                 FROM sales s CROSS JOIN units u WHERE u.code='m' ORDER BY s.id;
+                 UPDATE sales SET status='final' WHERE status='held';")?;
             c.execute(
                 "INSERT INTO sale_payments (sale_id, mode, amount_paise, created_at, created_by)
                  VALUES (1,'cash',800,10,1)",
@@ -438,9 +419,13 @@ mod tests {
                 [],
             )?;
             c.execute(
-                "INSERT INTO sale_return_lines
-                     (sale_return_id, sale_item_id, qty, refund_paise, refund_line_paise, created_at)
-                 VALUES (1,1,0.2,999,200,30)",
+                "INSERT INTO sale_return_lines(sale_return_id,sale_item_id,entered_qty,entered_unit_id,
+                   entered_unit_code,entered_unit_label,basis_unit_id,basis_unit_code,basis_unit_label,basis_qty,
+                   piece_qty,measure,measure_unit_label,rate_milli_paise,rate_basis,rate_source,gross_paise,net_paise,
+                   refund_total_paise,created_at)
+                 SELECT 1,id,0.2,entered_unit_id,entered_unit_code,entered_unit_label,basis_unit_id,basis_unit_code,
+                     basis_unit_label,0.2,0.2,measure,measure_unit_label,rate_milli_paise,rate_basis,rate_source,200,200,200,30
+                 FROM sale_items WHERE id=1",
                 [],
             )?;
             c.execute(

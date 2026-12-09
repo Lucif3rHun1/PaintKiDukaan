@@ -12,7 +12,7 @@ use crate::db::keywrap::{self, KeywrapRow, PinRole};
 use crate::error::AppError;
 use crate::obs;
 use crate::security::ipc_auth;
-use crate::security::pde_seed::seed_decoy_data;
+use crate::security::pde_seed::{seed_decoy_data, seed_simple_item};
 
 /// Provision a decoy DB with plausible fake data and set up decoy + duress
 /// keywrap rows. Both decoy and duress share the same DEK_decoy so a single
@@ -112,15 +112,13 @@ pub fn provision_decoy_db_impl(
             conn.execute("INSERT INTO locations (name, is_active, created_at, updated_at) VALUES ('Main Shop', 1, ?1, ?1)",
                 params![now],
             )?;
-            conn.execute(
-                "INSERT INTO items (sku_code, name, unit_code, unit_label, retail_price_paise, cost_paise, primary_location_id, created_at, updated_at) \
-                 VALUES ('SP001', 'Sample Paint 1L', 'L', 'Litre', 50000, 35000, 1, ?1, ?1)",
-                params![now],
+            seed_simple_item(
+                conn, ("Sample Paint 1L", "SP001"), (None, None), (50000, 35000),
+                "pc", None, now,
             )?;
-            conn.execute(
-                "INSERT INTO items (sku_code, name, unit_code, unit_label, retail_price_paise, cost_paise, primary_location_id, created_at, updated_at) \
-                 VALUES ('PR004', 'Primer 4L', 'L', 'Litre', 120000, 80000, 1, ?1, ?1)",
-                params![now],
+            seed_simple_item(
+                conn, ("Primer 4L", "PR004"), (None, None), (120000, 80000),
+                "pc", None, now,
             )?;
             seed_decoy_data(conn, fake_shop_name, now)?;
             Ok::<_, rusqlite::Error>(())

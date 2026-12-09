@@ -45,7 +45,9 @@ fn list_sales_paged(
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
 
     db.with_raw(|c| {
-        let mut wheres: Vec<String> = Vec::new();
+        let mut wheres: Vec<String> = vec![
+            "(s.status<>'held' OR EXISTS(SELECT 1 FROM sale_items li WHERE li.sale_id=s.id AND li.line_order>=0))".into()
+        ];
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
         if let Some(day) = allowed_day {
@@ -70,7 +72,7 @@ fn list_sales_paged(
         }
         // Money still owed on a bill; FBills and quotations are outside the ledger.
         if query.filters.get("unpaid").and_then(|v| v.as_bool()) == Some(true) {
-            wheres.push("s.status = 'final' AND s.total > bp.paid".to_string());
+            wheres.push("s.status = 'final' AND bp.net_total > bp.paid".to_string());
         }
         if let Some(cid) = query.filters.get("customer_id").and_then(|v| v.as_i64()) {
             wheres.push("s.customer_id = ?".to_string());
@@ -277,7 +279,7 @@ fn sales_period_summary(
         let where_suffix = format!(" WHERE {}", wheres.join(" AND "));
         // Paid is each bill's effective paid, so collected + credit match the list's columns.
         let sql = select_sales(
-            "COUNT(*), COALESCE(SUM(s.total), 0), CAST(COALESCE(AVG(s.total), 0) AS INTEGER), \
+            "COUNT(*), COALESCE(SUM(COALESCE(bp.net_total,s.total)), 0), CAST(COALESCE(AVG(COALESCE(bp.net_total,s.total)), 0) AS INTEGER), \
              COALESCE(SUM(COALESCE(bp.paid, s.paid_amount)), 0)",
         ) + &where_suffix;
         let arg_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
@@ -411,23 +413,31 @@ mod tests {
     use super::*;
     use crate::commands::reports;
     use crate::commands::sales::final_sale;
+    use crate::commands::sales::test_fixtures::{fixture_line, seal_fixture};
     use crate::commands::sales::{edit, fbill, quotation};
     use serde_json::{json, Value};
     use tauri::Manager;
 
     fn seeded() -> Db {
+        seeded_with(|_| {})
+    }
+
+    fn seeded_with(setup: impl FnOnce(&rusqlite::Connection)) -> Db {
         let db = Db::open_in_memory().unwrap();
         db.with_raw(|c| {
             c.execute_batch(
                 "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('O', 'owner', X'00', X'00', 6, 0, 0);
                  INSERT INTO customers (name, phone, created_at, updated_at) VALUES ('Sharma Hardware', '9876500001', 0, 0);
                  INSERT INTO customers (name, phone, created_at, updated_at) VALUES ('Rakesh Painter', '9123400002', 0, 0);
-                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount) VALUES ('INV-1', 1, 'final', 1, 1000, 1000, 400);
-                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount) VALUES ('INV-2', NULL, 'final', 1, 500, 500, 500);
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount) VALUES ('INV-1', 1, 'held', 1, 1000, 1000, 400);
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount) VALUES ('INV-2', NULL, 'held', 1, 500, 500, 500);
                  INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount) VALUES ('QTN-1', 2, 'quotation', 1, 900, 900, 0);
-                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount) VALUES ('INV-3', 2, 'final', 1, 700, 700, 700);",
+                 INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount) VALUES ('INV-3', 2, 'held', 1, 700, 700, 700);",
             )
             .unwrap();
+            setup(c);
+            for id in [1,2,4] { seal_fixture(c,id).unwrap(); }
+            fixture_line(c,3).unwrap();
         });
         db
     }
@@ -447,8 +457,7 @@ mod tests {
 
     #[test]
     fn cashier_sale_mutations_do_not_copy_or_edit_historical_sources() {
-        let db = seeded();
-        db.with_raw(|c| {
+        let db = seeded_with(|c| {
             c.execute_batch(
                 "INSERT INTO locations (name, is_active, created_at, updated_at) VALUES ('Shop', 1, 0, 0);
                  UPDATE sales SET date = '2000-01-01';
@@ -456,11 +465,13 @@ mod tests {
             )
             .unwrap();
             c.execute(
-                "INSERT INTO sales (no, status, user_id, date) VALUES
-                   ('QTN-TODAY', 'quotation', 1, ?1), ('FB-TODAY', 'fbill', 1, ?1)",
+                "INSERT INTO sales (no,status,user_id,date,subtotal,total) VALUES
+                    ('QTN-TODAY','quotation',1,?1,100,100),('FB-TODAY','fbill',1,?1,100,100)",
                 [today()],
             )
             .unwrap();
+            fixture_line(c, 6).unwrap();
+            fixture_line(c, 7).unwrap();
         });
         let state = AppState::default();
         *state.db.lock().unwrap() = Some(db);
@@ -481,8 +492,15 @@ mod tests {
                 state.clone(),
                 ConvertQuotation {
                     quotation_id: id,
-                    paid_amount: 0,
-                    payment_modes: vec![],
+                    paid_amount: if id == 6 { 100 } else { 0 },
+                    payment_modes: if id == 6 {
+                        vec![PaymentSplit {
+                            mode: "cash".into(),
+                            amount: 100,
+                        }]
+                    } else {
+                        vec![]
+                    },
                     acknowledge_flag: false,
                 },
             )
@@ -498,22 +516,29 @@ mod tests {
                         formula_id: None,
                         display_name: Some("Custom".into()),
                         qty: 1.0,
-                        price: 0,
-                        unit_type: "pcs".into(),
+                        price: 100,
+                        unit_type: "pc".into(),
                         line_discount: 0,
                         shade_note: None,
+                        rate_milli_paise: Some(100_000),
+                        rate_basis: Some("per_piece".into()),
+                        explicit_rate: true,
+                        ..CartLine::default()
                     }],
                     bill_discount: 0,
                     customer_id: None,
-                    paid_amount: 0,
-                    payment_modes: vec![],
+                    paid_amount: 100,
+                    payment_modes: vec![PaymentSplit {
+                        mode: "cash".into(),
+                        amount: 100,
+                    }],
                 },
             )
         };
         for (result, message) in [
-            (fbill(1), "internal: source sale 1 not found"),
+            (fbill(1), "internal: Could not save or load sale"),
             (quote(3), "validation: quotation not found: 3"),
-            (edit(5), "internal: sale 5 not found"),
+            (edit(5), "validation: Bill not found"),
         ] {
             assert_eq!(result.unwrap_err().to_string(), message);
         }
@@ -534,12 +559,11 @@ mod tests {
     #[test]
     fn cashier_transaction_ipc_only_reads_today() {
         let state = AppState::default();
-        let db = seeded();
         let today = today();
         let date = NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap();
         let yesterday = date.pred_opt().unwrap().to_string();
         let tomorrow = date.succ_opt().unwrap().to_string();
-        db.with_raw(|c| {
+        let db = seeded_with(|c| {
             for (no, day) in [
                 ("INV-1", &yesterday),
                 ("INV-2", &today),
@@ -664,18 +688,12 @@ mod tests {
         assert_eq!(today_payments.as_array().unwrap().len(), 1);
         assert_eq!(today_payments[0]["amount_paise"], 300);
 
-        for (cmd, args) in [
-            ("cmd_daily_sales", broad.clone()),
-            ("cmd_sales_breakdown", broad.clone()),
-            ("cmd_outstanding_report", json!({})),
-        ] {
-            let error = invoke(cmd, args).unwrap_err();
-            assert_eq!(error["code"], "unauthorized");
-            assert_eq!(
-                error["message"],
-                format!("unauthorized: command '{cmd}' denied: insufficient role")
-            );
-        }
+        assert!(read("cmd_daily_sales", broad.clone())["bill_count"].is_number());
+        assert!(read("cmd_sales_breakdown", broad.clone())
+            .get("margin")
+            .is_none());
+        let error = invoke("cmd_outstanding_report", json!({})).unwrap_err();
+        assert_eq!(error["code"], "unauthorized");
 
         let state = app.state::<AppState>();
         state.session.lock().unwrap().as_mut().unwrap().role = "owner".into();
@@ -728,21 +746,24 @@ mod tests {
                  INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('Sharma Hardware', '9876500001', 1000, 0, 0);
                  INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('Rakesh Painter', '9123400002', 1000, 0, 0);
                  INSERT INTO sales (no, customer_id, status, user_id, subtotal, total, paid_amount, date) VALUES
-                   ('INV-A', 1, 'final', 1, 2000, 2000, 500, '2026-01-01'),
-                   ('INV-B', 1, 'final', 1, 3000, 3000, 0, '2026-02-01'),
-                   ('INV-C', 1, 'final', 1, 800, 500, 800, '2026-02-15'), -- paid 800, then 300 returned to the account
-                   ('INV-D', 1, 'final', 1, 1500, 1500, 0, '2026-03-01'),
+                   ('INV-A', 1, 'held', 1, 2000, 2000, 500, '2026-01-01'),
+                   ('INV-B', 1, 'held', 1, 3000, 3000, 0, '2026-02-01'),
+                   ('INV-C', 1, 'held', 1, 800, 800, 800, '2026-02-15'), -- paid 800, then 300 returned to the account
+                   ('INV-D', 1, 'held', 1, 1500, 1500, 0, '2026-03-01'),
                    ('QTN-1', 1, 'quotation', 1, 900, 900, 0, '2026-03-02'),
-                   ('INV-W', NULL, 'final', 1, 700, 700, 700, '2025-12-01'),
-                   ('INV-R', 2, 'final', 1, 500, 500, 0, '2026-01-10');
+                   ('INV-W', NULL, 'held', 1, 700, 700, 700, '2025-12-01'),
+                   ('INV-R', 2, 'held', 1, 500, 500, 0, '2026-01-10');
                  INSERT INTO customer_payments (customer_id, sale_id, mode, amount_paise, created_at) VALUES
                    (1, 2, 'upi', 1000, 0), (1, NULL, 'cash', 2500, 0), (2, NULL, 'cash', 400, 0);",
             )
             .unwrap();
+            for id in [1,2,3,4,6,7] { seal_fixture(c,id).unwrap(); }
+            c.execute("INSERT INTO sale_returns(sale_id,no,date,refund_total_paise,created_at)
+                VALUES(3,'RET-C','2026-02-20',300,0)",[]).unwrap();
         });
         let page = list_sales_paged(&db, &ListQuery::default(), None).unwrap();
         let sale = |no: &str| page.rows.iter().find(|s| s.no == no).unwrap();
-        let balance = |no: &str| sale(no).total - sale(no).effective_paid;
+        let balance = |no: &str| sale(no).net_total_paise - sale(no).effective_paid;
 
         // Sharma's credit of 2800 (2500 on account + 300 returned) clears the opening
         // 1000, then INV-A's 1500, then 300 of INV-B on top of its own 1000 payment.
@@ -903,13 +924,21 @@ mod tests {
 
     #[test]
     fn return_detail_has_bill_customer_recorder_and_line_units() {
-        let db = seeded();
+        let db = seeded_with(|c| {
+            c.execute("UPDATE sales SET date='2026-09-20' WHERE id=1", [])
+                .unwrap();
+            c.execute("INSERT INTO sale_items(sale_id,entered_qty,entered_unit_id,entered_unit_code,entered_unit_label,
+                basis_unit_id,basis_unit_code,basis_unit_label,basis_qty,piece_qty,rate_milli_paise,rate_basis,rate_source,gross_paise,net_paise)
+                SELECT 1,5,id,code,label,id,code,label,5,5,200000,'per_piece','custom',1000,1000 FROM units WHERE code='kg'",[]).unwrap();
+        });
         db.with_raw(|c| {
             c.execute_batch(
-                "UPDATE sales SET date = '2026-09-20' WHERE id = 1;
-                 INSERT INTO sale_items (sale_id, kind, item_id, qty, price, unit_type) VALUES (1, 'item', NULL, 5, 40, 'kg');
-                 INSERT INTO sale_returns (sale_id, refund_total_paise, no, date, created_at, created_by) VALUES (1, 100, 'RET-1', '2026-09-24', 0, 1);
-                 INSERT INTO sale_return_lines (sale_return_id, sale_item_id, qty, refund_paise, created_at) VALUES (1, 1, 2.5, 40, 0);
+                "INSERT INTO sale_returns (sale_id, refund_total_paise, no, date, created_at, created_by) VALUES (1, 100, 'RET-1', '2026-09-24', 0, 1);
+                 INSERT INTO sale_return_lines(sale_return_id,sale_item_id,entered_qty,entered_unit_id,entered_unit_code,entered_unit_label,
+                    basis_unit_id,basis_unit_code,basis_unit_label,basis_qty,piece_qty,rate_milli_paise,rate_basis,rate_source,
+                    gross_paise,net_paise,refund_total_paise,created_at)
+                 SELECT 1,1,2.5,id,code,label,id,code,label,2.5,2.5,200000,'per_piece','custom',500,500,100,0
+                 FROM units WHERE code='kg';
                  INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at) VALUES (1, 'cash', 100, 0);",
             )
             .unwrap();

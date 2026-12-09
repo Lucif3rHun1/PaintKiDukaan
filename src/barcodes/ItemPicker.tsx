@@ -59,7 +59,7 @@ export function ItemPicker({ brands, onCommit, queuedCounts }: Props) {
         const hit = await lookupItem(code);
         const item = hit ? await getItem(hit.id) : null;
         // Returned anyway, so the disabled match blocks picking some other row.
-        if (item && !item.barcode) toast.warning(`${item.sku_code} has no barcode — generate one from the item first.`);
+        if (item && !item.barcode) toast.warning(`${item.sku_code} has no shop barcode.`);
         return item;
       }}
       onPick={(i) => {
@@ -78,7 +78,7 @@ export function ItemPicker({ brands, onCommit, queuedCounts }: Props) {
             </span>
             <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
               {inBatch > 0 && <Badge variant="default" size="sm">{inBatch} in batch</Badge>}
-              {formatQtyNumber(i.current_qty)} in stock
+              {formatQtyNumber(i.current_qty)} {("stock_unit_code" in i && typeof i.stock_unit_code === "string" ? i.stock_unit_code : i.sell_unit)} in stock
             </span>
           </div>
         );

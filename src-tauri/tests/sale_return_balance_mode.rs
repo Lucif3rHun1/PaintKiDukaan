@@ -4,27 +4,9 @@
 use paintkiduakan_lib::commands::sales as sales_mod;
 use paintkiduakan_lib::db::Db;
 
-fn seed_env(db: &Db) {
-    db.with_raw(|c| {
-        c.execute(
-            "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) \
-             VALUES ('test', 'owner', X'00', X'00', 6, 0, 0)",
-            [],
-        ).unwrap();
-        c.execute(
-            "INSERT INTO items (sku_code, name, unit_code, unit_label, retail_price_paise, cost_paise, created_at, updated_at) \
-             VALUES ('SK001', 'Test Item', 'L', 'Liter', 100, 50, 0, 0)",
-            [],
-        ).unwrap();
-        // create_sale_return (and create_sale on standalone path) require an
-        // active location for stock_movements; without it they bail with
-        // 'No active location' before our assertions run.
-        c.execute(
-            "INSERT INTO locations (name, is_active, created_at, updated_at) VALUES ('Main', 1, 0, 0)",
-            [],
-        ).unwrap();
-    });
-}
+#[path = "rust/common.rs"]
+mod common;
+use common::*;
 
 fn seed_customer(db: &Db, id: i64, phone: &str) {
     db.with_raw(|c| {
@@ -36,30 +18,29 @@ fn seed_customer(db: &Db, id: i64, phone: &str) {
     });
 }
 
-fn seed_final_sale(db: &Db, sale_id: i64, total: i64, paid: i64, customer_id: Option<i64>) {
-    db.with_raw(|c| {
-        c.execute(
-            "INSERT INTO sales (no, status, date, subtotal, bill_discount, total, paid_amount, customer_id, user_id) \
-             VALUES (?1, 'final', '2025-01-01', 100, 0, ?2, ?3, ?4, 1)",
-            rusqlite::params![format!("INV-X-{sale_id}"), total, paid, customer_id],
-        ).unwrap();
-        c.execute(
-            "INSERT INTO sale_items (sale_id, item_id, qty, price, unit_type, line_discount, line_order) \
-             VALUES (?1, 1, 10, 100, 'pcs', 0, 0)",
-            rusqlite::params![sale_id],
-        ).unwrap();
-    });
+fn seed_final_sale(db: &Db, customer_id: Option<i64>) {
+    let id = sales_mod::create_final_bill(
+        db,
+        OWNER_ID,
+        final_sale(
+            customer_id,
+            TEST_DAY,
+            1000,
+            vec![pay("cash", 1000)],
+            vec![item_line(ITEM_RED_ID, 10.0, 100)],
+        ),
+    )
+    .unwrap();
+    assert_eq!(id, 1);
 }
 
 #[test]
 fn sale_return_balance_tender_does_not_decrement_paid_amount() {
     // Refund paid entirely via balance tender — sale.paid_amount must NOT change
-    // because no cash flowed; the customer's outstanding balance is adjusted instead
-    // via a separate customer_payments row (covered in the next test).
-    let db = Db::open_in_memory().unwrap();
-    seed_env(&db);
+    // because no cash flowed; the return ledger carries the balance adjustment.
+    let db = setup().db;
     seed_customer(&db, 10, "phone-paid-no-decrement");
-    seed_final_sale(&db, 1, 1000, 1000, Some(10)); // fully paid
+    seed_final_sale(&db, Some(10)); // fully paid
 
     let payload = sales_mod::CreateSaleReturnPayload {
         sale_id: 1,
@@ -75,6 +56,7 @@ fn sale_return_balance_tender_does_not_decrement_paid_amount() {
             sale_item_id: 1,
             item_id: Some(1),
             qty: 3.0,
+            entered_unit_id: None,
             refund_paise: 100,
             refund_line_paise: None,
             shade_note: None,
@@ -95,15 +77,14 @@ fn sale_return_balance_tender_does_not_decrement_paid_amount() {
 }
 
 #[test]
-fn sale_return_balance_tender_shrinks_sale_total_not_customer_payments() {
-    let db = Db::open_in_memory().unwrap();
-    seed_env(&db);
+fn sale_return_balance_tender_shrinks_net_total_not_customer_payments() {
+    let db = setup().db;
     seed_customer(&db, 11, "phone-balance-writes");
-    seed_final_sale(&db, 1, 1000, 1000, Some(11));
+    seed_final_sale(&db, Some(11));
 
     let payload = sales_mod::CreateSaleReturnPayload {
         sale_id: 1,
-        customer_id: Some(1),
+        customer_id: Some(11),
         date: None,
         reason: Some("balance refund".into()),
         payment_modes: vec![sales_mod::PaymentSplit {
@@ -115,6 +96,7 @@ fn sale_return_balance_tender_shrinks_sale_total_not_customer_payments() {
             sale_item_id: 1,
             item_id: Some(1),
             qty: 3.0,
+            entered_unit_id: None,
             refund_paise: 100,
             refund_line_paise: None,
             shade_note: None,
@@ -124,7 +106,7 @@ fn sale_return_balance_tender_shrinks_sale_total_not_customer_payments() {
 
     // B2: customer_payments is SUBTRACTED from outstanding, so a positive row
     // here would clear the customer's arrears on top of taking the goods back.
-    // The balance share shrinks the sale's `total` instead.
+    // The balance share reduces the net total without rewriting the invoice.
     let (cnt, total): (i64, i64) = db.with_raw(|c| {
         let cnt: i64 = c
             .query_row(
@@ -143,22 +125,25 @@ fn sale_return_balance_tender_shrinks_sale_total_not_customer_payments() {
         "a refund must never write a positive customer_payments row"
     );
     assert_eq!(
-        total, 700,
-        "balance share shrinks the sale total by the refund"
+        total, 1000,
+        "balance refund does not rewrite the original invoice"
+    );
+    assert_eq!(
+        sales_mod::get(&db, 1).unwrap().unwrap().net_total_paise,
+        700
     );
 }
 
 #[test]
 fn sale_return_mixed_cash_and_balance_only_decrements_paid_by_cash_share() {
-    let db = Db::open_in_memory().unwrap();
-    seed_env(&db);
+    let db = setup().db;
     seed_customer(&db, 12, "phone-mixed-cash-balance");
-    seed_final_sale(&db, 1, 1000, 1000, Some(12)); // fully paid
+    seed_final_sale(&db, Some(12)); // fully paid
 
     // Refund 300 (200 cash back, 100 balance). Sale.paid_amount should drop by 200 only.
     let payload = sales_mod::CreateSaleReturnPayload {
         sale_id: 1,
-        customer_id: Some(1),
+        customer_id: Some(12),
         date: None,
         reason: Some("split refund".into()),
         payment_modes: vec![
@@ -176,6 +161,7 @@ fn sale_return_mixed_cash_and_balance_only_decrements_paid_by_cash_share() {
             sale_item_id: 1,
             item_id: Some(1),
             qty: 3.0,
+            entered_unit_id: None,
             refund_paise: 100,
             refund_line_paise: None,
             shade_note: None,
@@ -196,16 +182,19 @@ fn sale_return_mixed_cash_and_balance_only_decrements_paid_by_cash_share() {
             .unwrap()
     });
     assert_eq!(
-        total_after, 700,
-        "total drops by the whole refund (cash + balance)"
+        total_after, 1000,
+        "the original invoice total stays immutable"
+    );
+    assert_eq!(
+        sales_mod::get(&db, 1).unwrap().unwrap().net_total_paise,
+        700
     );
 }
 
 #[test]
 fn sale_item_returned_qty_reflects_aggregate_across_returns() {
-    let db = Db::open_in_memory().unwrap();
-    seed_env(&db);
-    seed_final_sale(&db, 1, 1000, 1000, None);
+    let db = setup().db;
+    seed_final_sale(&db, None);
 
     // No returns yet — returned_qty should be 0 for the item.
     let initial = sales_mod::get(&db, 1).unwrap().unwrap();
@@ -226,6 +215,7 @@ fn sale_item_returned_qty_reflects_aggregate_across_returns() {
             sale_item_id: 1,
             item_id: Some(1),
             qty: 4.0,
+            entered_unit_id: None,
             refund_paise: 100,
             refund_line_paise: None,
             shade_note: None,
@@ -241,27 +231,27 @@ fn sale_item_returned_qty_reflects_aggregate_across_returns() {
 fn sale_return_takes_back_the_rest_of_a_partly_returned_kg_line() {
     // 0.1 + 0.2 is 0.30000000000000004 in f64: the last 0.2 kg of a 0.3 kg
     // line must still come back, and nothing past it.
-    let db = Db::open_in_memory().unwrap();
-    seed_env(&db);
-    db.with_raw(|c| {
-        c.execute(
-            "INSERT INTO sales (no, status, date, subtotal, bill_discount, total, paid_amount, user_id) \
-             VALUES ('INV-KG', 'final', '2025-01-01', 3000, 0, 3000, 3000, 1)",
-            [],
-        ).unwrap();
-        c.execute(
-            "INSERT INTO sale_items (sale_id, item_id, qty, price, unit_type, line_discount, line_order) \
-             VALUES (1, 1, 0.3, 10000, 'kg', 0, 0)",
-            [],
-        ).unwrap();
-    });
+    let db = setup().db;
+    let item = seed_stock_item(&db, "RETURN-KG", "kg", "kg");
+    stock_in(&db, item, LOCATION_ID, 0.3);
+    let line = sales_mod::CartLine {
+        unit_type: "kg".into(),
+        ..item_line(item, 0.3, 10_000)
+    };
+    let sale_id = sales_mod::create_final_bill(
+        &db,
+        OWNER_ID,
+        final_sale(None, TEST_DAY, 3000, vec![pay("cash", 3000)], vec![line]),
+    )
+    .unwrap();
+    let line_id = sales_mod::get(&db, sale_id).unwrap().unwrap().items[0].id;
     let ret = |qty: f64| {
         let refund = (qty * 10000.0).round() as i64;
         sales_mod::create_sale_return(
             &db,
             1,
             sales_mod::CreateSaleReturnPayload {
-                sale_id: 1,
+                sale_id,
                 customer_id: None,
                 date: None,
                 reason: None,
@@ -271,9 +261,10 @@ fn sale_return_takes_back_the_rest_of_a_partly_returned_kg_line() {
                 }],
                 owner_pin: String::new(),
                 lines: vec![sales_mod::CreateSaleReturnLine {
-                    sale_item_id: 1,
-                    item_id: Some(1),
+                    sale_item_id: line_id,
+                    item_id: Some(item),
                     qty,
+                    entered_unit_id: None,
                     refund_paise: 10000,
                     refund_line_paise: None,
                     shade_note: None,

@@ -21,6 +21,7 @@ vi.mock("../../src/lib/feedback/toast", () => ({
 
 import { PaymentForm } from "../../src/domain/customers/PaymentForm";
 import { ItemForm } from "../../src/domain/items/ItemForm";
+import type { Unit } from "../../src/domain/units/api";
 import { useSecurity } from "../../src/lib/security/state";
 
 const invoke = globalThis.__tauriInvokeMock;
@@ -64,6 +65,16 @@ const ITEM = {
   primary_location_id: 1, sub_location_id: null, position: null, min_stock: 1,
   barcode_format: null, is_active: true, current_qty: 0,
 };
+const piece: Unit = {
+  id: 1, code: "pc", label: "Piece", dimension: "count", dimension_class: "count",
+  base_code: "pc", factor_to_base: 1, quantity_precision: 0, is_sellable: true,
+  is_purchase_packaging: false, is_preset: true, is_active: true, created_at: 0, updated_at: 0,
+};
+const units: Unit[] = [
+  piece,
+  { ...piece, id: 2, code: "m", label: "Metre", dimension: "length", dimension_class: "length", base_code: "m", quantity_precision: 3 },
+  { ...piece, id: 3, code: "kg", label: "Kilogram", dimension: "mass", dimension_class: "mass", base_code: "kg", quantity_precision: 3 },
+];
 
 function renderItemForm() {
   return render(<ItemForm onSaved={vi.fn()} onCancel={vi.fn()} />, { wrapper: wrapper() });
@@ -163,7 +174,7 @@ describe("item price on the save shortcut", () => {
       list_sub_locations: [],
       list_brands: [],
       list_categories: [],
-      list_sale_units: [],
+      list_units: units,
       list_items: [],
       preview_next_barcode: "AP-2",
       cmd_adjust_stock: null,

@@ -213,7 +213,10 @@ pub fn resolve_alerts_by_entity(
     Ok(rows)
 }
 
-pub fn cleanup_resolved_alerts(conn: &rusqlite::Connection, retention_days: u32) -> Result<usize, AppError> {
+pub fn cleanup_resolved_alerts(
+    conn: &rusqlite::Connection,
+    retention_days: u32,
+) -> Result<usize, AppError> {
     let cutoff = now_ms() - (retention_days as i64) * 24 * 60 * 60 * 1000;
     let rows = conn.execute(
         "DELETE FROM alerts WHERE resolved_at IS NOT NULL AND resolved_at < ?1",
@@ -236,9 +239,8 @@ ORDER BY a.created_at DESC
 
 fn list_alerts_for_role(conn: &rusqlite::Connection, role: &str) -> Result<Vec<Alert>, AppError> {
     let mut stmt = conn.prepare(ALERT_LIST_SELECT)?;
-    let alerts: Result<Vec<Alert>, rusqlite::Error> = stmt
-        .query_map(params![role], map_alert)?
-        .collect();
+    let alerts: Result<Vec<Alert>, rusqlite::Error> =
+        stmt.query_map(params![role], map_alert)?.collect();
     alerts.map_err(AppError::from)
 }
 
@@ -374,15 +376,26 @@ fn upsert_alert(
 fn refresh_low_stock_alerts(conn: &rusqlite::Connection) -> Result<(), AppError> {
     // ponytail: SUM(sb.qty) needed because items can have multiple stock_balances
     // rows (one per location). Without SUM, an arbitrary single row was picked.
-    let reorder = crate::commands::reports::stock_reorder_sql("COALESCE(SUM(sb.qty), 0)", "i.min_stock");
-    let mut stmt = conn.prepare(&format!(
-        "SELECT i.id, COALESCE(b.name || ' · ' || i.name, i.name), COALESCE(SUM(sb.qty), 0) as balance
-         FROM items i
-         LEFT JOIN brands b ON b.id = i.brand_id
+    let reorder = crate::commands::reports::stock_reorder_sql(
+        "COALESCE(SUM(sb.qty), 0)",
+        "i.min_stock * COALESCE(i.measure, 1)",
+    );
+    let low_stock_scope = format!(
+        "FROM items i
+         JOIN item_groups g ON g.id = i.group_id
+         LEFT JOIN brands b ON b.id = g.brand_id
          LEFT JOIN stock_balances sb ON sb.item_id = i.id
-         WHERE i.is_active = 1
+         WHERE i.is_active = 1 AND g.is_active = 1
          GROUP BY i.id
          HAVING {reorder}"
+    );
+    let mut stmt = conn.prepare(&format!(
+        "SELECT i.id,
+                COALESCE(b.name || ' · ', '') || g.name ||
+                    CASE WHEN i.is_default_variation OR i.variation_label = '' THEN ''
+                         ELSE ' · ' || i.variation_label END,
+                COALESCE(SUM(sb.qty), 0)
+         {low_stock_scope}"
     ))?;
     let rows = stmt.query_map([], |row| {
         let id: i64 = row.get(0)?;
@@ -410,11 +423,7 @@ fn refresh_low_stock_alerts(conn: &rusqlite::Connection) -> Result<(), AppError>
             "UPDATE alerts SET resolved_at = ?1
              WHERE kind = 'low_stock' AND resolved_at IS NULL
              AND entity_id NOT IN (
-                 SELECT CAST(i.id AS TEXT) FROM items i
-                 LEFT JOIN stock_balances sb ON sb.item_id = i.id
-                 WHERE i.is_active = 1
-                 GROUP BY i.id
-                 HAVING {reorder}
+                 SELECT CAST(i.id AS TEXT) {low_stock_scope}
              )"
         ),
         params![now_ms()],
@@ -543,6 +552,24 @@ mod tests {
             "INSERT INTO users (id, name, role, pin_salt, pin_verifier, pin_length, is_active, created_at, updated_at) VALUES (?1, ?2, ?3, 'x', 'x', 6, 1, 0, 0)",
             params![id, name, role],
         ).unwrap();
+    }
+
+    fn seed_paint(conn: &rusqlite::Connection, item_id: i64, min_stock: i64) {
+        conn.execute(
+            "INSERT INTO item_groups
+                (id, name, stock_unit_id, sell_unit_id, price_basis, whole_units_only, created_at, updated_at)
+             SELECT ?1, 'Paint', id, id, 'per_unit', 1, 0, 0 FROM units WHERE code = 'pc'",
+            [item_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items
+                (id, group_id, sku_code, variation_label, combination_key, is_default_variation,
+                 min_stock, retail_price_paise, cost_paise, created_at, updated_at)
+             VALUES (?1, ?1, ?2, '', '[]', 1, ?3, 10000, 5000, 0, 0)",
+            params![item_id, format!("PAINT-{item_id}"), min_stock],
+        )
+        .unwrap();
     }
 
     fn today_ms() -> i64 {
@@ -674,9 +701,24 @@ mod tests {
     fn test_low_stock_alert() {
         let db = setup_db();
         db.with_conn_immediate(|conn| {
-            conn.execute(
-                "INSERT INTO items (id, name, sku_code, unit_code, unit_label, min_stock, retail_price_paise, cost_paise, is_active, created_at, updated_at) VALUES (1, 'Paint', 'SKU001', 'pc', 'Piece', 10, 10000, 5000, 1, 0, 0)",
-                [],
+            conn.execute_batch(
+                "INSERT INTO brands (name, created_at, updated_at) VALUES ('Orient', 0, 0);
+                 INSERT INTO item_groups
+                    (id, name, brand_id, stock_unit_id, sell_unit_id, price_basis, whole_units_only,
+                     created_at, updated_at)
+                 SELECT 1, 'Plywood', brand.id, area.id, piece.id, 'sqft', 1, 0, 0
+                 FROM units area CROSS JOIN units piece CROSS JOIN brands brand
+                 WHERE area.code = 'sqft' AND piece.code = 'pc' AND brand.name = 'Orient';
+                 INSERT INTO item_group_axes (id, group_id, position, name, created_at, updated_at)
+                 VALUES (1, 1, 1, 'Size', 0, 0);
+                 INSERT INTO item_group_axis_values (id, axis_id, value, created_at, updated_at)
+                 VALUES (1, 1, '8 x 4', 0, 0);
+                 INSERT INTO items
+                    (id, group_id, sku_code, variation_label, combination_key, dim_length, dim_width,
+                     dim_unit_id, measure, min_stock, retail_price_paise, cost_paise, created_at, updated_at)
+                 SELECT 1, 1, 'PLYWOOD-1', '8 x 4', '[[1,1]]', 8, 4, id, 32, 2, 10000, 5000, 0, 0
+                 FROM units WHERE code = 'ft';
+                 INSERT INTO item_variation_values (item_id, axis_id, axis_value_id) VALUES (1, 1, 1);",
             ).unwrap();
             seed_user(conn, 1, "Owner", "owner");
             conn.execute(
@@ -691,7 +733,7 @@ mod tests {
                 conn,
                 1,
                 1,
-                5.0,
+                64.0,
                 StockMovementKind::Adjustment,
                 Some(1),
                 None,
@@ -705,6 +747,24 @@ mod tests {
             let alerts = list_alerts_for_role(conn, "owner").unwrap();
             assert_eq!(alerts.len(), 1);
             assert_eq!(alerts[0].kind, AlertKind::LowStock);
+            assert_eq!(
+                alerts[0].message,
+                "Orient · Plywood · 8 x 4 is below reorder level (balance: 64)"
+            );
+            // Two sheets are exactly at the minimum; a third clears the alert.
+            insert_stock_movement(
+                conn,
+                1,
+                1,
+                32.0,
+                StockMovementKind::Adjustment,
+                None,
+                None,
+                0,
+                1,
+            )?;
+            refresh_low_stock_alerts(conn)?;
+            assert!(list_alerts_for_role(conn, "owner")?.is_empty());
             Ok::<(), AppError>(())
         })
         .unwrap();
@@ -716,10 +776,7 @@ mod tests {
         // single location row left restocked items flagged "Low stock" forever.
         let db = setup_db();
         db.with_conn_immediate(|conn| {
-            conn.execute(
-                "INSERT INTO items (id, name, sku_code, unit_code, unit_label, min_stock, retail_price_paise, cost_paise, is_active, created_at, updated_at) VALUES (1, 'Paint', 'SKU001', 'pc', 'Piece', 5, 10000, 5000, 1, 0, 0)",
-                [],
-            ).unwrap();
+            seed_paint(conn, 1, 5);
             seed_user(conn, 1, "Owner", "owner");
             conn.execute(
                 "INSERT INTO locations (id, name, is_active, created_at, updated_at) VALUES (1, 'Counter', 1, 0, 0), (2, 'Godown', 1, 0, 0)",
@@ -748,6 +805,45 @@ mod tests {
             assert!(
                 list_alerts_for_role(conn, "owner").unwrap().is_empty(),
                 "restocked item must clear even while one location stays low"
+            );
+            Ok::<(), AppError>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn low_stock_alerts_resolve_for_archived_groups_and_variations() {
+        let db = setup_db();
+        db.with_conn_immediate(|conn| {
+            seed_paint(conn, 1, 5);
+            seed_paint(conn, 2, 5);
+            let open_alerts = || {
+                let mut ids: Vec<_> = list_alerts_for_role(conn, "owner")
+                    .unwrap()
+                    .into_iter()
+                    .map(|alert| alert.entity_id.unwrap())
+                    .collect();
+                ids.sort();
+                ids
+            };
+
+            refresh_low_stock_alerts(conn)?;
+            assert_eq!(open_alerts(), ["1", "2"]);
+
+            conn.execute("UPDATE item_groups SET is_active = 0 WHERE id = 1", [])?;
+            refresh_low_stock_alerts(conn)?;
+            assert_eq!(
+                open_alerts(),
+                ["2"],
+                "archiving a group resolves its variation's alert"
+            );
+
+            conn.execute("UPDATE items SET is_active = 0 WHERE id = 2", [])?;
+            refresh_low_stock_alerts(conn)?;
+            refresh_low_stock_alerts(conn)?;
+            assert!(
+                open_alerts().is_empty(),
+                "archived variations do not alert again"
             );
             Ok::<(), AppError>(())
         })

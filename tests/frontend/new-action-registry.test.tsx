@@ -22,8 +22,9 @@ describe("resolveNewAction", () => {
     ["#/sales/return", "cashier", "#/sales/return/new"],
     ["#/inward", "cashier", "#/inward/new"],
     ["#/inward/5", "owner", "#/inward/new"],
-    ["#/items", "stocker", "#/items/new"],
-    ["#/items/3", "owner", "#/items/new"],
+    ["#/items", "stocker", "#/items/groups/new"],
+    ["#/items", "cashier", "#/items/groups/new"],
+    ["#/items/3", "owner", "#/items/groups/new"],
     ["#/formulas", "owner", "#/formulas/new"],
     ["#/day-close", "owner", "#/day-close/new"],
   ] as const)("%s as %s opens %s", (hash, role, href) => {
@@ -38,7 +39,6 @@ describe("resolveNewAction", () => {
   it.each([
     ["#/", "stocker"],
     ["#/sales", "stocker"],
-    ["#/items", "cashier"],
     ["#/customers", "stocker"],
     ["#/customers/4", "owner"],
     ["#/vendors", "cashier"],
@@ -79,6 +79,13 @@ describe("Ctrl+N in the shell", () => {
     const { onNavigate } = mount("#/inward");
     fireEvent.keyDown(window, { key: "n", ctrlKey: true });
     expect(onNavigate).toHaveBeenCalledExactlyOnceWith("#/inward/new");
+  });
+
+  it("on inventory opens grouped creation for a cashier and keeps the legacy draft route", () => {
+    const { onNavigate } = mount("#/items", "cashier");
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith("#/items/groups/new");
+    expect(parseHash("#/items/new")).toEqual({ tab: "items", view: "new" });
   });
 
   it("does nothing on a page without a new action", () => {

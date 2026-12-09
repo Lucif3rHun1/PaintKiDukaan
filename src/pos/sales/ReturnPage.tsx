@@ -14,6 +14,7 @@ import {
   MoneyStatic,
   PageHeader,
   QtyInput,
+  Select,
   Skeleton,
   UnsavedChangesModal,
 } from "../../components/ui";
@@ -48,15 +49,17 @@ import { getPref } from "../../lib/storage";
 import { InvoiceSearchInput } from "./InvoiceSearchInput";
 import { autoRefundSplits, refundQuote, returnableQty, returnBlockReason, RETURN_QTY_EPSILON } from "./refundable";
 import { SplitPayment } from "./SplitPayment";
-import { clampQty } from "./useSaleDraft";
-import { useUnitPrecision } from "../../lib/unitPrecision";
+import { clampQty, quantityPrecisionError, usePosUnitPrecision } from "./useSaleDraft";
+import { unitRegistryQuery } from "../../domain/units/api";
+import { quantityForms, wholeQuantityError } from "./cartMath";
+import { saleNetTotal, snapshotQuantity, type SaleQuantity, type SnapshotSaleItem } from "./rates";
 
 const DRAFT_KEY = "return";
 /** Returns remember their own refund mode, apart from the sale's payment mode. */
 const PREF_KEY = "return:lastPaymentMode";
 
 /** An omitted price follows the exact refund cap as quantity changes. */
-type Line = { sale_item_id: number; qty: number; price?: number };
+type Line = { sale_item_id: number; qty: number; price?: number; entered_unit_id?: number };
 
 /** Older drafts carry `sale_id` on each line instead of at the top. */
 interface ReturnDraftData {
@@ -79,17 +82,13 @@ function upsertLine(prev: Line[], item: SaleItem, patch: Partial<Line>): Line[] 
   return [...prev.filter((l) => l.sale_item_id !== item.id), { ...current, ...patch }];
 }
 
-function withUnit(qty: number, unit: string) {
-  return unit === "pcs" ? String(qty) : `${qty} ${unit}`;
-}
-
 export default function ReturnPage() {
   const resume = useIdleCheckpoint("return", DRAFT_KEY);
   const memory = resume?.fields;
   const write = useIdleWrite(memory?.interruptedWrite);
   const raw = useRawMoney<ReturnMoneyField>(memory?.raw);
   const queryClient = useQueryClient();
-  const precisionOf = useUnitPrecision();
+  const { precisionOf, unitBlockReason } = usePosUnitPrecision();
   const canOwner = useSecurity((s) => s.session.user?.role === "owner");
   const [entry] = useState(() => {
     const p = new URLSearchParams(window.location.hash.split("?")[1] ?? "");
@@ -135,14 +134,32 @@ export default function ReturnPage() {
     enabled: saleId != null,
   });
   const sale = saleId != null && saleQuery.data?.status === "final" ? saleQuery.data : null;
+  const unitsQuery = useQuery(unitRegistryQuery);
 
-  const rows = sale ? sale.items.map((item: SaleItem) => {
-    const avail = returnableQty(item, precisionOf(item.unit_type));
+  const rows = sale ? sale.items.map((item: SnapshotSaleItem) => {
     const line = lines.find((l) => l.sale_item_id === item.id);
-    const qty = Math.min(line?.qty ?? 0, avail);
-    return { item, avail, qty, quote: refundQuote(item, qty, sale.bill_discount, line?.price) };
+    const piece = item.measure != null ? unitsQuery.data?.find((u) =>
+      u.label === item.measure_unit_label?.split(" / ")[1] && u.dimension_class === "count" && u.is_sellable) : undefined;
+    const shape: SaleQuantity = { ...item, sell_unit_code: piece?.code ?? "pc", whole_units_only: item.measure != null };
+    const unit = line?.entered_unit_id === item.basis_unit_id && line?.entered_unit_id != null
+      ? item.basis_unit_code ?? item.unit_type
+      : piece && line?.entered_unit_id === piece.id ? piece.code : item.unit_type;
+    const precision = precisionOf(unit);
+    const avail = item.kind === "formula" ? 0 : precision === undefined ? undefined : returnableQty(item, precision, unit);
+    const requested = line?.qty ?? 0;
+    const qty = avail === undefined ? requested : Math.min(requested, avail);
+    const qtyIssue = wholeQuantityError(shape, requested, unit);
+    const basisQty = quantityForms(shape, qty, unit).basis;
+    const quote = avail === undefined || qtyIssue ? null : refundQuote(item, qty, sale.bill_discount, line?.price, basisQty);
+    return { item, precision, avail, requested, qty, quote, unit, shape, piece, qtyIssue, entered_unit_id: line?.entered_unit_id };
   }) : [];
   const picked = rows.filter((r) => r.qty > 0);
+  const precisionIssue = rows.map(({ item, avail, precision, requested, unit, qtyIssue }) => {
+    if (item.kind === "formula") return null;
+    if (requested > 0) return unitBlockReason(unit) ?? quantityPrecisionError(requested, precision) ?? qtyIssue;
+    return picked.length === 0 && avail === undefined && item.qty - item.returned_qty > RETURN_QTY_EPSILON
+      ? unitBlockReason(item.unit_type) : null;
+  }).find(Boolean) ?? null;
   const total = picked.reduce((sum, r) => sum + (r.quote?.amount ?? 0), 0);
   const unavailable = picked.some((r) => !r.quote) || !Number.isSafeInteger(total);
   const units = Math.round(picked.reduce((sum, r) => sum + r.qty, 0) * 1000) / 1000;
@@ -152,14 +169,15 @@ export default function ReturnPage() {
   const assigned = splits.reduce((sum, s) => sum + s.amount, 0);
   const changedCaps = memory != null && sale != null && lines.some((line) => {
     const row = rows.find(({ item }) => item.id === line.sale_item_id);
+    if (row && row.avail === undefined) return false;
     return line.qty > (row?.avail ?? 0) + RETURN_QTY_EPSILON
       || (line.qty > 0 && line.price != null && row?.quote != null && line.price > row.quote.maxRate);
   });
   const blockReason = write.blocked ? "Check the return records first"
     : !sale ? "Pick a bill"
-    : changedCaps ? "Review the changed return limits"
+    : precisionIssue ?? (changedCaps ? "Review the changed return limits"
     : unavailable ? "Refund amount unavailable. Ask the owner to review this return."
-    : returnBlockReason({ hasQty: picked.length > 0, total, splits, paid: sale.paid_amount, billTotal: sale.total, pinMissing: !canOwner && ownerPin.trim() === "" });
+    : returnBlockReason({ hasQty: picked.length > 0, total, splits, paid: sale.paid_amount, billTotal: saleNetTotal(sale), pinMissing: !canOwner && ownerPin.trim() === "" }));
 
   const draftData = useMemo(
     () => (saleId == null ? null : { sale_id: saleId, lines: lines.filter((l) => l.qty > 0), paymentSplits: editedSplits, reason }),
@@ -174,7 +192,7 @@ export default function ReturnPage() {
     try {
       const data = JSON.parse(draft.data_json) as ReturnDraftData;
       setSaleId(data.sale_id ?? data.lines?.find((l) => l.sale_id)?.sale_id ?? null);
-      setLines((data.lines ?? []).map((l) => ({ sale_item_id: l.sale_item_id, qty: l.qty, price: l.price })));
+      setLines((data.lines ?? []).map(({ sale_item_id, qty, price, entered_unit_id }) => ({ sale_item_id, qty, price, entered_unit_id })));
       setEditedSplits(data.paymentSplits?.length ? data.paymentSplits : null);
       setReason(data.reason ?? "");
     } catch {
@@ -199,7 +217,7 @@ export default function ReturnPage() {
     if (!(saleId != null || lines.length > 0 || editedSplits !== null || reason !== "" || interruptedWrite || Object.keys(raw.current.current).length)) return null;
     return {
       saleId, reason, interruptedWrite, raw: raw.current.current,
-      lines: lines.map(({ sale_item_id, qty, price }) => ({ sale_item_id, qty, price })),
+      lines,
       editedSplits: editedSplits?.map(({ mode, amount }) => ({ mode, amount })) ?? null,
     };
   });
@@ -216,7 +234,7 @@ export default function ReturnPage() {
   // A bill can carry one item on several lines (two shades): the scan box sees their sum.
   const scopeItems = new Map<number, ScopeItem>();
   for (const r of rows) {
-    if (r.item.item_id == null) continue;
+    if (r.item.item_id == null || r.avail === undefined) continue;
     const seen = scopeItems.get(r.item.item_id);
     scopeItems.set(r.item.item_id, {
       bought: (seen?.bought ?? 0) + r.item.qty,
@@ -276,16 +294,23 @@ export default function ReturnPage() {
   // A scan only ever adds 1 to a row; it never saves.
   function handleScan(hit: ItemSearchHit | FormulaSearchHit) {
     if (!sale || ("kind" in hit && hit.kind === "formula")) return;
-    const matches = rows.filter((r) => r.item.item_id === hit.id);
+    const matchingRows = rows.filter((r) => r.item.item_id === hit.id);
+    const matches = matchingRows.flatMap((r) =>
+      r.avail !== undefined && r.precision !== undefined ? [{ ...r, avail: r.avail, precision: r.precision }] : [],
+    );
     if (!matches.some((r) => r.qty < r.avail)) {
-      toast.warning(matches.length > 0 ? `No more ${hit.name} left to return on ${sale.no}` : `${hit.name} isn't on ${sale.no}`);
+      const unknown = matchingRows.find((r) => r.avail === undefined);
+      toast.warning((unknown && unitBlockReason(unknown.item.unit_type))
+        || (matchingRows.length > 0 ? `No more ${hit.name} left to return on ${sale.no}` : `${hit.name} isn't on ${sale.no}`));
       return;
     }
     // Counted from the latest lines: two barcode scans can land before a re-render.
     setLines((prev) => {
       const qtyOf = (item: SaleItem) => prev.find((l) => l.sale_item_id === item.id)?.qty ?? 0;
       const row = matches.find((r) => qtyOf(r.item) < r.avail);
-      return row ? upsertLine(prev, row.item, { qty: Math.min(row.avail, clampQty(row.item.unit_type, qtyOf(row.item) + 1, precisionOf)) }) : prev;
+      if (!row) return prev;
+      const step = row.unit === row.item.basis_unit_code ? row.item.measure ?? 1 : 1;
+      return upsertLine(prev, row.item, { qty: Math.min(row.avail, clampQty(qtyOf(row.item) + step, row.precision)) });
     });
   }
 
@@ -294,12 +319,13 @@ export default function ReturnPage() {
     // A rejected amount was never written through: saving it would write the
     // previous amount instead of the one on screen.
     if (hasRejectedMoneyEdit(pageRef.current)) return;
-    const payloadLines: CreateSaleReturnLine[] = [];
+    const payloadLines: (CreateSaleReturnLine & { entered_unit_id?: number })[] = [];
     for (const r of picked) {
       if (!r.quote) return;
       payloadLines.push({
         sale_item_id: r.item.id,
         qty: r.qty,
+        ...(r.entered_unit_id != null ? { entered_unit_id: r.entered_unit_id } : {}),
         refund_paise: r.quote.rate,
         ...(r.quote.exact ? { refund_line_paise: r.quote.amount } : {}),
       });
@@ -322,7 +348,7 @@ export default function ReturnPage() {
       void invalidateStockViews(queryClient);
       void invalidateList(queryClient, "cmd_list_sale_returns_paged");
       void invalidateListMetrics(queryClient, "cmd_sale_returns_period_summary");
-      // A return lowers its bill's total, which the sales summary shows.
+      // The sales summary reflects the refund; the original bill total stays fixed.
       void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
       void invalidateCustomerViews(queryClient);
       toast.success(`Return saved · ${formatRupeesFromPaise(total)}`);
@@ -416,7 +442,7 @@ export default function ReturnPage() {
             ) : !sale ? (
               <p className="text-sm text-destructive">{saleQuery.data.no} isn't a final bill, so it can't take a return.</p>
             ) : (
-              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
                 <Check className="size-4 text-success" aria-hidden="true" />
                 <a className="font-mono font-medium text-primary hover:underline" href={routes.sale(sale.id)}>
                   {sale.no}
@@ -433,7 +459,7 @@ export default function ReturnPage() {
                 <MoneyStatic paise={sale.total} />
                 <span className="text-muted-foreground">· Paid</span>
                 <MoneyStatic paise={sale.paid_amount} />
-              </p>
+              </div>
             )}
           </Card>
 
@@ -487,12 +513,19 @@ export default function ReturnPage() {
                               <div className="font-medium">{r.item.display_name}</div>
                               {r.item.shade_note ? <div className="text-xs text-muted-foreground">shade {r.item.shade_note}</div> : null}
                               {r.item.refund_cap_unknown ? (
-                                <div className="text-xs text-muted-foreground">Prior refund amount unavailable. Owner review needed; restock only.</div>
+                                <div className="text-xs text-muted-foreground">
+                                  Prior refund amount unavailable. Owner review needed{r.item.basis_qty == null ? "; restock only." : "."}
+                                </div>
                               ) : null}
                             </td>
-                            <td className="py-2 pr-3 pl-3 text-right whitespace-nowrap tabular-nums">{withUnit(r.item.qty, r.item.unit_type)}</td>
+                            <td className="py-2 pr-3 pl-3 text-right whitespace-nowrap tabular-nums">
+                              {r.item.measure == null ? `${r.item.qty}${["pc", "pcs"].includes(r.item.unit_type) ? "" : ` ${r.item.unit_type}`}` : (() => {
+                                const { qty, unit, basis } = snapshotQuantity(r.item);
+                                return `${qty} ${unit}${basis ? ` (${basis})` : ""}`;
+                              })()}
+                            </td>
                             <td className="py-2 pr-3 pl-3 text-right whitespace-nowrap tabular-nums">{r.item.returned_qty || "—"}</td>
-                            <td className="py-2 pr-3 pl-3 text-right whitespace-nowrap tabular-nums">{r.avail}</td>
+                            <td className="py-2 pr-3 pl-3 text-right whitespace-nowrap tabular-nums">{r.avail ?? "—"}</td>
                             {r.item.kind === "formula" ? (
                               <td colSpan={3} className="py-2 pr-3 pl-3 text-xs" title="A tinted (formula) line can't go back to stock">
                                 not returnable (formula)
@@ -504,13 +537,31 @@ export default function ReturnPage() {
                                     value={r.qty}
                                     min={0}
                                     max={r.avail}
-                                    precision={precisionOf(r.item.unit_type)}
-                                    disabled={r.avail === 0}
+                                    precision={r.item.measure == null ? r.precision : undefined}
+                                    step={r.unit === r.item.basis_unit_code ? r.item.measure ?? undefined : undefined}
+                                    disabled={r.avail === 0 || r.precision === undefined}
                                     ariaLabel={`Return qty for ${r.item.display_name}`}
-                                    onChange={(v) =>
-                                      setLine(r.item, { qty: v <= 0 ? 0 : Math.min(r.avail, clampQty(r.item.unit_type, v, precisionOf)) })
-                                    }
+                                    onChange={(v) => {
+                                      if (r.avail !== undefined && r.precision !== undefined) {
+                                        setLine(r.item, { qty: v <= 0 ? 0 : Math.min(r.avail, r.item.measure == null ? clampQty(v, r.precision) : v) });
+                                      }
+                                    }}
                                   />
+                                  {r.piece && r.item.basis_unit_id != null && r.item.basis_unit_code && (
+                                    <Select size="sm" aria-label={`Return unit for ${r.item.display_name}`}
+                                      value={r.unit} options={[{ value: r.piece.code, label: r.piece.label }, { value: r.item.basis_unit_code, label: r.item.basis_unit_label ?? r.item.basis_unit_code }]}
+                                      disabled={!!r.qtyIssue}
+                                      onChange={(event) => {
+                                        const value = event.target.value;
+                                        const { pieces, basis } = quantityForms(r.shape, r.qty, r.unit);
+                                        raw.clear((key) => key === `rate:${r.item.id}`);
+                                        setLine(r.item, { entered_unit_id: value === r.item.basis_unit_code ? r.item.basis_unit_id : r.piece!.id,
+                                          qty: value === r.item.basis_unit_code ? basis : pieces, price: undefined });
+                                      }}
+                                    />
+                                  )}
+                                  {r.avail === undefined ? <p className="text-xs text-muted-foreground">{unitBlockReason(r.unit)}</p> : null}
+                                  {r.qtyIssue && <p className="text-xs text-destructive">{r.qtyIssue}</p>}
                                 </td>
                                 <td className="py-2 pr-3 pl-3">
                                   {r.quote && !r.item.refund_cap_unknown ? (
@@ -565,7 +616,7 @@ export default function ReturnPage() {
               ) : !unavailable && picked.length > 0 ? <p className="text-sm text-muted-foreground">Restock only. No refund payment needed.</p> : null}
               <p className="text-xs text-muted-foreground">
                 Paid back at most {formatRupeesFromPaise(sale.paid_amount)} (paid on this bill) · refund at most{" "}
-                {formatRupeesFromPaise(sale.total)} (bill total)
+                {formatRupeesFromPaise(saleNetTotal(sale))} (net bill total)
                 {sale.customer_id != null ? ` · Dues adjusts ${sale.customer_name}'s balance` : null}
               </p>
               {!unavailable && total > 0 && assigned === total ? (
@@ -615,10 +666,10 @@ export default function ReturnPage() {
             <Alert variant="warning" title="Return limits changed">
               Review the bill before saving.{" "}
               <Button type="button" variant="ghost" onClick={() => {
-                setLines(picked.map(({ item, qty, quote }) => {
+                setLines(picked.map(({ item, qty, quote, entered_unit_id }) => {
                   const old = lines.find((line) => line.sale_item_id === item.id);
                   const price = old?.price != null && quote ? Math.min(old.price, quote.maxRate) : old?.price;
-                  return { sale_item_id: item.id, qty, price };
+                  return { sale_item_id: item.id, qty, price, entered_unit_id };
                 }));
                 setEditedSplits(null);
                 raw.clear();
@@ -644,7 +695,7 @@ export default function ReturnPage() {
               {!unavailable && total > 0 && assigned === total ? <Check className="size-4 text-success" aria-label="Tenders match" /> : null}
             </span>
             <span className="ml-auto flex flex-wrap items-center gap-3">
-              {blockReason ? <span className="text-xs text-muted-foreground">{blockReason}</span> : null}
+              {blockReason ? <span role="status" className="text-xs text-muted-foreground">{blockReason}</span> : null}
               <Button
                 type="button"
                 size="lg"

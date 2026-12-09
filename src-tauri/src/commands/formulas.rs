@@ -138,10 +138,12 @@ const FORMULA_SELECT: &str =
     "SELECT f.id, f.id_code, f.name, f.with_base, f.retail_price_paise, f.is_active, \
             f.created_at, f.created_by, \
             COALESCE(fs.sales_count, 0) AS sales_count, fs.last_sold_at AS last_sold_at, \
-            f.base_item_id, COALESCE(b.name || ' · ' || bi.name, bi.name) AS base_item_name \
+            f.base_item_id, COALESCE(b.name || ' · ', '') || g.name ||
+                CASE WHEN bi.is_default_variation THEN '' ELSE ' · ' || bi.variation_label END AS base_item_name \
      FROM formulas f \
      LEFT JOIN items bi ON bi.id = f.base_item_id \
-     LEFT JOIN brands b ON b.id = bi.brand_id \
+     LEFT JOIN item_groups g ON g.id=bi.group_id \
+     LEFT JOIN brands b ON b.id = g.brand_id \
      LEFT JOIN (SELECT si.formula_id, COUNT(*) AS sales_count, MAX(s.created_at) AS last_sold_at \
                 FROM sale_items si JOIN sales s ON s.id = si.sale_id \
                 WHERE s.status = 'final' GROUP BY si.formula_id) fs ON fs.formula_id = f.id";
@@ -225,9 +227,9 @@ pub fn list_sales(db: &Db, query: &ListQuery) -> AppResult<ListPage<FormulaSaleR
     let sort_col = match sort_field.as_str() {
         "sale_no" => "s.no",
         "sale_date" => "s.date",
-        "qty" => "si.qty",
-        "price" => "si.price",
-        "line_total" => "(si.qty * si.price - si.line_discount)",
+        "qty" => "si.entered_qty",
+        "price" => "price",
+        "line_total" => "si.net_paise",
         _ => "s.created_at",
     };
 
@@ -259,8 +261,10 @@ pub fn list_sales(db: &Db, query: &ListQuery) -> AppResult<ListPage<FormulaSaleR
         params.push(Box::new(offset));
 
         let base_select = "SELECT s.id, s.no, s.date, s.status, s.customer_id, c.name, \
-                    si.qty, si.price, (si.qty * si.price - si.line_discount) AS line_total, \
-                    si.line_discount, si.shade_note, s.created_at, si.id \
+                    si.entered_qty,CAST(ROUND(si.rate_milli_paise *
+                      CASE si.rate_basis WHEN 'per_piece' THEN si.piece_qty ELSE si.basis_qty END
+                      /si.entered_qty/1000.0) AS INTEGER) AS price,si.net_paise AS line_total, \
+                    si.line_discount_paise, si.shade_note, s.created_at, si.id \
              FROM sale_items si \
              JOIN sales s ON s.id = si.sale_id \
              LEFT JOIN customers c ON c.id = s.customer_id";
@@ -678,22 +682,11 @@ mod tests {
     fn seed_item(db: &Db, id: i64, sku: &str, name: &str) {
         db.with_conn::<_, _, rusqlite::Error>(|c| {
             c.execute(
-                "INSERT OR IGNORE INTO units (id, code, label, dimension, is_active, created_at, updated_at) \
-                 VALUES (1, 'pc', 'piece', 'count', 1, 0, 0)",
-                [],
-            )?;
-            c.execute(
                 "INSERT OR IGNORE INTO locations (id, name, is_default, is_active, created_at, updated_at) \
                  VALUES (1, 'Shop', 1, 1, 0, 0)",
                 [],
             )?;
-            c.execute(
-                "INSERT INTO items (id, sku_code, name, unit_code, unit_label, unit, sell_unit, \
-                                    retail_price_paise, cost_paise, primary_location_id, min_stock, is_active, \
-                                    created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, 'pc', 'piece', 'pc', 'pcs', 100, 50, 1, 0, 1, 0, 0)",
-                rusqlite::params![id, sku, name],
-            )?;
+            sales::test_fixtures::item(c,id,sku,name,100)?;
             // Sales deduct stock (directly for item lines, via `base_item_id`
             // for with_base formula lines); without a balance they fail
             // InsufficientStock.
@@ -705,6 +698,21 @@ mod tests {
             Ok(())
         })
         .expect("seed item");
+    }
+
+    fn formula_line(
+        c: &rusqlite::Connection,
+        sale: i64,
+        formula: i64,
+        paise: i64,
+        order: i64,
+    ) -> rusqlite::Result<()> {
+        c.execute("INSERT INTO sale_items(sale_id,kind,formula_id,entered_qty,entered_unit_id,entered_unit_code,
+            entered_unit_label,basis_unit_id,basis_unit_code,basis_unit_label,basis_qty,piece_qty,rate_milli_paise,
+            rate_basis,rate_source,gross_paise,net_paise,line_order)
+            SELECT ?1,'formula',?2,1,id,code,label,id,code,label,1,1,?3*1000,'per_piece','formula',?3,?3,?4
+            FROM units WHERE code='pc'",params![sale,formula,paise,order])?;
+        Ok(())
     }
 
     fn new_formula(code: &str, price: i64, with_base: bool) -> NewFormula {
@@ -727,16 +735,13 @@ mod tests {
         create(&db, 1, new_formula("Z1", 200, false)).unwrap();
         db.with_raw(|c| {
             c.execute_batch(
-                "INSERT INTO sales (no, status, user_id, date, created_at)
-                 VALUES ('INV-1', 'final', 1, '2026-06-21', 123);",
+                "INSERT INTO sales (no,status,user_id,date,created_at,subtotal,total)
+                 VALUES ('INV-1','held',1,'2026-06-21',123,100,100);",
             )
             .unwrap();
-            c.execute(
-                "INSERT INTO sale_items (sale_id, kind, formula_id, qty, price, unit_type)
-                 VALUES (1, 'formula', ?1, 1, 100, 'pcs')",
-                [sold],
-            )
-            .unwrap();
+            formula_line(c, 1, sold, 100, 0).unwrap();
+            c.execute("UPDATE sales SET status='final' WHERE id=1", [])
+                .unwrap();
         });
         let state = AppState::default();
         *state.db.lock().unwrap() = Some(db);
@@ -990,22 +995,15 @@ mod tests {
                 [],
                 |r| r.get(0),
             )?;
-            c.execute(
-                "INSERT INTO sale_items (sale_id, kind, item_id, formula_id, qty, price, unit_type, line_discount, shade_note, line_order) \
-                 VALUES (?1, 'formula', NULL, ?2, 1, 250, 'pcs', 0, NULL, 0)",
-                 rusqlite::params![qtn, formula_id],
-            )?;
+            formula_line(c,qtn,formula_id,250,0)?;
             let fin: i64 = c.query_row(
                 "INSERT INTO sales (no, customer_id, date, status, subtotal, bill_discount, total, paid_amount, payment_modes_json, user_id) \
-                 VALUES ('INV/2026-06-21/001', NULL, '2026-06-21', 'final', 250, 0, 250, 250, '[{\"mode\":\"cash\",\"amount\":250}]', 1) RETURNING id",
+                 VALUES ('INV/2026-06-21/001', NULL, '2026-06-21', 'held', 250, 0, 250, 250, '[{\"mode\":\"cash\",\"amount\":250}]', 1) RETURNING id",
                 [],
                 |r| r.get(0),
             )?;
-            c.execute(
-                "INSERT INTO sale_items (sale_id, kind, item_id, formula_id, qty, price, unit_type, line_discount, shade_note, line_order) \
-                 VALUES (?1, 'formula', NULL, ?2, 1, 250, 'pcs', 0, NULL, 0)",
-                 rusqlite::params![fin, formula_id],
-            )?;
+            formula_line(c,fin,formula_id,250,0)?;
+            c.execute("UPDATE sales SET status='final' WHERE id=?1",[fin])?;
             Ok(())
         })
         .expect("seed sales");
@@ -1071,9 +1069,10 @@ mod tests {
                     display_name: None,
                     qty: 1.0,
                     price: 250,
-                    unit_type: "pcs".into(),
+                    unit_type: "pc".into(),
                     line_discount: 0,
                     shade_note: None,
+                    ..CartLine::default()
                 }],
             },
         )
@@ -1109,6 +1108,7 @@ mod tests {
                     refund_paise: 250,
                     refund_line_paise: None,
                     shade_note: None,
+                    entered_unit_id: None,
                 }],
             },
         )
@@ -1130,17 +1130,14 @@ mod tests {
         db.with_conn::<_, _, rusqlite::Error>(|c| {
             let fin: i64 = c.query_row(
                 "INSERT INTO sales (no, customer_id, date, status, subtotal, bill_discount, total, paid_amount, payment_modes_json, user_id) \
-                 VALUES ('INV/2026-06-21/001', NULL, '2026-06-21', 'final', 500, 0, 500, 500, '[]', 1) RETURNING id",
+                 VALUES ('INV/2026-06-21/001', NULL, '2026-06-21', 'held', 500, 0, 500, 500, '[]', 1) RETURNING id",
                 [],
                 |r| r.get(0),
             )?;
             for order in 0..2 {
-                c.execute(
-                    "INSERT INTO sale_items (sale_id, kind, item_id, formula_id, qty, price, unit_type, line_discount, shade_note, line_order) \
-                     VALUES (?1, 'formula', NULL, ?2, 1, 250, 'pcs', 0, NULL, ?3)",
-                    rusqlite::params![fin, formula_id, order],
-                )?;
+                formula_line(c,fin,formula_id,250,order)?;
             }
+            c.execute("UPDATE sales SET status='final' WHERE id=?1",[fin])?;
             Ok(())
         })
         .expect("seed sale");
@@ -1164,16 +1161,13 @@ mod tests {
             for (i, date) in ["2026-06-18", "2026-06-19", "2026-06-20"].iter().enumerate() {
                 let sale_id: i64 = c.query_row(
                     "INSERT INTO sales (no, customer_id, date, status, subtotal, bill_discount, total, paid_amount, payment_modes_json, user_id) \
-                     VALUES (?1, NULL, ?2, 'final', 100, 0, 100, 100, '[{\"mode\":\"cash\",\"amount\":100}]', 1) \
+                     VALUES (?1, NULL, ?2, 'held', 100, 0, 100, 100, '[{\"mode\":\"cash\",\"amount\":100}]', 1) \
                      RETURNING id",
                     rusqlite::params![format!("INV/2026-06-{}/{:03}", date, i + 1), *date],
                     |r| r.get(0),
                 )?;
-                c.execute(
-                    "INSERT INTO sale_items (sale_id, kind, item_id, formula_id, qty, price, unit_type, line_discount, shade_note, line_order) \
-                     VALUES (?1, 'formula', NULL, ?2, 1, 100, 'pcs', 0, NULL, 0)",
-                     rusqlite::params![sale_id, formula_id],
-                )?;
+                formula_line(c,sale_id,formula_id,100,0)?;
+                c.execute("UPDATE sales SET status='final' WHERE id=?1",[sale_id])?;
             }
             Ok(())
         })
@@ -1202,28 +1196,21 @@ mod tests {
             )?;
             let walkin: i64 = c.query_row(
                 "INSERT INTO sales (no, customer_id, date, status, subtotal, bill_discount, total, paid_amount, payment_modes_json, user_id) \
-                 VALUES ('INV/walkin', NULL, 1781827200000, 'final', 100, 0, 100, 100, '[{\"mode\":\"cash\",\"amount\":100}]', 1) \
+                 VALUES ('INV/walkin', NULL, '2026-06-19', 'held', 100, 0, 100, 100, '[{\"mode\":\"cash\",\"amount\":100}]', 1) \
                  RETURNING id",
                 [],
                 |r| r.get(0),
             )?;
-            c.execute(
-                "INSERT INTO sale_items (sale_id, kind, item_id, formula_id, qty, price, unit_type, line_discount, shade_note, line_order) \
-                 VALUES (?1, 'formula', NULL, ?2, 1, 100, 'pcs', 0, NULL, 0)",
-                 rusqlite::params![walkin, formula_id],
-            )?;
+            formula_line(c,walkin,formula_id,100,0)?;
             let acme: i64 = c.query_row(
                 "INSERT INTO sales (no, customer_id, date, status, subtotal, bill_discount, total, paid_amount, payment_modes_json, user_id) \
-                 VALUES ('INV/acme', 1, 1781913600000, 'final', 100, 0, 100, 100, '[{\"mode\":\"cash\",\"amount\":100}]', 1) \
+                 VALUES ('INV/acme', 1, '2026-06-20', 'held', 100, 0, 100, 100, '[{\"mode\":\"cash\",\"amount\":100}]', 1) \
                  RETURNING id",
                 [],
                 |r| r.get(0),
             )?;
-            c.execute(
-                "INSERT INTO sale_items (sale_id, kind, item_id, formula_id, qty, price, unit_type, line_discount, shade_note, line_order) \
-                 VALUES (?1, 'formula', NULL, ?2, 1, 100, 'pcs', 0, NULL, 0)",
-                 rusqlite::params![acme, formula_id],
-            )?;
+            formula_line(c,acme,formula_id,100,0)?;
+            c.execute("UPDATE sales SET status='final' WHERE id IN (?1,?2)",params![walkin,acme])?;
             Ok(())
         })
         .expect("seed sales");
@@ -1265,9 +1252,10 @@ mod tests {
                         display_name: None,
                         qty: 1.0,
                         price: 100,
-                        unit_type: "pcs".into(),
+                        unit_type: "pc".into(),
                         line_discount: 0,
                         shade_note: None,
+                        ..CartLine::default()
                     },
                     CartLine {
                         kind: "formula".into(),
@@ -1276,9 +1264,10 @@ mod tests {
                         display_name: None,
                         qty: 1.0,
                         price: 100,
-                        unit_type: "pcs".into(),
+                        unit_type: "pc".into(),
                         line_discount: 0,
                         shade_note: None,
+                        ..CartLine::default()
                     },
                 ],
             },
@@ -1332,9 +1321,10 @@ mod tests {
                         display_name: None,
                         qty: 2.0,
                         price: 100,
-                        unit_type: "pcs".into(),
+                        unit_type: "pc".into(),
                         line_discount: 0,
                         shade_note: None,
+                        ..CartLine::default()
                     },
                     CartLine {
                         kind: "formula".into(),
@@ -1343,9 +1333,10 @@ mod tests {
                         display_name: None,
                         qty: 1.0,
                         price: 250,
-                        unit_type: "pcs".into(),
+                        unit_type: "pc".into(),
                         line_discount: 0,
                         shade_note: None,
+                        ..CartLine::default()
                     },
                 ],
             },

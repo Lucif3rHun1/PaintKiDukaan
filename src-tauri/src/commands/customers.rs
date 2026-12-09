@@ -3,7 +3,7 @@
 //! - Phone is `^[6-9]\d{9}$` (10 digits, starts 6-9) and unique.
 //! - `is_flagged` and `opening_balance_paise` updates are owner-only; cashier can set
 //!   `opening_balance_paise` on create.
-//! - `customer_outstanding` = opening + Σ(sales.total - paid) - Σ(payments).
+//! - `customer_outstanding` = opening + Σ(net final sale − net counter paid) − Σ(khata payments).
 //! - A duplicate phone is `AppError::ConflictWith` carrying the existing id.
 
 use crate::commands::_util::{case_fold_lower, nullable};
@@ -214,7 +214,10 @@ fn update_customer_impl(
     }
     // Owner-only update fields. Cashier attempting to send any of these is
     // rejected before we touch the DB.
-    if patch.is_flagged.is_some() || patch.opening_balance_paise.is_some() || patch.is_active.is_some() {
+    if patch.is_flagged.is_some()
+        || patch.opening_balance_paise.is_some()
+        || patch.is_active.is_some()
+    {
         require_role(user, &[Role::Owner])?;
     }
     db.with_tx(|tx| {
@@ -457,7 +460,6 @@ mod tests {
 
     #[test]
     fn create_customer_enforces_unique_phone() {
-
         let db = Db::open_in_memory().unwrap();
         db.with_raw(|c| {
             c.execute(
@@ -543,7 +545,6 @@ mod tests {
 
     #[test]
     fn opening_balance_only_owner_can_update() {
-
         let db = Db::open_in_memory().unwrap();
         let id = db.with_raw(|c| {
             c.execute(
@@ -573,7 +574,6 @@ mod tests {
             "cashier updating opening_balance_paise must be Forbidden"
         );
 
-
         let ok = update_customer_impl(
             &db,
             &owner(),
@@ -598,7 +598,6 @@ mod tests {
 
     #[test]
     fn cashier_cannot_set_opening_balance_on_create() {
-
         let db = Db::open_in_memory().unwrap();
         let res = create_customer_impl(
             &db,
@@ -642,7 +641,6 @@ mod tests {
 
     #[test]
     fn create_customer_inline_rejects_invalid_phone() {
-
         let db = Db::open_in_memory().unwrap();
         let res = create_customer_inline_impl(
             &db,
@@ -658,7 +656,6 @@ mod tests {
 
     #[test]
     fn create_customer_inline_rejects_duplicate_phone() {
-
         let db = Db::open_in_memory().unwrap();
         let first = create_customer_inline_impl(
             &db,
@@ -687,7 +684,6 @@ mod tests {
 
     #[test]
     fn cashier_can_update_non_owner_fields() {
-
         let db = Db::open_in_memory().unwrap();
         let id = create_customer_impl(
             &db,
@@ -728,7 +724,6 @@ mod tests {
 
     #[test]
     fn lookup_by_4_to_10_digit_phone_substring() {
-
         let db = Db::open_in_memory().unwrap();
         db.with_raw(|c| {
             c.execute(
@@ -774,9 +769,18 @@ mod tests {
                  INSERT INTO customers (name, phone, opening_balance_paise, created_at, updated_at) VALUES ('Clear', '9000000003', 0, 0, 0);
                  INSERT INTO customers (name, phone, opening_balance_paise, is_active, created_at, updated_at) VALUES ('Gone', '9000000004', 50, 0, 0, 0);
                  INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at)
-                   VALUES ('INV-1', 1, 'final', 1, 1000, 0, 1000, 400, 0, 0);
+                    VALUES ('INV-1', 1, 'held', 1, 1000, 0, 1000, 400, 0, 0);
+                 INSERT INTO sale_items (sale_id, entered_qty, entered_unit_id, entered_unit_code, entered_unit_label,
+                    basis_unit_id, basis_unit_code, basis_unit_label, basis_qty, piece_qty,
+                    rate_milli_paise, rate_basis, rate_source, gross_paise, net_paise)
+                    SELECT 1, 10, id, code, label, id, code, label, 10, 10, 100000, 'per_piece', 'custom', 1000, 1000
+                    FROM units WHERE code = 'pc';
+                 UPDATE sales SET status = 'final' WHERE id = 1;
+                 INSERT INTO sale_returns (sale_id, refund_total_paise, created_at) VALUES (1, 100, 1);
+                 INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at) VALUES (1, 'cash', 100, 1);
+                 UPDATE sales SET paid_amount = paid_amount - 100 WHERE id = 1;
                  INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at)
-                   VALUES ('QTN-1', 3, 'quotation', 1, 5000, 0, 5000, 0, 0, 0);
+                    VALUES ('QTN-1', 3, 'quotation', 1, 5000, 0, 5000, 0, 0, 0);
                  INSERT INTO customer_payments (customer_id, mode, amount_paise, created_at, created_by) VALUES (1, 'cash', 200, 0, 1);
                  INSERT INTO customer_payments (customer_id, mode, amount_paise, created_at, created_by) VALUES (2, 'cash', 300, 0, 1);",
             )
@@ -784,12 +788,24 @@ mod tests {
         });
         let q = |v: serde_json::Value| -> ListQuery { serde_json::from_value(v).unwrap() };
 
-        let page = list_customers_paged(&db, q(serde_json::json!({"sort_field": "outstanding_paise", "sort_dir": "desc"}))).unwrap();
-        let got: Vec<(&str, i64)> = page.rows.iter().map(|r| (r.customer.name.as_str(), r.outstanding_paise)).collect();
-        // 100 + 1000 − 400 − 200 = 500; the quotation owes nothing.
+        let page = list_customers_paged(
+            &db,
+            q(serde_json::json!({"sort_field": "outstanding_paise", "sort_dir": "desc"})),
+        )
+        .unwrap();
+        let got: Vec<(&str, i64)> = page
+            .rows
+            .iter()
+            .map(|r| (r.customer.name.as_str(), r.outstanding_paise))
+            .collect();
+        // 100 + (1000 − 100) − (400 − 100) − 200 = 500; the quotation owes nothing.
         assert_eq!(got, vec![("Owes", 500), ("Clear", 0), ("Advance", -300)]);
 
-        let dues = list_customers_paged(&db, q(serde_json::json!({"filters": {"has_balance": true}}))).unwrap();
+        let dues = list_customers_paged(
+            &db,
+            q(serde_json::json!({"filters": {"has_balance": true}})),
+        )
+        .unwrap();
         assert_eq!(dues.total, 1);
         assert_eq!(dues.rows[0].customer.name, "Owes");
 
@@ -804,20 +820,32 @@ mod tests {
 
 const CUSTOMERS_SORT_WHITELIST: &[&str] = &["name", "phone", "opening_balance_paise", "created_at"];
 
-/// Same balance as `customer_outstanding_impl` and the outstanding report:
-/// opening + Σ(final total − paid) − Σ(khata payments).
-pub(crate) const OUTSTANDING_SQL: &str = "(c.opening_balance_paise \
-    + COALESCE((SELECT SUM(s.total - s.paid_amount) FROM sales s WHERE s.customer_id = c.id AND s.status = 'final'), 0) \
-    - COALESCE((SELECT SUM(p.amount_paise) FROM customer_payments p WHERE p.customer_id = c.id), 0))";
+macro_rules! final_net_sql {
+    () => {
+        "(s.total - COALESCE((SELECT SUM(sr.refund_total_paise) FROM sale_returns sr WHERE sr.sale_id = s.id), 0))"
+    };
+}
 
-/// `WITH bill_paid(sale_id, paid)`: what each final bill counts as paid. That is
-/// its counter payment and the khata payments against it, plus, on a customer's
-/// bill, its share of the customer's credit (on-account payments, return credits).
+/// Final sale value after actual refunds; the sale must be aliased `s`.
+pub(crate) const FINAL_NET_SQL: &str = final_net_sql!();
+
+/// Same balance as `customer_outstanding_impl` and the outstanding report:
+/// opening + Σ(final net − net counter paid) − Σ(khata payments).
+pub(crate) const OUTSTANDING_SQL: &str = concat!(
+    "(c.opening_balance_paise + COALESCE((SELECT SUM(",
+    final_net_sql!(),
+    " - s.paid_amount) FROM sales s WHERE s.customer_id = c.id AND s.status = 'final'), 0) \
+    - COALESCE((SELECT SUM(p.amount_paise) FROM customer_payments p WHERE p.customer_id = c.id), 0))"
+);
+
+/// `WITH bill_paid(sale_id, net_total, paid)`: each final bill's net value and
+/// what counts as paid: its net counter payment, linked khata payments, and its
+/// share of the customer's credit (on-account payments, return credits).
 /// Credit settles the opening balance first, then the oldest bills, so a bill's
 /// balance is what is left of `OUTSTANDING_SQL` after every newer bill takes its
-/// own due: Σ bill balances + unpaid opening = outstanding. Capped at the bill's
-/// total: what a bill's own payments exceed it by (a return credited after it was
-/// paid, a payment above its due) is account credit, already settling older bills.
+/// own due: Σ bill balances + unpaid opening = outstanding when money is owed.
+/// Paid is capped at the net total. Excess (a return after settlement or an
+/// overpayment) becomes account credit, already settling older bills.
 /// Join it as `LEFT JOIN bill_paid bp ON bp.sale_id = s.id`; quotations and FBills
 /// aren't in it.
 // ponytail: recomputes every bill on each read (~0.1s at 40k bills); scope it to
@@ -825,15 +853,15 @@ pub(crate) const OUTSTANDING_SQL: &str = "(c.opening_balance_paise \
 pub(crate) fn bill_paid_cte() -> String {
     format!(
         "WITH bill_own AS (
-             SELECT s.id, s.customer_id, s.date, s.total,
+             SELECT s.id, s.customer_id, s.date, {FINAL_NET_SQL} AS net_total,
                     s.paid_amount + COALESCE((SELECT SUM(p.amount_paise) FROM customer_payments p WHERE p.sale_id = s.id), 0) AS own_paid
              FROM sales s WHERE s.status = 'final'),
          customer_due AS MATERIALIZED (SELECT c.id, {OUTSTANDING_SQL} AS outstanding FROM customers c),
          bill_paid AS (
-             SELECT b.id AS sale_id,
-                    MIN(b.total, b.own_paid + CASE WHEN b.customer_id IS NULL THEN 0 ELSE MAX(0,
-                        MAX(0, b.total - b.own_paid)
-                        - MAX(0, d.outstanding - COALESCE(SUM(MAX(0, b.total - b.own_paid)) OVER newer_first, 0))) END) AS paid
+             SELECT b.id AS sale_id, b.net_total,
+                    MIN(b.net_total, b.own_paid + CASE WHEN b.customer_id IS NULL THEN 0 ELSE MAX(0,
+                        MAX(0, b.net_total - b.own_paid)
+                        - MAX(0, d.outstanding - COALESCE(SUM(MAX(0, b.net_total - b.own_paid)) OVER newer_first, 0))) END) AS paid
              FROM bill_own b LEFT JOIN customer_due d ON d.id = b.customer_id
              WINDOW newer_first AS (PARTITION BY b.customer_id ORDER BY b.date DESC, b.id DESC
                                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)) "
@@ -862,14 +890,21 @@ pub fn cmd_list_customers_paged(
     list_customers_paged(db, query)
 }
 
-pub(crate) fn list_customers_paged(db: &Db, query: ListQuery) -> AppResult<ListPage<CustomerListRow>> {
+pub(crate) fn list_customers_paged(
+    db: &Db,
+    query: ListQuery,
+) -> AppResult<ListPage<CustomerListRow>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
     let order_expr = if query.sort_field.as_deref() == Some("outstanding_paise") {
         format!("{OUTSTANDING_SQL} {sort_dir}, c.name COLLATE NOCASE ASC")
     } else {
-        let field = sanitize_sort(query.sort_field.as_deref(), CUSTOMERS_SORT_WHITELIST, "name");
+        let field = sanitize_sort(
+            query.sort_field.as_deref(),
+            CUSTOMERS_SORT_WHITELIST,
+            "name",
+        );
         format!("c.{field} COLLATE NOCASE {sort_dir}")
     };
 
@@ -891,7 +926,11 @@ pub(crate) fn list_customers_paged(db: &Db, query: ListQuery) -> AppResult<ListP
             params.push(Box::new(like.clone()));
             params.push(Box::new(like));
         }
-        if let Some(ctid) = query.filters.get("customer_type_id").and_then(|v| v.as_i64()) {
+        if let Some(ctid) = query
+            .filters
+            .get("customer_type_id")
+            .and_then(|v| v.as_i64())
+        {
             wheres.push("c.customer_type_id = ?".to_string());
             params.push(Box::new(ctid));
         }
@@ -980,7 +1019,9 @@ pub(crate) fn customer_metrics(db: &Db) -> AppResult<CustomerMetrics> {
              FROM (SELECT c.is_active, c.is_flagged, {OUTSTANDING_SQL} AS o FROM customers c)"
         );
         let (total, active, flagged, receivable_total, with_dues_count): (i64, i64, i64, i64, i64) =
-            c.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+            c.query_row(&sql, [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
         Ok(CustomerMetrics {
             total,
             active,

@@ -11,6 +11,7 @@ import {
   Button,
   DataList,
   EmptyState,
+  LoadError,
   Money,
   PageHeader,
   PeriodDropdown,
@@ -19,15 +20,17 @@ import {
 } from "../../components/ui";
 import type { ColumnDef } from "../../components/ui";
 import { useServerListQuery } from "../../lib/query";
-import { listPurchasesPaged, purchasePeriodSummary } from "../api";
-import { useDraftItemCount } from "../hooks/useDraftItemCount";
-import type { Purchase } from "../types";
+import { getDraft, listPurchasesPaged, purchasePeriodSummary } from "../api";
+import type { InwardReceipt } from "../types";
 import { useShortcut } from "../../lib/shortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { formatYyyymmdd, shiftDaysLocal, todayLocalYyyymmdd } from "../../lib/date";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
+import { useSecurity } from "../../lib/security/state";
+import { InwardStatusBadge } from "./InwardStatusBadge";
+import { parseReceiptDraft } from "./useReceiptDraft";
 
 interface Props {
   onCreate: () => void;
@@ -36,21 +39,37 @@ interface Props {
 const PAGE_SIZE = 25;
 
 export function InwardListPage({ onCreate }: Props) {
+  const isOwner = useSecurity((state) => state.session.user?.role === "owner");
   const [query, setQuery] = useHashQuery({
     from: shiftDaysLocal(6),
     to: todayLocalYyyymmdd(),
     q: "",
   });
-  const draftItems = useDraftItemCount("purchase");
+  const draft = useQuery({
+    queryKey: ["list", "inward-draft"],
+    queryFn: () => getDraft("purchase"),
+    staleTime: 0,
+    refetchOnMount: "always",
+  });
+  let draftItems: number | undefined;
+  if (draft.data) {
+    try {
+      const saved = parseReceiptDraft(draft.data.data_json);
+      draftItems = saved.draftLines.length + (saved.entry && !saved.editingRow ? 1 : 0);
+    } catch {
+      // An unreadable draft still needs a way to open it and discard it explicitly.
+    }
+  }
 
   const summary = useQuery({
     queryKey: ["list-metrics", "cmd_purchase_period_summary", query.from, query.to],
     queryFn: () => purchasePeriodSummary(query.from, query.to),
+    enabled: isOwner,
   });
 
   const filters = useMemo(() => ({ from_date: query.from, to_date: query.to }), [query.from, query.to]);
 
-  const list = useServerListQuery<Purchase>({
+  const list = useServerListQuery<InwardReceipt>({
     endpoint: "cmd_list_purchases_paged",
     pageSize: PAGE_SIZE,
     initialSort: { field: "bill_date", dir: "desc" },
@@ -63,7 +82,7 @@ export function InwardListPage({ onCreate }: Props) {
     setQuery({ q: list.debouncedSearch });
   }, [list.debouncedSearch, setQuery]);
 
-  const columns = useMemo<ColumnDef<Purchase>[]>(
+  const columns = useMemo<ColumnDef<InwardReceipt>[]>(
     () => [
       {
         id: "no",
@@ -124,16 +143,21 @@ export function InwardListPage({ onCreate }: Props) {
         cell: (p) => <span className="tabular-nums text-foreground">{p.line_count}</span>,
       },
       {
+        id: "status",
+        header: "Status",
+        cell: (p) => <InwardStatusBadge status={p.status} />,
+      },
+      ...(isOwner ? [{
         id: "total",
         header: "Total",
         width: "7rem",
-        align: "right",
+        align: "right" as const,
         sortable: true,
         sortField: "total_paise",
-        cell: (p) => <Money paise={p.total} />,
-      },
+        cell: (p: InwardReceipt) => p.total == null ? "—" : <Money paise={p.total} />,
+      }] : []),
     ],
-    [],
+    [isOwner],
   );
 
   useFocusShortcut({
@@ -147,7 +171,7 @@ export function InwardListPage({ onCreate }: Props) {
     description: "Refresh list",
     onMatch: () => {
       void list.refetch();
-      void summary.refetch();
+      if (isOwner) void summary.refetch();
     },
   });
   useShortcut({
@@ -166,10 +190,12 @@ export function InwardListPage({ onCreate }: Props) {
         titleAddon={list.isLoading || list.error ? null : <Badge variant="muted" size="sm">{list.total}</Badge>}
         actions={
           <>
-            {draftItems > 0 && (
-              <Button type="button" variant="outline" size="sm" onClick={() => setHash(`${routes.newInward}?restore=1`)}>
+            {draft.data && !draft.isFetching && (
+              <Button type="button" variant="outline" size="sm"
+                aria-label={draftItems ? `Open inward draft (${draftItems} item${draftItems !== 1 ? "s" : ""})` : "Open inward draft"}
+                onClick={() => setHash(`${routes.newInward}?restore=1`)}>
                 <Badge variant="warning" size="sm">Draft</Badge>
-                Open ({draftItems} item{draftItems !== 1 ? "s" : ""})
+                {draftItems ? `Open (${draftItems} item${draftItems !== 1 ? "s" : ""})` : "Open draft"}
               </Button>
             )}
             <Button type="button" size="sm" icon={Plus} onClick={onCreate} shortcut="F6">
@@ -179,7 +205,7 @@ export function InwardListPage({ onCreate }: Props) {
         }
       />
 
-      <SummaryLine
+      {isOwner ? <SummaryLine
         loading={summary.isLoading}
         error={summary.error}
         onRetry={() => void summary.refetch()}
@@ -188,7 +214,8 @@ export function InwardListPage({ onCreate }: Props) {
           { value: <Money paise={sm.total_paise} /> },
           { label: "avg", value: <Money paise={sm.avg_paise} /> },
         ] : []}
-      />
+      /> : <p className="px-4 text-sm text-muted-foreground">Showing receipts dated today.</p>}
+      {draft.isError && <LoadError compact title="Couldn't load inward draft" error={draft.error} onRetry={() => void draft.refetch()} />}
 
       <DataList
         source={list}

@@ -31,7 +31,7 @@ import { getSetting, loadString } from "../lib/settings";
 import { generateSimpleSequence, type SequenceType } from "./sequence";
 import {
   chunkStrips, expandBatch, freeTextGroup, groupForRecord, itemGroup, labelCount, plural, sequenceGroup, splitCustomLines,
-  textOverflows, type BatchGroup,
+  stockLabelCopies, textOverflows, type BatchGroup,
 } from "./labelJobs";
 import { ITEM_PICKER_ID, ItemPicker } from "./ItemPicker";
 import { LabelConfigurator } from "./LabelConfigurator";
@@ -81,6 +81,10 @@ export function BulkLabelsPage() {
   const [line2, setLine2] = useState(memory?.line2 ?? "");
   const [skuOverride, setSkuOverride] = useState(memory?.skuOverride ?? "");
   const copiesRef = useRef<HTMLInputElement>(null);
+  const balanceCopies = selectedItem ? stockLabelCopies(selectedItem) : 0;
+  const countError = count !== 0 && (!Number.isInteger(count) || count < 1 || count > 500)
+    ? "Enter a whole number from 1 to 500."
+    : undefined;
 
   // ── Custom compose state ───────────────────────────────────────────────────
   const [customMode, setCustomMode] = useState<"freetext" | "sequence">(memory?.customMode ?? "freetext");
@@ -156,6 +160,7 @@ export function BulkLabelsPage() {
   }
 
   function addToList() {
+    if (countError) return;
     if (!selectedItem?.barcode) {
       toast.warning("Pick an item with a barcode first.");
       return;
@@ -319,8 +324,8 @@ export function BulkLabelsPage() {
               </div>
 
               <div className="grid grid-cols-2 gap-3">
-                <Field label="Copies">
-                  <input ref={copiesRef} type="number" min={1} max={500} value={count || ""}
+                <Field label="Copies" error={countError} hint="One label per copy, not per unit of stock measure.">
+                  <input ref={copiesRef} type="number" min={1} max={500} step={1} value={count || ""}
                     onChange={(e) => setCount(e.target.value === "" ? 0 : Number(e.target.value))}
                     onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addToList(); } }}
                     className="input w-full" />
@@ -330,15 +335,20 @@ export function BulkLabelsPage() {
                     className="input w-full cursor-not-allowed bg-muted font-mono text-muted-foreground" />
                 </Field>
               </div>
+              {balanceCopies > 0 && balanceCopies <= 500 && (
+                <Button type="button" variant="outline" size="xs" onClick={() => setCount(balanceCopies)}>
+                  Use stock count ({balanceCopies} label{plural(balanceCopies)})
+                </Button>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <Field label="Line 1">
                   <input type="text" value={line1} onChange={(e) => setLine1(e.target.value)}
-                    placeholder="Shop name" className="input w-full" />
+                    placeholder="Group and variation" className="input w-full" />
                 </Field>
                 <Field label="Line 2">
                   <input type="text" value={line2} onChange={(e) => setLine2(e.target.value)}
-                    placeholder="Item name" className="input w-full" />
+                    placeholder="Price and label text" className="input w-full" />
                 </Field>
               </div>
 
@@ -466,6 +476,13 @@ export function BulkLabelsPage() {
             </div>
           </details>
 
+          {config.printer === "thermal" && rollW < 100 && (
+            <p className="text-xs text-muted-foreground">
+              {rollW < 40 ? "PDF for this size prints the barcode and SKU only."
+                : "PDF for this size prints the first text line only. Use direct thermal printing for both lines."}
+            </p>
+          )}
+
           <LabelConfigurator
             config={tsplConfig}
             onChange={config.setTsplConfig}
@@ -481,7 +498,7 @@ export function BulkLabelsPage() {
           {/* Add to batch */}
           {activeTab === "items" && (
             <Button type="button" variant="default" onClick={addToList}
-              disabled={!selectedItem?.barcode || !!blockedOperation} shortcut="F6" className="w-full">
+              disabled={!selectedItem?.barcode || !!countError || !!blockedOperation} shortcut="F6" className="w-full">
               + Add {Math.max(1, count)} label{plural(Math.max(1, count))} to batch
             </Button>
           )}

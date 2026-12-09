@@ -6,29 +6,35 @@ import {
   MoneyStatic,
   QtyInput,
   Select,
+  Skeleton,
   StockStatusBadge,
 } from "../../components/ui";
 import { toTitleCase } from "../../lib/format/titleCase";
 import { formatRupeesFromPaise } from "../../lib/money";
-import { computeLineValue } from "@/lib/cartMath";
-import { isDecimalUnit, type SaleKind } from "./useSaleDraft";
-import { useUnitPrecision } from "../../lib/unitPrecision";
-import type { CartLine } from "../types";
+import { convertedRate } from "./cartMath";
+import { usePosUnitPrecision, type SaleKind } from "./useSaleDraft";
+import { stepForPrecision } from "../../lib/unitPrecision";
+import { rateLabel, type RateBasis, type SaleCartLine, type SaleLineRate, type SalePreviewLine } from "./rates";
 import type { SaleUnit } from "../../domain/types";
 import type { MoneyInputProps } from "../../components/ui/MoneyInput";
 import type { SaleMoneyField } from "../../lib/security/idleCheckpoint";
 
 interface CartProps {
-  lines: CartLine[];
+  lines: SaleCartLine[];
   kind: SaleKind;
   canOwner: boolean;
   saleUnits: SaleUnit[];
-  onUpdateLine: (index: number, patch: Partial<CartLine>) => void;
+  onUpdateLine: (index: number, patch: Partial<SaleCartLine>) => void;
   onRemoveLine: (index: number) => void;
   onQtyChange: (index: number, rawQty: number) => void;
-  onAmountChange: (index: number, amountPaise: number) => void;
+  onAmountChange: (index: number, amountPaise: number, rateMilli?: number | null) => void;
   onSetLastUsedUnit: (unit: string) => void;
   moneySlot?: (key: Extract<SaleMoneyField, `line:${string}`>) => MoneyInputProps["raw"];
+  previewLines?: SalePreviewLine[];
+  checkingTotals?: boolean;
+  rates?: (SaleLineRate | undefined)[];
+  lineIssues?: (string | null)[];
+  onChangeEnteredUnit?: (index: number, unit: string, id: number) => void;
 }
 
 /** One row per line; DOM order is the Tab order: name (FBill), Qty, Rate, Disc, Amount (mtr/kg), remove. */
@@ -43,13 +49,17 @@ export function Cart({
   onAmountChange,
   onSetLastUsedUnit,
   moneySlot,
+  previewLines,
+  checkingTotals,
+  rates,
+  lineIssues,
+  onChangeEnteredUnit,
 }: CartProps) {
-  const precisionOf = useUnitPrecision();
+  const { precisionOf } = usePosUnitPrecision();
   if (lines.length === 0) {
     return <EmptyState icon={ShoppingCart} title="Cart is empty" description="Scan or search an item (F2)." />;
   }
-  // Rate and line discount are owner-only on final bills.
-  const priceLocked = !canOwner && kind === "final";
+  const discountLocked = !canOwner && kind === "final";
 
   return (
     <div className="overflow-x-auto">
@@ -71,12 +81,27 @@ export function Cart({
         <tbody>
           {lines.map((l, i) => {
             const name = l.item_name ? toTitleCase(l.item_name) : `#${l.item_id}`;
-            const decUnit = isDecimalUnit(l.unit_type, precisionOf);
-            // Gross, as before: qty × rate. The net after the line discount shows under it.
-            const gross = l.qty * l.price;
+            const precision = precisionOf(l.unit_type);
+            const resolved = rates?.[i];
+            const preview = previewLines?.[i];
+            const rate = l.explicit_rate ? l.rate_milli_paise : preview?.rate_milli_paise
+              ?? (l.sale_item_id != null ? l.rate_milli_paise : resolved?.rate_milli_paise)
+              ?? (l.kind === "formula" ? l.price * 1000 : null);
+            const authoritativeMode = l.explicit_rate ? l.rate_basis : preview?.rate_basis ?? l.rate_basis;
+            const mode = l.editing_rate_basis ?? authoritativeMode ?? "per_basis";
+            const measured = l.measure != null && l.basis_unit_code != null && l.sell_unit_code != null
+              && l.sell_unit_code !== l.basis_unit_code;
+            const needsEntry = !l.explicit_rate && l.sale_item_id == null && (
+              l.item_id != null ? l.has_catalogue_rate === false || resolved?.rate_milli_paise === 0 : l.kind === "item"
+            );
+            const rateUnit = (basis: RateBasis) => basis === "per_piece" ? l.sell_unit_code ?? "piece" : l.basis_unit_code ?? l.unit_type;
+            const currentMode = authoritativeMode ?? "per_basis";
+            const otherMode = currentMode === "per_piece" ? "per_basis" : "per_piece";
+            const converted = measured && rate != null ? convertedRate(rate, l.measure!, currentMode === "per_piece") : null;
+            const rateValue = needsEntry || mode !== currentMode ? null : rate;
             return (
               <tr
-                key={l.item_id != null ? `i-${l.item_id}` : l.formula_id != null ? `f-${l.formula_id}` : `c-${i}`}
+                key={l.sale_item_id != null ? `s-${l.sale_item_id}` : l.item_id != null ? `i-${l.item_id}` : `c-${i}`}
                 className="border-b border-border"
               >
                 <td className="py-1.5 text-center text-xs text-muted-foreground tabular-nums">{i + 1}</td>
@@ -106,8 +131,11 @@ export function Cart({
                   <div className="flex items-center gap-1.5">
                     <QtyInput
                       value={l.qty}
-                      precision={precisionOf(l.unit_type)}
-                      min={decUnit ? 0.001 : 1}
+                      precision={measured ? undefined : precision}
+                      step={measured && l.whole_units_only && l.unit_type === l.basis_unit_code ? l.measure!
+                        : precision === undefined ? undefined : stepForPrecision(precision)}
+                      min={precision === undefined ? undefined : stepForPrecision(precision)}
+                      disabled={precision === undefined}
                       ariaLabel={`Qty of ${name}`}
                       onChange={(v) => onQtyChange(i, v)}
                     />
@@ -123,13 +151,57 @@ export function Cart({
                         }}
                         options={saleUnits.map((u) => ({ value: u.code, label: u.label }))}
                       />
+                    ) : measured && l.sell_unit_id != null && l.basis_unit_id != null && onChangeEnteredUnit ? (
+                      <Select
+                        size="sm"
+                        aria-label={`Quantity unit for line ${i + 1}`}
+                        value={l.unit_type}
+                        disabled={precision === undefined || precisionOf(l.sell_unit_code!) === undefined
+                          || precisionOf(l.basis_unit_code!) === undefined || !!lineIssues?.[i]?.includes("whole number")}
+                        options={[
+                          { value: l.sell_unit_code!, label: l.sell_unit_label || "Piece" },
+                          { value: l.basis_unit_code!, label: l.basis_unit_label || l.basis_unit_code! },
+                        ]}
+                        onChange={(e) => onChangeEnteredUnit(i, e.target.value, e.target.value === l.sell_unit_code ? l.sell_unit_id! : l.basis_unit_id!)}
+                      />
                     ) : (
                       <span className="text-xs text-muted-foreground">{l.unit_type}</span>
                     )}
                   </div>
                 </td>
                 <td className="py-1.5 pr-2">
-                  <MoneyInput ariaLabel={`Rate for line ${i + 1}`} raw={moneySlot?.(`line:${i}:rate`)} value={l.price} onChange={(v) => onUpdateLine(i, { price: v })} disabled={priceLocked} className="w-24" />
+                  {measured && <Select size="sm" aria-label={`Rate basis for line ${i + 1}`} value={mode}
+                    options={[{ value: "per_piece", label: `Per piece (${rateUnit("per_piece")})` }, { value: "per_basis", label: `Per ${rateUnit("per_basis")}` }]}
+                    onChange={(e) => {
+                      moneySlot?.(`line:${i}:rate`)?.onChange(undefined);
+                      onUpdateLine(i, { editing_rate_basis: e.target.value as RateBasis });
+                    }}
+                  />}
+                  <MoneyInput key={mode} milliPaise required
+                    ariaLabel={measured ? `Rate per ${rateUnit(mode)} for line ${i + 1}` : `Rate for line ${i + 1}`}
+                    raw={moneySlot?.(`line:${i}:rate`)} value={rateValue ?? 0}
+                    zeroLabel={rateValue == null ? "Enter price" : undefined}
+                    min={0}
+                    onChange={(v) => {
+                      if (mode === currentMode && v === rateValue) return;
+                      onUpdateLine(i, { price: Math.round(v / 1000), rate_milli_paise: v, rate_basis: mode, explicit_rate: true });
+                    }}
+                    className="min-w-24"
+                  />
+                  {needsEntry && <span className="block text-xs text-muted-foreground">Enter price</span>}
+                  {converted && !needsEntry && (
+                    <span className="block text-xs text-muted-foreground">
+                      {converted.approximate ? "≈ " : ""}{rateLabel(converted.milli, rateUnit(otherMode))} (converted)
+                    </span>
+                  )}
+                  {!l.explicit_rate && l.sale_item_id == null && resolved?.reference_sale_item_id != null && (
+                    <span className="block text-xs text-muted-foreground">
+                      {needsEntry && resolved.rate_milli_paise != null
+                        ? `Customer reference: ${rateLabel(resolved.rate_milli_paise, rateUnit("per_basis"))}`
+                        : "Customer reference rate"}
+                    </span>
+                  )}
+                  {lineIssues?.[i] && <span className="block text-xs text-destructive">{lineIssues[i]}</span>}
                 </td>
                 <td className="py-1.5 pr-2">
                   <MoneyInput
@@ -138,24 +210,27 @@ export function Cart({
                     raw={moneySlot?.(`line:${i}:discount`)}
                     onChange={(v) => onUpdateLine(i, { line_discount: Math.max(0, v) })}
                     min={0}
-                    disabled={priceLocked}
+                    disabled={discountLocked}
                     zeroLabel="-"
                     className="w-24"
                   />
                 </td>
                 <td className="whitespace-nowrap py-1.5 pr-2 text-right">
-                  {decUnit ? (
+                  {!preview ? (
+                    checkingTotals && !lineIssues?.[i] ? <Skeleton aria-label={`Checking amount for line ${i + 1}`} className="ml-auto h-5 w-20" />
+                      : <span className="text-muted-foreground">—</span>
+                  ) : precision === 3 && !measured ? (
                     // Editable for mtr/kg: typing an amount recomputes the qty.
-                    <MoneyInput ariaLabel={`Amount for line ${i + 1}`} raw={moneySlot?.(`line:${i}:amount`)} value={gross} onChange={(v) => onAmountChange(i, v)} disabled={l.price <= 0} className="w-28" />
+                    <MoneyInput ariaLabel={`Amount for line ${i + 1}`} raw={moneySlot?.(`line:${i}:amount`)} value={preview.line_value_paise} onChange={(v) => onAmountChange(i, v, preview.rate_milli_paise)} disabled={rate == null || rate <= 0} className="w-28" />
                   ) : (
                     <span className="inline-flex items-center gap-1">
                       <Lock className="size-3 text-muted-foreground" aria-label="Amount follows qty × rate" />
-                      <MoneyStatic paise={gross} className="font-medium" />
+                      <MoneyStatic paise={preview.line_value_paise} className="font-medium" />
                     </span>
                   )}
-                  {l.line_discount > 0 ? (
+                  {preview?.net_paise != null && (preview.line_discount_paise || preview.bill_discount_paise) ? (
                     <div className="text-xs text-muted-foreground tabular-nums">
-                      = {formatRupeesFromPaise(computeLineValue(l.qty, l.price, l.line_discount))}
+                      Net {formatRupeesFromPaise(preview.net_paise)}
                     </div>
                   ) : null}
                 </td>

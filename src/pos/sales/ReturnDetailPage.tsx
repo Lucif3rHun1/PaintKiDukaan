@@ -18,6 +18,7 @@ import { useSecurity } from "../../lib/security/state";
 import { safePrintReturnById } from "./printOrDownload";
 import { paymentModeLabel } from "./SplitPayment";
 import { savedRefundAmount } from "./refundable";
+import { snapshotQuantity } from "./rates";
 
 export function ReturnDetailPage({ id }: { id: number }) {
   const back = { label: "Returns", href: withLastQuery(routes.returns) };
@@ -148,8 +149,10 @@ function ReturnDetail({
                         ) : null}
                       </td>
                       <td className="py-2 pr-3 text-right whitespace-nowrap tabular-nums">
-                        {line.qty}
-                        {line.unit_type !== "pcs" ? ` ${line.unit_type}` : ""}
+                        {(() => {
+                          const { qty, unit, basis } = snapshotQuantity(line);
+                          return `${qty}${unit === "pcs" ? "" : ` ${unit}`}${basis ? ` (${basis})` : ""}`;
+                        })()}
                       </td>
                       <td className="py-2 pr-3 text-right whitespace-nowrap">
                         <Money paise={line.refund_paise} />

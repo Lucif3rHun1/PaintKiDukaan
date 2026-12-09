@@ -53,6 +53,10 @@ pub struct ReceiptData {
     pub subtotal: String,
     pub discount: String,
     pub total: String,
+    #[serde(default)]
+    pub refund_total: Option<String>,
+    #[serde(default)]
+    pub net_total: Option<String>,
     pub paid: String,
     pub due: String,
     pub payments: Vec<ReceiptPayment>,
@@ -92,6 +96,14 @@ impl EscPosBuilder {
     fn line(&mut self, s: &str) {
         self.text(s);
         self.buf.push(LF);
+    }
+
+    fn wrapped_line(&mut self, s: &str) {
+        let mut chars = s.chars().peekable();
+        while chars.peek().is_some() {
+            let line: String = chars.by_ref().take(self.width).collect();
+            self.line(&line);
+        }
     }
 
     fn bold_on(&mut self) {
@@ -174,6 +186,16 @@ fn sanitize(s: &str, max: usize) -> String {
         .collect::<String>()
 }
 
+fn has_measured_quantity(unit: &str) -> bool {
+    // The POS appends the basis quantity as "<sell unit> (<quantity> <basis code>)".
+    unit.rsplit_once(" (")
+        .and_then(|(_, basis)| basis.strip_suffix(')'))
+        .and_then(|basis| basis.split_once(' '))
+        .is_some_and(|(qty, code)| {
+            matches!(code, "sqft" | "m" | "kg") && qty.parse::<f64>().is_ok_and(f64::is_finite)
+        })
+}
+
 fn to_title_case(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     for (word_index, word) in input.split_whitespace().enumerate() {
@@ -221,9 +243,10 @@ pub fn validate_printer_name(name: &str) -> AppResult<()> {
             "invalid printer_name: {name}"
         )));
     }
-    let valid = name.chars().all(|c| {
-        c.is_ascii_alphanumeric() || " _.-()#&+,'".contains(c)
-    }) && (1..=64).contains(&name.len());
+    let valid = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || " _.-()#&+,'".contains(c))
+        && (1..=64).contains(&name.len());
     if !valid {
         return Err(AppError::Validation(format!(
             "invalid printer_name: {name}"
@@ -274,7 +297,10 @@ pub fn build_receipt(data: ReceiptData) -> Vec<u8> {
 
     // Bill meta
     e.bold_on();
-    e.two_col(&format!("BILL: {}", data.sale_number), &format_ms_date(data.created_at));
+    e.two_col(
+        &format!("BILL: {}", data.sale_number),
+        &format_ms_date(data.created_at),
+    );
     e.bold_off();
     if let Some(c) = data.customer_name {
         e.line(&sanitize(
@@ -295,13 +321,24 @@ pub fn build_receipt(data: ReceiptData) -> Vec<u8> {
                 e.line(&sanitize(&format!("SKU: {}", sku), MAX_LINE_LEN));
             }
         }
-        let left = format!(
-            " {} {} @ {}",
+        let quantity = format!(
+            " {} {}",
             sanitize(&it.qty, MAX_FIELD_LEN),
             sanitize(&it.unit, MAX_FIELD_LEN),
-            sanitize(&it.unit_price, MAX_FIELD_LEN)
         );
-        e.two_col(&left, &sanitize(&it.line_total, MAX_FIELD_LEN));
+        let rate = sanitize(&it.unit_price, MAX_FIELD_LEN);
+        let amount = sanitize(&it.line_total, MAX_FIELD_LEN);
+        if has_measured_quantity(&it.unit) {
+            if quantity.chars().count() + amount.chars().count() < e.width {
+                e.two_col(&quantity, &amount);
+            } else {
+                e.wrapped_line(&quantity);
+                e.two_col("", &amount);
+            }
+            e.wrapped_line(&format!(" @ {rate}"));
+        } else {
+            e.two_col(&format!("{quantity} @ {rate}"), &amount);
+        }
         if let Some(ref disc) = it.line_discount {
             if !disc.is_empty() && disc != "Rs.0.00" {
                 e.two_col("  discount", &format!("-{}", sanitize(disc, MAX_FIELD_LEN)));
@@ -316,6 +353,12 @@ pub fn build_receipt(data: ReceiptData) -> Vec<u8> {
     e.bold_on();
     e.two_col("TOTAL", &sanitize(&data.total, MAX_FIELD_LEN));
     e.bold_off();
+    if let Some(refunds) = data.refund_total {
+        e.two_col("Refunds", &sanitize(&refunds, MAX_FIELD_LEN));
+    }
+    if let Some(net) = data.net_total {
+        e.two_col("Net total", &sanitize(&net, MAX_FIELD_LEN));
+    }
     e.separator();
 
     // Payments
@@ -549,12 +592,13 @@ pub fn cmd_print_raw(
 
 #[cfg(test)]
 mod tests {
-    use chrono::{NaiveDateTime, NaiveDate, TimeZone, Utc};
+    use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
     fn parse_test_ts(s: &str) -> i64 {
         if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
             Utc.from_utc_datetime(&dt).timestamp_millis()
         } else if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).timestamp_millis()
+            Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
+                .timestamp_millis()
         } else {
             0
         }
@@ -564,7 +608,10 @@ mod tests {
 
     #[test]
     fn title_case_preserves_short_acronyms_and_punctuation() {
-        assert_eq!(to_title_case("  (ASIAN) PVC-paint usa  "), "(Asian) PVC-Paint Usa");
+        assert_eq!(
+            to_title_case("  (ASIAN) PVC-paint usa  "),
+            "(Asian) PVC-Paint Usa"
+        );
     }
 
     #[test]
@@ -593,6 +640,8 @@ mod tests {
             subtotal: "Rs.100.00".into(),
             discount: "Rs.0.00".into(),
             total: "Rs.100.00".into(),
+            refund_total: None,
+            net_total: None,
             paid: "Rs.100.00".into(),
             due: "Rs.0.00".into(),
             payments: vec![ReceiptPayment {
@@ -624,6 +673,8 @@ mod tests {
             subtotal: "".into(),
             discount: "".into(),
             total: "".into(),
+            refund_total: None,
+            net_total: None,
             paid: "".into(),
             due: "".into(),
             payments: vec![],
@@ -657,6 +708,8 @@ mod tests {
             subtotal: "Rs.100.00".into(),
             discount: "Rs.0.00".into(),
             total: "Rs.100.00".into(),
+            refund_total: None,
+            net_total: None,
             paid: "Rs.100.00".into(),
             due: "Rs.0.00".into(),
             payments: vec![ReceiptPayment {
@@ -674,6 +727,113 @@ mod tests {
             bytes.starts_with(&[ESC, b'@', ESC, b't', 0x00]),
             "receipt must start with init + codepage"
         );
+    }
+
+    #[test]
+    fn legacy_receipt_payload_matches_original_bytes() {
+        let data: ReceiptData = serde_json::from_value(serde_json::json!({
+            "shop_name": "Shop", "paper_size": "thermal-58mm", "sale_number": "1",
+            "created_at": 0, "items": [{
+                "name": "Paint", "qty": "1", "unit": "L",
+                "unit_price": "Rs.10.00", "line_total": "Rs.10.00"
+            }], "subtotal": "Rs.10.00", "discount": "Rs.0.00",
+            "total": "Rs.10.00", "paid": "Rs.10.00", "due": "Rs.0.00", "payments": []
+        }))
+        .unwrap();
+        assert_eq!(data.refund_total, None);
+        assert_eq!(data.net_total, None);
+        let original = concat!(
+            "\x1b@\x1bt\x00\x1ba\x01\x1b!\x08              Shop\n",
+            "\x1b!\x00\x1ba\x00--------------------------------\n",
+            "\x1b!\x08BILL: 1               1970-01-01\n",
+            "\x1b!\x00--------------------------------\n",
+            "\x1b!\x08ITEM\n",
+            "\x1b!\x00Paint\n",
+            " 1 L @ Rs.10.00         Rs.10.00\n",
+            "--------------------------------\n",
+            "Subtotal                Rs.10.00\n",
+            "Discount                 Rs.0.00\n",
+            "\x1b!\x08TOTAL                   Rs.10.00\n",
+            "\x1b!\x00--------------------------------\n",
+            "PAYMENTS\n",
+            "Paid                    Rs.10.00\n",
+            "Due                      Rs.0.00\n",
+            "\x1bd\x03\x1dVB\x00",
+        );
+        assert_eq!(build_receipt(data), original.as_bytes());
+    }
+
+    #[test]
+    fn measured_58mm_receipt_keeps_both_quantities_and_full_stored_rate() {
+        let mut data = minimal_receipt_data();
+        data.paper_size = Some("thermal-58mm".into());
+        let item = &mut data.items[0];
+        item.name = "Plywood".into();
+        item.qty = "3".into();
+        item.unit = "pc (96 sqft)".into();
+        item.unit_price = "Rs.1.00499/Piece".into();
+        item.line_total = "Rs.2.71".into();
+        item.line_discount = Some("Rs.0.10".into());
+        let bytes = build_receipt(data);
+        let text = String::from_utf8(strip_esc(&bytes)).unwrap();
+        assert!(text.lines().all(|line| line.len() <= WIDTH_58MM));
+        let mut lines = text.lines().skip_while(|line| *line != "Plywood");
+        assert_eq!(lines.next(), Some("Plywood"));
+        assert_eq!(lines.next(), Some(" 3 pc (96 sqft)          Rs.2.71"));
+        assert_eq!(lines.next(), Some(" @ Rs.1.00499/Piece"));
+        assert!(lines.next().unwrap().trim_start().starts_with("discount"));
+    }
+
+    #[test]
+    fn long_measured_detail_wraps_without_losing_quantity_or_rate() {
+        let mut data = minimal_receipt_data();
+        data.paper_size = Some("thermal-58mm".into());
+        let item = &mut data.items[0];
+        item.qty = "1234567.89".into();
+        item.unit = "Large Sell Unit (12345678.9 sqft)".into();
+        item.unit_price = "Rs.1234.56789/Large Sell Unit for Import".into();
+        item.line_total = "Rs.12,34,567.89".into();
+        let bytes = build_receipt(data);
+        let text = String::from_utf8(strip_esc(&bytes)).unwrap();
+        assert!(text.lines().all(|line| line.len() <= WIDTH_58MM));
+        let mut lines = text.lines().skip_while(|line| *line != "Paint").skip(1);
+        assert_eq!(
+            lines.by_ref().take(2).collect::<String>(),
+            " 1234567.89 Large Sell Unit (12345678.9 sqft)"
+        );
+        assert_eq!(lines.next().unwrap().trim(), "Rs.12,34,567.89");
+        assert_eq!(
+            lines.take(2).collect::<String>(),
+            " @ Rs.1234.56789/Large Sell Unit for Import"
+        );
+    }
+
+    #[test]
+    fn refund_and_net_follow_total_only_when_present() {
+        for (refund, net) in [
+            (Some("Rs.25.00"), Some("Rs.75.00")),
+            (None, Some("Rs.75.00")),
+            (Some("Rs.25.00"), None),
+        ] {
+            let mut data = minimal_receipt_data();
+            data.refund_total = refund.map(str::to_owned);
+            data.net_total = net.map(str::to_owned);
+            let bytes = build_receipt(data);
+            let lines = String::from_utf8(strip_esc(&bytes)).unwrap();
+            let mut lines = lines.lines().skip_while(|line| !line.starts_with("TOTAL"));
+            assert!(lines.next().unwrap().ends_with("Rs.100.00"));
+            for (label, value) in [("Refunds", refund), ("Net total", net)] {
+                if let Some(value) = value {
+                    let line = lines.next().unwrap();
+                    assert!(line.starts_with(label), "{line:?}");
+                    assert!(line.ends_with(value), "{line:?}");
+                }
+            }
+            assert_eq!(
+                lines.next(),
+                Some("------------------------------------------------")
+            );
+        }
     }
 
     #[test]

@@ -10,17 +10,24 @@ import {
   Money,
   ShortcutsHint,
   StockStatusBadge,
-  TopItemsCard,
   type ColumnDef,
 } from "../../components/ui";
 import { stockReport } from "../api";
-import type { StockRow } from "../types";
+import type { StockGroupRow, StockRow } from "../types";
 import { formatDateTime, todayLocalYyyymmdd } from "../../lib/date";
 import { formatQtyNumber } from "../../lib/format/qty";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
+import { GroupRollup } from "./GroupRollup";
+
+type StockGroupWire = StockGroupRow & {
+  group_id?: number;
+  unit?: string;
+  unknown_retail_items?: number;
+  variations?: { item_id: number; sku_code: string; name: string; unit: string; total_qty: number; total_retail_value: number | null }[];
+};
 
 // Same rule as `reports::stock_low_sql` and the Items list, so Low and Out never overlap.
 const isLow = (r: StockRow) => r.qty > 0 && r.reorder_level > 0 && r.qty <= r.reorder_level;
@@ -138,31 +145,19 @@ export function StockReport() {
             )
           }
         />
-        <TopItemsCard
+        <GroupRollup
           title="By group"
-          subtitle="Retail value as of now"
-          ranked={false}
-          columns={[{ label: "Group" }, { label: "Qty" }, { label: "Retail value", width: "w-28" }]}
+          subtitle="Known retail value · unpriced variations are excluded"
+          valueLabel="Retail value"
           loading={stock.isLoading}
           error={stock.data ? undefined : stock.error}
           onRetry={() => void stock.refetch()}
-          items={
-            groups.length
-              ? [
-                  ...groups.map((g) => ({
-                    id: g.group,
-                    name: g.group,
-                    cells: [<span title="mixed units">{formatQtyNumber(g.total_qty)}</span>, <Money paise={g.total_retail_value} />],
-                  })),
-                  {
-                    id: "__total",
-                    name: "Total",
-                    cells: ["", <Money paise={groups.reduce((sum, g) => sum + g.total_retail_value, 0)} className="font-medium" />],
-                  },
-                ]
-              : []
-          }
-          emptyState={{ title: "No stock recorded yet" }}
+          groups={groups.map((g: StockGroupWire) => ({
+            id: g.group_id ?? g.group, name: g.group, qty: g.total_qty, unit: g.unit ?? null,
+            value: g.total_retail_value, unknown: g.unknown_retail_items,
+            variants: g.variations?.map((v) => ({ id: v.item_id, name: `${v.name} · ${v.sku_code}`,
+              qty: v.total_qty, unit: v.unit, value: v.total_retail_value })),
+          }))}
         />
       </div>
     </div>

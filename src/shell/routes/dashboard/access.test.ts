@@ -77,6 +77,7 @@ describe("dashboard role access", () => {
     ]);
     expect(visibleShellTargets("stocker")).toEqual([
       "dashboard",
+      "inward",
       "items",
       "formulas",
       "barcode-labels",
@@ -87,7 +88,6 @@ describe("dashboard role access", () => {
     const deniedForStocker = [
       "sales",
       "sales-return",
-      "inward",
       "customers",
       "vendors",
       "sales-report",
@@ -101,6 +101,7 @@ describe("dashboard role access", () => {
     for (const target of deniedForStocker) {
       expect(roleCanAccessShellTarget("stocker", target)).toBe(false);
     }
+    expect(roleCanOpenHref("stocker", routes.newInward)).toBe(true);
   });
 
   it("allows cashier all operational targets but not admin-only targets", () => {

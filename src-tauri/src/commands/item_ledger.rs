@@ -53,12 +53,12 @@ const LEDGER_SQL: &str = "
     SELECT sm.id, sm.created_at, sm.location_id, l.name, k.code, sm.qty, sm.ref_kind, sm.ref_id,
            CASE sm.ref_kind WHEN 'sale' THEN s.no WHEN 'return' THEN sr.no WHEN 'purchase' THEN p.purchase_number END,
            CASE sm.ref_kind WHEN 'sale' THEN sc.name WHEN 'return' THEN rc.name WHEN 'purchase' THEN v.name END,
-           sm.note, u.name,
+           CASE WHEN sm.ref_kind IN ('sale','return') AND sm.note GLOB 'sale_item:[0-9]*' THEN NULL ELSE sm.note END, u.name,
            ?3 - SUM(sm.qty) OVER (ORDER BY sm.created_at DESC, sm.id DESC ROWS UNBOUNDED PRECEDING) + sm.qty,
            CASE sm.ref_kind
                WHEN 'sale' THEN s.date
                WHEN 'return' THEN sr.date
-               WHEN 'purchase' THEN date(COALESCE(p.bill_date, p.created_at) / 1000.0, 'unixepoch', 'localtime')
+               WHEN 'purchase' THEN date(sm.created_at / 1000.0, 'unixepoch', 'localtime')
            END
     FROM stock_movements sm
     JOIN stock_movement_kinds k ON k.id = sm.kind_id
@@ -185,9 +185,13 @@ mod tests {
         db.with_raw(|c| {
             c.execute("INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, is_active, created_at, updated_at) VALUES ('Ravi', 'owner', X'00', X'00', 6, 1, 0, 0)", []).unwrap();
             c.execute("INSERT INTO locations (id, name, zone, is_default, is_active, created_at, updated_at) VALUES (1, 'Shop', NULL, 1, 1, 0, 0), (2, 'Godown', NULL, 0, 1, 0, 0)", []).unwrap();
-            c.execute("INSERT INTO items (sku_code, name, unit_code, unit_label, retail_price_paise, cost_paise, is_active, created_at, updated_at) VALUES ('AP-1', 'Red 4L', 'L', 'Liter', 100, 80, 1, 0, 0)", []).unwrap();
+            c.execute_batch("INSERT INTO item_groups(name,stock_unit_id,sell_unit_id,price_basis,created_at,updated_at)
+                 SELECT 'Paint',id,id,'per_unit',0,0 FROM units WHERE code='pc';
+                 INSERT INTO items(group_id,sku_code,variation_label,combination_key,retail_price_paise,cost_paise,created_at,updated_at)
+                 VALUES (1,'AP-1','Red 4L','[]',100,80,0,0);").unwrap();
             c.execute("INSERT INTO vendors (name, opening_balance_paise, is_active, created_at, updated_at) VALUES ('Berger', 0, 1, 0, 0)", []).unwrap();
-            c.execute("INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, created_at, updated_at) VALUES ('PINV-0001', 1, 1, 0, 1, 0, 0)", []).unwrap();
+            c.execute("INSERT INTO purchases (purchase_number,vendor_id,location_id,receipt_kind,received_at,created_by,created_at,updated_at)
+                       VALUES ('PINV-0001',1,1,'purchase',0,1,0,0)", []).unwrap();
             // Stock that never had a movement (e.g. an import).
             c.execute("INSERT INTO stock_balances (item_id, location_id, qty, updated_at) VALUES (1, 1, 5, 0)", []).unwrap();
             insert_stock_movement(c, 1, 1, 3.0, StockMovementKind::Purchase, Some(1), None, 10, 1).unwrap();
@@ -207,11 +211,17 @@ mod tests {
             )
             .unwrap();
             c.execute(
-                "INSERT INTO sales (no, status, customer_id, user_id, date)
-                 VALUES ('INV-OLD', 'final', 1, 1, '2000-01-01'), ('INV-TODAY', 'final', 1, 1, ?1)",
+                "INSERT INTO sales (no,status,customer_id,user_id,date)
+                 VALUES ('INV-OLD','held',1,1,'2000-01-01'),('INV-TODAY','held',1,1,?1)",
                 [today()],
             )
             .unwrap();
+            c.execute_batch("INSERT INTO sale_items(sale_id,item_id,entered_qty,entered_unit_id,entered_unit_code,
+                   entered_unit_label,basis_unit_id,basis_unit_code,basis_unit_label,basis_qty,piece_qty,
+                   rate_milli_paise,rate_basis,rate_source,gross_paise,net_paise)
+                 SELECT s.id,1,1,u.id,u.code,u.label,u.id,u.code,u.label,1,1,0,'per_basis','group',0,0
+                 FROM sales s CROSS JOIN units u WHERE u.code='pc';
+                 UPDATE sales SET status='final';").unwrap();
             c.execute(
                 "INSERT INTO sale_returns (sale_id, no, date, refund_total_paise, created_at, created_by)
                  VALUES (1, 'RET-OLD', '2000-01-01', 100, 0, 1), (1, 'RET-TODAY', ?1, 100, 0, 1)",
@@ -219,8 +229,8 @@ mod tests {
             )
             .unwrap();
             c.execute(
-                "INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, created_at, updated_at)
-                 VALUES ('PINV-TODAY', 1, 1, 0, 1, ?1, ?1)",
+                "INSERT INTO purchases (purchase_number,vendor_id,location_id,receipt_kind,received_at,created_by,created_at,updated_at)
+                 VALUES ('PINV-TODAY',1,1,'purchase',?1,1,?1,?1)",
                 [chrono::Utc::now().timestamp_millis()],
             )
             .unwrap();
@@ -232,7 +242,8 @@ mod tests {
                 (StockMovementKind::Return, 99, 1.0, 105),
                 (StockMovementKind::Purchase, 2, 4.0, 106),
             ] {
-                insert_stock_movement(c, 1, 1, qty, kind, Some(ref_id), None, ts, 1).unwrap();
+                let time=if ts==106 {chrono::Utc::now().timestamp_millis()} else {ts};
+                insert_stock_movement(c, 1, 1, qty, kind, Some(ref_id), None, time, 1).unwrap();
             }
         });
         let state = AppState::default();
@@ -297,7 +308,7 @@ mod tests {
                 assert_eq!(row(10)["party_name"], "Berger");
             }
             assert_eq!(row(10)["qty"], 3.0);
-            assert_eq!(row(106)["ref_no"], "PINV-TODAY");
+            assert!(rows.iter().any(|row| row["ref_no"] == "PINV-TODAY"));
         }
     }
 
@@ -369,9 +380,9 @@ mod tests {
             item_id: 1,
             qty: -5.0,
             location_id: 1,
-            notes: None,
+            notes: Some("Physical count follow-up".into()),
         };
-        let err = crate::error::AppError::from(adjust_stock(&db, 1, too_many).unwrap_err());
-        assert_eq!(err.user_message(), "only 4 in stock at this location");
+        let err = adjust_stock(&db, 1, too_many).unwrap_err();
+        assert_eq!(err.user_message(), "Only 4 in stock at this location");
     }
 }

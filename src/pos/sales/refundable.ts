@@ -1,6 +1,7 @@
 import { computeLineValue } from "../../lib/cartMath";
 import { formatRupeesFromPaise } from "../../lib/money";
 import type { PaymentMode, PaymentSplit, Sale, SaleItem, SaleReturnLine } from "../types";
+import type { SnapshotSaleItem } from "./rates";
 
 const SCALE = 1000n;
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
@@ -16,24 +17,28 @@ function toMilli(qty: number) {
 }
 
 /** What is left to return on a bill line. Formula lines take no returns (ADR-013). */
-export function returnableQty(item: SaleItem, precision: number): number {
+export function returnableQty(item: SnapshotSaleItem, precision: number, unit = item.unit_type): number {
   if (item.kind === "formula") return 0;
   const factor = 10 ** precision;
-  return Math.max(0, Math.floor((item.qty - item.returned_qty + RETURN_QTY_EPSILON) * factor) / factor);
+  const remaining = item.basis_qty != null && item.returned_basis_qty != null
+    ? (item.basis_qty - item.returned_basis_qty) / (unit === item.basis_unit_code ? 1 : item.measure ?? 1)
+    : item.qty - item.returned_qty;
+  return Math.max(0, Math.floor((remaining + RETURN_QTY_EPSILON) * factor) / factor);
 }
 
-export function refundQuote(item: SaleItem, qty: number, billDiscount: number, editedRate?: number) {
+export function refundQuote(item: SnapshotSaleItem, qty: number, billDiscount: number, editedRate?: number, basisQty = qty) {
   const requested = toMilli(qty);
-  if (requested === null) return null;
-  if (item.refund_cap_unknown) return { rate: 0, maxRate: 0, amount: 0, exact: true };
-  const sold = toMilli(item.qty);
-  const returned = toMilli(item.returned_qty);
-  if (sold === null || sold === 0n || returned === null || returned + requested > sold) return null;
+  const requestedBasis = toMilli(basisQty);
+  if (requested === null || requestedBasis === null) return null;
+  if (item.refund_cap_unknown) return item.basis_qty != null ? null : { rate: 0, maxRate: 0, amount: 0, exact: true };
+  const sold = toMilli(item.basis_qty ?? item.qty);
+  const returned = toMilli(item.returned_basis_qty ?? item.returned_qty);
+  if (sold === null || sold === 0n || returned === null || returned + requestedBasis > sold) return null;
 
   const { refund_net_paise: net, refunded_paise: refunded } = item;
   if (paise(net) && paise(refunded)) {
     if (requested === 0n) return { rate: 0, maxRate: 0, amount: 0, exact: true };
-    const remaining = BigInt(net) * (returned + requested) / sold - BigInt(refunded);
+    const remaining = BigInt(net) * (returned + requestedBasis) / sold - BigInt(refunded);
     const cap = remaining > 0n ? remaining : 0n;
     // The reference rate may round; the default whole-line amount never does.
     const nominalRate = (cap * SCALE + requested - 1n) / requested;
@@ -45,7 +50,7 @@ export function refundQuote(item: SaleItem, qty: number, billDiscount: number, e
 
   // An older backend only accepts a rate. Use it only when there is no
   // bill discount or prior refund to allocate, and don't claim paise accuracy.
-  if (net !== undefined || refunded !== undefined || billDiscount !== 0 || returned !== 0n ||
+  if (item.basis_qty != null || net !== undefined || refunded !== undefined || billDiscount !== 0 || returned !== 0n ||
       !paise(item.price) || !paise(item.line_discount)) return null;
   const gross = computeLineValue(item.qty, item.price, 0);
   if (!paise(gross)) return null;

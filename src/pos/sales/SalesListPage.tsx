@@ -36,6 +36,7 @@ import {
   safeShareSalePdfById,
 } from "./printOrDownload";
 import { KIND_LABEL, saleStatus } from "./saleStatus";
+import { saleNetTotal } from "./rates";
 
 interface Props {
   onCreate: () => void;
@@ -119,7 +120,7 @@ export const SALE_COLUMNS: ColumnDef<Sale>[] = [
     width: "7rem",
     align: "right",
     // Only a bill is owed; FBills and quotations render "—".
-    cell: (s) => <Money paise={s.status === "final" ? s.total - s.effective_paid : 0} balance="receivable" />,
+    cell: (s) => <Money paise={s.status === "final" ? saleNetTotal(s) - s.effective_paid : 0} balance="receivable" />,
   },
   {
     id: "status",

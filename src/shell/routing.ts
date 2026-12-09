@@ -8,8 +8,8 @@ export type Route =
   | { tab: "dashboard" | "barcodes" | "settings" | "health" | "logs" }
   | { tab: "day-close"; view: "list" | "new" }
   | { tab: "day-close"; view: "detail"; day: string }
-  | { tab: "items"; view: "list" | "new" }
-  | { tab: "items"; view: "detail" | "edit"; id: number }
+  | { tab: "items"; view: "list" | "new" | "group-new" | "variations" }
+  | { tab: "items"; view: "detail" | "edit" | "group-detail"; id: number }
   | { tab: "sales"; view: "list" | "new" | "return-list" | "return-new" | "held" }
   | { tab: "sales"; view: "detail" | "edit" | "return-detail" | "held-resume"; id: number }
   | { tab: "inward"; view: "list" | "new" }
@@ -91,6 +91,9 @@ const ROUTES: ReadonlyArray<readonly [RegExp, (m: RegExpMatchArray) => Route]> =
   [/^inward\/new$/, () => ({ tab: "inward", view: "new" })],
   [/^inward\/(\d+)$/, (m) => ({ tab: "inward", view: "detail", id: Number(m[1]) })],
   [/^items$/, () => ({ tab: "items", view: "list" })],
+  [/^items\/groups\/new$/, () => ({ tab: "items", view: "group-new" })],
+  [/^items\/groups\/(\d+)$/, (m) => ({ tab: "items", view: "group-detail", id: Number(m[1]) })],
+  [/^items\/variations$/, () => ({ tab: "items", view: "variations" })],
   [/^items\/new$/, () => ({ tab: "items", view: "new" })],
   [/^items\/(\d+)$/, (m) => ({ tab: "items", view: "detail", id: Number(m[1]) })],
   [/^items\/(\d+)\/edit$/, (m) => ({ tab: "items", view: "edit", id: Number(m[1]) })],
@@ -114,6 +117,9 @@ const ROUTES: ReadonlyArray<readonly [RegExp, (m: RegExpMatchArray) => Route]> =
 export function parseHash(rawHash: string): Route {
   const hash = HASH_REDIRECTS[rawHash] ?? rawHash;
   const path = hash.split("?")[0].replace(/^#\/?/, "").replace(/\/+$/, "");
+  if (path === "items" && new URLSearchParams(hash.split("?")[1]).has("stock")) {
+    return { tab: "items", view: "variations" };
+  }
   for (const [pattern, toRoute] of ROUTES) {
     const match = path.match(pattern);
     if (match) return toRoute(match);

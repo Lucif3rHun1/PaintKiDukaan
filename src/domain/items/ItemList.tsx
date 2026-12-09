@@ -23,7 +23,7 @@ import {
 import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
-import { invalidateStockViews, useServerListQuery } from "../../lib/query";
+import { useServerListQuery } from "../../lib/query";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
@@ -36,9 +36,10 @@ import { listCategories } from "../categories/api";
 import type { Item } from "../types";
 import { listBrands, listItemsPaged, listStockHealthSummary, normalizeItemNames, updateItem } from "./api";
 import { formatItemName } from "./display";
-import { CsvImportDialog } from "./CsvImportDialog";
 import { StockAdjustDialog } from "./StockAdjustDialog";
 import { ArchiveItemDialog } from "./ArchiveItemDialog";
+import { CsvImportDialog } from "./CsvImportDialog";
+import { archiveGroup, archiveVariation, hasGroupedProjection, invalidateGroupedInventory } from "./groupedApi";
 
 interface Props {
   role: Role;
@@ -150,7 +151,8 @@ export function ItemList({ role }: Props) {
         align: "right",
         sortField: "retail_price_paise",
         sortable: true,
-        cell: (i) => (i.retail_price_paise ? <Money paise={i.retail_price_paise} /> : <Badge variant="warning" size="sm">Unpriced</Badge>),
+        cell: (i) => ((hasGroupedProjection(i) ? i.has_catalogue_rate : i.retail_price_paise)
+          ? <Money paise={i.retail_price_paise} /> : <Badge variant="warning" size="sm">Price at sale</Badge>),
       },
       { id: "min", header: "Min", width: "4.5rem", align: "right", cell: (i) => <span className="tabular-nums">{i.min_stock}</span> },
       {
@@ -160,7 +162,9 @@ export function ItemList({ role }: Props) {
         align: "right",
         sortField: "current_qty",
         sortable: true,
-        cell: (i) => <StockStatusBadge qty={i.current_qty} reorderLevel={i.min_stock} unit={i.sell_unit || "pcs"} />,
+        cell: (i) => <StockStatusBadge qty={i.current_qty}
+          reorderLevel={i.min_stock * (hasGroupedProjection(i) ? i.measure ?? 1 : 1)}
+          unit={hasGroupedProjection(i) ? i.stock_unit_code : i.sell_unit || "pcs"} />,
       },
     ];
   }, [brands, isOwner, locationName, subLocationName]);
@@ -172,10 +176,12 @@ export function ItemList({ role }: Props) {
       label={`Actions for ${i.name}`}
       items={[
         { label: "Open", icon: Eye, onSelect: () => setHash(routes.item(i.id)) },
-        ...(canEdit ? [{ label: "Edit", icon: Pencil, onSelect: () => setHash(routes.editItem(i.id)) }] : []),
+        ...(hasGroupedProjection(i)
+          ? [{ label: "Open product group", icon: Pencil, onSelect: () => setHash(routes.itemGroup(i.group_id)) }]
+          : canEdit ? [{ label: "Edit", icon: Pencil, onSelect: () => setHash(routes.editItem(i.id)) }] : []),
         ...(isOwner ? [{ label: "Adjust stock", icon: Scale, onSelect: () => setAdjustItem(i) }] : []),
         { label: "Print labels", icon: Printer, onSelect: () => printLabels(i) },
-        ...(isOwner
+        ...(isOwner && !hasGroupedProjection(i)
           ? [{ label: i.is_active ? "Archive" : "Restore", icon: Archive, danger: i.is_active, onSelect: () => setArchiveItem(i) }]
           : []),
       ]}
@@ -183,11 +189,16 @@ export function ItemList({ role }: Props) {
   );
 
   async function bulkArchive() {
-    const targets = list.rows.filter((i) => selected.has(i.id));
+    const targets = list.rows.filter((i) => selected.has(i.id) && i.is_active);
     const failures: string[] = [];
     for (const i of targets) {
       try {
-        await updateItem(i.id, { is_active: false });
+        if (hasGroupedProjection(i)) {
+          if (i.is_default_variation) await archiveGroup(i.group_id);
+          else await archiveVariation(i.id);
+        } else {
+          await updateItem(i.id, { is_active: false });
+        }
       } catch (e) {
         failures.push(`${i.sku_code ?? i.name} failed: ${extractError(e)}`);
       }
@@ -197,23 +208,23 @@ export function ItemList({ role }: Props) {
     if (failures.length) toast.error(`${summary}; ${failures.join("; ")}`);
     else toast.success(summary);
     setSelected(new Set());
-    void invalidateStockViews(queryClient);
+    void invalidateGroupedInventory(queryClient);
   }
 
   async function normalise() {
     try {
       const res = await normalizeItemNames();
       toast.success(`Normalised ${res.updated} item name${res.updated === 1 ? "" : "s"}`);
-      void invalidateStockViews(queryClient);
+      void invalidateGroupedInventory(queryClient);
     } catch (e) {
       toast.error(extractError(e));
     }
   }
 
   const exportHeaders = [
-    "SKU", "Barcode", "Name", "Brand", "Brand Prefix", "Category", "Sell Unit", "Units/Pack", "Retail (₹)",
+    "SKU", "Barcode", "Name", "Brand", "Brand Prefix", "Category", "Sell Unit", "Stock Unit", "Units/Pack", "Retail (₹)",
     ...(isOwner ? ["Cost (₹)"] : []),
-    "Promo (₹)", "Min Stock", "Location", "Sub Location", "Position", "Stock", "Active",
+    "Promo (₹)", "Min Stock (sell units)", "Location", "Sub Location", "Position", "On hand (stock units)", "Active",
   ];
 
   async function loadExportRows(): Promise<(string | number)[][]> {
@@ -234,8 +245,9 @@ export function ItemList({ role }: Props) {
         brand?.prefix ?? "",
         i.category ?? "",
         i.sell_unit ?? "",
+        hasGroupedProjection(i) ? i.stock_unit_code : i.sell_unit ?? "",
         i.units_per_pack ?? 1,
-        (i.retail_price_paise / 100).toFixed(2),
+        hasGroupedProjection(i) && !i.has_catalogue_rate ? "" : (i.retail_price_paise / 100).toFixed(2),
         ...(isOwner ? [(i.cost_paise / 100).toFixed(2)] : []),
         i.promo_price_paise != null ? (i.promo_price_paise / 100).toFixed(2) : "",
         i.min_stock,
@@ -258,7 +270,7 @@ export function ItemList({ role }: Props) {
       void metrics.refetch();
     },
   });
-  useShortcut({ key: "F6", scope: "page", description: "New item", onMatch: () => { if (canEdit) setHash(routes.newItem); } });
+  useShortcut({ key: "F6", scope: "page", description: "New product group", onMatch: () => setHash(routes.newItemGroup) });
 
   const m = metrics.data;
   const narrowed = query.brand !== "" || query.category !== "" || query.stock !== "" || query.status !== "";
@@ -279,7 +291,7 @@ export function ItemList({ role }: Props) {
   });
 
   const moreItems = [
-    ...(role !== "stocker" ? [{ label: "Receive stock", icon: ArrowDownToLine, onSelect: () => setHash(routes.newInward) }] : []),
+    { label: "Receive stock", icon: ArrowDownToLine, onSelect: () => setHash(routes.newInward) },
     ...(isOwner ? [{ label: "Import", icon: FileUp, onSelect: () => setImportOpen(true) }] : []),
     ...(isOwner ? [{ label: "Normalise names", icon: Sparkles, onSelect: () => setConfirm("normalise") }] : []),
   ];
@@ -287,7 +299,9 @@ export function ItemList({ role }: Props) {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
       <PageHeader
-        title="Items"
+        back={{ label: "Inventory", href: routes.items }}
+        title="Variation tools"
+        description="Search SKU or barcode, adjust stock, export records or print labels."
         titleAddon={list.isLoading || list.error ? null : <Badge variant="muted" size="sm">{list.total}</Badge>}
         actions={
           <>
@@ -303,11 +317,9 @@ export function ItemList({ role }: Props) {
               />
             ) : null}
             {moreItems.length ? <ActionMenu label="More" items={moreItems} /> : null}
-            {canEdit ? (
-              <Button type="button" size="sm" icon={Plus} shortcut="F6" onClick={() => setHash(routes.newItem)}>
-                New item
-              </Button>
-            ) : null}
+            <Button type="button" size="sm" icon={Plus} shortcut="F6" className="md:hidden" onClick={() => setHash(routes.newItemGroup)}>
+              New product group
+            </Button>
           </>
         }
       />
@@ -321,7 +333,7 @@ export function ItemList({ role }: Props) {
           chip("out", "Out", m.zero_count, "text-destructive"),
           chip("low", "Low", m.low_count, "text-warning"),
           ...(m.negative_count > 0 ? [chip("negative", "Negative", m.negative_count, "text-destructive")] : []),
-          { label: "Retail value", value: <Money paise={m.retail_value_paise} /> },
+          ...(isOwner ? [{ label: "Retail value", value: <Money paise={m.retail_value_paise} /> }] : []),
         ] : []}
       />
 
@@ -350,8 +362,8 @@ export function ItemList({ role }: Props) {
             <EmptyState
               icon={Package}
               title="No items yet"
-              description={canEdit ? "Add the paints and hardware the shop sells." : "Ask the owner to add items."}
-              primary={canEdit ? <Button type="button" variant="outline" icon={Plus} onClick={() => setHash(routes.newItem)}>New item</Button> : undefined}
+              description="Add the paints and hardware the shop sells."
+              primary={<Button type="button" variant="outline" icon={Plus} onClick={() => setHash(routes.newItemGroup)}>New product group</Button>}
               secondary={isOwner ? <Button type="button" variant="ghost" icon={FileUp} onClick={() => setImportOpen(true)}>Import</Button> : undefined}
             />
           )
@@ -404,14 +416,10 @@ export function ItemList({ role }: Props) {
 
       <StockAdjustDialog item={adjustItem} onClose={() => setAdjustItem(null)} />
 
-      <CsvImportDialog
-        open={importOpen}
-        onClose={() => setImportOpen(false)}
-        onImported={() => {
-          toast.success("Items imported successfully");
-          void invalidateStockViews(queryClient);
-        }}
-      />
+      {isOwner && (
+        <CsvImportDialog open={importOpen} onClose={() => setImportOpen(false)}
+          onImported={() => void invalidateGroupedInventory(queryClient)} />
+      )}
 
       <ArchiveItemDialog item={archiveItem} onClose={() => setArchiveItem(null)} />
 
@@ -420,7 +428,7 @@ export function ItemList({ role }: Props) {
         title={confirm === "bulk" ? `Archive ${selected.size} item${selected.size === 1 ? "" : "s"}?` : "Normalise item names?"}
         body={
           confirm === "bulk"
-            ? "They will be hidden from search and sales. Existing records are kept."
+            ? "Active records in the selection will be archived. Existing stock can sell through, but cannot receive new stock."
             : "Every item name is rewritten in title case."
         }
         confirmLabel={confirm === "bulk" ? "Archive" : "Normalise"}
