@@ -1,22 +1,27 @@
 //! Multi-day simulation: day-close chains, refunds across days, history.
 //!
-//! The production clock is faked by passing explicit `date` strings — no wall
-//! time, no sleeps. Tests run against a real SQLCipher database with the
-//! production schema (see `common.rs`).
+//! Tests pass explicit dates where supported. Tests run against a real
+//! SQLCipher database with the production schema (see `common.rs`).
 //!
 //! Covered: opening carry-forward over a 3-day chain, per-day double-close
 //! rejection, future-date rejection, a day-2 cash refund attributed to day 2
-//! only (not rewriting day 1), return history surviving day-close, and the
-//! current backdated-sale behavior (pinned as an observed gap, not a fix).
+//! only (not rewriting day 1), return history surviving day-close, and
+//! rejection of postings to closed days.
 
 use crate::common::*;
+use paintkiduakan_lib::commands::customer_ledger::{
+    record_customer_payment_impl, RecordCustomerPayment,
+};
 use paintkiduakan_lib::commands::day_close::{
-    cash_sales_all_users_for, last_opening_shop, trigger_day_close_shop, DayCloseError,
+    admin_reopen, cash_sales_all_users_for, get as get_close, last_opening_shop,
+    trigger_day_close_shop, DayCloseError,
 };
 use paintkiduakan_lib::commands::sales::{
-    create_final_bill, create_sale_return, CreateSaleReturnLine, CreateSaleReturnPayload,
-    PaymentSplit,
+    convert_held_to_final, convert_quotation, create_fbill, create_final_bill, create_quotation,
+    create_sale_return, get as get_sale, get_held_bill, park_sale, ConvertHeld, ConvertQuotation,
+    CreateSaleReturnLine, CreateSaleReturnPayload, PaymentSplit,
 };
+use paintkiduakan_lib::error::AppError;
 
 const D1: &str = TEST_DAY; // "2026-06-19"
 const D2: &str = "2026-06-20";
@@ -156,6 +161,7 @@ fn day2_cash_refund_hits_day2_summary_only() {
                 item_id: Some(ITEM_RED_ID),
                 qty: 3.0,
                 refund_paise: 100,
+                refund_line_paise: None,
                 shade_note: None,
             }],
         },
@@ -221,6 +227,7 @@ fn return_history_preserved_across_day_close() {
                 item_id: Some(ITEM_RED_ID),
                 qty: 3.0,
                 refund_paise: 100,
+                refund_line_paise: None,
                 shade_note: None,
             }],
         },
@@ -264,27 +271,177 @@ fn return_history_preserved_across_day_close() {
     assert_eq!((returns, lines, payments), (1, 1, 1));
 }
 
-// ---- Observed gap: close does not lock the day -------------------------------
+// ---- Closed days reject postings --------------------------------------------
 
-/// PINNED BEHAVIOR (gap for the writer lane): a sale backdated to an already-
-/// closed day is accepted and appears in that day's summary while the close
-/// row keeps its stale totals. Nothing here asserts this is correct — it pins
-/// the current behavior so a future day-lock changes this test loudly.
 #[test]
-fn backdated_sale_after_close_leaves_stale_close_row() {
+fn backdated_sale_rejected_until_owner_reopens_and_recloses() {
     let fx = setup();
-    // Empty day closed exactly.
-    trigger_day_close_shop(&fx.db, close(D1, 0, 0)).expect("D1 close");
+    let first = trigger_day_close_shop(&fx.db, close(D1, 0, 0)).expect("D1 close");
 
-    // A late-entered bill dated to the closed day is still accepted.
-    let _ = create_final_bill(&fx.db, CASHIER_ID, cash_sale(D1, 500)).expect("late bill");
-
-    // The live summary sees it; the close row does not.
-    let summary = cash_sales_all_users_for(&fx.db, D1).expect("summary");
-    assert_eq!(summary.cash_sales_paise, 500);
-    let row = day_close_for(&fx.db, D1, LOCATION_ID).expect("close row");
+    let failure = create_final_bill(&fx.db, OWNER_ID, cash_sale(D1, 500)).unwrap_err();
+    assert!(matches!(
+        AppError::from(failure),
+        AppError::Conflict(msg) if msg.contains("reopen")
+    ));
     assert_eq!(
-        row.cash_sales_paise, 0,
-        "close row is stale once a backdated sale lands (known gap)"
+        cash_sales_all_users_for(&fx.db, D1)
+            .unwrap()
+            .cash_sales_paise,
+        0
     );
+    assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), PRELOADED_STOCK);
+
+    let mut fake_bill = cash_sale(D1, 500);
+    fake_bill.kind = "fbill".into();
+    create_fbill(&fx.db, OWNER_ID, fake_bill).expect("FBill is outside the drawer");
+
+    assert!(admin_reopen(&fx.db, first, OWNER_ID, "missing invoice").unwrap());
+    let sale_id = create_final_bill(&fx.db, OWNER_ID, cash_sale(D1, 500)).expect("late bill");
+    let sale = get_sale(&fx.db, sale_id).unwrap().unwrap();
+    assert!(
+        sale.no.ends_with("/001"),
+        "denial must not consume an invoice number"
+    );
+    let replacement = trigger_day_close_shop(&fx.db, close(D1, 0, 500)).expect("reclose");
+    assert_ne!(first, replacement);
+    assert_eq!(
+        get_close(&fx.db, first).unwrap().unwrap().cash_sales_paise,
+        0
+    );
+    let row = get_close(&fx.db, replacement).unwrap().unwrap();
+    assert_eq!((row.cash_sales_paise, row.variance_paise), (500, 0));
+}
+
+#[test]
+fn switching_active_locations_does_not_reopen_the_shop_day() {
+    let fx = setup();
+    trigger_day_close_shop(&fx.db, close(D1, 0, 0)).expect("D1 close");
+    fx.db
+        .with_conn_immediate(|c| -> rusqlite::Result<()> {
+            c.execute(
+                "INSERT INTO locations (name, is_active, created_at, updated_at)
+             VALUES ('New location', 1, 0, 0)",
+                [],
+            )?;
+            c.execute(
+                "UPDATE locations SET is_active = 0 WHERE id = ?1",
+                [LOCATION_ID],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let failure = create_final_bill(&fx.db, OWNER_ID, cash_sale(D1, 500)).unwrap_err();
+    assert!(matches!(AppError::from(failure), AppError::Conflict(_)));
+    assert!(matches!(
+        trigger_day_close_shop(&fx.db, close(D1, 0, 0)),
+        Err(DayCloseError::AlreadyClosed { .. })
+    ));
+}
+
+#[test]
+fn closed_posting_day_preserves_quotation_and_held_cart() {
+    let fx = setup();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let mut draft = cash_sale(D1, 500);
+    draft.paid_amount = 0;
+    draft.payment_modes.clear();
+    draft.kind = "quotation".into();
+    let quotation_id = create_quotation(&fx.db, OWNER_ID, draft.clone()).unwrap();
+    draft.kind = "held".into();
+    let held_id = park_sale(&fx.db, OWNER_ID, draft).unwrap();
+    trigger_day_close_shop(&fx.db, close(&today, 0, 0)).expect("close posting day");
+
+    let quote = ConvertQuotation {
+        quotation_id,
+        paid_amount: 500,
+        payment_modes: vec![pay("cash", 500)],
+        acknowledge_flag: false,
+    };
+    let held = ConvertHeld {
+        held_id,
+        paid_amount: 500,
+        payment_modes: vec![pay("cash", 500)],
+        acknowledge_flag: false,
+    };
+    for failure in [
+        convert_quotation(&fx.db, OWNER_ID, quote).unwrap_err(),
+        convert_held_to_final(&fx.db, OWNER_ID, held).unwrap_err(),
+    ] {
+        assert!(matches!(AppError::from(failure), AppError::Conflict(_)));
+    }
+    assert!(get_sale(&fx.db, quotation_id)
+        .unwrap()
+        .unwrap()
+        .converted_to_id
+        .is_none());
+    assert!(get_held_bill(&fx.db, held_id).unwrap().is_some());
+    assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), PRELOADED_STOCK);
+}
+
+#[test]
+fn khata_settlement_uses_payment_day_not_invoice_day() {
+    let fx = setup();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let mut credit_sale = cash_sale(D1, 500);
+    credit_sale.customer_id = Some(CUSTOMER_ID);
+    credit_sale.paid_amount = 0;
+    credit_sale.payment_modes.clear();
+    let sale_id = create_final_bill(&fx.db, OWNER_ID, credit_sale).unwrap();
+    trigger_day_close_shop(&fx.db, close(D1, 0, 0)).expect("close invoice day");
+
+    let mut payment = RecordCustomerPayment {
+        customer_id: CUSTOMER_ID,
+        amount: 200,
+        mode: "cash".into(),
+        date: D1.into(),
+        note: None,
+        reference: None,
+        sale_id: Some(sale_id),
+    };
+    assert!(matches!(
+        record_customer_payment_impl(&fx.db, &fx.owner, payment.clone()),
+        Err(AppError::Conflict(_))
+    ));
+    assert_eq!(customer_outstanding_in_db(&fx.db, CUSTOMER_ID), 500);
+
+    payment.date = today.clone();
+    let balance = record_customer_payment_impl(&fx.db, &fx.owner, payment.clone()).unwrap();
+    assert_eq!(balance.outstanding, 300);
+    let id = trigger_day_close_shop(&fx.db, close(&today, 0, 200)).expect("close payment day");
+    assert_eq!(
+        get_close(&fx.db, id).unwrap().unwrap().cash_sales_paise,
+        200
+    );
+    assert!(matches!(
+        record_customer_payment_impl(&fx.db, &fx.owner, payment),
+        Err(AppError::Conflict(_))
+    ));
+    assert_eq!(customer_outstanding_in_db(&fx.db, CUSTOMER_ID), 300);
+}
+
+#[test]
+fn close_and_posting_reject_invalid_or_noncanonical_dates() {
+    let fx = setup();
+    for date in ["2026-02-30", "2026-6-19", "2026-06-19 ", ""] {
+        assert!(matches!(
+            trigger_day_close_shop(&fx.db, close(date, 0, 0)),
+            Err(DayCloseError::BadDate)
+        ));
+        let failure = create_final_bill(&fx.db, OWNER_ID, cash_sale(date, 500)).unwrap_err();
+        assert!(matches!(AppError::from(failure), AppError::Validation(_)));
+        let payment = RecordCustomerPayment {
+            customer_id: CUSTOMER_ID,
+            amount: 200,
+            mode: "cash".into(),
+            date: date.into(),
+            note: None,
+            reference: None,
+            sale_id: None,
+        };
+        assert!(matches!(
+            record_customer_payment_impl(&fx.db, &fx.owner, payment),
+            Err(AppError::Validation(_))
+        ));
+    }
 }

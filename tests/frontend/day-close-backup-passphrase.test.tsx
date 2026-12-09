@@ -28,6 +28,13 @@ import {
   getDraft,
 } from "../../src/pos/api";
 
+const staleBackup = {
+  needs_prompt: true,
+  age_hours: 48,
+  reason: "stale",
+  last_backup_unix_ms: null,
+};
+
 function wrapper() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   return ({ children }: { children: React.ReactNode }) => (
@@ -48,7 +55,9 @@ async function openConfirmWithCount(ue: ReturnType<typeof userEvent.setup>, amou
   await ue.clear(countedInput());
   await ue.type(countedInput(), amount);
   await ue.tab();
-  await ue.click(screen.getByTestId("close-day"));
+  const closeDay = screen.getByRole("button", { name: "Close Day" });
+  await waitFor(() => expect(closeDay).toBeEnabled());
+  await ue.click(closeDay);
   return waitFor(() => {
     const el = confirmDialog();
     expect(el?.open).toBe(true);
@@ -59,12 +68,7 @@ async function openConfirmWithCount(ue: ReturnType<typeof userEvent.setup>, amou
 beforeEach(() => {
   window.location.hash = "#/day-close/new?date=2020-01-15";
   vi.mocked(triggerDayClose).mockClear();
-  vi.mocked(backupGateCheck).mockResolvedValue({
-    needs_prompt: true,
-    age_hours: 48,
-    reason: "stale",
-    last_backup_unix_ms: null,
-  } as never);
+  vi.mocked(backupGateCheck).mockResolvedValue(staleBackup);
   vi.mocked(cashSalesFor).mockResolvedValue({
     cash_sales_paise: 100000,
     cash_from_sales_paise: 100000,
@@ -81,6 +85,23 @@ beforeEach(() => {
 });
 
 describe("CloseDayPage backup passphrase", () => {
+  it("keeps Close Day disabled until the backup check resolves", async () => {
+    let resolveGate!: (gate: typeof staleBackup) => void;
+    vi.mocked(backupGateCheck).mockReturnValue(new Promise((resolve) => {
+      resolveGate = resolve;
+    }));
+    render(<CloseDayPage />, { wrapper: wrapper() });
+
+    // The expected cash includes both loaded sales and the opening carry-forward.
+    await screen.findAllByText("₹1,100.00");
+    expect(countedInput()).toBeEnabled();
+    const closeDay = screen.getByRole("button", { name: "Close Day" });
+    expect(closeDay).toBeDisabled();
+
+    resolveGate(staleBackup);
+    await waitFor(() => expect(closeDay).toBeEnabled());
+  });
+
   it("back_up sends the typed phrase and never a silent skip", async () => {
     const ue = userEvent.setup();
     render(<CloseDayPage />, { wrapper: wrapper() });

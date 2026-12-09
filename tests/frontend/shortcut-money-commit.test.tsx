@@ -189,7 +189,7 @@ describe("item price on the save shortcut", () => {
     expect(ipc.last("create_item")?.args).toMatchObject({ payload: { retail_price_paise: 250000 } });
   });
 
-  it("does not save on F9 inside the price field", async () => {
+  it("saves the retail price still being typed when F9 is pressed in the price field", async () => {
     const user = userEvent.setup();
     renderItemForm();
     await fillName(user);
@@ -198,8 +198,8 @@ describe("item price on the save shortcut", () => {
 
     fireEvent.keyDown(price, { key: "F9" });
 
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(ipc.of("create_item")).toHaveLength(0);
+    await waitFor(() => expect(ipc.of("create_item")).toHaveLength(1));
+    expect(ipc.last("create_item")?.args).toMatchObject({ payload: { retail_price_paise: 250000 } });
   });
 
   it("saves the committed price on F9 outside a field", async () => {

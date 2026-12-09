@@ -408,6 +408,7 @@ fn void_sale_real_equivalent_create_sale_return_restores_stock() {
                 item_id: Some(ITEM_RED_ID),
                 qty: 1.0,
                 refund_paise: RED_RETAIL,
+                refund_line_paise: None,
                 shade_note: None,
             }],
         },
@@ -462,6 +463,7 @@ fn void_sale_rejects_return_qty_exceeding_sold() {
                 item_id: Some(ITEM_RED_ID),
                 qty: 2.0, // > sold (1.0)
                 refund_paise: RED_RETAIL,
+                refund_line_paise: None,
                 shade_note: None,
             }],
         },

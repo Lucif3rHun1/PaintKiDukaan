@@ -122,12 +122,12 @@ function InwardDetail({
               <thead className="border-b border-border text-left text-xs text-muted-foreground">
                 <tr>
                   <th className="w-8 py-2 text-center font-medium">#</th>
-                  <th className="py-2 font-medium">Item</th>
-                  <th className="py-2 text-right font-medium">Qty</th>
+                  <th className="py-2 pr-3 font-medium">Item</th>
+                  <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Qty</th>
                   {isOwner ? (
                     <>
-                      <th className="py-2 text-right font-medium">Cost/u</th>
-                      <th className="py-2 text-right font-medium">Amount</th>
+                      <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Cost/u</th>
+                      <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Amount</th>
                     </>
                   ) : null}
                 </tr>
@@ -142,14 +142,14 @@ function InwardDetail({
                 ) : null}
                 {p.items.map((line, idx) => (
                   <tr key={`${line.item_id}-${idx}`} className="border-b border-border align-middle">
-                    <td className="py-2 text-center text-xs text-muted-foreground tabular-nums">{idx + 1}</td>
-                    <td className="py-2">
+                    <td className="py-2 pr-3 text-center text-xs text-muted-foreground tabular-nums">{idx + 1}</td>
+                    <td className="py-2 pr-3">
                       <a href={routes.item(line.item_id)} className="font-medium text-foreground underline-offset-2 hover:underline">
                         {formatItemName({ name: line.item_name, brand_id: line.brand_id }, brands)}
                       </a>
                       <div className="font-mono text-xs text-muted-foreground">{line.sku_code}</div>
                     </td>
-                    <td className="py-2 text-right tabular-nums">
+                    <td className="py-2 pr-3 text-right whitespace-nowrap tabular-nums">
                       {formatQty(line.qty, line.unit)}
                       {line.purchase_unit_label ? (
                         <span className="block text-xs text-muted-foreground">
@@ -162,10 +162,10 @@ function InwardDetail({
                     </td>
                     {isOwner ? (
                       <>
-                        <td className="py-2 text-right">
+                        <td className="py-2 pr-3 text-right whitespace-nowrap">
                           <Money paise={line.unit_price_paise} />
                         </td>
-                        <td className="py-2 text-right">
+                        <td className="py-2 pr-3 text-right whitespace-nowrap">
                           <Money paise={line.line_total_paise} />
                         </td>
                       </>

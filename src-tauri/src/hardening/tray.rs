@@ -1,9 +1,10 @@
 //! Tray icon with Show/Hide toggle, Lock now, and Quit menu.
 //!
 //! §9.5 of the master plan: left-click shows the main window (not the menu),
-//! and "Lock now" calls the Win32 `LockWorkStation` API. On non-Windows
-//! hosts the lock falls back to emitting `tray:lock` so the frontend can
-//! still navigate to the lock route.
+//! and "Lock now" emits `tray:lock` on every host. The frontend owns the
+//! lock transition (see `src/lib/security/tauri.ts`); the backend never
+//! locks the OS workstation, which would lock the user out of the whole
+//! machine instead of just this app.
 //!
 //! audit(F2,F3,F8): Icon is loaded via `tauri::include_image!` (compile-time)
 //! so a missing or malformed icon is a build failure, not a runtime invisible
@@ -15,8 +16,6 @@
 use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Emitter, Manager, Runtime};
-
-use crate::error::AppError;
 
 const TRAY_ID: &str = "pkb-master-tray";
 
@@ -49,11 +48,7 @@ pub fn init<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Erro
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "show" => show_main_window(app),
             "hide" => hide_main_window(app),
-            "lock" => {
-                if let Err(e) = lock_workstation(app) {
-                    log::warn!("tray lock_workstation failed: {e}");
-                }
-            }
+            "lock" => lock_workstation(app),
             "quit" => crate::graceful_shutdown(app),
             _ => {}
         })
@@ -61,9 +56,12 @@ pub fn init<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Erro
             // audit(F3): drop the Enter → refresh branch. Refresh is now
             // driven by window Show/Hide events (see `wire_window_visibility`).
             if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    ..
-                } = event { show_main_window(tray.app_handle()) }
+                button: MouseButton::Left,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle())
+            }
         })
         .build(app)?;
 
@@ -137,19 +135,28 @@ fn hide_main_window<R: Runtime>(app: &AppHandle<R>) {
     refresh_tray_menu(app);
 }
 
-#[cfg(target_os = "windows")]
-fn lock_workstation<R: Runtime>(app: &AppHandle<R>) -> Result<(), AppError> {
-    std::process::Command::new(crate::sys_tool::resolve("rundll32"))
-        .arg("user32.dll,LockWorkStation")
-        .spawn()?;
-    let _ = app.emit("tray:lock", ());
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn lock_workstation<R: Runtime>(app: &AppHandle<R>) -> Result<(), AppError> {
-    let _ = app.emit("tray:lock", ());
-    Ok(())
+/// "Lock now" only emits `tray:lock`; the frontend moves the app to the
+/// locked security phase. The backend must never lock the OS workstation —
+/// that locks the user's whole OS, not just this app.
+fn lock_workstation<R: Runtime>(app: &AppHandle<R>) {
+    use crate::commands::auth::{AppState, LockNotice};
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let notice = {
+        let Ok(session) = state.session.lock() else {
+            return;
+        };
+        if session.is_none() {
+            return;
+        }
+        LockNotice {
+            source_generation: state.session_generation().to_string(),
+        }
+    };
+    if let Err(e) = app.emit("tray:lock", notice) {
+        log::warn!("tray lock emit failed: {e}");
+    }
 }
 
 // audit(F8): record tray init outcome into AppState so Settings → Master
@@ -174,5 +181,25 @@ mod tests {
     fn tray_icon_asset_compiles() {
         // Reference the constant so a removal is a compile error.
         let _ = super::TRAY_ICON.clone();
+    }
+
+    /// Regression: "Lock now" must only emit `tray:lock`. Spawning the Win32
+    /// `LockWorkStation` helper locked the user's whole OS, not just this app.
+    #[test]
+    fn lock_now_never_spawns_os_lock() {
+        let src = include_str!("tray.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !code.contains("LockWorkStation"),
+            "tray.rs must not call the Win32 LockWorkStation API"
+        );
+        assert!(
+            !code.contains("Command::new"),
+            "tray.rs must not spawn a helper process to lock"
+        );
+        assert!(
+            code.contains("\"tray:lock\""),
+            "tray.rs must still emit tray:lock"
+        );
     }
 }

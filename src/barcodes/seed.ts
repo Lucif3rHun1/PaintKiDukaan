@@ -6,6 +6,8 @@ import { extractError } from "@/lib/extractError";
 import { toast } from "@/lib/feedback/toast";
 import { setHash } from "@/lib/navigate";
 import { routes } from "@/lib/routes";
+import { takeUiLease, useSecurity } from "@/lib/security/state";
+import type { LabelOperation } from "@/lib/security/idleCheckpoint";
 import { getSetting, loadString } from "@/lib/settings";
 import { itemGroup, labelCount, mergeGroups, plural, type BatchGroup } from "./labelJobs";
 
@@ -17,6 +19,7 @@ type LabelBatch = {
   sources: string[];
   /** The batch as it stands has reached a printer. Any edit clears it. */
   printed: boolean;
+  blockedOperation: LabelOperation | null;
   /** History rows whose write failed; Retry save sends exactly these. */
   unsaved: HistoryRow[];
   add: (groups: readonly BatchGroup[], source?: string) => void;
@@ -33,10 +36,12 @@ export const useLabelBatch = create<LabelBatch>((set) => ({
   groups: [],
   sources: [],
   printed: false,
+  blockedOperation: null,
   unsaved: [],
   // Adding to a printed batch starts a new one, so the printed labels can't go out twice.
   add: (incoming, source) =>
     set((s) => {
+      if (s.blockedOperation) return s;
       const groups = s.printed ? [] : s.groups;
       const sources = s.printed ? [] : s.sources;
       return {
@@ -48,10 +53,17 @@ export const useLabelBatch = create<LabelBatch>((set) => ({
   setCopies: (id, copies) =>
     set((s) => ({ groups: s.groups.map((g) => (g.id === id ? { ...g, copies } : g)), printed: false })),
   remove: (id) => set((s) => ({ groups: s.groups.filter((g) => g.id !== id), printed: false })),
-  clear: () => set({ groups: [], sources: [], printed: false }),
+  clear: () => set({ groups: [], sources: [], printed: false, blockedOperation: null }),
   markPrinted: () => set({ printed: true }),
   setUnsaved: (unsaved) => set({ unsaved }),
 }));
+
+// Capture runs before the security transition. Never carry the live batch into another session.
+useSecurity.subscribe((state, previous) => {
+  if ((state.phase !== "unlocked" && state.phase !== previous.phase) || state.session !== previous.session) {
+    useLabelBatch.setState({ groups: [], sources: [], printed: false, unsaved: [], blockedOperation: null });
+  }
+});
 
 /** An item's label text: its own label lines, else the shop name and the brand-prefixed item name. */
 export function defaultLabelLines(
@@ -69,24 +81,34 @@ export function defaultLabelLines(
 export async function seedLabels(
   lines: readonly { item_id: number; qty: number; line1?: string | null; line2?: string | null }[],
   source: string,
+  live: () => boolean = takeUiLease(),
 ): Promise<void> {
+  if (!live()) return;
+  if (useLabelBatch.getState().blockedOperation) {
+    toast.warning("Review and clear the interrupted label batch before adding more labels.");
+    return;
+  }
   const startHash = window.location.hash;
   try {
     const [shopName, brands] = await Promise.all([loadString(getSetting, "shop_name").catch(() => ""), listBrands()]);
+    if (!live()) return;
     const skipped: string[] = [];
     const loadItem = async (id: number): Promise<(Item & { barcode: string; displayName: string }) | null> => {
       let name = `Item #${id}`;
       try {
         const item = await getItem(id);
+        if (!live()) return null;
         if (!item) throw new Error("item not found");
         name = formatItemName(item, brands);
         let barcode = item.barcode;
         if (!barcode) {
           barcode = await previewNextBarcode(item.brand_id ?? null, item.name);
+          if (!live()) return null;
           await updateItem(id, { barcode });
         }
         return { ...item, barcode, displayName: name };
       } catch (e) {
+        if (!live()) return null;
         console.warn(`[seedLabels] skipped ${name}:`, e);
         skipped.push(name);
         return null;
@@ -96,6 +118,7 @@ export async function seedLabels(
     const items = new Map<number, Awaited<ReturnType<typeof loadItem>>>();
     const groups: BatchGroup[] = [];
     for (const line of lines) {
+      if (!live()) return;
       if (!items.has(line.item_id)) items.set(line.item_id, await loadItem(line.item_id));
       const item = items.get(line.item_id);
       if (!item) continue;
@@ -108,7 +131,7 @@ export async function seedLabels(
     }
 
     // The user moved on while barcodes were made: don't pull them to the labels page.
-    if (window.location.hash !== startHash) return;
+    if (!live() || window.location.hash !== startHash || useLabelBatch.getState().blockedOperation) return;
     const note = skipped.length > 0
       ? ` · ${skipped.length} item${plural(skipped.length)} skipped: ${skipped.join(", ")}`
       : "";
@@ -123,6 +146,6 @@ export async function seedLabels(
     if (note) toast.warning(message);
     else toast.success(message);
   } catch (e) {
-    toast.error(`Couldn't prepare labels: ${extractError(e)}`);
+    if (live()) toast.error(`Couldn't prepare labels: ${extractError(e)}`);
   }
 }

@@ -20,6 +20,7 @@ export function MasterHealthPage() {
   useShortcut({ key: "F5", scope: "page", description: "Run health check", onMatch: runCheck });
 
   const data = health.data;
+  const ops = data?.ops;
   const overallVariant = data?.overall === "ok" ? "success" : data?.overall === "warn" ? "warning" : "danger";
   const overallLabel = data?.overall === "ok" ? "Healthy" : data?.overall === "warn" ? "Attention needed" : "Action required";
   // The backend reports "unknown" when a probe cannot read the value; show that as a state, not a raw token.
@@ -63,11 +64,17 @@ export function MasterHealthPage() {
           )}
 
           <div className="grid gap-3 lg:grid-cols-2">
-            <HealthSection title="Operations" className="lg:col-span-2">
-              <Row k="Day close" v={formatAgeHours(data.ops.day_close_age_hours)} href={routes.newDayClose()} fix="Close day" />
-              <Row k="Low stock" v={`${data.ops.low_stock_count} items`} href={`${routes.items}?stock=reorder`} fix="Items" />
-              <Row k="Pending sales" v={String(data.ops.pending_sales)} />
-            </HealthSection>
+            {ops && (ops.day_close_age_hours != null || ops.low_stock_count != null || ops.pending_sales != null) ? (
+              <HealthSection title="Operations" className="lg:col-span-2">
+                {ops.day_close_age_hours != null ? (
+                  <Row k="Day close" v={formatAgeHours(ops.day_close_age_hours)} href={routes.newDayClose()} fix="Close day" />
+                ) : null}
+                {ops.low_stock_count != null ? (
+                  <Row k="Low stock" v={`${ops.low_stock_count} items`} href={`${routes.items}?stock=reorder`} fix="Items" />
+                ) : null}
+                {ops.pending_sales != null ? <Row k="Pending sales" v={String(ops.pending_sales)} /> : null}
+              </HealthSection>
+            ) : null}
 
             <HealthSection title="Application">
               <Row k="Version" v={data.app.version} />

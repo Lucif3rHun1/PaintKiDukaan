@@ -77,6 +77,7 @@ pub fn create_fbill(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, SaleErr
     let date = sale.date.unwrap_or_else(today);
 
     let id = db.with_conn_immediate(|c| -> Result<i64, SaleError> {
+        validate_sale_units(c, SaleUnitLines::New(&sale.lines))?;
         let id: i64 = c.query_row(
             "INSERT INTO sales
                 (no,customer_id,date,status,subtotal,bill_discount,total,
@@ -137,17 +138,25 @@ pub fn create_fbill(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, SaleErr
 /// new sale with `kind = 'fbill'`, copying customer, lines, totals, and
 /// payments. The source sale is left untouched — no stock reversal.
 pub fn convert_to_fbill(db: &Db, user_id: i64, source_id: i64) -> Result<i64, SaleError> {
-    let no =
-        sequences::mint_next_sale_no(db, sequences::Kind::SaleFbk).map_err(SaleError::Other)?;
-    let date = today();
+    convert_to_fbill_scoped(db, user_id, source_id, false)
+}
 
+fn convert_to_fbill_scoped(
+    db: &Db,
+    user_id: i64,
+    source_id: i64,
+    today_only: bool,
+) -> Result<i64, SaleError> {
     let id = db.with_conn_immediate(|c| -> Result<i64, SaleError> {
+        let date = today();
+        let allowed_day = today_only.then_some(date.as_str());
         // Load source sale
         let (customer_id, subtotal, bill_discount, total, paid_amount, status, payment_json) = c
             .query_row(
                 "SELECT customer_id, subtotal, bill_discount, total, paid_amount, \
-                 status, payment_modes_json FROM sales WHERE id = ?1",
-                params![source_id],
+                 status, payment_modes_json FROM sales WHERE id = ?1
+                    AND (?2 IS NULL OR date = ?2)",
+                params![source_id, allowed_day],
                 |r| {
                     Ok((
                         r.get::<_, Option<i64>>(0)?,
@@ -175,6 +184,8 @@ pub fn convert_to_fbill(db: &Db, user_id: i64, source_id: i64) -> Result<i64, Sa
             )));
         }
 
+        let no = sequences::mint_next_sale_no_with_conn(c, sequences::Kind::SaleFbk)
+            .map_err(SaleError::Other)?;
         // Create new fbill — copy all financials, no stock effect, no expiry.
         // converted_from_id links the copy back to its source (the only other
         // reader, quotation.rs, looks up quotation ids, never final/fbill ones).
@@ -200,7 +211,7 @@ pub fn convert_to_fbill(db: &Db, user_id: i64, source_id: i64) -> Result<i64, Sa
             |r| r.get(0),
         )?;
 
-        // Copy line items from source
+        // Copy recorded unit codes unchanged; an FBill never moves stock.
         c.execute(
             "INSERT INTO sale_items
                 (sale_id, kind, item_id, formula_id, display_name, qty, price,
@@ -237,6 +248,6 @@ pub fn cmd_convert_to_fbill(state: tauri::State<'_, AppState>, source_id: i64) -
         .session
         .lock()
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
-    let user_id = session.as_ref().ok_or(AppError::NotUnlocked)?.id;
-    convert_to_fbill(db, user_id, source_id).map_err(AppError::from)
+    let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
+    convert_to_fbill_scoped(db, user.id, source_id, user.role != "owner").map_err(AppError::from)
 }

@@ -15,6 +15,7 @@ import type { Draft } from "../domain/types";
 import { popModalScope, pushModalScope, useShortcut } from "../lib/shortcuts";
 import { toTitleCase } from "../lib/format/titleCase";
 import { routes } from "../lib/routes";
+import { resolveNewAction, runNewOpener, type NewAction } from "../lib/shortcuts/newActions";
 import { AlertBell } from "./components/AlertBell";
 import { roleCanAccessShellTarget } from "./access";
 import type { Role } from "../lib/security/state";
@@ -119,7 +120,6 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
   const role = user?.role ?? "stocker";
   const isOwner = role === "owner";
   const isStocker = role === "stocker";
-  const canSell = roleCanAccessShellTarget(role, "sales");
   // ponytail: isOwner/isStocker only kept where fine-grained checks are still needed
   // (backup badge, AlertBell, desktop/mobile header visibility).
   const shopNameQuery = useQuery({
@@ -150,7 +150,14 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
     .filter((entry): entry is NavEntry & { alt: string } => entry.alt !== undefined)
     .sort((a, b) => ALT_ORDER.indexOf(a.alt) - ALT_ORDER.indexOf(b.alt));
 
-  useShortcut({ key: "n", ctrl: true, description: "New sale", onMatch: () => canSell && onNavigate(routes.newSale) });
+  const newAction = resolveNewAction(route, role);
+  const runNewAction = (action: NewAction | null) => {
+    if (!action) return;
+    if (action.href) onNavigate(action.href);
+    else if (action.opener) runNewOpener(action.opener);
+  };
+  const pageOwnsNewButton = newAction?.ownsButton && "view" in route && route.view === "list";
+  useShortcut({ key: "n", ctrl: true, description: newAction?.label ?? "New", onMatch: () => runNewAction(newAction) });
   useGlobalShortcuts({ onHelp: () => setShowShortcuts((v) => !v) });
 
   const shortcutGroups: ShortcutGroup[] = [
@@ -161,7 +168,7 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
     {
       title: "Global Actions",
       items: [
-        ...(canSell ? [{ key: "N", ctrl: true, label: "New sale" }] : []),
+        ...(newAction ? [{ key: "N", ctrl: true, label: newAction.label }] : []),
         { key: "S", ctrl: true, label: "Save" },
         { key: "Esc", label: "Close / Cancel" },
         { key: "?", shift: true, label: "Toggle this cheatsheet" },
@@ -237,10 +244,10 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            {/* The sales list has its own New sale (F6) as its one filled button; Ctrl+N still works. */}
-            {canSell && !(route.tab === "sales" && route.view === "list") ? (
-              <Button type="button" variant="primary" size="sm" icon={Plus} shortcut="Ctrl+N" onClick={() => onNavigate(routes.newSale)}>
-                New sale
+            {/* A list that owns its filled New button (F6) hides this copy; Ctrl+N still works. */}
+            {newAction && !pageOwnsNewButton ? (
+              <Button type="button" variant="primary" size="sm" icon={Plus} shortcut="Ctrl+N" onClick={() => runNewAction(newAction)}>
+                {newAction.label}
               </Button>
             ) : null}
             {!isStocker ? <AlertBell currentRole={user?.role} /> : null}

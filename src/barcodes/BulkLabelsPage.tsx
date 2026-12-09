@@ -10,10 +10,10 @@
  *   - `usePrintConfig.ts` printer/size/layout state + per-tab persistence
  *   - `usePrintBatch.ts`  printing and the print-history ledger
  */
-import { useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Download, Printer, RotateCcw, X } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
-import { listBrands } from "../domain/items/api";
+import { getItem, listBrands } from "../domain/items/api";
 import type { Item, LabelPrintRecord } from "../domain/types";
 import { BarcodeThumb } from "../components/ui/BarcodeThumb";
 import { formatItemName } from "../domain/items/display";
@@ -26,6 +26,7 @@ import { useFocusShortcut } from "../lib/shortcuts/useFocusShortcut";
 import { formatDateTime } from "../lib/date";
 import { routes } from "../lib/routes";
 import { toast } from "../lib/feedback/toast";
+import { useCommitIdleCheckpoint, useIdleCheckpoint } from "../lib/security/useIdleCheckpoint";
 import { getSetting, loadString } from "../lib/settings";
 import { generateSimpleSequence, type SequenceType } from "./sequence";
 import {
@@ -45,11 +46,13 @@ import { defaultLabelLines, seedLabels, useLabelBatch } from "./seed";
 import { usePrintBatch } from "./usePrintBatch";
 
 export function BulkLabelsPage() {
-  const [activeTab, setActiveTab] = useState<ComposeTab>("items");
+  const resume = useIdleCheckpoint("labels", routes.labels);
+  const memory = resume?.fields;
+  const [activeTab, setActiveTab] = useState<ComposeTab>(memory?.activeTab ?? "items");
 
-  const config = usePrintConfig(activeTab);
+  const config = usePrintConfig(activeTab, memory?.layouts);
   const { rollW, rollH, cols, tsplConfig, labelCapacity } = config;
-  const { groups, sources, printed, unsaved, add, setCopies, remove, clear } = useLabelBatch();
+  const { groups, sources, printed, unsaved, blockedOperation, add, setCopies, remove, clear } = useLabelBatch();
   const printing = usePrintBatch({
     printer: config.printer,
     sizeChoice: config.sizeChoice,
@@ -63,22 +66,59 @@ export function BulkLabelsPage() {
   const labels = useMemo(() => expandBatch(groups), [groups]);
 
   // ── Item compose state ─────────────────────────────────────────────────────
-  const [selectedItem, setSelectedItem] = useState<Item | null>(null);
-  const [count, setCount] = useState<number>(1);
-  const [line1, setLine1] = useState("");
-  const [line2, setLine2] = useState("");
-  const [skuOverride, setSkuOverride] = useState("");
+  const [pickedItem, setPickedItem] = useState<Item | null>(null);
+  const retainedId = pickedItem ? null : memory?.selectedItemId ?? null;
+  const retainedItem = useQuery({
+    queryKey: ["idle-resumed-item", retainedId],
+    queryFn: () => getItem(retainedId!),
+    enabled: retainedId !== null,
+  });
+  const selectedItem = pickedItem ?? (
+    !retainedItem.isError && retainedItem.data?.id === retainedId && retainedItem.data.is_active ? retainedItem.data : null
+  );
+  const [count, setCount] = useState(memory?.count ?? 1);
+  const [line1, setLine1] = useState(memory?.line1 ?? "");
+  const [line2, setLine2] = useState(memory?.line2 ?? "");
+  const [skuOverride, setSkuOverride] = useState(memory?.skuOverride ?? "");
   const copiesRef = useRef<HTMLInputElement>(null);
 
   // ── Custom compose state ───────────────────────────────────────────────────
-  const [customMode, setCustomMode] = useState<"freetext" | "sequence">("freetext");
-  const [customText, setCustomText] = useState("");
-  const [customCount, setCustomCount] = useState(1);
-  const [seqType, setSeqType] = useState<SequenceType>("numeric");
-  const [seqPrefix, setSeqPrefix] = useState("");
-  const [seqSuffix, setSeqSuffix] = useState("");
-  const [seqStart, setSeqStart] = useState(1);
-  const [seqCount, setSeqCount] = useState(10);
+  const [customMode, setCustomMode] = useState<"freetext" | "sequence">(memory?.customMode ?? "freetext");
+  const [customText, setCustomText] = useState(memory?.customText ?? "");
+  const [customCount, setCustomCount] = useState(memory?.customCount ?? 1);
+  const [seqType, setSeqType] = useState<SequenceType>(memory?.seqType ?? "numeric");
+  const [seqPrefix, setSeqPrefix] = useState(memory?.seqPrefix ?? "");
+  const [seqSuffix, setSeqSuffix] = useState(memory?.seqSuffix ?? "");
+  const [seqStart, setSeqStart] = useState(memory?.seqStart ?? 1);
+  const [seqCount, setSeqCount] = useState(memory?.seqCount ?? 10);
+
+  useLayoutEffect(() => {
+    if (memory) {
+      useLabelBatch.setState({
+        groups: memory.groups, printed: memory.printed, blockedOperation: memory.operation, sources: [], unsaved: [],
+      });
+    }
+  }, [memory]);
+
+  useCommitIdleCheckpoint("labels", routes.labels, resume, () => {
+    const batch = useLabelBatch.getState();
+    const operation = printing.operation.current ?? batch.blockedOperation;
+    const layouts = config.captureLayouts();
+    const selectedItemId = pickedItem?.id ?? retainedId;
+    const dirty = selectedItemId !== null || count !== 1 || line1 !== "" || line2 !== "" || skuOverride !== ""
+      || activeTab !== "items" || customMode !== "freetext" || customText !== "" || customCount !== 1
+      || seqType !== "numeric" || seqPrefix !== "" || seqSuffix !== "" || seqStart !== 1 || seqCount !== 10;
+    if (!dirty && batch.groups.length === 0 && !operation && Object.keys(layouts).length === 0) return null;
+    return {
+      activeTab, selectedItemId, count, line1, line2, skuOverride, customMode, customText, customCount,
+      seqType, seqPrefix, seqSuffix, seqStart, seqCount, layouts, operation, interruptedWrite: operation !== null,
+      printed: batch.printed,
+      groups: batch.groups.map(({ id, itemId, itemName, copies, labels }) => ({
+        id, itemId, itemName, copies,
+        labels: labels.map(({ barcode, sku, line1, line2, line3 }) => ({ barcode, sku, line1, line2, line3 })),
+      })),
+    };
+  });
 
   const brandsQuery = useQuery({
     queryKey: ["bulk-labels-brands"],
@@ -99,7 +139,7 @@ export function BulkLabelsPage() {
   /** Committing an item fills its label text once; later edits to the lines stick. */
   function commitItem(item: Item) {
     const text = defaultLabelLines(item, shopName, brands);
-    setSelectedItem(item);
+    setPickedItem(item);
     setLine1(text.line1);
     setLine2(text.line2);
     setSkuOverride(item.sku_code);
@@ -109,6 +149,7 @@ export function BulkLabelsPage() {
 
   // ── Add actions ────────────────────────────────────────────────────────────
   function queue(group: BatchGroup) {
+    if (useLabelBatch.getState().blockedOperation) return;
     add([group]);
     const n = labelCount([group]);
     toast.success(`Added ${n} label${plural(n)} to the batch.`);
@@ -204,17 +245,25 @@ export function BulkLabelsPage() {
         actions={
           <>
             <Button type="button" size="sm" variant="outline" icon={Download}
-              onClick={() => void printing.handleDownload()} disabled={total === 0 || busy}>
+              onClick={() => void printing.handleDownload()} disabled={total === 0 || busy || !!blockedOperation}>
               Download PDF
             </Button>
             <Button type="button" size="sm" icon={Printer} shortcut="F9" loading={busy}
-              onClick={() => void printing.handlePrint()} disabled={total === 0 || busy}>
+              onClick={() => void printing.handlePrint()} disabled={total === 0 || busy || !!blockedOperation}>
               {printed ? "Reprint" : "Print"} {total} label{plural(total)}
             </Button>
           </>
         }
       />
 
+      {blockedOperation && (
+        <Alert variant="warning" title="Check the interrupted label batch">
+          {blockedOperation === "print" ? "Some labels may already have reached the printer."
+            : blockedOperation === "download" ? "A PDF may already have downloaded."
+            : "Labels may already have printed or downloaded. Some history rows may have saved."}
+          {" "}Check the output and print history, then clear this batch. It cannot be sent or retried again.
+        </Alert>
+      )}
       {printing.printError && (
         <Alert variant="destructive" role="alert">
           <div className="flex items-center justify-between gap-3">
@@ -227,7 +276,7 @@ export function BulkLabelsPage() {
         <Alert variant="warning" role="status">
           <div className="flex items-center justify-between gap-3">
             <span>Printed, but history not saved.</span>
-            <Button type="button" size="xs" variant="outline" onClick={() => void printing.retrySave()} disabled={busy}>
+            <Button type="button" size="xs" variant="outline" onClick={() => void printing.retrySave()} disabled={busy || !!blockedOperation}>
               Retry save
             </Button>
           </div>
@@ -261,6 +310,11 @@ export function BulkLabelsPage() {
                 <ItemPicker brands={brands} onCommit={commitItem} queuedCounts={queuedCounts} />
                 {selectedItem && (
                   <p className="text-xs text-muted-foreground">Selected: {formatItemName(selectedItem, brands)}</p>
+                )}
+                {retainedId !== null && !selectedItem && (
+                  <p role="status" className="text-xs text-muted-foreground">
+                    {retainedItem.isPending ? `Checking item #${retainedId}…` : `Item #${retainedId} unavailable. Pick another item.`}
+                  </p>
                 )}
               </div>
 
@@ -427,20 +481,20 @@ export function BulkLabelsPage() {
           {/* Add to batch */}
           {activeTab === "items" && (
             <Button type="button" variant="default" onClick={addToList}
-              disabled={!selectedItem?.barcode} shortcut="F6" className="w-full">
+              disabled={!selectedItem?.barcode || !!blockedOperation} shortcut="F6" className="w-full">
               + Add {Math.max(1, count)} label{plural(Math.max(1, count))} to batch
             </Button>
           )}
           {activeTab === "custom" && customMode === "freetext" && (
             <Button type="button" variant="default"
               onClick={() => { const g = freeTextGroup(customText, customCount); if (g) queue(g); }}
-              disabled={!customText.trim() || customOverflows} className="w-full">
+              disabled={!customText.trim() || customOverflows || !!blockedOperation} className="w-full">
               + Add {Math.max(1, customCount)} custom label{plural(Math.max(1, customCount))} to batch
             </Button>
           )}
           {activeTab === "custom" && customMode === "sequence" && (
             <Button type="button" variant="default" onClick={addCustomSequence}
-              disabled={seqCount < 1} className="w-full">
+              disabled={seqCount < 1 || !!blockedOperation} className="w-full">
               + Add {Math.max(1, seqCount)} sequence label{plural(Math.max(1, seqCount))} to batch
             </Button>
           )}
@@ -459,7 +513,7 @@ export function BulkLabelsPage() {
                   </span>
                 </h3>
               </div>
-              {groups.length > 0 && (
+              {(groups.length > 0 || blockedOperation) && (
                 <Button type="button" size="sm" variant="secondary" onClick={clear}>
                   Clear all
                 </Button>
@@ -501,7 +555,7 @@ export function BulkLabelsPage() {
                           ) : g.itemName}
                         </td>
                         <td className="py-1.5">
-                          <input type="number" min={1} max={500} value={g.copies} aria-label={`Copies of ${g.itemName}`}
+                          <input type="number" min={1} max={500} value={g.copies} aria-label={`Copies of ${g.itemName}`} disabled={!!blockedOperation}
                             onChange={(e) => { const n = Math.floor(Number(e.target.value)); if (n >= 1) setCopies(g.id, n); }}
                             className="input h-8 w-20" />
                         </td>
@@ -510,7 +564,7 @@ export function BulkLabelsPage() {
                         </td>
                         <td className="py-1.5 pr-1.5 text-right">
                           <Button type="button" size="icon-xs" variant="ghost" icon={X}
-                            aria-label={`Remove ${g.itemName}`} onClick={() => remove(g.id)} />
+                            aria-label={`Remove ${g.itemName}`} disabled={!!blockedOperation} onClick={() => remove(g.id)} />
                         </td>
                       </tr>
                     ))}
@@ -570,7 +624,7 @@ export function BulkLabelsPage() {
                             }}>
                             Load config
                           </Button>
-                          <Button type="button" size="sm" variant="outline" icon={RotateCcw} disabled={busy}
+                          <Button type="button" size="sm" variant="outline" icon={RotateCcw} disabled={busy || !!blockedOperation}
                             onClick={() => {
                               loadRecordConfig(row);
                               void seedLabels(

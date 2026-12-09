@@ -3,6 +3,7 @@ import { X } from "lucide-react";
 import { Badge, Button, MoneyInput } from "../../components/ui";
 import type { PaymentMode, PaymentSplit } from "../types";
 import { getPref, setPref } from "../../lib/storage";
+import type { MoneyInputProps } from "../../components/ui/MoneyInput";
 
 interface Props {
   total: number;
@@ -17,6 +18,8 @@ interface Props {
   balanceTenderAvailable?: boolean;
   /** Where the last-used mode is remembered; returns keep their own. */
   prefKey?: string;
+  moneySlot?: (mode: PaymentMode) => MoneyInputProps["raw"];
+  preserveInitialSplits?: boolean;
 }
 
 type QuickPaymentMode = Exclude<PaymentMode, "balance">;
@@ -52,7 +55,7 @@ export function paymentModeLabel(modes: string): string {
     .join(", ");
 }
 
-export function SplitPayment({ total, splits, onChange, balanceTenderAvailable, prefKey = "sale:lastPaymentMode" }: Props) {
+export function SplitPayment({ total, splits, onChange, balanceTenderAvailable, prefKey = "sale:lastPaymentMode", moneySlot, preserveInitialSplits }: Props) {
   const rootRef = useRef<HTMLDivElement>(null);
   const pendingFocusIndex = useRef<number | null>(null);
   const initializedDefaultSplit = useRef(false);
@@ -61,7 +64,7 @@ export function SplitPayment({ total, splits, onChange, balanceTenderAvailable, 
   useEffect(() => {
     if (!initializedDefaultSplit.current) {
       initializedDefaultSplit.current = true;
-      if (total > 0 && splits.length === 0) {
+      if (!preserveInitialSplits && total > 0 && splits.length === 0) {
         const savedMode = getPref<QuickPaymentMode>(prefKey, "cash");
         onChange([{ mode: savedMode, amount: total }]);
       }
@@ -75,7 +78,7 @@ export function SplitPayment({ total, splits, onChange, balanceTenderAvailable, 
       onChange([{ ...splits[0], amount: total }]);
     }
     prevTotal.current = total;
-  }, [onChange, prefKey, splits, total]);
+  }, [onChange, prefKey, preserveInitialSplits, splits, total]);
 
   useEffect(() => {
     const index = pendingFocusIndex.current;
@@ -133,6 +136,7 @@ export function SplitPayment({ total, splits, onChange, balanceTenderAvailable, 
   }
 
   function removeSplit(index: number) {
+    moneySlot?.(splits[index].mode)?.onChange(undefined);
     const remaining = splits.filter((_, i) => i !== index);
     if (remaining.length === 1 && total > 0) {
       remaining[0] = { ...remaining[0], amount: total };
@@ -187,6 +191,8 @@ export function SplitPayment({ total, splits, onChange, balanceTenderAvailable, 
           </Badge>
           <div data-payment-amount>
             <MoneyInput
+              ariaLabel={`${PAYMENT_MODE_LABELS[split.mode]} amount`}
+              raw={moneySlot?.(split.mode)}
               value={split.amount}
               onChange={(amount) => handleChange(index, { amount })}
               min={0}

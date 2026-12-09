@@ -34,6 +34,7 @@ import { routes } from "../../lib/routes";
 import { useShortcut } from "../../lib/shortcuts";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
 import type { Role } from "../../lib/security/state";
+import { useIdleCheckpoint } from "../../lib/security/useIdleCheckpoint";
 import { deactivateFormula, getFormula, listFormulaSalesPaged, reactivateFormula, type FormulaSaleRow } from "./api";
 import { FormulaForm } from "./FormulaForm";
 
@@ -88,8 +89,8 @@ const SALES_COLUMNS: ColumnDef<FormulaSaleRow>[] = [
 export function FormulaDetailsPage({ id, role }: { id: number; role: Role }) {
   const qc = useQueryClient();
   const isOwner = role === "owner";
-  const seesSales = role !== "stocker";
-  const [editing, setEditing] = useState(false);
+  const resume = useIdleCheckpoint("formula", routes.formula(id));
+  const [editing, setEditing] = useState(isOwner && resume !== null);
   // The edit form has no restorable draft: close guard is Discard + Cancel only.
   const editGuard = useUnsavedCloseGuard();
   const closeEditing = () => {
@@ -101,7 +102,7 @@ export function FormulaDetailsPage({ id, role }: { id: number; role: Role }) {
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
 
-  const formulaQ = useQuery({ queryKey: ["formula", id], queryFn: () => getFormula(id) });
+  const formulaQ = useQuery({ queryKey: ["formula", id, role], queryFn: () => getFormula(id) });
   const filters = useMemo(
     () => ({ formula_id: id, from_date: fromDate || undefined, to_date: toDate || undefined }),
     [id, fromDate, toDate],
@@ -111,11 +112,11 @@ export function FormulaDetailsPage({ id, role }: { id: number; role: Role }) {
     pageSize: 50,
     initialSort: { field: "sold_at", dir: "desc" },
     filters,
-    enabled: seesSales,
+    enabled: isOwner,
     clientFn: listFormulaSalesPaged,
   });
 
-  const formula = formulaQ.data;
+  const formula = formulaQ.data?.id === id ? formulaQ.data : undefined;
   const back = { label: "Formulas", href: withLastQuery(routes.formulas) };
   const canEdit = isOwner && !!formula?.is_active;
 
@@ -127,7 +128,7 @@ export function FormulaDetailsPage({ id, role }: { id: number; role: Role }) {
     description: "Refresh",
     onMatch: () => {
       void formulaQ.refetch();
-      if (seesSales) void sales.refetch();
+      if (isOwner) void sales.refetch();
     },
   });
 
@@ -157,7 +158,7 @@ export function FormulaDetailsPage({ id, role }: { id: number; role: Role }) {
       <div className="flex min-h-0 flex-1 flex-col gap-3">
         <PageHeader back={back} title="Formula" />
         <Skeleton variant="card" className="h-16" />
-        <Skeleton variant="card" className="h-64" />
+        {isOwner ? <Skeleton variant="card" className="h-64" /> : null}
       </div>
     );
   }
@@ -189,10 +190,14 @@ export function FormulaDetailsPage({ id, role }: { id: number; role: Role }) {
   const details: [string, React.ReactNode][] = [
     ["Price", <Money key="p" paise={formula.retail_price_paise} />],
     ["Base", base],
-    ["Sales", formula.sales_count],
-    ["Last sold", formula.last_sold_at != null ? formatDateForDisplay(formula.last_sold_at) : "Never"],
-    ["Created", formatDateForDisplay(formula.created_at)],
   ];
+  if (isOwner) {
+    details.push(
+      ["Sales", formula.sales_count],
+      ["Last sold", formula.last_sold_at != null ? formatDateForDisplay(formula.last_sold_at) : "Never"],
+    );
+  }
+  details.push(["Created", formatDateForDisplay(formula.created_at)]);
   const hasDates = !!(fromDate || toDate);
 
   return (
@@ -240,7 +245,7 @@ export function FormulaDetailsPage({ id, role }: { id: number; role: Role }) {
         </dl>
       </section>
 
-      {seesSales ? (
+      {isOwner ? (
         <section aria-label="Sales" className="flex min-h-[20rem] flex-1 flex-col gap-2">
           <DataList
             source={sales}
@@ -272,22 +277,20 @@ export function FormulaDetailsPage({ id, role }: { id: number; role: Role }) {
             }
           />
         </section>
-      ) : (
-        <p className="text-sm text-muted-foreground">Sales history is visible to cashier and owner.</p>
-      )}
+      ) : null}
 
-      <InlineDialog open={editing} onClose={requestCloseEditing} title={`Edit ${formula.id_code}`} size="md">
-        {editing ? (
-          <div onChange={editGuard.markDirty}>
+      <InlineDialog open={editing && canEdit} onClose={requestCloseEditing} title={`Edit ${formula.id_code}`} size="md">
+        {editing && canEdit ? (
           <FormulaForm
+            key={id}
             initial={formula}
+            onDirty={editGuard.markDirty}
             onCancel={requestCloseEditing}
             onSaved={() => {
               closeEditing();
               void invalidateFormulaViews(qc);
             }}
           />
-          </div>
         ) : null}
       </InlineDialog>
 

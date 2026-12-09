@@ -4,32 +4,16 @@ import { AlertCircle, KeyRound, Timer } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
 
-import type { PinRole } from "../../domain/types";
 import { isAppError } from "../../domain/types";
 import { extractError } from "../../lib/extractError";
+import type { AuthSessionResponse } from "../../lib/types";
 import { type UnlockInput, unlockSchema } from "./pin";
-import { type Role, type Session, type User, useSecurity } from "./state";
+import { takeUiLease, useSecurity } from "./state";
+import { clearIdleCheckpoint, isStaffResumeAvailable } from "./idleCheckpoint";
 import { loginUser, unlock } from "./ipc";
 import { Alert, Button } from "../../components/ui";
 
-interface UnlockResponse {
-  user?: { id?: number; name?: string; role?: Role } | null;
-  user_id?: number;
-  user_name?: string;
-  role?: Role;
-  locked?: boolean;
-  pin_role?: PinRole;
-  wipe_triggered?: boolean;
-}
-
-function normalizeSession(result: UnlockResponse): Session {
-  const role: Role = result.user?.role ?? result.role ?? "stocker";
-  const name = result.user?.name ?? result.user_name ?? "Owner";
-  const id = result.user?.id ?? result.user_id ?? 0;
-  const user: User | null = result.user === null ? null : { id, name, role };
-  const pinRole: PinRole = result.pin_role ?? "real";
-  return { user, locked: result.locked ?? false, pinRole };
-}
+const pinClass = "h-14 w-full rounded-md border border-input bg-surface-sunken px-4 text-center text-2xl font-semibold tracking-[0.5em] text-foreground outline-none transition-[color,background-color,border-color,box-shadow] duration-fast ease-standard placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
 
 function formatTimeRemaining(untilSeconds: number): string {
   const now = Math.floor(Date.now() / 1000);
@@ -47,15 +31,18 @@ export function LockScreen() {
   const [lockedUntil, setLockedUntil] = useState<number | null>(null);
   const [isWiped, setIsWiped] = useState(false);
   const setPhase = useSecurity((state) => state.setPhase);
-  const lastUser = useSecurity((state) => state.session?.user);
   const loginUsers = useSecurity((state) => state.loginUsers);
   const [selectedUserId, setSelectedUserId] = useState<number | null>(null);
+  const [staffAvailable, setStaffAvailable] = useState(isStaffResumeAvailable);
+  const [resumeStaff, setResumeStaff] = useState(staffAvailable);
+  const [staffPin, setStaffPin] = useState("");
 
   const {
     register,
     control,
     formState: { errors, isSubmitting },
     handleSubmit,
+    reset,
   } = useForm<UnlockInput>({
     resolver: zodResolver(unlockSchema),
     mode: "onChange",
@@ -63,8 +50,9 @@ export function LockScreen() {
   });
 
   const pin = useWatch({ control, name: "pin" });
-  const canSubmit = unlockSchema.safeParse({ pin }).success && !lockedUntil;
-  const selectedUser = loginUsers.find((user) => user.id === selectedUserId) ?? loginUsers[0] ?? lastUser ?? null;
+  const canSubmit = unlockSchema.safeParse({ pin }).success && !lockedUntil
+    && (!resumeStaff || unlockSchema.safeParse({ pin: staffPin }).success);
+  const selectedUser = loginUsers.find((user) => user.id === selectedUserId) ?? loginUsers[0] ?? null;
 
   const timeDisplay = useMemo(() => {
     if (!lockedUntil) return null;
@@ -90,19 +78,37 @@ export function LockScreen() {
   }, [loginUsers, selectedUserId]);
 
   async function onSubmit(input: UnlockInput) {
+    if (!canSubmit) return;
+    const live = takeUiLease();
     setBackendError(null);
     try {
-      const response = selectedUser && selectedUser.role !== "owner"
-        ? await loginUser(selectedUser.name, input.pin)
-        : await unlock(input);
-      const session = normalizeSession(response);
-      const security = useSecurity.getState();
-      security.setSession(session);
-      security.setPhase("unlocked");
+      let response: AuthSessionResponse;
+      let proof: string | undefined;
+      if (!staffAvailable && selectedUser && selectedUser.role !== "owner") {
+        response = await loginUser(selectedUser.name, input.pin);
+      } else {
+        const reply = await unlock(resumeStaff ? { pin: input.pin, staff_pin: staffPin } : input);
+        response = reply;
+        proof = reply.resume_from_generation;
+      }
+      if (!live()) return;
+      if (!useSecurity.getState().acceptUnlock(response, proof)) {
+        const retryStaff = response.user != null && response.user.role !== "owner";
+        reset();
+        setStaffPin("");
+        setStaffAvailable(retryStaff);
+        setResumeStaff(retryStaff);
+        setBackendError("The app locked during sign-in. Enter your PIN again.");
+        return;
+      }
       setFailedAttempts(0);
       setLockedUntil(null);
     } catch (error) {
+      if (!live()) return;
+      reset();
+      setStaffPin("");
       if (isAppError(error) && error.code === "wiped") {
+        clearIdleCheckpoint();
         setIsWiped(true);
         setBackendError(null);
         return;
@@ -170,7 +176,12 @@ export function LockScreen() {
 
           {/* Welcome */}
           <div>
-            {selectedUser ? (
+            {resumeStaff ? (
+              <>
+                <h2 className="text-2xl font-semibold tracking-tight text-foreground">Resume staff session</h2>
+                <p className="mt-1.5 text-sm text-muted-foreground">Enter the shop PIN and your staff PIN.</p>
+              </>
+            ) : selectedUser && !staffAvailable ? (
               <>
                 <h2 className="text-2xl font-semibold tracking-tight text-foreground">
                   Welcome back, {selectedUser.name}
@@ -208,7 +219,7 @@ export function LockScreen() {
             </div>
           ) : null}
 
-          {loginUsers.length > 1 ? (
+          {!staffAvailable && loginUsers.length > 1 ? (
             <fieldset>
               <legend className="mb-2 text-sm font-medium text-foreground">Account</legend>
               <div className="grid gap-2 sm:grid-cols-2">
@@ -236,13 +247,13 @@ export function LockScreen() {
           {/* PIN input */}
           <div>
             <label className="mb-2 block text-sm font-medium text-foreground" htmlFor="pin">
-              {selectedUser ? `${selectedUser.name} PIN` : "Owner PIN"}
+              {resumeStaff ? "Shop PIN" : selectedUser && !staffAvailable ? `${selectedUser.name} PIN` : "Owner PIN"}
             </label>
             <div className="relative">
               <input
                 id="pin"
-                className="h-14 w-full rounded-md border border-input bg-surface-sunken px-4 text-center text-2xl font-semibold tracking-[0.5em] text-foreground outline-none transition-[color,background-color,border-color,box-shadow] duration-fast ease-standard placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
-                 aria-label="Six digit PIN"
+                className={pinClass}
+                 aria-label={resumeStaff ? "Shop PIN" : "Six digit PIN"}
                  aria-invalid={Boolean(errors.pin)}
                  autoFocus
                  autoComplete="off"
@@ -250,7 +261,7 @@ export function LockScreen() {
                 maxLength={6}
                 placeholder="••••••"
                 type="password"
-                disabled={!!lockedUntil}
+                disabled={!!lockedUntil || isSubmitting}
                 {...register("pin")}
               />
               <KeyRound className="pointer-events-none absolute left-5 top-1/2 h-5 w-5 -translate-y-1/2 text-muted-foreground/60" aria-hidden="true" />
@@ -262,6 +273,24 @@ export function LockScreen() {
               </p>
             ) : null}
           </div>
+
+          {resumeStaff && (
+            <div>
+              <label className="mb-2 block text-sm font-medium text-foreground" htmlFor="staff-pin">Staff PIN</label>
+              <input
+                id="staff-pin"
+                className={pinClass}
+                type="password"
+                inputMode="numeric"
+                autoComplete="off"
+                maxLength={6}
+                placeholder="••••••"
+                disabled={!!lockedUntil || isSubmitting}
+                value={staffPin}
+                onChange={(event) => setStaffPin(event.target.value)}
+              />
+            </div>
+          )}
 
           {/* Attempt counter */}
           <div className="min-h-12 text-sm text-muted-foreground">
@@ -289,11 +318,23 @@ export function LockScreen() {
             {lockedUntil ? "Please wait..." : "Unlock"}
           </Button>
 
+          {staffAvailable && (
+            <Button type="button" variant="outline" className="w-full" disabled={isSubmitting} onClick={() => {
+              reset();
+              setStaffPin("");
+              setBackendError(null);
+              setResumeStaff(!resumeStaff);
+            }}>
+              {resumeStaff ? "Unlock as owner instead" : "Resume staff session instead"}
+            </Button>
+          )}
+
           <Button
             className="w-full"
             variant="ghost"
             size="md"
             type="button"
+            disabled={isSubmitting}
             onClick={() => setPhase("restore-recovery")}
           >
             Forgot PIN? Use recovery password

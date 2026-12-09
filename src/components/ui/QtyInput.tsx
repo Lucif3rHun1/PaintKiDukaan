@@ -6,6 +6,8 @@ export interface QtyInputProps {
   value: number;
   onChange: (n: number) => void;
   step?: number;
+  /** Decimal places allowed (sale-unit quantity_precision). Sets step to 10^-precision and rounds typed input. */
+  precision?: number;
   min?: number;
   max?: number;
   disabled?: boolean;
@@ -16,14 +18,17 @@ export interface QtyInputProps {
 export function QtyInput({
   value,
   onChange,
-  step = 1,
+  step: stepProp,
+  precision,
   min = 0,
   max,
   disabled = false,
   className,
   ariaLabel = "Quantity",
 }: QtyInputProps) {
+  const step = stepProp ?? (precision === undefined ? 1 : 10 ** -precision);
   const ceiling = max ?? Number.POSITIVE_INFINITY;
+  const snap = (n: number) => (precision === undefined ? n : round(n, 10 ** -precision));
   const dec = () => onChange(Math.max(min, round(value - step, step)));
   const inc = () => onChange(Math.min(ceiling, round(value + step, step)));
 
@@ -49,7 +54,7 @@ export function QtyInput({
       </button>
       <input
         type="number"
-        inputMode="decimal"
+        inputMode={precision === 0 ? "numeric" : "decimal"}
         value={Number.isFinite(value) ? value : ""}
         onChange={(event) => {
           const raw = event.target.value;
@@ -59,7 +64,7 @@ export function QtyInput({
           }
           const n = Number(raw);
           if (!Number.isFinite(n)) return;
-          const clamped = Math.min(ceiling, Math.max(min, n));
+          const clamped = Math.min(ceiling, Math.max(min, snap(n)));
           onChange(clamped);
         }}
         onBlur={(event) => {
@@ -67,7 +72,7 @@ export function QtyInput({
           if (!Number.isFinite(n)) {
             onChange(min);
           } else {
-            onChange(Math.min(ceiling, Math.max(min, n)));
+            onChange(Math.min(ceiling, Math.max(min, snap(n))));
           }
         }}
         disabled={disabled}

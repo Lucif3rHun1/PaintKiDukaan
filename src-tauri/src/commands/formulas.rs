@@ -18,6 +18,7 @@ use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQu
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
+use crate::session::require_auth;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Formula {
@@ -33,6 +34,13 @@ pub struct Formula {
     pub created_by_user_id: Option<i64>,
     pub sales_count: i64,
     pub last_sold_at: Option<i64>,
+}
+
+impl Formula {
+    fn redact_history(&mut self) {
+        self.sales_count = 0;
+        self.last_sold_at = None;
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -101,7 +109,9 @@ fn validate_name(s: &str) -> AppResult<()> {
         return Err(AppError::Validation("name is required".into()));
     }
     if s.len() > 120 {
-        return Err(AppError::Validation("name must be 120 chars or fewer".into()));
+        return Err(AppError::Validation(
+            "name must be 120 chars or fewer".into(),
+        ));
     }
     Ok(())
 }
@@ -222,7 +232,10 @@ pub fn list_sales(db: &Db, query: &ListQuery) -> AppResult<ListPage<FormulaSaleR
     };
 
     db.with_raw(|c| {
-        let mut wheres: Vec<String> = vec!["si.formula_id = ?".to_string(), "s.status = 'final'".to_string()];
+        let mut wheres: Vec<String> = vec![
+            "si.formula_id = ?".to_string(),
+            "s.status = 'final'".to_string(),
+        ];
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(formula_id)];
 
         if let Some(q) = query.search.as_ref().filter(|s| !s.is_empty()) {
@@ -240,19 +253,18 @@ pub fn list_sales(db: &Db, query: &ListQuery) -> AppResult<ListPage<FormulaSaleR
         }
 
         let where_refs: Vec<&str> = wheres.iter().map(|s| s.as_str()).collect();
-        let order_by = format!(" ORDER BY {sort_col} {sort_dir}, si.id {sort_dir} LIMIT ? OFFSET ?");
+        let order_by =
+            format!(" ORDER BY {sort_col} {sort_dir}, si.id {sort_dir} LIMIT ? OFFSET ?");
         params.push(Box::new(limit));
         params.push(Box::new(offset));
 
-        let base_select =
-            "SELECT s.id, s.no, s.date, s.status, s.customer_id, c.name, \
+        let base_select = "SELECT s.id, s.no, s.date, s.status, s.customer_id, c.name, \
                     si.qty, si.price, (si.qty * si.price - si.line_discount) AS line_total, \
                     si.line_discount, si.shade_note, s.created_at, si.id \
              FROM sale_items si \
              JOIN sales s ON s.id = si.sale_id \
              LEFT JOIN customers c ON c.id = s.customer_id";
-        let count_select =
-            "SELECT COUNT(*) FROM sale_items si \
+        let count_select = "SELECT COUNT(*) FROM sale_items si \
              JOIN sales s ON s.id = si.sale_id \
              LEFT JOIN customers c ON c.id = s.customer_id";
 
@@ -292,7 +304,9 @@ pub fn list_sales(db: &Db, query: &ListQuery) -> AppResult<ListPage<FormulaSaleR
 pub fn create(db: &Db, user_id: i64, new: NewFormula) -> AppResult<i64> {
     validate_id_code(&new.id_code)?;
     validate_price(new.retail_price_paise)?;
-    if let Some(ref n) = new.name { validate_name(n)?; }
+    if let Some(ref n) = new.name {
+        validate_name(n)?;
+    }
     let id_code = new.id_code.trim().to_string();
     let name = new.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let with_base = new.with_base as i64;
@@ -330,7 +344,9 @@ pub fn create(db: &Db, user_id: i64, new: NewFormula) -> AppResult<i64> {
 
 pub fn update(db: &Db, _user_id: i64, upd: UpdateFormula) -> AppResult<()> {
     validate_price(upd.retail_price_paise)?;
-    if let Some(ref n) = upd.name { validate_name(n)?; }
+    if let Some(ref n) = upd.name {
+        validate_name(n)?;
+    }
     let name = upd.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let with_base = upd.with_base as i64;
     let base_item_id: Option<i64> = if upd.with_base {
@@ -399,24 +415,32 @@ pub fn cmd_list_formulas(
     state: tauri::State<'_, AppState>,
     filter: Option<FormulaFilter>,
 ) -> AppResult<Vec<Formula>> {
-    ipc_auth::authorize_err("cmd_list_formulas", state.inner())?;
+    let user = require_auth("cmd_list_formulas", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    list(db, filter.unwrap_or_default())
+    let mut formulas = list(db, filter.unwrap_or_default())?;
+    if !user.is_owner() {
+        formulas.iter_mut().for_each(Formula::redact_history);
+    }
+    Ok(formulas)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_get_formula(state: tauri::State<'_, AppState>, id: i64) -> AppResult<Option<Formula>> {
-    ipc_auth::authorize_err("cmd_get_formula", state.inner())?;
+    let user = require_auth("cmd_get_formula", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    get_by_id(db, id)
+    let mut formula = get_by_id(db, id)?;
+    if let Some(row) = formula.as_mut().filter(|_| !user.is_owner()) {
+        row.redact_history();
+    }
+    Ok(formula)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -457,7 +481,8 @@ pub fn cmd_update_formula(
     let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
     let formula_id = payload.id;
     update(db, user.id, payload)?;
-    get_by_id(db, formula_id)?.ok_or_else(|| AppError::Internal("formula not found after update".into()))
+    get_by_id(db, formula_id)?
+        .ok_or_else(|| AppError::Internal("formula not found after update".into()))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -487,15 +512,20 @@ pub fn cmd_reactivate_formula(state: tauri::State<'_, AppState>, id: i64) -> App
     reactivate(db, id)
 }
 
-const FORMULAS_SORT_WHITELIST: &[&str] =
-    &["id_code", "name", "is_active", "sales_count", "last_sold_at"];
+const FORMULAS_SORT_WHITELIST: &[&str] = &[
+    "id_code",
+    "name",
+    "is_active",
+    "sales_count",
+    "last_sold_at",
+];
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_list_formulas_paged(
     state: tauri::State<'_, AppState>,
     query: ListQuery,
 ) -> AppResult<ListPage<Formula>> {
-    ipc_auth::authorize_err("cmd_list_formulas_paged", state.inner())?;
+    let user = require_auth("cmd_list_formulas_paged", state.inner())?;
     let guard = state
         .db
         .lock()
@@ -503,8 +533,12 @@ pub fn cmd_list_formulas_paged(
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
-    let sort_field =
-        sanitize_sort(query.sort_field.as_deref(), FORMULAS_SORT_WHITELIST, "id_code");
+    let allowed_sort = if user.is_owner() {
+        FORMULAS_SORT_WHITELIST
+    } else {
+        &["id_code", "name", "is_active"]
+    };
+    let sort_field = sanitize_sort(query.sort_field.as_deref(), allowed_sort, "id_code");
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
 
     db.with_raw(|c| {
@@ -538,7 +572,7 @@ pub fn cmd_list_formulas_paged(
 
         let count_select = "SELECT COUNT(*) FROM formulas f";
 
-        let (rows, total) = paged_query(
+        let (mut rows, total) = paged_query(
             c,
             FORMULA_SELECT,
             count_select,
@@ -547,12 +581,21 @@ pub fn cmd_list_formulas_paged(
             &params,
             row_to_formula,
         )?;
+        if !user.is_owner() {
+            rows.iter_mut().for_each(Formula::redact_history);
+        }
         Ok(ListPage { rows, total })
     })
 }
 
-const FORMULA_SALES_SORT_WHITELIST: &[&str] =
-    &["sale_no", "sale_date", "qty", "price", "line_total", "sold_at"];
+const FORMULA_SALES_SORT_WHITELIST: &[&str] = &[
+    "sale_no",
+    "sale_date",
+    "qty",
+    "price",
+    "line_total",
+    "sold_at",
+];
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_list_formula_sales_paged(
@@ -576,9 +619,7 @@ pub struct FormulaMetrics {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_formula_metrics(
-    state: tauri::State<'_, AppState>,
-) -> AppResult<FormulaMetrics> {
+pub fn cmd_formula_metrics(state: tauri::State<'_, AppState>) -> AppResult<FormulaMetrics> {
     ipc_auth::authorize_err("cmd_formula_metrics", state.inner())?;
     let guard = state
         .db
@@ -586,8 +627,7 @@ pub fn cmd_formula_metrics(
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     db.with_raw(|c| {
-        let total: i64 =
-            c.query_row("SELECT COUNT(*) FROM formulas", [], |r| r.get(0))?;
+        let total: i64 = c.query_row("SELECT COUNT(*) FROM formulas", [], |r| r.get(0))?;
         let active: i64 = c.query_row(
             "SELECT COUNT(*) FROM formulas WHERE is_active = 1",
             [],
@@ -613,7 +653,9 @@ pub fn cmd_formula_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+    use serde_json::{json, Value};
+    use tauri::Manager;
+
     use crate::commands::sales;
     use crate::commands::sales::{CartLine, NewSale, PaymentSplit};
 
@@ -674,6 +716,74 @@ mod tests {
             // with-base formula must name the item whose stock it consumes.
             base_item_id: with_base.then_some(1),
             retail_price_paise: price,
+        }
+    }
+
+    #[test]
+    fn formula_catalog_hides_history_and_history_sort_from_non_owners() {
+        let db = open_db();
+        seed_user(&db, 1, "Owner");
+        let sold = create(&db, 1, new_formula("A1", 100, false)).unwrap();
+        create(&db, 1, new_formula("Z1", 200, false)).unwrap();
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO sales (no, status, user_id, date, created_at)
+                 VALUES ('INV-1', 'final', 1, '2026-06-21', 123);",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO sale_items (sale_id, kind, formula_id, qty, price, unit_type)
+                 VALUES (1, 'formula', ?1, 1, 100, 'pcs')",
+                [sold],
+            )
+            .unwrap();
+        });
+        let state = AppState::default();
+        *state.db.lock().unwrap() = Some(db);
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+        let query = || ListQuery {
+            sort_field: Some("sales_count".into()),
+            sort_dir: Some("desc".into()),
+            ..Default::default()
+        };
+
+        for role in ["cashier", "stocker", "owner"] {
+            *state.session.lock().unwrap() = Some(crate::commands::auth::User {
+                id: 1,
+                name: "Test user".into(),
+                role: role.into(),
+                is_active: true,
+            });
+            let list =
+                serde_json::to_value(cmd_list_formulas(state.clone(), None).unwrap()).unwrap();
+            let detail =
+                serde_json::to_value(cmd_get_formula(state.clone(), sold).unwrap()).unwrap();
+            let page =
+                serde_json::to_value(cmd_list_formulas_paged(state.clone(), query()).unwrap())
+                    .unwrap();
+            let expected = if role == "owner" {
+                assert_eq!(page["rows"][0]["id_code"], "A1");
+                (json!(1), json!(123))
+            } else {
+                assert_eq!(page["rows"][0]["id_code"], "Z1");
+                (json!(0), Value::Null)
+            };
+            let paged_sold = page["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == sold)
+                .unwrap();
+            for row in [&list[0], &detail, paged_sold] {
+                assert_eq!(row["id_code"], "A1");
+                assert_eq!(row["retail_price_paise"], 100);
+                assert_eq!(row["sales_count"], expected.0);
+                assert_eq!(row["last_sold_at"], expected.1);
+            }
         }
     }
 
@@ -798,7 +908,13 @@ mod tests {
         update(
             &db,
             1,
-            UpdateFormula { id, name: None, with_base: false, base_item_id: None, retail_price_paise: 150 },
+            UpdateFormula {
+                id,
+                name: None,
+                with_base: false,
+                base_item_id: None,
+                retail_price_paise: 150,
+            },
         )
         .expect("update after reactivate");
         assert!(matches!(reactivate(&db, 9999), Err(AppError::NotFound(_))));
@@ -855,7 +971,9 @@ mod tests {
     }
 
     fn sales_page(db: &Db, query: serde_json::Value) -> Vec<FormulaSaleRow> {
-        list_sales(db, &serde_json::from_value(query).expect("query")).expect("list sales").rows
+        list_sales(db, &serde_json::from_value(query).expect("query"))
+            .expect("list sales")
+            .rows
     }
 
     #[test]
@@ -892,7 +1010,10 @@ mod tests {
         })
         .expect("seed sales");
 
-        let rows = sales_page(&db, serde_json::json!({"filters": {"formula_id": formula_id}}));
+        let rows = sales_page(
+            &db,
+            serde_json::json!({"filters": {"formula_id": formula_id}}),
+        );
         assert_eq!(
             rows.len(),
             1,
@@ -986,6 +1107,7 @@ mod tests {
                     item_id: None,
                     qty: 1.0,
                     refund_paise: 250,
+                    refund_line_paise: None,
                     shade_note: None,
                 }],
             },
@@ -1023,7 +1145,10 @@ mod tests {
         })
         .expect("seed sale");
 
-        let rows = sales_page(&db, serde_json::json!({"filters": {"formula_id": formula_id}}));
+        let rows = sales_page(
+            &db,
+            serde_json::json!({"filters": {"formula_id": formula_id}}),
+        );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].sale_id, rows[1].sale_id);
         assert_ne!(rows[0].line_id, rows[1].line_id);
@@ -1054,7 +1179,10 @@ mod tests {
         })
         .expect("seed sales");
 
-        let rows = sales_page(&db, serde_json::json!({"filters": {"formula_id": formula_id}}));
+        let rows = sales_page(
+            &db,
+            serde_json::json!({"filters": {"formula_id": formula_id}}),
+        );
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].sale_date, "2026-06-20");
         assert_eq!(rows[1].sale_date, "2026-06-19");

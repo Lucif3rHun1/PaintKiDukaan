@@ -2,6 +2,7 @@ import { MoneyStatic, cn } from "../../components/ui";
 import { SplitPayment } from "./SplitPayment";
 import { formatRupeesFromPaise } from "../../lib/money";
 import type { PaymentSplit } from "../types";
+import type { ComponentProps } from "react";
 
 interface PaymentStripProps {
   total: number;
@@ -9,6 +10,8 @@ interface PaymentStripProps {
   onChange: (splits: PaymentSplit[]) => void;
   paid: number;
   balance: number;
+  moneySlot?: ComponentProps<typeof SplitPayment>["moneySlot"];
+  preserveInitialSplits?: boolean;
 }
 
 export function PaymentStrip({
@@ -17,6 +20,8 @@ export function PaymentStrip({
   onChange,
   paid,
   balance,
+  moneySlot,
+  preserveInitialSplits,
 }: PaymentStripProps) {
   return (
     <>
@@ -24,6 +29,8 @@ export function PaymentStrip({
         total={total}
         splits={splits}
         onChange={onChange}
+        moneySlot={moneySlot}
+        preserveInitialSplits={preserveInitialSplits}
       />
       <div className="grid grid-cols-[1fr_8rem] items-center gap-3 text-xs">
         <span className="text-muted-foreground">Paid</span>

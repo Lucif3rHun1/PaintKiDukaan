@@ -21,6 +21,7 @@ export function useFormShortcuts(opts: FormShortcutsOptions): void {
     key: "F9",
     scope: "page",
     description: "Save",
+    allowInInputs: true,
     preventDefault: true,
     onMatch: () => onSubmit(),
   });

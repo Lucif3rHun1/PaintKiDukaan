@@ -133,6 +133,14 @@ fn new_item(db: &Db, sku: &str) -> i64 {
 /// `stock_movements` trigger maintains `stock_balances` exactly as it does in
 /// the shop.
 fn stock_in(db: &Db, item_id: i64, location_id: i64, qty: f64) {
+    let unit_type = db.with_raw(|c| {
+        c.query_row(
+            "SELECT sell_unit FROM items WHERE id = ?1",
+            [item_id],
+            |r| r.get(0),
+        )
+        .expect("read stock unit")
+    });
     purchases::create_inward(
         db,
         OWNER_ID,
@@ -145,7 +153,7 @@ fn stock_in(db: &Db, item_id: i64, location_id: i64, qty: f64) {
             lines: vec![InwardLine {
                 item_id,
                 qty,
-                unit_type: "pcs".into(),
+                unit_type,
                 unit_price_paise: 0,
                 location_id,
                 ..Default::default()
@@ -332,6 +340,15 @@ fn fractional_bins_split_without_emitting_a_float_residue_movement() {
     // ~1e-17 remainder that becomes a third movement row.
     let fx = setup();
     let item = new_item(&fx.db, "SPLIT-5");
+    fx.db.with_raw(|c| {
+        c.execute(
+            "UPDATE items SET sell_unit = 'kg', unit_code = 'kg', unit_label = 'Kg',
+                 sell_unit_id = (SELECT id FROM sale_units WHERE code = 'kg')
+             WHERE id = ?1",
+            [item],
+        )
+        .expect("set decimal stock unit");
+    });
     let bin_a = new_location(&fx.db, "A");
     let bin_b = new_location(&fx.db, "B");
     stock_in(&fx.db, item, bin_a, 0.2);

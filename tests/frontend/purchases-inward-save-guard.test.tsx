@@ -6,8 +6,8 @@
 //    purchase instead because useFormShortcuts defaults submitOnEnter to true
 // and Esc, which used to clear every line, now only asks before leaving.
 // The draft comes back only through the list's "Draft · Open" (?restore=1).
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 const api = vi.hoisted(() => ({
@@ -24,11 +24,13 @@ vi.mock("../../src/domain/locations/api", () => ({
   listLocations: vi.fn().mockResolvedValue([
     { id: 1, name: "Shop", rack: null, zone: null, is_active: true, created_at: 0 },
   ]),
+  listSubLocations: vi.fn().mockResolvedValue([]),
 }));
 const vendorsApi = vi.hoisted(() => ({ listVendors: vi.fn() }));
 vi.mock("../../src/domain/vendors/api", () => vendorsApi);
 vi.mock("../../src/domain/units/api", () => ({
   listPurchaseUnits: vi.fn().mockResolvedValue([]),
+  listSaleUnits: vi.fn().mockResolvedValue([]),
   getItemPackaging: vi.fn().mockResolvedValue([]),
   setItemPackaging: vi.fn().mockResolvedValue(undefined),
 }));
@@ -42,15 +44,12 @@ vi.mock("../../src/lib/feedback/toast", () => ({
   },
 }));
 vi.mock("../../src/barcodes/seed", () => ({ seedLabels: vi.fn() }));
-vi.mock("../../src/pos/purchases/InwardDialogs", () => ({
-  InwardDialogs: () => null,
-  useInwardDialogs: () => ({}),
-}));
-vi.mock("../../src/components/ui/ItemSearchInput", () => ({
-  ItemSearchInput: () => null,
-  itemToSearchHit: vi.fn(),
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn().mockResolvedValue(() => {}),
 }));
 
+import { todayLocalYyyymmdd } from "../../src/lib/date";
+import { useSecurity } from "../../src/lib/security/state";
 import InwardPage from "../../src/pos/purchases/InwardPage";
 
 // One committed line, restored through the autosave draft so the page mounts
@@ -89,6 +88,14 @@ async function saveButton(): Promise<HTMLElement> {
 describe("InwardPage save guard", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    globalThis.__tauriInvokeMock.mockImplementation(async (command: string) => {
+      if (command === "list_categories" || command === "list_brands") return [];
+    });
+    useSecurity.getState().setSession({
+      user: { id: 1, name: "Cashier", role: "cashier" },
+      locked: false,
+      pinRole: "real",
+    });
     api.outstandingReport.mockResolvedValue({ vendors: [], customers: [] });
     api.saveDraft.mockResolvedValue(undefined);
     api.deleteDraft.mockResolvedValue(undefined);
@@ -96,13 +103,20 @@ describe("InwardPage save guard", () => {
     api.getDraft.mockResolvedValue({
       id: 1,
       form_type: "purchase",
-      data_json: JSON.stringify({ draftLines: [DRAFT_LINE], vendorId: null, billNumber: "AP/7", notes: "" }),
+      data_json: JSON.stringify({
+        draftLines: [DRAFT_LINE], vendorId: null, billNumber: "AP/7", billDate: "2020-01-10", notes: "",
+      }),
       updated_at: 0,
     });
     // Never settles: keeps the first save in flight for the whole test.
     api.createInward.mockReturnValue(new Promise(() => {}));
     vendorsApi.listVendors.mockResolvedValue([]);
     window.location.hash = "#/inward/new?restore=1";
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    useSecurity.getState().reset();
   });
 
   it("ignores a second Save press while the first is still in flight", async () => {
@@ -137,19 +151,70 @@ describe("InwardPage save guard", () => {
     expect(window.location.hash).toBe("#/inward/new");
   });
 
-  it("sends the bill and location, then opens the new inward (reached from Draft · Open)", async () => {
+  it("ignores a cashier's restored bill date and opens the new inward after saving", async () => {
     api.createInward.mockResolvedValue({ id: 42, purchase_number: "PINV-0042" });
     renderPage();
-    fireEvent.click(await saveButton());
+    const btn = await saveButton();
+    const date = screen.getByRole("textbox", { name: "Bill date" });
+    expect(date).toHaveAttribute("readonly");
+    expect(date).toHaveValue(todayLocalYyyymmdd());
+    fireEvent.click(btn);
 
     await waitFor(() => expect(window.location.hash).toBe("#/inward/42"));
     expect(api.createInward).toHaveBeenCalledWith(
       expect.objectContaining({
         vendor_id: null,
+        date: null,
         bill_number: "AP/7",
         lines: [expect.objectContaining({ item_id: 1, qty: 20, location_id: 1 })],
       }),
     );
+  });
+
+  it("sends the date an owner picks when saving with F9", async () => {
+    useSecurity.getState().setSession({
+      user: { id: 1, name: "Owner", role: "owner" },
+      locked: false,
+      pinRole: "real",
+    });
+    api.createInward.mockResolvedValue({ id: 42, purchase_number: "PINV-0042" });
+    renderPage();
+    await saveButton();
+
+    const picker = screen.getByRole("button", { name: "Bill date" });
+    expect(picker).toHaveTextContent("Jan 10, 2020");
+    fireEvent.click(picker);
+    const calendar = screen.getByRole("dialog", { name: "Choose date" });
+    fireEvent.click(within(calendar).getByRole("button", { name: "9 Jan 2020" }));
+    expect(picker).toHaveTextContent("Jan 9, 2020");
+    fireEvent.keyDown(window, { key: "F9" });
+
+    await waitFor(() => expect(window.location.hash).toBe("#/inward/42"));
+    expect(api.createInward).toHaveBeenCalledWith(expect.objectContaining({ date: "2020-01-09" }));
+  });
+
+  it("updates the cashier's read-only bill date at local midnight", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 10, 23, 59, 59));
+    renderPage();
+    const date = screen.getByRole("textbox", { name: "Bill date" });
+    expect(date).toHaveValue("2026-01-10");
+
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+
+    expect(date).toHaveValue("2026-01-11");
+  });
+
+  it("keeps the cashier's draft and allows retry when saving fails", async () => {
+    api.createInward.mockRejectedValue(new Error("Could not record inward"));
+    renderPage();
+    fireEvent.click(await saveButton());
+
+    expect(await screen.findByText("Could not record inward")).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /Asian · Royale 4L/ })).toBeInTheDocument();
+    expect(window.location.hash).toBe("#/inward/new");
+    expect(await saveButton()).toBeEnabled();
+    expect(api.deleteDraft).not.toHaveBeenCalled();
   });
 
   it("edits and removes a committed line from the keyboard", async () => {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Lock, PackagePlus, Paintbrush, Plus, Printer, Save, Users } from "lucide-react";
 import {
   Alert,
@@ -22,22 +22,26 @@ import { CustomerPicker } from "./CustomerPicker";
 import { Cart } from "./Cart";
 import { PaymentStrip } from "./PaymentStrip";
 import { SaleDialogs, useSaleDialogs } from "./SaleDialogs";
-import { isFlagged, saleBlockReason, useSaleDraft, type SaleKind } from "./useSaleDraft";
+import { hasMeaningfulDraftContent, isFlagged, saleBlockReason, useSaleDraft, type SaleKind } from "./useSaleDraft";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import {
   invalidateCustomerViews,
+  invalidateHeldBills,
   invalidateList,
   invalidateListMetrics,
   invalidateSaleDetails,
   invalidateStockViews,
 } from "@/lib/query/invalidateList";
-import { useSecurity } from "../../lib/security/state";
+import { takeUiLease, useSecurity } from "../../lib/security/state";
+import { InterruptedWriteNotice } from "../../lib/security/appLock";
+import type { SaleEditorDialog } from "../../lib/security/idleCheckpoint";
 import { isModalOpen, useShortcut } from "../../lib/shortcuts";
 import { setNavGuardActions } from "../hooks";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
-import { editSale } from "../../domain/ipc";
-import { createSale, deleteHeldBill, getSale, parkSale } from "../api";
+import { editSale, getFormula } from "../../domain/ipc";
+import { getItem } from "../../domain/items/api";
+import { convertHeldToFinal, createSale, getSale, parkSale } from "../api";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { commitPendingMoneyEdit, hasRejectedMoneyEdit } from "../../lib/moneyEdit";
 import { todayLocalYyyymmdd } from "../../lib/date";
@@ -53,7 +57,7 @@ interface SalesPageProps {
   user: { id: number; name: string; role: "owner" | "cashier" | "stocker" };
   /** Edit an existing FBill instead of starting a new sale. */
   editSaleId?: number;
-  /** Resume a held bill: its cart loads here, and saving or holding it again replaces the held bill. */
+  /** Resume a held bill: saving consumes it and creates a final bill. */
   heldId?: number;
 }
 
@@ -69,21 +73,36 @@ function focusFirst(selector: string): boolean {
 
 /** Failure only warns: the bill is already saved. */
 function printReceipt(sale: Sale) {
-  printSale(sale).catch((e: unknown) => toast.warning(`Receipt not printed: ${extractError(e)}`));
+  const live = takeUiLease();
+  printSale(sale, live).catch((e: unknown) => {
+    if (live()) toast.warning(`Receipt not printed: ${extractError(e)}`);
+  });
 }
 
-export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) {
+export default function SalesPage(props: SalesPageProps) {
+  // A different held ID must not inherit the previous cart while it loads.
+  return <SaleForm key={props.heldId ?? `edit:${props.editSaleId ?? "new"}`} {...props} />;
+}
+
+function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
   const queryClient = useQueryClient();
   const canOwner = useSecurity((s) => s.session.user?.role === "owner");
-  const dialogs = useSaleDialogs();
-  const draft = useSaleDraft({ editSaleId, heldId });
+  const captureDialog = useRef<(() => SaleEditorDialog | null) | null>(null);
+  const draft = useSaleDraft({ editSaleId, heldId, captureDialog: () => captureDialog.current?.() ?? null });
+  const retainedDialog = draft.memory?.dialog;
+  const dialogs = useSaleDialogs(
+    retainedDialog && (canOwner || retainedDialog.kind === "customer" && user.role === "cashier") ? retainedDialog : null,
+  );
   const {
-    kind, setKind, customer, setCustomer, lines, billDiscount, setBillDiscount, splits, setSplits,
+    kind: draftKind, setKind, customer, setCustomer, lines, billDiscount, setBillDiscount, splits, setSplits,
     validityDays, setValidityDays, walkIn, setWalkIn, ackFlag, setAckFlag,
     subtotal, lineDiscountTotal, total, paid, balance, isDirty, resetDirty, editLoad,
   } = draft;
   const editMode = editSaleId != null;
-  const exitHref = editMode ? routes.sale(editSaleId) : heldId != null ? routes.heldBills : withLastQuery(routes.sales);
+  const resumeMode = heldId != null;
+  const kind = resumeMode ? "final" : draftKind;
+  const canSaveDraft = !draft.write.blocked && !draft.raw.pending && !editMode && !resumeMode && hasMeaningfulDraftContent(lines);
+  const exitHref = editMode ? routes.sale(editSaleId) : resumeMode ? routes.heldBills : withLastQuery(routes.sales);
 
   const [busy, setBusy] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -114,6 +133,18 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
     queryFn: () => customerOutstanding(customer!.id),
     enabled: customer != null,
   });
+  const resumedItemIds = [...new Set(draft.memory?.lines.flatMap((line) => line.item_id == null ? [] : [line.item_id]))];
+  const resumedFormulaIds = [...new Set(draft.memory?.lines.flatMap((line) => line.formula_id == null ? [] : [line.formula_id]))];
+  const restoredItems = useQueries({
+    queries: resumedItemIds.map((id) => ({ queryKey: ["idle-resumed-item", id], queryFn: () => getItem(id) })),
+  });
+  const restoredFormulas = useQueries({
+    queries: resumedFormulaIds.map((id) => ({ queryKey: ["idle-resumed-formula", id], queryFn: () => getFormula(id) })),
+  });
+  const cartLines = lines.map((line) => {
+    const item = line.item_id == null ? null : restoredItems[resumedItemIds.indexOf(line.item_id)]?.data;
+    return item ? { ...line, current_qty_at_add: item.current_qty, min_stock_at_add: item.min_stock } : line;
+  });
 
   useEffect(() => {
     if (pickerFocus > 0) document.getElementById("customer-search")?.focus();
@@ -122,7 +153,16 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
   const customLines = lines.filter((l) => l.item_id === null && l.formula_id === null);
   const customLineNames = customLines.map((l) => l.item_name || "untitled").join(", ");
   const flagged = isFlagged(customer);
-  const blockReason = saleBlockReason({
+  const restoredRecords = [
+    ...restoredItems.filter((_, i) => lines.some((line) => line.item_id === resumedItemIds[i])),
+    ...restoredFormulas.filter((_, i) => lines.some((line) => line.formula_id === resumedFormulaIds[i])),
+  ];
+  const missingRecord = restoredRecords.some((record) => record.isError || record.data === null || record.data?.is_active === false);
+  const checkingRecords = restoredRecords.some((record) => record.isPending);
+  const blockReason = draft.customerPending ? "Verify the customer before saving."
+    : missingRecord ? "Review items that could not be verified before saving."
+    : checkingRecords ? "Checking resumed items…"
+    : saleBlockReason({
     kind,
     lines,
     total,
@@ -131,6 +171,7 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
     flaggedUnacknowledged: flagged && !ackFlag,
     splits,
   });
+  const canSubmit = !draft.write.blocked && blockReason === null && !editLoad.loading && editLoad.error === null;
 
   const leave = () => setHash(exitHref);
   function requestExit() {
@@ -146,10 +187,12 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
   }
 
   async function submit(print: boolean) {
-    if (busy || blockReason) return;
+    if (busy || !canSubmit) return;
     // A rejected amount was never written through: saving it would write the
     // previous amount instead of the one on screen.
     if (hasRejectedMoneyEdit(pageRef.current)) return;
+    const write = draft.write.begin();
+    if (!write) return;
     setBusy(true);
     setSaveError(null);
     const finalSplits = kind === "quotation" ? [] : splits.filter((s) => s.amount > 0);
@@ -174,6 +217,7 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
           paid_amount: finalPaid,
           payment_modes: finalSplits,
         });
+        if (!write.live()) return;
         toast.success("FBill updated");
         void invalidateList(queryClient, "cmd_list_sales_paged");
         void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
@@ -194,18 +238,22 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
         acknowledge_flag: ackFlag,
         lines,
       };
-      const id = await createSale(payload);
-      if (heldId != null) await releaseHeld(heldId);
+      const id = resumeMode
+        ? await convertHeldToFinal({ held_id: heldId, sale: { ...payload, kind: "final" } })
+        : await createSale(payload);
+      if (!write.live()) return;
+      if (resumeMode) void invalidateHeldBills(queryClient);
       // Saved: clear for the next customer and go back to the scanner.
       draft.resetCart();
-      void draft.resetDraft();
+      if (!resumeMode) void draft.resetDraft();
       resetDirty();
       void invalidateStockViews(queryClient);
       void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
       void invalidateCustomerViews(queryClient);
-      if (heldId != null) setHash(routes.newSale);
+      if (resumeMode) setHash(routes.newSale);
       focusFirst('[data-shortcut="scan"]');
       const sale = await getSale(id).catch(() => null);
+      if (!write.live()) return;
       setLastSaved(sale);
       toast.success({
         message: sale ? `${sale.no} saved · ${formatRupeesFromPaise(sale.total)}` : `${KIND_LABEL[kind]} saved`,
@@ -217,22 +265,20 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
       }
     } catch (e) {
       // The cart stays as it was, so the cashier can fix the cause and save again.
-      setSaveError(extractError(e));
+      if (write.live()) setSaveError(extractError(e));
     } finally {
-      setBusy(false);
+      write.finish();
+      if (write.live()) setBusy(false);
     }
   }
   submitRef.current = submit;
 
-  /** A resumed held bill is replaced once its new sale or hold is saved. A failed delete leaves a duplicate to clear. */
-  async function releaseHeld(id: number) {
-    await deleteHeldBill(id).catch(() => toast.warning("Saved, but the held bill is still listed. Delete it under Held bills."));
-  }
-
   /** Park the cart as a held bill: no tender, the cart clears for the next customer. */
   async function holdBill() {
-    if (busy || lines.length === 0) return;
+    if (resumeMode || busy || draft.customerPending || missingRecord || checkingRecords || lines.length === 0) return;
     if (hasRejectedMoneyEdit(pageRef.current)) return;
+    const write = draft.write.begin();
+    if (!write) return;
     setBusy(true);
     setSaveError(null);
     try {
@@ -247,22 +293,24 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
         acknowledge_flag: ackFlag,
         lines,
       });
-      if (heldId != null) await releaseHeld(heldId);
+      if (!write.live()) return;
+      void invalidateHeldBills(queryClient);
       draft.resetCart();
       void draft.resetDraft();
       resetDirty();
       toast.success("Bill held");
-      if (heldId != null) setHash(routes.newSale);
       focusFirst('[data-shortcut="scan"]');
     } catch (e) {
-      setSaveError(extractError(e));
+      if (write.live()) setSaveError(extractError(e));
     } finally {
-      setBusy(false);
+      write.finish();
+      if (write.live()) setBusy(false);
     }
   }
 
   /** F9 / Ctrl+S: commit the amount still being typed, then save it. */
   function saveFromShortcut() {
+    if (draft.write.blocked || draft.write.active.current || busy) return;
     commitPendingMoneyEdit(pageRef.current);
     setSavePending(true);
   }
@@ -303,56 +351,66 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
 
   function handleKindChange(next: string) {
     const k = next as SaleKind;
-    if (k === kind) return;
+    if (resumeMode || k === kind) return;
     // FBill custom lines have no catalogue item, so they can't move to a bill or quotation.
     if (kind === "fbill" && customLines.length > 0) {
       setPendingTabSwitch(k);
       setShowExitModal(true);
       return;
     }
+    if (k === "quotation") draft.raw.clear((key) => key.startsWith("tender:"));
     setKind(k);
   }
 
   function handleSaveDraftAndExit() {
-    setShowExitModal(false);
     if (pendingTabSwitch) {
+      setShowExitModal(false);
       toast.info(`Removed ${customLines.length} custom line${customLines.length === 1 ? "" : "s"}: ${customLineNames}`);
       draft.dropCustomLines();
+      draft.raw.clear();
       setKind(pendingTabSwitch);
       setPendingTabSwitch(null);
       return;
     }
-    void persistSaleDraft().then(leave);
+    const live = takeUiLease();
+    void persistSaleDraft().then(() => {
+      if (!live()) return;
+      setShowExitModal(false);
+      leave();
+    }).catch((e) => { if (live()) toast.error(extractError(e)); });
   }
 
   function handleDiscardAndExit() {
     setShowExitModal(false);
     if (pendingTabSwitch) {
       draft.clearLines();
+      draft.raw.clear();
       setKind(pendingTabSwitch);
       setPendingTabSwitch(null);
       return;
     }
-    void discardSaleDraft().then(leave);
+    const live = takeUiLease();
+    void discardSaleDraft().then(() => { if (live()) leave(); });
   }
 
   // The app-wide nav guard runs these same cores for sidebar/hash/quit nav.
   // No save action in edit mode: an FBill being edited is already saved, and
   // the test suite locks that (no Save as Draft, Discard keeps the counter's draft).
   async function persistSaleDraft() {
-    resetDirty();
+    const live = takeUiLease();
     await draft.saveDraftNow();
+    if (live()) resetDirty();
   }
 
   async function discardSaleDraft() {
     resetDirty();
-    await draft.resetDraft();
+    if (!draft.write.blocked) await draft.resetDraft();
   }
 
   // ponytail: no dep array — the guard always needs the latest cart closure.
   useEffect(() => {
     setNavGuardActions(
-      editMode ? { discard: discardSaleDraft } : { saveDraft: persistSaleDraft, discard: discardSaleDraft },
+      canSaveDraft ? { saveDraft: persistSaleDraft, discard: discardSaleDraft } : { discard: discardSaleDraft },
     );
     return () => setNavGuardActions(null);
   });
@@ -360,23 +418,25 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
   function handleClearAll() {
     setConfirmClear(false);
     draft.resetCart();
+    draft.raw.clear();
     void draft.resetDraft();
     resetDirty();
     setSaveError(null);
     focusFirst('[data-shortcut="scan"]');
   }
 
-  const title = editMode ? "Edit FBill" : `New ${KIND_LABEL[kind]}`;
+  const title = editMode ? "Edit FBill" : resumeMode ? "Resume held bill" : `New ${KIND_LABEL[kind]}`;
   const saveLabel = editMode ? "Update FBill" : `Save ${KIND_LABEL[kind].toLowerCase()}`;
   const newOutstanding = outstanding.data ? outstanding.data.outstanding + balance : null;
 
   return (
     <div ref={pageRef}>
       <PageHeader
-        back={{ label: editMode ? "Bill" : "Sales", href: exitHref, onBack: requestExit }}
+        back={{ label: editMode ? "Bill" : resumeMode ? "Held bills" : "Sales", href: exitHref, onBack: requestExit }}
         title={title}
+        description={resumeMode ? "Save a final bill to replace this held bill. You can’t hold it again or change the bill type." : undefined}
         titleAddon={
-          editMode ? null : (
+          editMode || resumeMode ? null : (
             <TabsLegacy
               ariaLabel="Sale type"
               value={kind}
@@ -390,7 +450,7 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
         }
         actions={
           <>
-            {!editMode && (
+            {!editMode && !resumeMode && (
               <Button type="button" variant="ghost" size="sm" onClick={() => setHash(routes.heldBills)}>
                 Held bills
               </Button>
@@ -454,21 +514,30 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
                     Retry
                   </Button>
                   <Button type="button" size="sm" variant="ghost" onClick={leave}>
-                    Back to bill
+                    {resumeMode ? "Back to held bills" : "Back to bill"}
                   </Button>
                 </div>
               </Alert>
             ) : (
               <Cart
-                lines={lines}
+                lines={cartLines}
                 kind={kind}
                 canOwner={canOwner}
                 saleUnits={activeUnits}
                 onUpdateLine={draft.updateLine}
-                onRemoveLine={draft.removeLine}
+                onRemoveLine={(i) => {
+                  draft.raw.rekey((key) => {
+                    if (!key.startsWith("line:")) return key;
+                    const [, index, field] = key.split(":");
+                    const row = Number(index);
+                    return row === i ? null : row < i ? key : `line:${row - 1}:${field}` as typeof key;
+                  });
+                  draft.removeLine(i);
+                }}
                 onQtyChange={draft.handleQtyChange}
                 onAmountChange={draft.handleAmountChange}
                 onSetLastUsedUnit={draft.setLastUsedUnit}
+                moneySlot={draft.raw.slot}
               />
             )}
           </Card>
@@ -479,13 +548,20 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-semibold text-foreground">Customer</h2>
               <KbdHint keys="F3" />
-              {customer || walkIn ? (
+              {customer || walkIn || draft.customerPending ? (
                 <Button id="customer-change" type="button" variant="ghost" size="sm" className="ml-auto" onClick={changeCustomer}>
                   Change
                 </Button>
               ) : null}
             </div>
-            {customer ? (
+            {draft.customerPending ? (
+              draft.customerError ? (
+                <Alert variant="warning">
+                  {draft.customerError}{" "}
+                  <Button type="button" variant="ghost" onClick={draft.retryEditLoad}>Retry</Button>
+                </Alert>
+              ) : <Skeleton aria-label="Checking customer" className="h-10 w-full" />
+            ) : customer ? (
               <CustomerChip customerId={customer.id} name={customer.name} />
             ) : walkIn ? (
               <p className="flex items-center gap-2 text-sm">
@@ -526,7 +602,7 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
                 </>
               ) : null}
               <span className="text-muted-foreground">Bill discount</span>
-              <MoneyInput value={billDiscount} onChange={(v) => setBillDiscount(Math.max(0, v))} min={0} disabled={!canOwner} zeroLabel="-" />
+              <MoneyInput ariaLabel="Bill discount" raw={draft.raw.slot("discount")} value={billDiscount} onChange={(v) => setBillDiscount(Math.max(0, v))} min={0} disabled={!canOwner} zeroLabel="-" />
               <span className="text-base font-semibold text-foreground">Total</span>
               <MoneyStatic paise={total} className="text-base font-semibold" />
             </div>
@@ -545,9 +621,16 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
                 />
               </Field>
             ) : (
-              <PaymentStrip total={total} splits={splits} onChange={setSplits} paid={paid} balance={balance} />
+              <PaymentStrip total={total} splits={splits} onChange={setSplits} paid={paid} balance={balance} moneySlot={(mode) => draft.raw.slot(`tender:${mode}`)} preserveInitialSplits={draft.memory != null} />
             )}
 
+            {draft.write.blocked && <InterruptedWriteNotice />}
+            {missingRecord && (
+              <Alert variant="warning">
+                Some resumed items are unavailable. Remove missing lines or{" "}
+                <Button type="button" variant="ghost" onClick={() => restoredRecords.forEach((record) => void record.refetch())}>Retry</Button>
+              </Alert>
+            )}
             {saveError ? (
               <Alert variant="destructive" title={`${KIND_LABEL[kind]} not saved`} onDismiss={() => setSaveError(null)}>
                 {saveError}
@@ -560,17 +643,17 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
                 icon={Save}
                 shortcut="F9"
                 loading={busy}
-                disabled={blockReason !== null}
+                disabled={!canSubmit}
                 onClick={() => void submit(false)}
               >
                 {saveLabel}
               </Button>
-              {kind !== "quotation" && !editMode ? (
+              {kind !== "quotation" && !editMode && !resumeMode ? (
                 <Button
                   type="button"
                   size="lg"
                   variant="outline"
-                  disabled={busy || lines.length === 0}
+                  disabled={busy || draft.write.blocked || draft.customerPending || missingRecord || checkingRecords || lines.length === 0}
                   onClick={() => void holdBill()}
                 >
                   Hold
@@ -582,7 +665,7 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
                   size="lg"
                   variant="secondary"
                   icon={Printer}
-                  disabled={busy || blockReason !== null}
+                  disabled={busy || !canSubmit}
                   onClick={() => void submit(true)}
                 >
                   Save &amp; print
@@ -620,6 +703,8 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
 
       <SaleDialogs
         open={dialogs.open}
+        restored={dialogs.restored}
+        captureDialog={captureDialog}
         onClose={() => dialogs.setOpen(null)}
         role={user.role}
         onCustomerCreated={(c) => {
@@ -641,7 +726,7 @@ export default function SalesPage({ user, editSaleId, heldId }: SalesPageProps) 
       <UnsavedChangesModal
         open={showExitModal}
         // An FBill being edited is already saved: Update it or Discard the edits.
-        onSaveDraft={editMode ? undefined : handleSaveDraftAndExit}
+        onSaveDraft={canSaveDraft || pendingTabSwitch ? handleSaveDraftAndExit : undefined}
         onDiscard={handleDiscardAndExit}
         onCancel={() => {
           setShowExitModal(false);

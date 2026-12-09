@@ -375,9 +375,7 @@ pub fn cmd_stock_report(state: tauri::State<'_, AppState>) -> AppResult<StockRep
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_stock_group_summary(
-    state: tauri::State<'_, AppState>,
-) -> AppResult<Vec<StockGroupRow>> {
+pub fn cmd_stock_group_summary(state: tauri::State<'_, AppState>) -> AppResult<Vec<StockGroupRow>> {
     ipc_auth::authorize_err("cmd_stock_group_summary", state.inner())?;
     let guard = state
         .db
@@ -433,6 +431,7 @@ pub fn sales_breakdown(
             // first, and `items.brand` (the denormalized, usually-NULL name
             // column) shadows the alias — collapsing every brand into one row.
             // A returned line comes off on the return date, as in `daily_sales`.
+            // Unverified legacy amounts cannot be attributed to a brand.
             let mut stmt = c.prepare(
                 "SELECT COALESCE(NULLIF(b.name, ''), 'Unbranded') AS brand,
                         COALESCE(SUM(x.qty), 0) AS total_qty,
@@ -444,7 +443,7 @@ pub fn sales_breakdown(
                      JOIN sales s ON s.id = si.sale_id
                      WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
                      UNION ALL
-                     SELECT si.item_id, -rl.qty, -rl.refund_paise
+                      SELECT si.item_id, -rl.qty, -rl.refund_line_paise
                      FROM sale_return_lines rl
                      JOIN sale_returns sr ON sr.id = rl.sale_return_id
                      JOIN sales s ON s.id = sr.sale_id
@@ -1105,21 +1104,24 @@ fn sum_sales(db: &Db, date: &str) -> Result<(i64, i64), ReportsError> {
     Ok((day.grand_total, day.bill_count))
 }
 
-pub fn comparison_metrics(db: &Db, ref_date: &str) -> Result<ComparisonMetricsReport, ReportsError> {
+pub fn comparison_metrics(
+    db: &Db,
+    ref_date: &str,
+) -> Result<ComparisonMetricsReport, ReportsError> {
     let (cur_total, cur_bills) = sum_sales(db, ref_date)?;
     let prev_date: String = db.with_conn(|c| -> Result<String, ReportsError> {
-        c.query_row(
-            "SELECT date(?1, '-1 day')",
-            params![ref_date],
-            |r| r.get(0),
-        )
-        .map_err(ReportsError::from)
+        c.query_row("SELECT date(?1, '-1 day')", params![ref_date], |r| r.get(0))
+            .map_err(ReportsError::from)
     })?;
     let (prev_total, prev_bills) = sum_sales(db, &prev_date)?;
 
     fn delta(current: i64, previous: i64) -> ComparisonMetric {
         let change_pct = if previous == 0 {
-            if current == 0 { 0.0 } else { 100.0 }
+            if current == 0 {
+                0.0
+            } else {
+                100.0
+            }
         } else {
             ((current as f64 - previous as f64) / previous as f64) * 100.0
         };
@@ -1130,8 +1132,16 @@ pub fn comparison_metrics(db: &Db, ref_date: &str) -> Result<ComparisonMetricsRe
         }
     }
 
-    let avg_cur = if cur_bills > 0 { (cur_total as f64 / cur_bills as f64) as i64 } else { 0 };
-    let avg_prev = if prev_bills > 0 { (prev_total as f64 / prev_bills as f64) as i64 } else { 0 };
+    let avg_cur = if cur_bills > 0 {
+        (cur_total as f64 / cur_bills as f64) as i64
+    } else {
+        0
+    };
+    let avg_prev = if prev_bills > 0 {
+        (prev_total as f64 / prev_bills as f64) as i64
+    } else {
+        0
+    };
 
     Ok(ComparisonMetricsReport {
         sales: delta(cur_total, prev_total),
@@ -1252,9 +1262,7 @@ pub fn receivable_aging(db: &Db) -> Result<ReceivableAgingReport, ReportsError> 
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_receivable_aging(
-    state: tauri::State<'_, AppState>,
-) -> AppResult<ReceivableAgingReport> {
+pub fn cmd_receivable_aging(state: tauri::State<'_, AppState>) -> AppResult<ReceivableAgingReport> {
     ipc_auth::authorize_err("cmd_receivable_aging", state.inner())?;
     let guard = state
         .db
@@ -1328,7 +1336,10 @@ mod tests {
     fn splits(modes: &[(&str, i64)]) -> Vec<PaymentSplit> {
         modes
             .iter()
-            .map(|(mode, amount)| PaymentSplit { mode: (*mode).into(), amount: *amount })
+            .map(|(mode, amount)| PaymentSplit {
+                mode: (*mode).into(),
+                amount: *amount,
+            })
             .collect()
     }
 
@@ -1399,12 +1410,20 @@ mod tests {
     fn return_on(db: &Db, sale_id: i64, date: &str, refund: i64, modes: &[(&str, i64)]) {
         let sale_item_id: i64 = db
             .with_conn(|c| {
-                c.query_row("SELECT id FROM sale_items WHERE sale_id = ?1", params![sale_id], |r| r.get(0))
+                c.query_row(
+                    "SELECT id FROM sale_items WHERE sale_id = ?1",
+                    params![sale_id],
+                    |r| r.get(0),
+                )
             })
             .expect("sale item");
         let customer_id: Option<i64> = db
             .with_conn(|c| {
-                c.query_row("SELECT customer_id FROM sales WHERE id = ?1", params![sale_id], |r| r.get(0))
+                c.query_row(
+                    "SELECT customer_id FROM sales WHERE id = ?1",
+                    params![sale_id],
+                    |r| r.get(0),
+                )
             })
             .expect("sale");
         sales::create_sale_return(
@@ -1421,7 +1440,8 @@ mod tests {
                     sale_item_id,
                     item_id: Some(1),
                     qty: 1.0,
-                    refund_paise: refund,
+                    refund_paise: 0,
+                    refund_line_paise: Some(refund),
                     shade_note: None,
                 }],
             },
@@ -1448,20 +1468,44 @@ mod tests {
         // Same-day cash refund.
         return_on(&db, cash_bill, "2026-06-19", 300, &[("cash", 300)]);
         // Later return on the part-credit bill: 200 paid out, 600 off the dues.
-        return_on(&db, credit_bill, "2026-06-21", 800, &[("cash", 200), ("balance", 600)]);
+        return_on(
+            &db,
+            credit_bill,
+            "2026-06-21",
+            800,
+            &[("cash", 200), ("balance", 600)],
+        );
 
         let report = daily_sales(&db, "2026-06-19", "2026-06-21").expect("report");
         for row in &report.rows {
             let modes: i64 = row.by_mode.iter().map(|m| m.amount).sum();
-            assert_eq!(modes + row.credit_total, row.grand_total, "day {}", row.date);
-            assert!(row.by_mode.iter().all(|m| m.mode != "balance"), "a dues refund is not a payment mode");
+            assert_eq!(
+                modes + row.credit_total,
+                row.grand_total,
+                "day {}",
+                row.date
+            );
+            assert!(
+                row.by_mode.iter().all(|m| m.mode != "balance"),
+                "a dues refund is not a payment mode"
+            );
         }
         let day = |d: &str| report.rows.iter().find(|r| r.date == d).expect("row");
         let d1 = day("2026-06-19");
-        assert_eq!((d1.bill_count, d1.grand_total, d1.credit_total), (2, 2700, 1500));
+        assert_eq!(
+            (d1.bill_count, d1.grand_total, d1.credit_total),
+            (2, 2700, 1500)
+        );
         let d3 = day("2026-06-21");
-        assert_eq!((d3.bill_count, d3.grand_total, d3.credit_total), (0, -800, -600));
-        assert_eq!(report.rows.len(), 2, "no row for a day with neither bills nor returns");
+        assert_eq!(
+            (d3.bill_count, d3.grand_total, d3.credit_total),
+            (0, -800, -600)
+        );
+        assert_eq!(
+            report.rows.len(),
+            2,
+            "no row for a day with neither bills nor returns"
+        );
         // Over the whole range the report equals the bills as they stand now.
         assert_eq!(report.grand_total, 700 + 1200);
         assert_eq!(report.credit_total, 900);
@@ -1622,9 +1666,19 @@ mod tests {
         .unwrap();
         let credit_bill = bill(&db, "2026-06-19", Some(2), 2000, &[("upi", 500)]);
         let _ = sell(&db, "2026-06-20", 500, "cash");
-        return_on(&db, credit_bill, "2026-06-20", 800, &[("cash", 200), ("balance", 600)]);
+        return_on(
+            &db,
+            credit_bill,
+            "2026-06-20",
+            800,
+            &[("cash", 200), ("balance", 600)],
+        );
 
-        for (from, to) in [("2026-06-19", "2026-06-19"), ("2026-06-20", "2026-06-20"), ("2026-06-19", "2026-06-20")] {
+        for (from, to) in [
+            ("2026-06-19", "2026-06-19"),
+            ("2026-06-20", "2026-06-20"),
+            ("2026-06-19", "2026-06-20"),
+        ] {
             let net = daily_sales(&db, from, to).expect("daily").grand_total;
             let by_type: i64 = sales_breakdown(&db, from, to)
                 .expect("breakdown")
@@ -1636,7 +1690,11 @@ mod tests {
         }
         let brand = |from, to| {
             let rep = sales_breakdown(&db, from, to).expect("breakdown");
-            let row = rep.by_brand.into_iter().find(|b| b.brand == "AsianPaints").expect("brand");
+            let row = rep
+                .by_brand
+                .into_iter()
+                .find(|b| b.brand == "AsianPaints")
+                .expect("brand");
             (row.total_qty, row.total_value)
         };
         assert_eq!(brand("2026-06-19", "2026-06-19"), (1.0, 2000));
@@ -1808,7 +1866,10 @@ mod tests {
         // "Invalid column type Null" on a shop with no active items.
         let db = crate::db::Db::open_in_memory().expect("mem db");
         let h = stock_health_summary(&db).expect("health");
-        assert_eq!((h.total_active_items, h.healthy_count, h.retail_value_paise), (0, 0, 0));
+        assert_eq!(
+            (h.total_active_items, h.healthy_count, h.retail_value_paise),
+            (0, 0, 0)
+        );
         let a = inventory_aging(&db).expect("aging");
         assert_eq!((a.bucket_0_30, a.bucket_91_plus), (0, 0));
     }
@@ -1842,7 +1903,13 @@ mod tests {
         .unwrap();
         let a = receivable_aging(&db).expect("aging");
         assert_eq!(
-            (a.bucket_0_30, a.bucket_31_60, a.bucket_61_90, a.bucket_91_plus, a.bucket_opening),
+            (
+                a.bucket_0_30,
+                a.bucket_31_60,
+                a.bucket_61_90,
+                a.bucket_91_plus,
+                a.bucket_opening
+            ),
             (7_000, 0, 0, 26_000, 5_000)
         );
     }
@@ -1870,7 +1937,13 @@ mod tests {
 
         // Movements are append-only, so age them by moving the cutoff to now.
         let last_ms: i64 = db
-            .with_conn(|c| c.query_row("SELECT MAX(created_at) FROM stock_movements WHERE ref_kind = 'sale'", [], |r| r.get(0)))
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT MAX(created_at) FROM stock_movements WHERE ref_kind = 'sale'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         let dead = dead_stock(&db, 0).unwrap();
@@ -1883,6 +1956,9 @@ mod tests {
         db.with_conn(|c| c.execute("UPDATE stock_balances SET qty = -1 WHERE item_id = 2", []))
             .unwrap();
         // 1 × ₹100 − 1 × ₹150: negative stock lowers the value.
-        assert_eq!(stock_health_summary(&db).unwrap().retail_value_paise, 10_000 - 15_000);
+        assert_eq!(
+            stock_health_summary(&db).unwrap().retail_value_paise,
+            10_000 - 15_000
+        );
     }
 }

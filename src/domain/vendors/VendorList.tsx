@@ -15,12 +15,14 @@ import { invalidateVendorViews, useServerListQuery } from "../../lib/query";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
+import { useIdleCheckpoint } from "../../lib/security/useIdleCheckpoint";
 import { useShortcut } from "../../lib/shortcuts";
+import { useNewOpener } from "../../lib/shortcuts/newActions";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
 import { toTitleCase } from "../../lib/format/titleCase";
 import { listVendorMetrics, listVendorsPaged, updateVendor, type VendorListRow } from "./api";
 import { VendorForm } from "./VendorForm";
-import { PaymentForm } from "../customers/PaymentForm";
+import { PartyPaymentDialog, useIdlePaymentTarget } from "../customers/PaymentForm";
 
 interface Props {
   role: "owner" | "cashier" | "stocker";
@@ -32,13 +34,18 @@ export function VendorList({ role }: Props) {
   const isOwner = role === "owner";
   const queryClient = useQueryClient();
   const [query, setQuery] = useHashQuery({ q: "", dues: "", archived: "" });
-  const [creating, setCreating] = useState(false);
-  const [payTarget, setPayTarget] = useState<VendorListRow | null>(null);
+  const resume = useIdleCheckpoint("vendor", routes.vendors);
+  const payment = useIdlePaymentTarget(routes.vendors);
+  const [creating, setCreating] = useState(isOwner && resume !== null);
+  const [payTarget, setPayTarget] = useState<{ id: number; name?: string } | null>(
+    isOwner && payment?.partyKind === "vendor" && payment.saleId === null ? { id: payment.partyId } : null,
+  );
   const [archiveTarget, setArchiveTarget] = useState<VendorListRow | null>(null);
 
   const metrics = useQuery({
     queryKey: ["list-metrics", "cmd_vendor_metrics"],
     queryFn: listVendorMetrics,
+    enabled: isOwner,
   });
 
   const filters = useMemo(() => ({
@@ -122,12 +129,13 @@ export function VendorList({ role }: Props) {
     description: "Refresh list",
     onMatch: () => {
       void list.refetch();
-      void metrics.refetch();
+      if (isOwner) void metrics.refetch();
     },
   });
+  useNewOpener("vendors", () => { if (isOwner) setCreating(true); });
   useShortcut({ key: "F6", scope: "page", description: "New vendor", onMatch: () => { if (isOwner) setCreating(true); } });
 
-  const m = metrics.data;
+  const m = isOwner ? metrics.data : undefined;
   const narrowed = query.dues !== "" || query.archived !== "";
   const clearFilters = () => {
     list.setSearch("");
@@ -147,16 +155,18 @@ export function VendorList({ role }: Props) {
         ) : null}
       />
 
-      <SummaryLine
-        loading={metrics.isLoading}
-        error={metrics.error}
-        onRetry={() => void metrics.refetch()}
-        segments={m ? [
-          { label: "Vendors", value: m.active },
-          { label: "Payable", value: <Money paise={m.payable_total} /> },
-          { label: "With dues", value: m.with_dues_count },
-        ] : []}
-      />
+      {isOwner && (
+        <SummaryLine
+          loading={metrics.isLoading}
+          error={metrics.error}
+          onRetry={() => void metrics.refetch()}
+          segments={m ? [
+            { label: "Vendors", value: m.active },
+            { label: "Payable", value: <Money paise={m.payable_total} /> },
+            { label: "With dues", value: m.with_dues_count },
+          ] : []}
+        />
+      )}
 
       <DataList
         source={list}
@@ -213,9 +223,7 @@ export function VendorList({ role }: Props) {
         ) : null}
       </InlineDialog>
 
-      <InlineDialog open={payTarget !== null} onClose={() => setPayTarget(null)} title={`Pay vendor · ${payTarget ? toTitleCase(payTarget.name) : ""}`} size="md">
-        {payTarget ? <PaymentForm vendor={payTarget} onSaved={() => setPayTarget(null)} onCancel={() => setPayTarget(null)} /> : null}
-      </InlineDialog>
+      <PartyPaymentDialog kind="vendor" selection={payTarget} host={routes.vendors} onClose={() => setPayTarget(null)} />
 
       <ConfirmDialog
         open={archiveTarget !== null}

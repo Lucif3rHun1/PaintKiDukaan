@@ -11,7 +11,7 @@
  */
 
 import { listen as tauriListen, type Event, type UnlistenFn } from "@tauri-apps/api/event";
-import { LOCKED_SESSION, useSecurity } from "./state";
+import { takeUiLease, type Session, useSecurity } from "./state";
 
 let cidCounter = 0;
 
@@ -35,10 +35,13 @@ export async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>
 
   const cid = generateCorrelationId();
   const argsWithCid = { ...(args ?? {}), _cid: cid };
+  const sourceSession = useSecurity.getState().session;
+  const live = takeUiLease();
 
   try {
     return await internals.invoke(cmd, argsWithCid, undefined);
   } catch (e) {
+    if (!live()) throw e;
     // Forward the error to the backend log with correlation ID.
     // JSON.stringify with Object.getOwnPropertyNames preserves serialisable
     // fields on Tauri rejection objects (e.g. {code,message}) instead of
@@ -57,7 +60,7 @@ export async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>
       // eslint-disable-next-line no-console
       console.error("[tauri.ts] failed to forward IPC error", logErr);
     });
-    lockIfSessionGone(e);
+    lockIfSessionGone(e, sourceSession);
     throw e;
   }
 }
@@ -67,27 +70,14 @@ export async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>
 const SESSION_GONE = /session expired|denied: no session|no user signed in|please unlock first/;
 
 /** Show the lock screen once instead of a denial on every page and query. */
-function lockIfSessionGone(e: unknown): void {
+function lockIfSessionGone(e: unknown, sourceSession: Session): void {
   const message = typeof e === "object" && e !== null ? (e as { message?: unknown }).message : e;
   const security = useSecurity.getState();
-  if (security.phase !== "unlocked" || !SESSION_GONE.test(String(message))) return;
-  security.setSession(LOCKED_SESSION);
-  security.setPhase("locked");
+  if (security.phase !== "unlocked" || security.session !== sourceSession || !SESSION_GONE.test(String(message))) return;
+  security.setLocked(true);
 }
 
 export { generateCorrelationId };
-
-/**
- * Subscribe to the backend tray "lock now" event. When the tray icon's
- * "Lock now" is activated (or the workstation is locked on Windows), the
- * frontend transitions to the locked security phase using the same store
- * action as the in-app lock button.
- */
-export function listenTrayLock(): Promise<UnlistenFn> {
-  return tauriListen("tray:lock", () => {
-    useSecurity.getState().setPhase("locked");
-  });
-}
 
 /**
  * Typed wrapper around the Tauri event listener. The payload type is inferred
@@ -99,8 +89,4 @@ export function listen<T>(
   handler: (payload: T) => void,
 ): Promise<UnlistenFn> {
   return tauriListen(eventName, (event: Event<T>) => handler(event.payload));
-}
-
-if (typeof window !== "undefined") {
-  listenTrayLock().catch(() => {});
 }

@@ -5,9 +5,10 @@
 //! resume path (`convert_held_to_final`) mints a real `INV` final bill with
 //! the standard credit/stock rules and consumes the held row in the same
 //! transaction, so a double resume cannot deduct stock twice.
+use super::final_sale::post_final_bill;
 use super::helpers::*;
 use crate::commands::auth::AppState;
-use crate::commands::{customers, sequences};
+use crate::commands::sequences;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
@@ -44,11 +45,19 @@ pub struct HeldBillDetail {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConvertHeld {
     pub held_id: i64,
     pub paid_amount: i64,
     pub payment_modes: Vec<PaymentSplit>,
     pub acknowledge_flag: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ConvertHeldRequest {
+    Edited { held_id: i64, sale: NewSale },
+    Parked(ConvertHeld),
 }
 
 fn validate_cart_lines(lines: &[CartLine]) -> Result<(), SaleError> {
@@ -98,6 +107,7 @@ pub fn park_sale(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, SaleError>
     let now = now_epoch_ms();
 
     let id = db.with_conn_immediate(|c| -> Result<i64, SaleError> {
+        validate_sale_units(c, SaleUnitLines::New(&sale.lines))?;
         let id: i64 = c.query_row(
             "INSERT INTO sales
                 (no,customer_id,date,status,subtotal,bill_discount,total,
@@ -236,146 +246,83 @@ pub fn get_held_bill(db: &Db, id: i64) -> Result<Option<HeldBillDetail>, SaleErr
     })
 }
 
-/// Resume a held bill to a final bill: same money/stock rules as converting a
-/// quotation, then the held row (and its lines) is deleted in the same
-/// transaction. A second resume finds no held row and fails without touching
-/// stock.
+/// Tender-only compatibility path for an unedited parked cart.
 pub fn convert_held_to_final(db: &Db, user_id: i64, req: ConvertHeld) -> Result<i64, SaleError> {
-    let date = today();
-    db.with_conn_immediate(|c| -> Result<i64, SaleError> {
-        // M3: mint sequence inside the transaction so a rollback doesn't waste a number.
-        let no = sequences::mint_next_sale_no_with_conn(c, sequences::Kind::SaleInv)
-            .map_err(SaleError::Other)?;
-        let default_location: i64 = c.query_row(
-            "SELECT id FROM locations WHERE is_active = 1 ORDER BY id LIMIT 1",
-            [],
+    finalize_held(db, user_id, ConvertHeldRequest::Parked(req))
+}
+
+fn finalize_held(db: &Db, user_id: i64, req: ConvertHeldRequest) -> Result<i64, SaleError> {
+    let held_id = match &req {
+        ConvertHeldRequest::Edited { held_id, .. } => *held_id,
+        ConvertHeldRequest::Parked(req) => req.held_id,
+    };
+    db.with_conn_immediate(|c| {
+        let can_finalize: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users
+                           WHERE id = ?1 AND is_active = 1 AND role IN ('owner', 'cashier'))",
+            [user_id],
             |r| r.get(0),
         )?;
-        let row = c
+        if !can_finalize {
+            return Err(SaleError::InvalidHeldActor);
+        }
+        let (status, customer_id, bill_discount): (String, Option<i64>, i64) = c
             .query_row(
-                "SELECT id,customer_id,subtotal,bill_discount,total,status
-                 FROM sales WHERE id = ?1",
-                params![req.held_id],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, Option<i64>>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, String>(5)?,
-                    ))
-                },
+                "SELECT status, customer_id, bill_discount FROM sales WHERE id = ?1",
+                [held_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .optional()
-            .map_err(SaleError::Db)?;
-        let (hid, cust, subtotal, bill_disc, total, status) = match row {
-            Some(v) => v,
-            None => return Err(SaleError::HeldNotFound(req.held_id)),
-        };
+            .optional()?
+            .ok_or(SaleError::HeldNotFound(held_id))?;
         if status != "held" {
-            return Err(SaleError::NotAHeldBill(hid, status));
+            return Err(SaleError::NotAHeldBill(held_id, status));
         }
-        let customer = match cust {
-            Some(id) => Some(
-                customers::get_by_id(c, id)
-                    .map_err(|e| SaleError::Other(anyhow::anyhow!("{e}")))?
-                    .ok_or_else(|| {
-                        SaleError::Other(anyhow::anyhow!("customer {} not found", id))
-                    })?,
-            ),
-            None => None,
-        };
-        if let Some(c) = customer.as_ref() {
-            if c.is_flagged && !req.acknowledge_flag {
-                return Err(SaleError::MustAcknowledgeFlag);
+        let (sale, parked_source) = match req {
+            ConvertHeldRequest::Edited { sale, .. } => (sale, None),
+            ConvertHeldRequest::Parked(req) => {
+                let mut stmt = c.prepare(
+                    "SELECT kind, item_id, formula_id, display_name, qty, price, unit_type,
+                            line_discount, shade_note
+                     FROM sale_items WHERE sale_id = ?1 ORDER BY line_order",
+                )?;
+                let rows = stmt.query_map([held_id], |r| {
+                    Ok(CartLine {
+                        kind: r.get(0)?,
+                        item_id: r.get(1)?,
+                        formula_id: r.get(2)?,
+                        display_name: r.get(3)?,
+                        qty: r.get(4)?,
+                        price: r.get(5)?,
+                        unit_type: r.get(6)?,
+                        line_discount: r.get(7)?,
+                        shade_note: r.get(8)?,
+                    })
+                })?;
+                let sale = NewSale {
+                    customer_id,
+                    kind: "final".into(),
+                    date: None,
+                    bill_discount,
+                    paid_amount: req.paid_amount,
+                    payment_modes: req.payment_modes,
+                    validity_days: None,
+                    acknowledge_flag: req.acknowledge_flag,
+                    lines: rows.collect::<Result<_, _>>()?,
+                };
+                (sale, Some(held_id))
             }
-        }
-        validate_paid(req.paid_amount, total, customer.as_ref())?;
-        let paid_sum = modes_sum(&req.payment_modes);
-        if paid_sum != req.paid_amount {
-            return Err(SaleError::ModesSumMismatch {
-                got: paid_sum,
-                want: req.paid_amount,
-            });
-        }
-        if let Err(bad) = validate_payment_modes(&req.payment_modes) {
-            return Err(SaleError::Other(anyhow::anyhow!(
-                "payment split {}: amount must be > 0",
-                bad
-            )));
-        }
-        let payment_json =
-            serde_json::to_string(&req.payment_modes).unwrap_or_else(|_| "[]".into());
-        let new_id: i64 = c.query_row(
-            "INSERT INTO sales
-                (no,customer_id,date,status,subtotal,bill_discount,total,
-                 paid_amount,payment_modes_json,user_id)
-             VALUES (?1,?2,?3,'final',?4,?5,?6,?7,?8,?9)
-             RETURNING id",
-            params![
-                no,
-                cust,
-                date,
-                subtotal,
-                bill_disc,
-                total,
-                req.paid_amount,
-                payment_json,
-                user_id,
-            ],
-            |r| r.get(0),
-        )?;
-        let now_epoch = now_epoch_ms();
-        for pm in &req.payment_modes {
-            c.execute(
-                "INSERT INTO sale_payments (sale_id, mode, amount_paise, created_at, created_by) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![new_id, pm.mode, pm.amount, now_epoch, user_id],
-            )?;
-        }
-        let mut stmt = c.prepare(
-            "SELECT kind,item_id,formula_id,display_name,qty,price,unit_type,line_discount,shade_note,line_order
-             FROM sale_items WHERE sale_id = ?1 ORDER BY line_order",
-        )?;
-        let mut rows = stmt.query(params![hid])?;
-        while let Some(r) = rows.next()? {
-            let kind: String = r.get(0)?;
-            let item_id: Option<i64> = r.get(1)?;
-            let formula_id: Option<i64> = r.get(2)?;
-            let display_name: Option<String> = r.get(3)?;
-            let qty: f64 = r.get(4)?;
-            let price: i64 = r.get(5)?;
-            let unit_type: String = r.get(6)?;
-            let line_discount: i64 = r.get(7)?;
-            let shade_note: Option<String> = r.get(8)?;
-            let line_order: i64 = r.get(9)?;
-            c.execute(
-                "INSERT INTO sale_items
-                    (sale_id,kind,item_id,formula_id,display_name,qty,price,unit_type,line_discount,shade_note,line_order)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![
-                    new_id,
-                    kind,
-                    item_id,
-                    formula_id,
-                    display_name,
-                    qty,
-                    price,
-                    unit_type,
-                    line_discount,
-                    shade_note,
-                    line_order
-                ],
-            )?;
-            deduct_stock_for_line(c, StockLineRef { kind: kind.as_str(), item_id, formula_id, qty }, default_location, new_id, user_id)?;
-        }
-        drop(rows);
-        drop(stmt);
+        };
+        let new_id = post_final_bill(c, user_id, sale, parked_source)?;
         // Consume the parked bill: a resume that already ran leaves no row, so
         // a retry fails with HeldNotFound instead of minting a second bill.
-        c.execute("DELETE FROM sale_items WHERE sale_id = ?1", params![hid])?;
-        c.execute("DELETE FROM sales WHERE id = ?1", params![hid])?;
+        c.execute("DELETE FROM sale_items WHERE sale_id = ?1", [held_id])?;
+        if c.execute(
+            "DELETE FROM sales WHERE id = ?1 AND status = 'held'",
+            [held_id],
+        )? != 1
+        {
+            return Err(SaleError::HeldNotFound(held_id));
+        }
         Ok(new_id)
     })
 }
@@ -448,7 +395,7 @@ pub fn cmd_get_held_bill(
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_convert_held_to_final(
     state: tauri::State<'_, AppState>,
-    req: ConvertHeld,
+    req: ConvertHeldRequest,
 ) -> AppResult<i64> {
     ipc_auth::authorize_err("cmd_convert_held_to_final", state.inner())?;
     let guard = state
@@ -461,7 +408,20 @@ pub fn cmd_convert_held_to_final(
         .lock()
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
     let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
-    convert_held_to_final(db, user.id, req).map_err(AppError::from)
+    finalize_held(db, user.id, req).map_err(|err| match err {
+        SaleError::Db(ref e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ) =>
+        {
+            AppError::Conflict("database is busy — please try again".into())
+        }
+        SaleError::Db(_) | SaleError::Other(_) => {
+            AppError::Internal("could not finalize held bill".into())
+        }
+        err => AppError::from(err),
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -479,6 +439,7 @@ pub fn cmd_delete_held_bill(state: tauri::State<'_, AppState>, id: i64) -> AppRe
 mod tests {
     use super::super::create_quotation;
     use super::*;
+    use tauri::Manager;
 
     fn seeded() -> Db {
         let db = Db::open_in_memory().unwrap();
@@ -548,6 +509,263 @@ mod tests {
             )
             .unwrap_or(0.0)
         })
+    }
+
+    fn posting_counts(db: &Db) -> (i64, i64, i64, i64) {
+        db.with_raw(|c| {
+            c.query_row(
+                "SELECT (SELECT COUNT(*) FROM sales WHERE status = 'final'),
+                        (SELECT COUNT(*) FROM sale_payments),
+                        (SELECT COUNT(*) FROM stock_movements),
+                        (SELECT COALESCE(SUM(last_serial), 0) FROM daily_counters WHERE prefix = 'INV')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        })
+    }
+
+    fn edited_sale() -> NewSale {
+        NewSale {
+            kind: "final".into(),
+            paid_amount: 20_000,
+            payment_modes: vec![PaymentSplit {
+                mode: "cash".into(),
+                amount: 20_000,
+            }],
+            ..held_sale()
+        }
+    }
+
+    #[test]
+    fn edited_conversion_uses_current_cart_and_unit_precision() {
+        let db = seeded();
+        let held_id = park_sale(&db, 1, held_sale()).unwrap();
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO users (name, role, pin_salt, pin_verifier, created_at, updated_at)
+                 VALUES ('Next Shift', 'cashier', X'00', X'00', 0, 0);
+                 INSERT INTO customers (name, phone, is_flagged) VALUES ('Buyer', '9000000000', 1);
+                 INSERT INTO sale_units (code, label, quantity_precision) VALUES ('tin', 'Tin', 3);
+                 UPDATE items SET sell_unit_id = (SELECT id FROM sale_units WHERE code = 'tin')
+                 WHERE id = 1;",
+            )
+            .unwrap();
+        });
+        let state = AppState::default();
+        *state.db.lock().unwrap() = Some(db);
+        *state.session.lock().unwrap() = Some(crate::commands::auth::User {
+            id: 2,
+            name: "Next Shift".into(),
+            role: "cashier".into(),
+            is_active: true,
+        });
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![cmd_convert_held_to_final])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let post = |qty, acknowledge_flag| {
+            let args = serde_json::json!({ "req": {
+                "held_id": held_id,
+                "sale": {
+                    "kind": "final",
+                    "customer_id": 1,
+                    "paid_amount": 1000,
+                    "payment_modes": [{ "mode": "upi", "amount": 1000 }],
+                    "bill_discount": 100,
+                    "acknowledge_flag": acknowledge_flag,
+                    "lines": [{
+                        "kind": "item", "item_id": 1, "qty": qty, "price": 10000,
+                        "unit_type": "tin", "line_discount": 250,
+                    }],
+                },
+            } });
+            tauri::test::get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: "cmd_convert_held_to_final".into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: if cfg!(windows) {
+                        "http://tauri.localhost"
+                    } else {
+                        "tauri://localhost"
+                    }
+                    .parse()
+                    .unwrap(),
+                    body: tauri::ipc::InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.into(),
+                },
+            )
+        };
+        let rejects = |qty, ack, error: SaleError| {
+            assert_eq!(
+                post(qty, ack).unwrap_err()["message"],
+                AppError::from(error).to_string()
+            );
+        };
+        rejects(2.345, false, SaleError::MustAcknowledgeFlag);
+        rejects(2.3456, true, SaleError::BadLinePrecision(0));
+        let id = post(2.345, true).unwrap().deserialize::<i64>().unwrap();
+        rejects(2.345, true, SaleError::HeldNotFound(held_id));
+        let state = app.state::<AppState>();
+        let guard = state.db.lock().unwrap();
+        let db = guard.as_ref().unwrap();
+        let sale = super::super::get(db, id).unwrap().unwrap();
+        assert_eq!(sale.status, "final");
+        assert_eq!(sale.user_id, 2);
+        assert_eq!(sale.customer_id, Some(1));
+        assert_eq!(
+            (sale.subtotal, sale.bill_discount, sale.total),
+            (23_200, 100, 23_100)
+        );
+        assert_eq!(sale.effective_paid, 1000);
+        assert_eq!(sale.items[0].qty, 2.345);
+        assert_eq!(sale.items[0].unit_type, "tin");
+        assert_eq!(sale.items[0].line_discount, 250);
+        assert!((stock(db) - 97.655).abs() < 1e-9);
+        assert!(get_held_bill(db, held_id).unwrap().is_none());
+        assert_eq!(posting_counts(db), (1, 1, 1, 1));
+    }
+
+    #[test]
+    fn edited_conversion_rejects_invalid_source_target_and_actor() {
+        let db = seeded();
+        let held_id = park_sale(&db, 1, held_sale()).unwrap();
+        let quotation = NewSale {
+            kind: "quotation".into(),
+            ..held_sale()
+        };
+        let quote_id = create_quotation(&db, 1, quotation.clone()).unwrap();
+        assert!(matches!(
+            finalize_held(
+                &db,
+                1,
+                ConvertHeldRequest::Edited {
+                    held_id: quote_id,
+                    sale: edited_sale()
+                }
+            ),
+            Err(SaleError::NotAHeldBill(_, _))
+        ));
+        assert!(matches!(
+            finalize_held(
+                &db,
+                1,
+                ConvertHeldRequest::Edited {
+                    held_id,
+                    sale: quotation
+                }
+            ),
+            Err(SaleError::InvalidKind(_))
+        ));
+        db.with_raw(|c| {
+            c.execute("UPDATE users SET is_active = 0 WHERE id = 1", [])
+                .unwrap()
+        });
+        assert!(matches!(
+            finalize_held(
+                &db,
+                1,
+                ConvertHeldRequest::Edited {
+                    held_id,
+                    sale: edited_sale()
+                }
+            ),
+            Err(SaleError::InvalidHeldActor)
+        ));
+        assert!(get_held_bill(&db, held_id).unwrap().is_some());
+        assert_eq!(stock(&db), 100.0);
+        assert_eq!(posting_counts(&db), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn edited_conversion_rolls_back_final_posting_if_source_cannot_be_consumed() {
+        let db = seeded();
+        let held_id = park_sale(&db, 1, held_sale()).unwrap();
+        let req = |sale| ConvertHeldRequest::Edited { held_id, sale };
+        let mut oversold = edited_sale();
+        oversold.lines.push(CartLine {
+            qty: 99.0,
+            ..oversold.lines[0].clone()
+        });
+        oversold.paid_amount = 1_010_000;
+        oversold.payment_modes[0].amount = oversold.paid_amount;
+        assert!(matches!(
+            finalize_held(&db, 1, req(oversold)),
+            Err(SaleError::InsufficientStock { .. })
+        ));
+        assert_eq!(stock(&db), 100.0);
+        assert_eq!(posting_counts(&db), (0, 0, 0, 0));
+
+        db.with_raw(|c| {
+            c.execute_batch(
+                "CREATE TEMP TRIGGER refuse_consume BEFORE DELETE ON sales
+                 WHEN OLD.status = 'held'
+                 BEGIN SELECT RAISE(ABORT, 'refuse consumption'); END;",
+            )
+            .unwrap();
+        });
+        assert!(matches!(
+            finalize_held(&db, 1, req(edited_sale())),
+            Err(SaleError::Db(_))
+        ));
+        let held = get_held_bill(&db, held_id).unwrap().unwrap();
+        assert_eq!(held.total, 20_000);
+        assert_eq!(held.lines.len(), 1);
+        assert_eq!(held.lines[0].qty, 2.0);
+        assert_eq!(stock(&db), 100.0);
+        assert_eq!(posting_counts(&db), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn concurrent_edited_conversions_consume_once() {
+        let db = seeded();
+        let held_id = park_sale(&db, 1, held_sale()).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let post = || {
+            start.wait();
+            finalize_held(
+                &db,
+                1,
+                ConvertHeldRequest::Edited {
+                    held_id,
+                    sale: edited_sale(),
+                },
+            )
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(post);
+            let b = s.spawn(post);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert!(matches!(
+            (a, b),
+            (Ok(_), Err(SaleError::HeldNotFound(_))) | (Err(SaleError::HeldNotFound(_)), Ok(_))
+        ));
+        assert_eq!(stock(&db), 98.0);
+        assert_eq!(posting_counts(&db), (1, 1, 1, 1));
+    }
+
+    #[test]
+    fn legacy_payload_cannot_mask_a_malformed_edited_sale() {
+        let mut req = serde_json::json!({
+            "held_id": 1,
+            "paid_amount": 100,
+            "payment_modes": [{ "mode": "cash", "amount": 100 }],
+            "acknowledge_flag": false,
+        });
+        assert!(matches!(
+            serde_json::from_value::<ConvertHeldRequest>(req.clone()).unwrap(),
+            ConvertHeldRequest::Parked(_)
+        ));
+        req["sale"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<ConvertHeldRequest>(req).is_err());
     }
 
     #[test]

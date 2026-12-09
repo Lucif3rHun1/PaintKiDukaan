@@ -14,7 +14,7 @@ import { Alert, Button, Card, DataList, PageHeader } from "../../components/ui";
 import type { ColumnDef } from "../../components/ui";
 import { extractError } from "../../lib/extractError";
 import { toTitleCase } from "../../lib/format/titleCase";
-import { invalidateList } from "../../lib/query";
+import { invalidateCatalogLookups, invalidateList } from "../../lib/query/invalidateList";
 
 interface Props {
   role: "owner" | "cashier" | "stocker";
@@ -61,7 +61,7 @@ export function CategoryAdmin({ role }: Props) {
       setSuccess("Category added.");
       setNewName("");
       refresh();
-      void invalidateList(queryClient, "cmd_list_categories_paged");
+      void invalidateCatalogLookups(queryClient);
     } catch (e) {
       setError(extractError(e));
     } finally {
@@ -76,7 +76,7 @@ export function CategoryAdmin({ role }: Props) {
       await deactivateCategory(id);
       setSuccess("Category deactivated.");
       refresh();
-      void invalidateList(queryClient, "cmd_list_categories_paged");
+      void invalidateCatalogLookups(queryClient);
     } catch (e) {
       setError(extractError(e));
     } finally {

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -21,6 +21,7 @@ import { toTitleCase } from "../../lib/format/titleCase";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
+import { takeUiLease } from "../../lib/security/state";
 import type { FormulaSearchHit, Location } from "../../domain/types";
 import type { Item, ItemLookup, ItemSearchHit, SaleUnit } from "../../lib/types";
 
@@ -160,7 +161,7 @@ export function ItemSearchInput({
   const [quickBusy, setQuickBusy] = useState(false);
   const [quickError, setQuickError] = useState<string | null>(null);
   const [locations, setLocations] = useState<Location[]>([]);
-  const [saleUnits, setSaleUnits] = useState<SaleUnit[]>([]);
+  const saleUnits: SaleUnit[] = useQuery({ queryKey: ["sale-units"], queryFn: () => listSaleUnits() }).data ?? [];
   const [quickSuggestions, setQuickSuggestions] = useState<ItemSearchHit[]>([]);
   const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -258,12 +259,12 @@ export function ItemSearchInput({
 
   useEffect(() => {
     let mounted = true;
-    Promise.allSettled([listLocations(false), listSaleUnits()]).then((settled) => {
-      if (!mounted) return;
-      const [locationsResult, saleUnitsResult] = settled;
-      if (locationsResult.status === "fulfilled") setLocations(locationsResult.value);
-      if (saleUnitsResult.status === "fulfilled") setSaleUnits(saleUnitsResult.value);
-    });
+    listLocations(false).then(
+      (value) => {
+        if (mounted) setLocations(value);
+      },
+      () => {},
+    );
     return () => {
       mounted = false;
     };
@@ -345,7 +346,9 @@ export function ItemSearchInput({
 
   /** Exact barcode/SKU match for scan-and-Enter; prefers the listed row, which carries the full fields. */
   async function findExact(code: string): Promise<SearchHit | null> {
+    const live = takeUiLease();
     const found = await lookupItem(code);
+    if (!live() || !inputRef.current) return null;
     const hit = found ? lookupToHit(found) : null;
     if (!hit || (scope && !scope.itemsByItemId.has(hit.id))) return null;
     if (rowDisabled(hit)) setScanHint(`Scanned: ${code} — ${allowRow(hit.id) ? "out of stock" : "fully refunded"}`);
@@ -367,6 +370,7 @@ export function ItemSearchInput({
   useBarcodeScan({
     enabled: scanEnabled,
     onScan: (barcode) => {
+      const live = takeUiLease();
       const trimmed = barcode.trim();
       if (trimmed.length === 0) return;
       setScanHint(`Scanned: ${trimmed}`);
@@ -374,6 +378,7 @@ export function ItemSearchInput({
       void findExact(trimmed)
         .catch(() => null)
         .then((hit) => {
+          if (!live() || !inputRef.current) return;
           if (hit && !rowDisabled(hit)) {
             handlePick(hit);
             return;
@@ -399,6 +404,7 @@ export function ItemSearchInput({
   }, [open]);
 
   function handlePick(hit: SearchHit) {
+    if (!inputRef.current) return;
     onPick(hit);
     // Focus first: any onFocus→setOpen(true) it triggers is overwritten by the
     // setOpen(false) below in the same batch, and `onFocus` is now gated on a
@@ -430,30 +436,30 @@ export function ItemSearchInput({
     }
     setQuickBusy(true);
     setQuickError(null);
+    const live = takeUiLease();
     const defaultUnit = saleUnits.find((su) => su.code === "unit") ?? saleUnits[0] ?? null;
     try {
-      const item = await toast.promise(
-        createItem({
-          name,
-          retail_price_paise: quickPrice,
-          cost_paise: 0,
-          min_stock: quickMinStock,
-          sell_unit: defaultUnit?.code ?? "unit",
-          sell_unit_id: defaultUnit?.id ?? null,
-          primary_location_id: location.id,
-        }),
-        {
-          loading: "Saving item…",
-          success: (it) => `Added ${it.name}`,
-          error: (err) => extractError(err),
-        },
-      );
+      const item = await createItem({
+        name,
+        retail_price_paise: quickPrice,
+        cost_paise: 0,
+        min_stock: quickMinStock,
+        sell_unit: defaultUnit?.code ?? "unit",
+        sell_unit_id: defaultUnit?.id ?? null,
+        primary_location_id: location.id,
+      });
+      if (!live()) return;
+      toast.success(`Added ${item.name}`);
       handlePick(itemToSearchHit(item));
       setQuickSuggestions([]);
+      setQuickName("");
+      setQuickPrice(0);
       setQuickMinStock(0);
       void invalidateList(queryClient, "cmd_list_items_paged");
+    } catch (err) {
+      if (live()) setQuickError(extractError(err));
     } finally {
-      setQuickBusy(false);
+      if (live()) setQuickBusy(false);
     }
   }
 

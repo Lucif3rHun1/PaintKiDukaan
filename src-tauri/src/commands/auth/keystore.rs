@@ -719,6 +719,26 @@ pub(crate) fn clear_lockout_keystore(db_path: &Path) -> Result<(), AppError> {
     conn.close()
 }
 
+/// Clear PIN failures while preserving the configured policy and (unless
+/// the real owner authenticated) the escalation ladder.
+pub(super) fn clear_pin_failures_keystore(
+    db_path: &Path,
+    reset_escalation: bool,
+) -> Result<(), AppError> {
+    let conn = open_keystore_for_db_write(db_path)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE lockouts SET failed_attempts = 0, locked_until = NULL, deception_mode = 0
+         WHERE user_id = 1",
+        [],
+    )?;
+    if reset_escalation {
+        keywrap::reset_lockout_count(&tx, 1)?;
+    }
+    tx.commit()?;
+    conn.close()
+}
+
 pub fn default_lockout_row() -> keywrap::LockoutRow {
     keywrap::LockoutRow {
         user_id: 1,

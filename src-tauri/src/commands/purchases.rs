@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::_stock_movements::{insert_stock_movement, StockMovementKind};
 use crate::commands::auth::AppState;
+use crate::commands::items::legacy_qty_precision;
 use crate::commands::sales::date_to_ms;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
 use crate::db::Db;
@@ -60,8 +61,7 @@ impl Purchase {
     /// `purchase_items.unit_price_paise` column that `cmd_last_cost` gates to
     /// owner and that `Item::strip_sensitive_for_role` zeroes on every items
     /// path; without this a cashier recovers the whole cost sheet from history.
-    /// The header `total` is left alone — vendor outstanding already exposes it
-    /// to cashiers by design (`vendor_outstanding`, `cmd_outstanding_report`).
+    /// The header `total` remains visible for cashiers' same-day inward records.
     fn strip_cost_for_role(&mut self, role: &Role) {
         if *role == Role::Owner {
             return;
@@ -79,7 +79,7 @@ pub struct PurchaseItem {
     pub item_name: String,
     pub brand_id: Option<i64>,
     pub sku_code: String,
-    /// `sale_units.code` of the line: "pcs", "mtr" or "kg".
+    /// `sale_units.code` of the line.
     pub unit: String,
     pub qty: f64,
     pub unit_price_paise: i64,
@@ -97,7 +97,9 @@ const PURCHASE_SELECT: &str =
      FROM purchases p
      LEFT JOIN vendors v ON v.id = p.vendor_id
      LEFT JOIN users u ON u.id = p.created_by
-     LEFT JOIN locations l ON l.id = p.location_id";
+      LEFT JOIN locations l ON l.id = p.location_id";
+const PURCHASE_DAY: &str =
+    "date(COALESCE(p.bill_date, p.created_at) / 1000.0, 'unixepoch', 'localtime')";
 
 fn row_to_purchase(r: &rusqlite::Row<'_>) -> rusqlite::Result<Purchase> {
     let bill_date: Option<i64> = r.get(5)?;
@@ -127,9 +129,14 @@ fn row_to_purchase(r: &rusqlite::Row<'_>) -> rusqlite::Result<Purchase> {
 fn push_date_filters(
     from: Option<&str>,
     to: Option<&str>,
+    allowed_day: Option<&str>,
     wheres: &mut Vec<String>,
     params: &mut Vec<Box<dyn rusqlite::ToSql>>,
 ) {
+    if let Some(day) = allowed_day {
+        wheres.push(format!("{PURCHASE_DAY} = ?"));
+        params.push(Box::new(day.to_string()));
+    }
     if let Some(d) = from.filter(|d| !d.is_empty()) {
         wheres.push("COALESCE(p.bill_date, p.created_at) >= ?".to_string());
         params.push(Box::new(date_to_ms(d)));
@@ -144,7 +151,7 @@ fn push_date_filters(
 pub struct InwardLine {
     pub item_id: i64,
     pub qty: f64,
-    pub unit_type: String, // "pcs" | "mtr" | "kg"
+    pub unit_type: String, // sale_units.code
     pub unit_price_paise: i64,
     pub location_id: i64,
     #[serde(default)]
@@ -189,8 +196,10 @@ pub enum PurchaseError {
     BadQty(usize),
     #[error("line {0}: unit_price_paise must be >= 0")]
     BadCost(usize),
-    #[error("line {0}: unit_type must be 'pcs', 'mtr', or 'kg'")]
+    #[error("line {0}: unknown sale unit")]
     BadUnitType(usize),
+    #[error("line {0}: quantity must be in whole units")]
+    FractionalQty(usize),
     #[error("line {0}: item {1} not found")]
     ItemNotFound(usize, i64),
     #[error("line {0}: location {1} not found")]
@@ -202,9 +211,17 @@ pub enum PurchaseError {
     #[error("line {0}: MRP must be > 0")]
     BadRetail(usize),
     #[error("bill {bill_number} from this vendor is already on {purchase_number}")]
-    DuplicateBill { purchase_id: i64, purchase_number: String, bill_number: String },
+    DuplicateBill {
+        purchase_id: i64,
+        purchase_number: String,
+        bill_number: String,
+    },
+    #[error("this bill number is already recorded")]
+    DuplicateHistoricalBill,
     #[error("bill date cannot be in the future")]
     FutureBillDate,
+    #[error("cashiers can only use today's bill date")]
+    BillDateMustBeToday,
     #[error("only {current} in stock at this location")]
     NegativeStock { current: f64 },
     #[error("db error: {0}")]
@@ -275,11 +292,27 @@ pub fn last_cost_for_item(db: &Db, item_id: i64) -> Result<Option<i64>, Purchase
 }
 
 pub fn get(db: &Db, id: i64) -> Result<Option<Purchase>, PurchaseError> {
+    get_scoped(db, id, None)
+}
+
+fn get_scoped(
+    db: &Db,
+    id: i64,
+    allowed_day: Option<&str>,
+) -> Result<Option<Purchase>, PurchaseError> {
     db.with_conn(|c| -> Result<Option<Purchase>, PurchaseError> {
         let purchase = c
-            .query_row(&format!("{PURCHASE_SELECT} WHERE p.id = ?1"), params![id], row_to_purchase)
+            .query_row(
+                &format!(
+                    "{PURCHASE_SELECT} WHERE p.id = ?1 AND (?2 IS NULL OR {PURCHASE_DAY} = ?2)"
+                ),
+                params![id, allowed_day],
+                row_to_purchase,
+            )
             .optional()?;
-        let Some(mut p) = purchase else { return Ok(None) };
+        let Some(mut p) = purchase else {
+            return Ok(None);
+        };
         p.items = load_items(c, p.id)?;
         Ok(Some(p))
     })
@@ -328,6 +361,15 @@ pub fn create_inward(
     user_id: i64,
     req: NewPurchase,
 ) -> Result<PurchaseCreated, PurchaseError> {
+    create_inward_scoped(db, user_id, req, false)
+}
+
+fn create_inward_scoped(
+    db: &Db,
+    user_id: i64,
+    req: NewPurchase,
+    today_only: bool,
+) -> Result<PurchaseCreated, PurchaseError> {
     if req.lines.is_empty() {
         return Err(PurchaseError::EmptyLines);
     }
@@ -341,10 +383,9 @@ pub fn create_inward(
         if l.qty > MAX_LINE_QTY || l.qty * l.unit_price_paise as f64 > MAX_LINE_PAISE {
             return Err(PurchaseError::LineTooLarge(i));
         }
-        if l.unit_type != "pcs" && l.unit_type != "mtr" && l.unit_type != "kg" {
-            return Err(PurchaseError::BadUnitType(i));
-        }
-        if l.qty_per_purchase_unit.is_some_and(|q| q <= 0.0 || !q.is_finite()) {
+        if l.qty_per_purchase_unit
+            .is_some_and(|q| q <= 0.0 || !q.is_finite())
+        {
             return Err(PurchaseError::BadUnitsPerBox(i));
         }
         if l.retail_price_paise.is_some_and(|mrp| mrp <= 0) {
@@ -357,43 +398,62 @@ pub fn create_inward(
         .map(str::trim)
         .filter(|b| !b.is_empty())
         .map(str::to_owned);
-    let date_str = req.date.unwrap_or_else(today);
+    let local_day = today();
+    let date_str = req.date.as_deref().unwrap_or(&local_day);
     // A later bill would count in the payable but fall outside a ledger ending today.
-    if date_str > today() {
+    if date_str > local_day.as_str() {
         return Err(PurchaseError::FutureBillDate);
     }
-    let bill_date = date_to_ms(&date_str);
+    if today_only && date_str != local_day {
+        return Err(PurchaseError::BillDateMustBeToday);
+    }
+    let bill_date = date_to_ms(date_str);
     let vendor_id = req.vendor_id;
     let location_id = req.lines[0].location_id;
 
     let created = db.with_conn_immediate(|c| -> Result<PurchaseCreated, PurchaseError> {
-        let mut upb_per_line: Vec<f64> = Vec::with_capacity(req.lines.len());
+        let mut upb_per_line = Vec::with_capacity(req.lines.len());
+        let mut sale_unit_ids = Vec::with_capacity(req.lines.len());
         for (i, l) in req.lines.iter().enumerate() {
-            let upb: Option<f64> = c
+            let code = l.unit_type.trim().to_lowercase();
+            let (upb, sale_unit_id, line_precision, stock_precision): (f64, Option<i64>, Option<i64>, Option<i64>) = c
                 .query_row(
-                    "SELECT units_per_pack FROM items WHERE id = ?1",
-                    params![l.item_id],
-                    |r| r.get::<_, f64>(0),
+                    "SELECT i.units_per_pack, COALESCE(stock_unit.id, line_unit.id),
+                            line_unit.quantity_precision, stock_unit.quantity_precision
+                     FROM items i
+                     LEFT JOIN sale_units stock_unit ON stock_unit.id = i.sell_unit_id
+                     LEFT JOIN sale_units line_unit ON line_unit.code = ?2
+                     WHERE i.id = ?1",
+                    params![l.item_id, code],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
-                .optional()
-                .map_err(PurchaseError::Db)?;
-            let upb = upb.ok_or(PurchaseError::ItemNotFound(i, l.item_id))?;
+                .optional()?
+                .ok_or(PurchaseError::ItemNotFound(i, l.item_id))?;
+            let line_precision = line_precision.or_else(|| legacy_qty_precision(&code))
+                .ok_or(PurchaseError::BadUnitType(i))?;
+            if stock_precision.unwrap_or(line_precision) != 3 && l.qty.fract() != 0.0 {
+                return Err(PurchaseError::FractionalQty(i));
+            }
             upb_per_line.push(upb);
+            sale_unit_ids.push(sale_unit_id);
 
             if !location_is_active(c, l.location_id)? {
                 return Err(PurchaseError::LocationNotFound(i, l.location_id));
             }
         }
         if let (Some(vid), Some(bill), false) = (vendor_id, bill_number.as_deref(), req.allow_duplicate_bill) {
-            let dup: Option<(i64, String)> = c
+            let dup: Option<(i64, String, Option<String>)> = c
                 .query_row(
-                    "SELECT id, purchase_number FROM purchases
-                     WHERE vendor_id = ?1 AND lower(bill_number) = lower(?2) ORDER BY id LIMIT 1",
+                    &format!("SELECT id, purchase_number, {PURCHASE_DAY} FROM purchases p
+                     WHERE vendor_id = ?1 AND lower(bill_number) = lower(?2) ORDER BY id LIMIT 1"),
                     params![vid, bill],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            if let Some((purchase_id, purchase_number)) = dup {
+            if let Some((purchase_id, purchase_number, existing_day)) = dup {
+                if today_only && existing_day.as_deref() != Some(today().as_str()) {
+                    return Err(PurchaseError::DuplicateHistoricalBill);
+                }
                 return Err(PurchaseError::DuplicateBill { purchase_id, purchase_number, bill_number: bill.to_owned() });
             }
         }
@@ -421,8 +481,8 @@ pub fn create_inward(
             let line_total = (base * l.unit_price_paise as f64).round() as i64;
             c.execute(
                 "INSERT INTO purchase_items (purchase_id, item_id, qty, sale_unit_id, unit_price_paise, line_discount_paise, line_total_paise, created_at, purchase_unit_id, qty_per_purchase_unit)
-                 VALUES (?1, ?2, ?3, COALESCE((SELECT sell_unit_id FROM items WHERE id = ?2), (SELECT id FROM sale_units WHERE code = 'pcs')), ?4, 0, ?5, ?6, ?7, ?8)",
-                params![pid, l.item_id, base, l.unit_price_paise, line_total, now_ms(), l.purchase_unit_id, l.qty_per_purchase_unit],
+                 VALUES (?1, ?2, ?3, COALESCE(?4, (SELECT id FROM sale_units WHERE code = 'pcs')), ?5, 0, ?6, ?7, ?8, ?9)",
+                 params![pid, l.item_id, base, sale_unit_ids[i], l.unit_price_paise, line_total, now_ms(), l.purchase_unit_id, l.qty_per_purchase_unit],
             )?;
             if let Some(mrp) = l.retail_price_paise {
                 c.execute(
@@ -556,7 +616,7 @@ pub fn cmd_create_inward(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    create_inward(db, user.id, req).map_err(|e| {
+    create_inward_scoped(db, user.id, req, !user.is_owner()).map_err(|e| {
         log::error!("cmd_create_inward failed: {e}");
         AppError::from(e)
     })
@@ -565,20 +625,50 @@ pub fn cmd_create_inward(
 impl From<PurchaseError> for AppError {
     fn from(e: PurchaseError) -> Self {
         match e {
-            PurchaseError::EmptyLines => AppError::Validation("purchase must have at least one line".into()),
-            PurchaseError::BadQty(i) => AppError::Validation(format!("line {}: qty must be > 0", i + 1)),
-            PurchaseError::BadCost(i) => AppError::Validation(format!("line {}: cost must be >= 0", i + 1)),
-            PurchaseError::BadUnitType(i) => AppError::Validation(format!("line {}: unit type must be pcs, mtr, or kg", i + 1)),
-            PurchaseError::ItemNotFound(i, id) => AppError::NotFound(format!("item {id} on line {}", i + 1)),
-            PurchaseError::LocationNotFound(i, id) => AppError::NotFound(format!("location {id} on line {}", i + 1)),
-            PurchaseError::BadUnitsPerBox(i) => AppError::Validation(format!("line {}: units per package must be > 0", i + 1)),
-            PurchaseError::LineTooLarge(i) => AppError::Validation(format!("line {}: quantity or amount is too large", i + 1)),
-            PurchaseError::BadRetail(i) => AppError::Validation(format!("line {}: MRP must be > 0", i + 1)),
-            PurchaseError::DuplicateBill { purchase_id, purchase_number, bill_number } => AppError::ConflictWith {
-                message: format!("Bill {bill_number} from this vendor is already on {purchase_number}"),
+            PurchaseError::EmptyLines => {
+                AppError::Validation("purchase must have at least one line".into())
+            }
+            PurchaseError::BadQty(i) => {
+                AppError::Validation(format!("line {}: qty must be > 0", i + 1))
+            }
+            PurchaseError::BadCost(i) => {
+                AppError::Validation(format!("line {}: cost must be >= 0", i + 1))
+            }
+            PurchaseError::BadUnitType(i) => {
+                AppError::Validation(format!("line {}: unknown sale unit", i + 1))
+            }
+            PurchaseError::FractionalQty(i) => {
+                AppError::Validation(format!("line {}: quantity must be in whole units", i + 1))
+            }
+            PurchaseError::ItemNotFound(i, id) => {
+                AppError::NotFound(format!("item {id} on line {}", i + 1))
+            }
+            PurchaseError::LocationNotFound(i, id) => {
+                AppError::NotFound(format!("location {id} on line {}", i + 1))
+            }
+            PurchaseError::BadUnitsPerBox(i) => {
+                AppError::Validation(format!("line {}: units per package must be > 0", i + 1))
+            }
+            PurchaseError::LineTooLarge(i) => {
+                AppError::Validation(format!("line {}: quantity or amount is too large", i + 1))
+            }
+            PurchaseError::BadRetail(i) => {
+                AppError::Validation(format!("line {}: MRP must be > 0", i + 1))
+            }
+            PurchaseError::DuplicateBill {
+                purchase_id,
+                purchase_number,
+                bill_number,
+            } => AppError::ConflictWith {
+                message: format!(
+                    "Bill {bill_number} from this vendor is already on {purchase_number}"
+                ),
                 existing_id: purchase_id,
             },
-            PurchaseError::FutureBillDate => AppError::Validation("bill date cannot be in the future".into()),
+            e @ PurchaseError::DuplicateHistoricalBill => AppError::Conflict(e.to_string()),
+            e @ (PurchaseError::FutureBillDate | PurchaseError::BillDateMustBeToday) => {
+                AppError::Validation(e.to_string())
+            }
             e @ PurchaseError::NegativeStock { .. } => AppError::Validation(e.to_string()),
             PurchaseError::Db(err) => AppError::Db(err),
             PurchaseError::Other(err) => AppError::Internal(err.to_string()),
@@ -597,28 +687,41 @@ pub fn cmd_last_cost(state: tauri::State<'_, AppState>, item_id: i64) -> AppResu
     Ok(last_cost_for_item(db, item_id)?)
 }
 
-const PURCHASES_SORT_WHITELIST: &[&str] =
-    &["bill_date", "purchase_number", "bill_number", "total_paise", "created_at"];
+const PURCHASES_SORT_WHITELIST: &[&str] = &[
+    "bill_date",
+    "purchase_number",
+    "bill_number",
+    "total_paise",
+    "created_at",
+];
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_list_purchases_paged(
     state: tauri::State<'_, AppState>,
     query: ListQuery,
 ) -> AppResult<ListPage<Purchase>> {
-    crate::security::ipc_auth::authorize_err("cmd_list_purchases_paged", state.inner())?;
+    let user = require_auth("cmd_list_purchases_paged", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    list_paged(db, &query)
+    let day = (!user.is_owner()).then(today);
+    list_paged(db, &query, day.as_deref())
 }
 
-fn list_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage<Purchase>> {
+fn list_paged(
+    db: &Db,
+    query: &ListQuery,
+    allowed_day: Option<&str>,
+) -> AppResult<ListPage<Purchase>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
-    let sort_field =
-        sanitize_sort(query.sort_field.as_deref(), PURCHASES_SORT_WHITELIST, "bill_date");
+    let sort_field = sanitize_sort(
+        query.sort_field.as_deref(),
+        PURCHASES_SORT_WHITELIST,
+        "bill_date",
+    );
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
 
     db.with_raw(|c| {
@@ -642,6 +745,7 @@ fn list_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage<Purchase>> {
         push_date_filters(
             query.filters.get("from_date").and_then(|v| v.as_str()),
             query.filters.get("to_date").and_then(|v| v.as_str()),
+            allowed_day,
             &mut wheres,
             &mut params,
         );
@@ -684,16 +788,23 @@ pub fn cmd_purchase_period_summary(
     from_date: Option<String>,
     to_date: Option<String>,
 ) -> AppResult<PurchasePeriodSummary> {
-    crate::security::ipc_auth::authorize_err("cmd_purchase_period_summary", state.inner())?;
+    let user = require_auth("cmd_purchase_period_summary", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    let day = (!user.is_owner()).then(today);
     db.with_raw(|c| {
         let mut wheres: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        push_date_filters(from_date.as_deref(), to_date.as_deref(), &mut wheres, &mut params);
+        push_date_filters(
+            from_date.as_deref(),
+            to_date.as_deref(),
+            day.as_deref(),
+            &mut wheres,
+            &mut params,
+        );
         let where_suffix = if wheres.is_empty() {
             String::new()
         } else {
@@ -724,7 +835,8 @@ pub fn cmd_get_purchase(state: tauri::State<'_, AppState>, id: i64) -> AppResult
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let mut purchase = get(db, id)?;
+    let day = (!user.is_owner()).then(today);
+    let mut purchase = get_scoped(db, id, day.as_deref())?;
     if let Some(p) = purchase.as_mut() {
         p.strip_cost_for_role(&user.role);
     }
@@ -761,6 +873,8 @@ pub fn cmd_adjust_stock(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
+    use tauri::Manager;
 
     fn line(qty: f64, unit: &str, cost: i64) -> InwardLine {
         InwardLine {
@@ -771,6 +885,146 @@ mod tests {
             location_id: 1,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn cashier_inward_history_is_scoped_and_duplicate_conflicts_hide_old_details() {
+        let db = Db::open_in_memory().unwrap();
+        let yesterday = chrono::Local::now()
+            .date_naive()
+            .pred_opt()
+            .unwrap()
+            .to_string();
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) VALUES ('Test', 'cashier', X'00', X'00', 6, 0, 0);
+                 INSERT INTO locations (name, is_default, is_active, created_at, updated_at) VALUES ('Shop', 1, 1, 0, 0);
+                 INSERT INTO vendors (name, created_at, updated_at) VALUES ('Private vendor', 0, 0);
+                 INSERT INTO items (sku_code, name, unit_code, unit_label, units_per_pack, retail_price_paise, cost_paise, is_active, created_at, updated_at)
+                   VALUES ('SKU-1', 'Paint', 'pcs', 'Piece', 1, 1000, 0, 1, 0, 0);",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, bill_number, bill_date, created_by, created_at, updated_at)
+                 VALUES ('PRIVATE-INWARD', 1, 1, 100, 'DUP', ?1, 1, ?2, ?2),
+                        ('NO-DATE', 1, 1, 300, NULL, NULL, 1, ?2, ?2)",
+                params![date_to_ms(&yesterday), now_ms()],
+            )
+            .unwrap();
+        });
+        let state = AppState::default();
+        *state.db.lock().unwrap() = Some(db);
+        *state.session.lock().unwrap() = Some(crate::commands::auth::User {
+            id: 1,
+            name: "Test".into(),
+            role: "cashier".into(),
+            is_active: true,
+        });
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+        let history = || {
+            let query = ListQuery {
+                filters: [
+                    ("from_date".into(), json!(yesterday)),
+                    ("to_date".into(), json!(yesterday)),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            cmd_list_purchases_paged(state.clone(), query).unwrap()
+        };
+        let all = || cmd_list_purchases_paged(state.clone(), ListQuery::default()).unwrap();
+        let summary = || cmd_purchase_period_summary(state.clone(), None, None).unwrap();
+        let detail = |id| cmd_get_purchase(state.clone(), id).unwrap();
+        let create = |bill: &str, date| {
+            cmd_create_inward(
+                state.clone(),
+                NewPurchase {
+                    vendor_id: Some(1),
+                    date,
+                    notes: None,
+                    bill_number: Some(bill.into()),
+                    allow_duplicate_bill: false,
+                    lines: vec![line(1.0, "pcs", 200)],
+                },
+            )
+        };
+        let write_counts = || {
+            let db = state.db.lock().unwrap();
+            db.as_ref().unwrap().with_raw(|c| {
+                c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM purchases),
+                            (SELECT COUNT(*) FROM purchase_items),
+                            (SELECT COUNT(*) FROM stock_movements),
+                            (SELECT COUNT(*) FROM stock_balances),
+                            (SELECT last_serial FROM daily_counters WHERE prefix = 'PINV' AND date = '')",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+            })
+        };
+
+        assert_eq!(all().rows[0].purchase_number, "NO-DATE");
+        assert_eq!(history().total, 0);
+        assert!(detail(1).is_none());
+        assert_eq!(detail(2).unwrap().date, today());
+        let expected: (i64, i64, i64, i64, Option<i64>) = (2, 0, 0, 0, None);
+        assert_eq!(write_counts().unwrap(), expected);
+        let rejected =
+            serde_json::to_value(create("BACKDATE", Some(yesterday.clone())).unwrap_err()).unwrap();
+        assert_eq!(rejected["code"], "validation");
+        assert_eq!(
+            rejected["user_message"],
+            "cashiers can only use today's bill date"
+        );
+        assert_eq!(write_counts().unwrap(), expected);
+
+        let duplicate = serde_json::to_value(create("DUP", Some(today())).unwrap_err()).unwrap();
+        assert_eq!(duplicate["code"], "conflict");
+        assert_eq!(
+            duplicate["message"],
+            "conflict: this bill number is already recorded"
+        );
+        assert_eq!(duplicate["existing_id"], Value::Null);
+        let current = create("TODAY", Some(today())).unwrap();
+        let saved = detail(current.id).unwrap();
+        assert_eq!((saved.date, saved.total), (today(), 200));
+        assert_eq!(saved.items[0].unit_price_paise, 0);
+        assert!(matches!(
+            create("TODAY", Some(today())),
+            Err(AppError::ConflictWith { existing_id, .. }) if existing_id == current.id
+        ));
+        assert_eq!((all().total, summary().total_paise), (2, 500));
+        assert_eq!(
+            cmd_purchase_period_summary(
+                state.clone(),
+                Some(yesterday.clone()),
+                Some(yesterday.clone())
+            )
+            .unwrap()
+            .count,
+            0
+        );
+
+        state.session.lock().unwrap().as_mut().unwrap().role = "owner".into();
+        assert_eq!((all().total, summary().total_paise), (3, 600));
+        assert_eq!(history().rows[0].purchase_number, "PRIVATE-INWARD");
+        assert_eq!(detail(1).unwrap().total, 100);
+        assert!(matches!(
+            create("DUP", Some(today())),
+            Err(AppError::ConflictWith { existing_id: 1, message }) if message.contains("PRIVATE-INWARD")
+        ));
+        let backdated = create("BACKDATE", Some(yesterday.clone())).unwrap();
+        assert_eq!(detail(backdated.id).unwrap().date, yesterday);
+
+        state.session.lock().unwrap().as_mut().unwrap().role = "cashier".into();
+        assert!(detail(backdated.id).is_none());
+        let defaulted = create("DEFAULT-DATE", None).unwrap();
+        assert_eq!(detail(defaulted.id).unwrap().date, today());
     }
 
     #[test]
@@ -812,7 +1066,7 @@ mod tests {
                 vendor_id: None,
                 date: None,
                 notes: None,
-                
+
                 bill_number: None,
                 allow_duplicate_bill: false,
                 lines: vec![],
@@ -824,7 +1078,9 @@ mod tests {
     #[test]
     fn create_inward_rejects_a_future_bill_date() {
         let db = crate::db::Db::open_in_memory().expect("mem db");
-        let tomorrow = (chrono::Local::now() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let tomorrow = (chrono::Local::now() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
         let res = create_inward(
             &db,
             1,
@@ -851,7 +1107,7 @@ mod tests {
                 vendor_id: None,
                 date: None,
                 notes: None,
-                
+
                 bill_number: None,
                 allow_duplicate_bill: false,
                 lines: vec![InwardLine {
@@ -868,10 +1124,46 @@ mod tests {
     }
 
     #[test]
+    fn create_inward_accepts_custom_unit_code() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO sale_units (code, label, quantity_precision)
+                 VALUES ('litre', 'Litre', 3), ('roll', 'Roll', 0);
+                 INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at)
+                 VALUES ('Owner', 'owner', X'00', X'00', 6, 0, 0);
+                 INSERT INTO items (sku_code, name, unit_code, unit_label, sell_unit_id, retail_price_paise, cost_paise, created_at, updated_at)
+                 SELECT code, label, code, label, id, 100, 50, 0, 0
+                 FROM sale_units WHERE code IN ('litre', 'roll') ORDER BY id;
+                 INSERT INTO locations (name, is_active, created_at, updated_at)
+                 VALUES ('Shop', 1, 0, 0);",
+            )
+            .unwrap();
+        });
+        let mut req = NewPurchase {
+            vendor_id: None,
+            date: None,
+            notes: None,
+            bill_number: None,
+            allow_duplicate_bill: false,
+            lines: vec![line(1.5, "litre", 50)],
+        };
+        let created = create_inward(&db, 1, req.clone()).unwrap();
+        let purchase = get(&db, created.id).unwrap().unwrap();
+        assert_eq!(purchase.items[0].unit, "litre");
+        assert_eq!(purchase.items[0].qty, 1.5);
+
+        req.lines[0].item_id = 2;
+        assert!(matches!(
+            create_inward(&db, 1, req),
+            Err(PurchaseError::FractionalQty(0))
+        ));
+    }
+
+    #[test]
     fn create_inward_inserts_purchase_items_and_movements_atomically() {
         // E25 + E26 + E28: full atomic flow with sticky cost + box conversion.
         let db = crate::db::Db::open_in_memory().expect("mem db");
-
 
         db.with_conn(|c| -> anyhow::Result<()> {
             c.execute(
@@ -923,7 +1215,9 @@ mod tests {
         assert_eq!(p.items[0].qty, 3.0);
 
         // Stock movement: +3 base units.
-        let moves = crate::commands::item_ledger::item_ledger(&db, 1, None, true, 10, 0).expect("moves").rows;
+        let moves = crate::commands::item_ledger::item_ledger(&db, 1, None, true, 10, 0)
+            .expect("moves")
+            .rows;
         assert_eq!(moves.len(), 1);
         assert_eq!(moves[0].qty, 3.0);
         assert_eq!(moves[0].kind, "purchase");
@@ -954,7 +1248,10 @@ mod tests {
                     }],
                 },
             );
-            assert!(matches!(res, Err(PurchaseError::BadQty(0))), "qty {bad} accepted");
+            assert!(
+                matches!(res, Err(PurchaseError::BadQty(0))),
+                "qty {bad} accepted"
+            );
         }
     }
 
@@ -1137,34 +1434,50 @@ mod tests {
         .unwrap();
 
         let ids = |search: &str, from: &str, to: &str| {
-            let mut q = ListQuery { search: Some(search.into()), ..Default::default() };
+            let mut q = ListQuery {
+                search: Some(search.into()),
+                ..Default::default()
+            };
             q.filters.insert("from_date".into(), from.into());
             q.filters.insert("to_date".into(), to.into());
-            let page = list_paged(&db, &q).unwrap();
+            let page = list_paged(&db, &q, None).unwrap();
             assert_eq!(page.total as usize, page.rows.len());
             page.rows.iter().map(|p| p.id).collect::<Vec<_>>()
         };
-        assert_eq!(ids("", "2026-06-19", "2026-06-20"), vec![opening.id, billed.id]);
+        assert_eq!(
+            ids("", "2026-06-19", "2026-06-20"),
+            vec![opening.id, billed.id]
+        );
         assert_eq!(ids("", "2026-06-20", "2026-06-20"), vec![opening.id]);
         assert_eq!(ids("asian", "2026-06-01", "2026-06-30"), vec![billed.id]);
         assert_eq!(ids("OPENING", "2026-06-01", "2026-06-30"), vec![opening.id]);
 
-        let all = list_paged(&db, &ListQuery::default()).unwrap();
+        let all = list_paged(&db, &ListQuery::default(), None).unwrap();
         let row = all.rows.iter().find(|p| p.id == billed.id).unwrap();
-        assert!(row.purchase_number.starts_with("PINV-"), "{}", row.purchase_number);
+        assert!(
+            row.purchase_number.starts_with("PINV-"),
+            "{}",
+            row.purchase_number
+        );
         assert_eq!(row.line_count, 2);
-        assert_eq!(ids(&row.purchase_number, "2026-06-01", "2026-06-30"), vec![billed.id]);
+        assert_eq!(
+            ids(&row.purchase_number, "2026-06-01", "2026-06-30"),
+            vec![billed.id]
+        );
 
         let p = get(&db, billed.id).unwrap().unwrap();
         assert_eq!(p.created_by_name.as_deref(), Some("Ravi"));
         assert_eq!(p.location_name.as_deref(), Some("Main"));
         assert_eq!(
-            (p.items[0].sku_code.as_str(), p.items[0].unit.as_str(), p.items[0].line_total_paise),
+            (
+                p.items[0].sku_code.as_str(),
+                p.items[0].unit.as_str(),
+                p.items[0].line_total_paise
+            ),
             ("RED-1", "pcs", 54_000)
         );
         let o = get(&db, opening.id).unwrap().unwrap();
         assert_eq!((o.created_by_name, o.date.as_str()), (None, "2026-06-20"));
-
     }
 
     #[test]
@@ -1213,14 +1526,19 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!((bill.as_deref(), pkg, per, mrp), (Some("AP/2231"), Some(pu), Some(25.0), 6500));
+        assert_eq!(
+            (bill.as_deref(), pkg, per, mrp),
+            (Some("AP/2231"), Some(pu), Some(25.0), 6500)
+        );
         let line = &get(&db, first.id).unwrap().unwrap().items[0];
         assert!(line.purchase_unit_label.is_some());
         assert_eq!(line.qty_per_purchase_unit, Some(25.0));
 
         // Same vendor bill again: refused with the earlier inward, nothing booked.
         match create_inward(&db, 1, req("ap/2231", false)) {
-            Err(PurchaseError::DuplicateBill { purchase_id, .. }) => assert_eq!(purchase_id, first.id),
+            Err(PurchaseError::DuplicateBill { purchase_id, .. }) => {
+                assert_eq!(purchase_id, first.id)
+            }
             other => panic!("expected DuplicateBill, got {other:?}"),
         }
         assert_eq!(get(&db, first.id).unwrap().unwrap().line_count, 1);
@@ -1230,7 +1548,10 @@ mod tests {
         // A non-positive MRP is refused rather than written to the item.
         let mut bad = req("AP/9", false);
         bad.lines[0].retail_price_paise = Some(0);
-        assert!(matches!(create_inward(&db, 1, bad), Err(PurchaseError::BadRetail(0))));
+        assert!(matches!(
+            create_inward(&db, 1, bad),
+            Err(PurchaseError::BadRetail(0))
+        ));
     }
 
     #[test]
@@ -1245,7 +1566,6 @@ mod tests {
     #[test]
     fn create_inward_accepts_null_vendor_for_opening_stock() {
         let db = crate::db::Db::open_in_memory().expect("mem db");
-
 
         db.with_conn(|c| -> anyhow::Result<()> {
             c.execute(
@@ -1272,7 +1592,7 @@ mod tests {
                 vendor_id: None,
                 date: Some("2026-06-19".into()),
                 notes: Some("opening stock".into()),
-                
+
                 bill_number: None,
                 allow_duplicate_bill: false,
                 lines: vec![InwardLine {

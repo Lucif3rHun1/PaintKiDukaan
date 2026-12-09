@@ -127,7 +127,7 @@ function DayCloseDetail({ day, rows, back, title }: { day: string; rows: DayClos
   const bills = useServerListQuery<Sale>({
     endpoint: "cmd_list_sales_paged",
     initialSort: { field: "created_at", dir: "desc" },
-    filters,
+    filters: { ...filters, status: "final" },
     clientFn: listSalesPaged,
   });
   const returns = useServerListQuery<SaleReturn>({
@@ -229,7 +229,7 @@ function DayCloseDetail({ day, rows, back, title }: { day: string; rows: DayClos
               <tbody className="divide-y divide-border">
                 {rows.map((r) => (
                   <tr key={r.id}>
-                    <td className="py-2">
+                    <td className="py-2 pr-3">
                       {cashierName(names, r.user_id)}{" "}
                       <span className="text-xs text-muted-foreground">
                         {r.cash_sales_paise + r.card_sales_paise + r.upi_sales_paise === 0 ? "no sales" : "closed"}
@@ -237,12 +237,12 @@ function DayCloseDetail({ day, rows, back, title }: { day: string; rows: DayClos
                     </td>
                     {[r.cash_sales_paise, r.card_sales_paise, r.upi_sales_paise, r.cash_in_paise - r.cash_out_paise, r.closing_cash_paise, r.actual_cash_paise].map(
                       (paise, i) => (
-                        <td key={i} className="py-2 text-right">
+                        <td key={i} className="py-2 pr-3 text-right whitespace-nowrap">
                           <Money paise={paise} />
                         </td>
                       ),
                     )}
-                    <td className="py-2 text-right">
+                    <td className="py-2 pr-3 text-right whitespace-nowrap">
                       <VarianceBadge paise={r.variance_paise} />
                     </td>
                   </tr>
@@ -317,7 +317,7 @@ function ReopenForm({ day, ids, onCancel }: { day: string; ids: number[]; onCanc
       setSaving(false);
       return;
     } finally {
-      invalidateList(queryClient, "cmd_list_day_close_paged");
+      await invalidateList(queryClient, "cmd_list_day_close_paged");
       invalidateDashboard(queryClient);
     }
     toast.success(`${formatYyyymmdd(day)} reopened`);

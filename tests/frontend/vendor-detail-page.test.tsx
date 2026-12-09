@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -63,7 +63,14 @@ function renderPage(role: "owner" | "cashier") {
   return { qc, ...view };
 }
 
+const initialOutstanding = state.outstanding;
+
 describe("VendorDetailPage", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.outstanding = initialOutstanding;
+  });
+
   it("links inward rows to the inward page and refreshes the ledger after paying", async () => {
     const { qc, container } = renderPage("owner");
 
@@ -89,9 +96,13 @@ describe("VendorDetailPage", () => {
     expect(qc.getQueryData<VendorOutstanding>(["vendor-outstanding", 1])?.outstanding).toBe(500000);
   });
 
-  it("hides edit and pay from the cashier", async () => {
+  it("shows the cashier only current payable and operational actions without fetching history", async () => {
+    state.outstanding = { ...initialOutstanding, opening_balance: 0, total_purchases: 0, total_payments: 0 };
     renderPage("cashier");
-    await screen.findByRole("link", { name: "PINV-42" });
+    expect(await screen.findByText("₹7,000.00")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Ledger" })).toBeNull();
+    for (const label of ["Purchases", "Paid", "Opening"]) expect(screen.queryByText(label)).toBeNull();
+    expect(fetchVendorLedger).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /pay vendor/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /^edit/i })).toBeNull();
     expect(screen.getByRole("button", { name: /new inward/i })).toBeTruthy();

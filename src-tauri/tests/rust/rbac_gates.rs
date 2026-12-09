@@ -85,6 +85,8 @@ fn acl_pins_owner_only_commands() {
         "backup_status",
         "master_health",
         "cmd_trigger_day_close",
+        "cmd_daily_sales",
+        "cmd_outstanding_report",
         "cmd_cash_sales_for",
         "cmd_last_opening_for",
         "cmd_backup_gate_check",
@@ -120,8 +122,6 @@ fn acl_pins_cashier_commands() {
         "update_customer",
         "customer_outstanding",
         "record_customer_payment",
-        "cmd_daily_sales",
-        "cmd_outstanding_report",
         "cmd_mint_next_sale_no",
         "cmd_list_alerts",
         "cmd_print_receipt",
@@ -198,11 +198,10 @@ fn stocker_direct_ipc_denied_for_cashier_and_owner_commands() {
         "cmd_create_inward",
         "create_customer",
         "record_customer_payment",
-        "cmd_daily_sales",
     ] {
         assert_denied(&state, cmd);
     }
-    // Owner administration and money writes.
+    // Owner administration, money writes, and daily sales report.
     for cmd in [
         "unlock",
         "change_pin",
@@ -210,6 +209,7 @@ fn stocker_direct_ipc_denied_for_cashier_and_owner_commands() {
         "backup_now",
         "restore",
         "cmd_trigger_day_close",
+        "cmd_daily_sales",
         "cmd_cash_sales_for",
         "record_vendor_payment",
     ] {
@@ -247,6 +247,7 @@ fn cashier_direct_ipc_denied_for_owner_commands() {
         "backup_now",
         "restore",
         "cmd_trigger_day_close",
+        "cmd_daily_sales",
         "cmd_cash_sales_for",
         "cmd_last_opening_for",
         "cmd_list_day_close",
@@ -274,7 +275,6 @@ fn cashier_direct_ipc_allowed_for_operational_commands() {
         "create_customer",
         "create_vendor",
         "customer_outstanding",
-        "cmd_daily_sales",
         "lock",
         "logout_for_switch",
     ] {
@@ -289,6 +289,7 @@ fn owner_direct_ipc_allowed_for_sampled_surface() {
         "unlock",
         "wipe_and_reset",
         "cmd_trigger_day_close",
+        "cmd_daily_sales",
         "backup_now",
         "restore",
         "cmd_create_sale",

@@ -13,6 +13,7 @@ import { extractError } from "../../lib/extractError";
 import { listAlerts, markAlertRead, ALERTS_QUERY_KEY, type Alert as AlertRow, type Severity } from "../../domain/alerts";
 import { alertHref, isAlertReadBy } from "../components/AlertBell";
 import { roleCanOpenHref } from "../access";
+import { CashierTodayTab } from "./dashboard/CashierTodayTab";
 import { QuickActionsBar } from "./dashboard/QuickActionsBar";
 import {
   dashboardTabsForRole,
@@ -98,7 +99,8 @@ export function Dashboard() {
   const canReadDayClose = roleCanReadDayClose(role);
   const canReadAlerts = roleCanReadAlerts(role);
   const availableTabIds = dashboardTabsForRole(role);
-  const availableTabs = DASH_TABS.filter((tab) => availableTabIds.includes(tab.id));
+  const availableTabs = DASH_TABS.filter((tab) => availableTabIds.includes(tab.id))
+    .map((tab) => role === "cashier" && tab.id === "business" ? { ...tab, label: "Today" } : tab);
   const [dashTab, setDashTab] = useState<DashTab>(() => canReadBusiness ? "business" : "inventory");
 
   useEffect(() => {
@@ -217,7 +219,9 @@ export function Dashboard() {
       ) : null}
 
       <Suspense fallback={<DashboardSkeleton />}>
-        {dashTab === "business" && canReadBusiness ? <BusinessTab /> : <InventoryTab />}
+        {dashTab === "business" && canReadBusiness
+          ? role === "owner" ? <BusinessTab /> : <CashierTodayTab />
+          : <InventoryTab />}
       </Suspense>
     </div>
   );

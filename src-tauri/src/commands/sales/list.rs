@@ -5,7 +5,7 @@ use crate::commands::auth::AppState;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::security::ipc_auth;
+use crate::session::require_auth;
 use chrono::NaiveDate;
 use serde::Serialize;
 
@@ -24,16 +24,21 @@ pub fn cmd_list_sales_paged(
     state: tauri::State<'_, AppState>,
     query: ListQuery,
 ) -> AppResult<ListPage<Sale>> {
-    ipc_auth::authorize_err("cmd_list_sales_paged", state.inner())?;
+    let user = require_auth("cmd_list_sales_paged", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    list_sales_paged(db, &query)
+    let day = (!user.is_owner()).then(today);
+    list_sales_paged(db, &query, day.as_deref())
 }
 
-pub(crate) fn list_sales_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage<Sale>> {
+fn list_sales_paged(
+    db: &Db,
+    query: &ListQuery,
+    allowed_day: Option<&str>,
+) -> AppResult<ListPage<Sale>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let sort_field = sanitize_sort(query.sort_field.as_deref(), SALES_SORT_WHITELIST, "date");
@@ -43,6 +48,10 @@ pub(crate) fn list_sales_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage
         let mut wheres: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
+        if let Some(day) = allowed_day {
+            wheres.push("s.date = ?".to_string());
+            params.push(Box::new(day.to_string()));
+        }
         if let Some(q) = query
             .search
             .as_deref()
@@ -98,7 +107,7 @@ pub(crate) fn list_sales_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage
         let base_select = sale_header_select();
         let count_select = select_sales("COUNT(*)");
 
-        let (rows, total) = paged_query(
+        let (mut rows, total) = paged_query(
             c,
             &base_select,
             &count_select,
@@ -108,6 +117,11 @@ pub(crate) fn list_sales_paged(db: &Db, query: &ListQuery) -> AppResult<ListPage
             row_to_sale_header,
         )?;
 
+        if allowed_day.is_some() {
+            for sale in &mut rows {
+                sale.converted_from_id = None;
+            }
+        }
         Ok(ListPage { rows, total })
     })
 }
@@ -119,18 +133,20 @@ pub fn cmd_list_sale_returns_paged(
     state: tauri::State<'_, AppState>,
     query: ListQuery,
 ) -> AppResult<ListPage<SaleReturn>> {
-    ipc_auth::authorize_err("cmd_list_sale_returns_paged", state.inner())?;
+    let user = require_auth("cmd_list_sale_returns_paged", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    list_sale_returns_paged(db, &query)
+    let day = (!user.is_owner()).then(today);
+    list_sale_returns_paged(db, &query, day.as_deref())
 }
 
-pub(crate) fn list_sale_returns_paged(
+fn list_sale_returns_paged(
     db: &Db,
     query: &ListQuery,
+    allowed_day: Option<&str>,
 ) -> AppResult<ListPage<SaleReturn>> {
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
@@ -152,6 +168,10 @@ pub(crate) fn list_sale_returns_paged(
         let mut wheres: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
+        if let Some(day) = allowed_day {
+            wheres.push("sr.date = ?".to_string());
+            params.push(Box::new(day.to_string()));
+        }
         if let Some(cid) = query.filters.get("customer_id").and_then(|v| v.as_i64()) {
             wheres.push("s.customer_id = ?".to_string());
             params.push(Box::new(cid));
@@ -217,25 +237,31 @@ pub fn cmd_sales_period_summary(
     to_date: Option<String>,
     status: Option<String>,
 ) -> AppResult<SalesPeriodSummary> {
-    ipc_auth::authorize_err("cmd_sales_period_summary", state.inner())?;
+    let user = require_auth("cmd_sales_period_summary", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    sales_period_summary(db, from_date, to_date, status)
+    let day = (!user.is_owner()).then(today);
+    sales_period_summary(db, from_date, to_date, status, day.as_deref())
 }
 
-pub(crate) fn sales_period_summary(
+fn sales_period_summary(
     db: &Db,
     from_date: Option<String>,
     to_date: Option<String>,
     status: Option<String>,
+    allowed_day: Option<&str>,
 ) -> AppResult<SalesPeriodSummary> {
     let status_filter = status.as_deref().unwrap_or("final");
     db.with_raw(|c| {
         let mut wheres: Vec<String> = vec!["status = ?".to_string()];
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(status_filter.to_string())];
+        if let Some(day) = allowed_day {
+            wheres.push("s.date = ?".to_string());
+            params.push(Box::new(day.to_string()));
+        }
         if let Some(d) = from_date.as_deref() {
             if !d.is_empty() {
                 wheres.push("date >= ?".to_string());
@@ -280,28 +306,31 @@ pub fn cmd_sale_returns_period_summary(
     from_date: Option<String>,
     to_date: Option<String>,
 ) -> AppResult<SaleReturnsPeriodSummary> {
-    ipc_auth::authorize_err("cmd_sale_returns_period_summary", state.inner())?;
+    let user = require_auth("cmd_sale_returns_period_summary", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    sale_returns_period_summary(db, from_date.as_deref(), to_date.as_deref())
+    let day = (!user.is_owner()).then(today);
+    sale_returns_period_summary(db, from_date.as_deref(), to_date.as_deref(), day.as_deref())
 }
 
 /// Count and refund total of returns whose logical day falls in the period.
-pub(crate) fn sale_returns_period_summary(
+fn sale_returns_period_summary(
     db: &Db,
     from_date: Option<&str>,
     to_date: Option<&str>,
+    allowed_day: Option<&str>,
 ) -> AppResult<SaleReturnsPeriodSummary> {
     let from = from_date.filter(|d| !d.is_empty());
     let to = to_date.filter(|d| !d.is_empty());
     db.with_raw(|c| {
         let (count, total_refund_paise) = c.query_row(
             "SELECT COUNT(*), COALESCE(SUM(refund_total_paise), 0) FROM sale_returns
-             WHERE (?1 IS NULL OR date >= ?1) AND (?2 IS NULL OR date <= ?2)",
-            rusqlite::params![from, to],
+             WHERE (?1 IS NULL OR date >= ?1) AND (?2 IS NULL OR date <= ?2)
+               AND (?3 IS NULL OR date = ?3)",
+            rusqlite::params![from, to, allowed_day],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok(SaleReturnsPeriodSummary {
@@ -324,14 +353,22 @@ pub struct SalePayment {
     pub created_by_name: Option<String>,
 }
 
-pub(crate) fn list_sale_payments(db: &Db, sale_id: i64) -> AppResult<Vec<SalePayment>> {
+fn list_sale_payments(
+    db: &Db,
+    sale_id: i64,
+    allowed_day: Option<&str>,
+) -> AppResult<Vec<SalePayment>> {
     db.with_raw(|c| {
         let mut stmt = c.prepare(
             "SELECT p.id, p.mode, p.amount_paise, p.reference, p.note, p.created_at, u.name
              FROM customer_payments p LEFT JOIN users u ON u.id = p.created_by
-             WHERE p.sale_id = ?1 ORDER BY p.created_at, p.id",
+             WHERE p.sale_id = ?1 AND (?2 IS NULL OR (
+                 EXISTS (SELECT 1 FROM sales WHERE id = p.sale_id AND date = ?2)
+                 AND date(p.created_at / 1000, 'unixepoch', 'localtime') = ?2
+             ))
+             ORDER BY p.created_at, p.id",
         )?;
-        let rows = stmt.query_map([sale_id], |r| {
+        let rows = stmt.query_map(rusqlite::params![sale_id, allowed_day], |r| {
             Ok(SalePayment {
                 id: r.get(0)?,
                 mode: r.get(1)?,
@@ -351,13 +388,14 @@ pub fn cmd_list_sale_payments(
     state: tauri::State<'_, AppState>,
     sale_id: i64,
 ) -> AppResult<Vec<SalePayment>> {
-    ipc_auth::authorize_err("cmd_list_sale_payments", state.inner())?;
+    let user = require_auth("cmd_list_sale_payments", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    list_sale_payments(db, sale_id)
+    let day = (!user.is_owner()).then(today);
+    list_sale_payments(db, sale_id, day.as_deref())
 }
 
 // audit M56: `cmd_void_sale` was a registered, owner-gated IPC command whose
@@ -371,6 +409,11 @@ pub fn cmd_list_sale_payments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::reports;
+    use crate::commands::sales::final_sale;
+    use crate::commands::sales::{edit, fbill, quotation};
+    use serde_json::{json, Value};
+    use tauri::Manager;
 
     fn seeded() -> Db {
         let db = Db::open_in_memory().unwrap();
@@ -403,16 +446,265 @@ mod tests {
     }
 
     #[test]
+    fn cashier_sale_mutations_do_not_copy_or_edit_historical_sources() {
+        let db = seeded();
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO locations (name, is_active, created_at, updated_at) VALUES ('Shop', 1, 0, 0);
+                 UPDATE sales SET date = '2000-01-01';
+                 INSERT INTO sales (no, status, user_id, date) VALUES ('FB-OLD', 'fbill', 1, '2000-01-01');",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO sales (no, status, user_id, date) VALUES
+                   ('QTN-TODAY', 'quotation', 1, ?1), ('FB-TODAY', 'fbill', 1, ?1)",
+                [today()],
+            )
+            .unwrap();
+        });
+        let state = AppState::default();
+        *state.db.lock().unwrap() = Some(db);
+        *state.session.lock().unwrap() = Some(crate::commands::auth::User {
+            id: 1,
+            name: "Test cashier".into(),
+            role: "cashier".into(),
+            is_active: true,
+        });
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+        let fbill = |id| fbill::cmd_convert_to_fbill(state.clone(), id);
+        let quote = |id| {
+            quotation::cmd_convert_quotation(
+                state.clone(),
+                ConvertQuotation {
+                    quotation_id: id,
+                    paid_amount: 0,
+                    payment_modes: vec![],
+                    acknowledge_flag: false,
+                },
+            )
+        };
+        let edit = |id| {
+            edit::cmd_edit_sale(
+                state.clone(),
+                edit::EditFbillPayload {
+                    sale_id: id,
+                    lines: vec![CartLine {
+                        kind: "item".into(),
+                        item_id: None,
+                        formula_id: None,
+                        display_name: Some("Custom".into()),
+                        qty: 1.0,
+                        price: 0,
+                        unit_type: "pcs".into(),
+                        line_discount: 0,
+                        shade_note: None,
+                    }],
+                    bill_discount: 0,
+                    customer_id: None,
+                    paid_amount: 0,
+                    payment_modes: vec![],
+                },
+            )
+        };
+        for (result, message) in [
+            (fbill(1), "internal: source sale 1 not found"),
+            (quote(3), "validation: quotation not found: 3"),
+            (edit(5), "internal: sale 5 not found"),
+        ] {
+            assert_eq!(result.unwrap_err().to_string(), message);
+        }
+        let count: i64 = state.db.lock().unwrap().as_ref().unwrap().with_raw(|c| {
+            c.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0))
+                .unwrap()
+        });
+        assert_eq!(count, 7);
+        assert!(fbill(7).is_ok());
+        assert!(quote(6).is_ok());
+        assert_eq!(edit(7).unwrap(), 7);
+        state.session.lock().unwrap().as_mut().unwrap().role = "owner".into();
+        assert!(fbill(1).is_ok());
+        assert!(quote(3).is_ok());
+        assert_eq!(edit(5).unwrap(), 5);
+    }
+
+    #[test]
+    fn cashier_transaction_ipc_only_reads_today() {
+        let state = AppState::default();
+        let db = seeded();
+        let today = today();
+        let date = NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap();
+        let yesterday = date.pred_opt().unwrap().to_string();
+        let tomorrow = date.succ_opt().unwrap().to_string();
+        db.with_raw(|c| {
+            for (no, day) in [
+                ("INV-1", &yesterday),
+                ("INV-2", &today),
+                ("INV-3", &tomorrow),
+                ("QTN-1", &yesterday),
+            ] {
+                c.execute(
+                    "UPDATE sales SET date = ?1 WHERE no = ?2",
+                    rusqlite::params![day, no],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT INTO sale_returns (sale_id, refund_total_paise, no, date, created_at, created_by)
+                 VALUES (1, 80, 'RET-1', ?1, 0, 1), (1, 50, 'RET-2', ?2, 0, 1)",
+                rusqlite::params![yesterday, today],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE sales SET customer_id = 1, converted_from_id = 3 WHERE id = 2",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO customer_payments (customer_id, sale_id, mode, amount_paise, created_at)
+                 VALUES (1, 1, 'cash', 100, ?1), (1, 2, 'cash', 200, 0), (1, 2, 'cash', 300, ?1)",
+                [now_epoch_ms()],
+            )
+            .unwrap();
+        });
+        *state.db.lock().unwrap() = Some(db);
+        *state.session.lock().unwrap() = Some(crate::commands::auth::User {
+            id: 1,
+            name: "Test cashier".into(),
+            role: "cashier".into(),
+            is_active: true,
+        });
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                cmd_list_sales_paged,
+                cmd_sales_period_summary,
+                cmd_list_sale_returns_paged,
+                cmd_sale_returns_period_summary,
+                cmd_list_sale_payments,
+                final_sale::cmd_get_sale,
+                final_sale::cmd_get_sale_by_invoice_number,
+                reports::cmd_daily_sales,
+                reports::cmd_sales_breakdown,
+                reports::cmd_outstanding_report,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |cmd: &str, args| {
+            tauri::test::get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: if cfg!(windows) {
+                        "http://tauri.localhost"
+                    } else {
+                        "tauri://localhost"
+                    }
+                    .parse()
+                    .unwrap(),
+                    body: tauri::ipc::InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.into(),
+                },
+            )
+            .map(|body| body.deserialize::<Value>().unwrap())
+        };
+        let read = |cmd, args| invoke(cmd, args).unwrap();
+        let list = |query| read("cmd_list_sales_paged", json!({ "query": query }));
+
+        let broad = json!({ "from_date": yesterday, "to_date": tomorrow });
+        let old = json!({ "from_date": yesterday, "to_date": yesterday });
+        for query in [
+            json!({}),
+            json!({ "filters": broad }),
+            json!({ "filters": { "from_date": null, "to_date": 0 } }),
+        ] {
+            let page = list(query);
+            assert_eq!(page["total"], 1);
+            assert_eq!(page["rows"][0]["no"], "INV-2");
+        }
+        let history = json!({
+            "search": "INV-1",
+            "filters": old
+        });
+        assert_eq!(list(json!({ "search": "INV-1" }))["total"], 0);
+        assert_eq!(list(history.clone())["total"], 0);
+        let sale = |id| read("cmd_get_sale", json!({ "id": id }));
+        let invoice = |no| read("cmd_get_sale_by_invoice_number", json!({ "no": no }));
+        assert_eq!(sale(1), Value::Null);
+        assert_eq!(sale(4), Value::Null);
+        assert_eq!(invoice("INV-1"), Value::Null);
+        for result in [sale(2), invoice("INV-2")] {
+            assert_eq!(result["no"], "INV-2");
+            assert_eq!(result["converted_from_id"], Value::Null);
+        }
+        let sales = |args| read("cmd_sales_period_summary", args);
+        assert_eq!(sales(json!({}))["total_paise"], 500);
+        assert_eq!(sales(broad.clone())["count"], 1);
+        assert_eq!(sales(old.clone())["count"], 0);
+        let returns = |query| read("cmd_list_sale_returns_paged", json!({ "query": query }));
+        let page = returns(json!({ "filters": broad }));
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["rows"][0]["no"], "RET-2");
+        assert_eq!(returns(json!({ "filters": old }))["total"], 0);
+        let refunds = |args| read("cmd_sale_returns_period_summary", args);
+        assert_eq!(refunds(broad.clone())["total_refund_paise"], 50);
+        assert_eq!(refunds(old.clone())["count"], 0);
+        let payments = |id| read("cmd_list_sale_payments", json!({ "sale_id": id }));
+        assert_eq!(payments(1), json!([]));
+        let today_payments = payments(2);
+        assert_eq!(today_payments.as_array().unwrap().len(), 1);
+        assert_eq!(today_payments[0]["amount_paise"], 300);
+
+        for (cmd, args) in [
+            ("cmd_daily_sales", broad.clone()),
+            ("cmd_sales_breakdown", broad.clone()),
+            ("cmd_outstanding_report", json!({})),
+        ] {
+            let error = invoke(cmd, args).unwrap_err();
+            assert_eq!(error["code"], "unauthorized");
+            assert_eq!(
+                error["message"],
+                format!("unauthorized: command '{cmd}' denied: insufficient role")
+            );
+        }
+
+        let state = app.state::<AppState>();
+        state.session.lock().unwrap().as_mut().unwrap().role = "owner".into();
+        let page = list(history);
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["rows"][0]["no"], "INV-1");
+        assert_eq!(sale(1)["no"], "INV-1");
+        assert_eq!(invoice("INV-1")["id"], 1);
+        assert_eq!(sale(2)["converted_from_no"], "QTN-1");
+        assert_eq!(invoice("INV-2")["converted_from_id"], 3);
+        assert_eq!(sales(broad)["count"], 3);
+        assert_eq!(returns(json!({ "filters": old }))["rows"][0]["no"], "RET-1");
+        assert_eq!(refunds(old.clone())["total_refund_paise"], 80);
+        assert_eq!(payments(1)[0]["amount_paise"], 100);
+        assert_eq!(payments(2).as_array().unwrap().len(), 2);
+        assert_eq!(read("cmd_daily_sales", old)["bill_count"], 1);
+    }
+
+    #[test]
     fn search_matches_bill_no_customer_name_and_phone() {
         let db = seeded();
-        let by_name = list_sales_paged(&db, &search("sharma")).unwrap();
+        let by_name = list_sales_paged(&db, &search("sharma"), None).unwrap();
         assert_eq!((nos(&by_name), by_name.total), (vec!["INV-1"], 1));
-        let by_phone = list_sales_paged(&db, &search("91234")).unwrap();
+        let by_phone = list_sales_paged(&db, &search("91234"), None).unwrap();
         assert_eq!(
             (nos(&by_phone), by_phone.total),
             (vec!["INV-3", "QTN-1"], 2)
         );
-        let by_no = list_sales_paged(&db, &search(" inv-2 ")).unwrap();
+        let by_no = list_sales_paged(&db, &search(" inv-2 "), None).unwrap();
         assert_eq!((nos(&by_no), by_no.total), (vec!["INV-2"], 1));
     }
 
@@ -423,7 +715,7 @@ mod tests {
         query
             .filters
             .insert("unpaid".into(), serde_json::Value::Bool(true));
-        let page = list_sales_paged(&db, &query).unwrap();
+        let page = list_sales_paged(&db, &query, None).unwrap();
         assert_eq!((nos(&page), page.total), (vec!["INV-1"], 1));
     }
 
@@ -448,7 +740,7 @@ mod tests {
             )
             .unwrap();
         });
-        let page = list_sales_paged(&db, &ListQuery::default()).unwrap();
+        let page = list_sales_paged(&db, &ListQuery::default(), None).unwrap();
         let sale = |no: &str| page.rows.iter().find(|s| s.no == no).unwrap();
         let balance = |no: &str| sale(no).total - sale(no).effective_paid;
 
@@ -494,7 +786,7 @@ mod tests {
         query
             .filters
             .insert("unpaid".into(), serde_json::Value::Bool(true));
-        let unpaid = list_sales_paged(&db, &query).unwrap();
+        let unpaid = list_sales_paged(&db, &query, None).unwrap();
         assert_eq!(
             (nos(&unpaid), unpaid.total),
             (vec!["INV-B", "INV-D", "INV-R"], 3)
@@ -506,8 +798,11 @@ mod tests {
             sort_dir: Some("desc".into()),
             ..Default::default()
         };
-        assert_eq!(list_sales_paged(&db, &by_paid).unwrap().rows[0].no, "INV-A");
-        let summary = sales_period_summary(&db, None, None, None).unwrap();
+        assert_eq!(
+            list_sales_paged(&db, &by_paid, None).unwrap().rows[0].no,
+            "INV-A"
+        );
+        let summary = sales_period_summary(&db, None, None, None, None).unwrap();
         assert_eq!(
             (summary.count, summary.paid_paise),
             (6, 2000 + 1300 + 500 + 700)
@@ -529,7 +824,7 @@ mod tests {
         query
             .filters
             .insert("sale_id".into(), serde_json::Value::from(1));
-        let page = list_sale_returns_paged(&db, &query).unwrap();
+        let page = list_sale_returns_paged(&db, &query, None).unwrap();
         let mut nos: Vec<&str> = page.rows.iter().map(|r| r.no.as_str()).collect();
         nos.sort_unstable();
         assert_eq!((nos, page.total), (vec!["RET-1", "RET-3"], 2));
@@ -549,7 +844,7 @@ mod tests {
             .unwrap();
         });
         let ret_nos = |q: ListQuery| {
-            let page = list_sale_returns_paged(&db, &q).unwrap();
+            let page = list_sale_returns_paged(&db, &q, None).unwrap();
             let mut v: Vec<String> = page.rows.into_iter().map(|r| r.no).collect();
             v.sort_unstable();
             (v, page.total)
@@ -561,7 +856,7 @@ mod tests {
         assert_eq!(ret_nos(search("shade")), one("RET-1"));
         assert_eq!(ret_nos(search("ret-2")), one("RET-2"));
 
-        let page = list_sale_returns_paged(&db, &search("RET-1")).unwrap();
+        let page = list_sale_returns_paged(&db, &search("RET-1"), None).unwrap();
         let r = &page.rows[0];
         assert_eq!(
             (
@@ -585,7 +880,7 @@ mod tests {
             .map(|p| (p.mode.as_str(), p.amount))
             .collect();
         assert_eq!(modes, vec![("cash", 60), ("balance", 40)]);
-        let walk_in = list_sale_returns_paged(&db, &search("RET-3")).unwrap();
+        let walk_in = list_sale_returns_paged(&db, &search("RET-3"), None).unwrap();
         assert_eq!(
             (
                 walk_in.rows[0].customer_id,
@@ -600,9 +895,9 @@ mod tests {
         assert_eq!(ret_nos(day), one("RET-3"));
 
         let summary =
-            sale_returns_period_summary(&db, Some("2026-09-24"), Some("2026-09-24")).unwrap();
+            sale_returns_period_summary(&db, Some("2026-09-24"), Some("2026-09-24"), None).unwrap();
         assert_eq!((summary.count, summary.total_refund_paise), (2, 300));
-        let all = sale_returns_period_summary(&db, Some(""), None).unwrap();
+        let all = sale_returns_period_summary(&db, Some(""), None, None).unwrap();
         assert_eq!((all.count, all.total_refund_paise), (3, 350));
     }
 
@@ -651,7 +946,7 @@ mod tests {
             )
             .unwrap();
         });
-        let got: Vec<(String, i64, Option<String>)> = list_sale_payments(&db, 1)
+        let got: Vec<(String, i64, Option<String>)> = list_sale_payments(&db, 1, None)
             .unwrap()
             .into_iter()
             .map(|p| (p.mode, p.amount_paise, p.created_by_name))
@@ -664,6 +959,6 @@ mod tests {
                 ("cash".to_string(), 200, by)
             ]
         );
-        assert!(list_sale_payments(&db, 3).unwrap().is_empty());
+        assert!(list_sale_payments(&db, 3, None).unwrap().is_empty());
     }
 }

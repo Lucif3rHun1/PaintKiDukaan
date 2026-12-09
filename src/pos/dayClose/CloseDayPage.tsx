@@ -26,7 +26,11 @@ import { setHash } from "../../lib/navigate";
 import { invalidateDashboard, invalidateList } from "../../lib/query/invalidateList";
 import { routes } from "../../lib/routes";
 import { isModalOpen, useShortcut } from "../../lib/shortcuts";
-import { useSecurity } from "../../lib/security/state";
+import { takeUiLease, useSecurity } from "../../lib/security/state";
+import { InterruptedWriteNotice } from "../../lib/security/appLock";
+import { useCommitIdleCheckpoint, useIdleCheckpoint, useIdleWrite, useRawMoney } from "../../lib/security/useIdleCheckpoint";
+import type { CloseMoneyField } from "../../lib/security/idleCheckpoint";
+import { hasRejectedMoneyEdit } from "../../lib/moneyEdit";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { backupGateCheck, cashSalesFor, lastOpeningFor, saveDraft, triggerDayClose } from "../api";
 import { useAutosave } from "../hooks/useAutosave";
@@ -71,19 +75,24 @@ function nextFieldOnEnter(e: KeyboardEvent<HTMLElement>) {
 }
 
 export function CloseDayPage() {
+  const resume = useIdleCheckpoint("dayClose", "close");
+  const memory = resume?.fields;
+  const write = useIdleWrite(memory?.interruptedWrite);
+  const raw = useRawMoney<CloseMoneyField>(memory?.raw);
   const queryClient = useQueryClient();
   const today = todayLocalYyyymmdd();
   const [query, setQuery] = useHashQuery({ date: "" });
-  const date = isPastOrToday(query.date) ? query.date : today;
+  const [resumedDate, setResumedDate] = useState(memory?.date ?? null);
+  const date = resumedDate ?? (isPastOrToday(query.date) ? query.date : today);
 
   // null = use the carried-forward opening; a typed value is never overwritten.
-  const [openingTyped, setOpeningTyped] = useState<number | null>(null);
-  const [cashIn, setCashIn] = useState(0);
-  const [cashOut, setCashOut] = useState(0);
-  const [counted, setCounted] = useState(0);
-  const [notes, setNotes] = useState("");
-  const [denom, setDenom] = useState<Record<number, number>>({});
-  const [useDenom, setUseDenom] = useState(false);
+  const [openingTyped, setOpeningTyped] = useState<number | null>(memory?.opening ?? null);
+  const [cashIn, setCashIn] = useState(memory?.cashIn ?? 0);
+  const [cashOut, setCashOut] = useState(memory?.cashOut ?? 0);
+  const [counted, setCounted] = useState(memory?.counted ?? 0);
+  const [notes, setNotes] = useState(memory?.notes ?? "");
+  const [denom, setDenom] = useState<Record<number, number>>(memory?.denom ?? {});
+  const [useDenom, setUseDenom] = useState(memory?.useDenom ?? false);
   const [confirming, setConfirming] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -131,20 +140,27 @@ export function CloseDayPage() {
   const variance = expected === undefined ? undefined : countedPaise - expected;
   const overTolerance = variance !== undefined && !varianceStatus(variance).within;
 
-  const dirty =
-    (openingTyped !== null && openingTyped !== prefill) ||
+  const hasCount =
+    openingTyped !== null ||
     cashIn !== 0 ||
     cashOut !== 0 ||
     counted !== 0 ||
     notes !== "" ||
-    denomTotal !== 0;
-  const draftData: DayCloseDraft | null = dirty
+    denomTotal !== 0 || useDenom;
+  const dirty = hasCount || raw.pending || backupPassphrase !== "";
+  const draftData = useMemo<DayCloseDraft | null>(() => hasCount
     ? { date, opening: openingTyped, cashIn, cashOut, counted, notes, denom, useDenom }
-    : null;
+    : null, [hasCount, date, openingTyped, cashIn, cashOut, counted, notes, denom, useDenom]);
+  useCommitIdleCheckpoint("dayClose", "close", resume, () => {
+    const interruptedWrite = write.active.current || write.blocked;
+    if (!hasCount && !interruptedWrite && Object.keys(raw.current.current).length === 0 && date === today) return null;
+    return { date, opening: openingTyped, cashIn, cashOut, counted, notes, denom, useDenom, raw: raw.current.current, interruptedWrite };
+  });
   // One draft per day, so a half-done back-fill is never overwritten by another day's count.
   const draftKey = `day_close:${date}`;
-  const { draft, resetDraft } = useAutosave(draftKey, draftData);
+  const { draft, resetDraft } = useAutosave(draftKey, write.blocked ? null : draftData, memory?.date === date);
   const { markDirty, resetDirty } = useDirtyForm();
+  const canSaveDraft = !write.blocked && draftData !== null && !raw.pending;
   useEffect(() => {
     if (dirty) markDirty();
     else resetDirty();
@@ -176,6 +192,7 @@ export function CloseDayPage() {
   }, [savedDraft, draftForDate, restoredFor, date, dirty]);
 
   function clearForm() {
+    raw.clear();
     setOpeningTyped(null);
     setCashIn(0);
     setCashOut(0);
@@ -186,7 +203,7 @@ export function CloseDayPage() {
     setBackupPassphrase("");
     setPhraseError(null);
     resetDirty();
-    void resetDraft();
+    if (!write.blocked) void resetDraft();
   }
 
   const exitHref = withLastQuery(routes.dayClose);
@@ -197,8 +214,9 @@ export function CloseDayPage() {
   // Write now: leaving unmounts autosave and cancels its pending 2 s save.
   async function persistDayCloseDraft() {
     if (draftData == null) return;
+    const live = takeUiLease();
     await saveDraft(draftKey, JSON.stringify(draftData));
-    resetDirty();
+    if (live()) resetDirty();
   }
 
   async function discardDayCloseDraft() {
@@ -207,20 +225,23 @@ export function CloseDayPage() {
 
   // ponytail: no dep array — the guard always needs the latest count closure.
   useEffect(() => {
-    setNavGuardActions({ saveDraft: persistDayCloseDraft, discard: discardDayCloseDraft });
+    setNavGuardActions({ saveDraft: canSaveDraft ? persistDayCloseDraft : undefined, discard: discardDayCloseDraft });
     return () => setNavGuardActions(null);
   });
 
   // A missing carry-forward would close on ₹0 opening and fake a shortage: wait for it or a typed value.
   const openingKnown = openingQ.data !== undefined || openingTyped !== null;
-  const canClose = summary.data !== undefined && openingKnown && !alreadyClosed && !submitting;
+  const canClose = !write.blocked && summary.data !== undefined && openingKnown && !alreadyClosed
+    && (!memory || closedRows.isSuccess) && !submitting && !gate.isPending;
   const blockedReason = alreadyClosed
     ? null
     : summary.isPending
       ? "Loading the day’s sales…"
       : summary.isError
         ? "Sales didn’t load: retry above."
-        : openingKnown
+        : gate.isPending
+          ? "Checking backup status…"
+          : openingKnown
           ? null
           : openingQ.isError
             ? "Opening cash didn’t load: enter it."
@@ -241,7 +262,7 @@ export function CloseDayPage() {
     }
     // MoneyInput never writes a rejected amount through, so the old count would
     // close the day as-is. It marks that state with aria-invalid.
-    if (rootRef.current?.querySelector('input[inputmode="decimal"][aria-invalid="true"]')) return;
+    if (hasRejectedMoneyEdit(rootRef.current)) return;
     setSubmitError(null);
     setPhraseError(null);
     setConfirming(true);
@@ -250,12 +271,15 @@ export function CloseDayPage() {
   useGlobalShortcuts({ onSave: openConfirm });
 
   async function submit(decision: NewDayClose["backup_decision"], phrase?: string) {
+    if (!canClose) return;
     if (decision === "back_up") {
-      if (!phrase || phrase.length < RECOVERY_PHRASE_MIN_LENGTH) {
+      if (!phrase || [...phrase].length < RECOVERY_PHRASE_MIN_LENGTH) {
         setPhraseError(`Recovery password must be at least ${RECOVERY_PHRASE_MIN_LENGTH} characters.`);
         return;
       }
     }
+    const operation = write.begin();
+    if (!operation) return;
     setSubmitting(true);
     setSubmitError(null);
     setPhraseError(null);
@@ -272,6 +296,7 @@ export function CloseDayPage() {
         // the backend refuses back_up without it — never a silent skip.
         ...(decision === "back_up" ? { backup_passphrase: phrase } : {}),
       });
+      if (!operation.live()) return;
       setBackupPassphrase("");
       setPhraseError(null);
       resetDirty();
@@ -282,8 +307,12 @@ export function CloseDayPage() {
       setHash(routes.dayCloseDay(date));
     } catch (e) {
       // Never leak the selected path: sanitize before display.
-      setSubmitError(sanitizeCloseError(e));
-      setSubmitting(false);
+      if (operation.live()) {
+        setSubmitError(sanitizeCloseError(e));
+        setSubmitting(false);
+      }
+    } finally {
+      operation.finish();
     }
   }
 
@@ -324,13 +353,17 @@ export function CloseDayPage() {
         actions={
           <DatePicker
             value={date}
-            onChange={(d) => setQuery({ date: d === today ? "" : d })}
+            onChange={(d) => {
+              setResumedDate(null);
+              setQuery({ date: d === today ? "" : d });
+            }}
             maxDate={today}
             className="w-40"
           />
         }
       />
       <div className="space-y-4 p-4">
+        {write.blocked && <InterruptedWriteNotice />}
         {gate.data?.needs_prompt ? (
           <Alert variant="warning">Backup overdue: you’ll be asked to back up on confirm.</Alert>
         ) : null}
@@ -386,17 +419,17 @@ export function CloseDayPage() {
               ) : (
                 <Field label="Counted">
                   <div data-testid="counted-cash">
-                    <MoneyInput value={counted} onChange={setCounted} min={0} autoFocus className="w-full" />
+                    <MoneyInput raw={raw.slot("counted")} value={counted} onChange={setCounted} min={0} autoFocus className="w-full" />
                   </div>
                 </Field>
               )}
 
               <div className="grid gap-4 sm:grid-cols-3">
                 <Field label="Cash in" hint="Received outside sales">
-                  <MoneyInput value={cashIn} onChange={setCashIn} min={0} className="w-full" />
+                  <MoneyInput raw={raw.slot("cashIn")} value={cashIn} onChange={setCashIn} min={0} className="w-full" />
                 </Field>
                 <Field label="Cash out" hint="Spent from drawer">
-                  <MoneyInput value={cashOut} onChange={setCashOut} min={0} className="w-full" />
+                  <MoneyInput raw={raw.slot("cashOut")} value={cashOut} onChange={setCashOut} min={0} className="w-full" />
                 </Field>
                 <Field
                   label="Opening cash"
@@ -404,7 +437,7 @@ export function CloseDayPage() {
                   error={openingQ.isError && openingTyped === null ? "Couldn’t load last close: enter opening cash" : undefined}
                 >
                   <div data-testid="opening-cash">
-                    <MoneyInput value={opening} onChange={setOpeningTyped} min={0} className="w-full" />
+                    <MoneyInput raw={raw.slot("opening")} value={opening} onChange={setOpeningTyped} min={0} className="w-full" />
                   </div>
                 </Field>
               </div>
@@ -531,13 +564,15 @@ export function CloseDayPage() {
 
       <UnsavedChangesModal
         open={showExitModal}
-        onSaveDraft={() => {
+        onSaveDraft={canSaveDraft ? () => {
           setShowExitModal(false);
-          void persistDayCloseDraft().then(leave, (e: unknown) => toast.error(extractError(e)));
-        }}
+          const live = takeUiLease();
+          void persistDayCloseDraft().then(() => { if (live()) leave(); }, (e: unknown) => { if (live()) toast.error(extractError(e)); });
+        } : undefined}
         onDiscard={() => {
           setShowExitModal(false);
-          void discardDayCloseDraft().then(leave);
+          const live = takeUiLease();
+          void discardDayCloseDraft().then(() => { if (live()) leave(); });
         }}
         onCancel={() => setShowExitModal(false)}
       />

@@ -187,6 +187,7 @@ pub(crate) fn first_launch_setup_at_path(
     gstin: Option<String>,
 ) -> Result<Session, AppError> {
     log::info!("[SETUP] first_launch_setup_at_path called");
+    let mut continuity = state.auth_before_replacement()?;
     // This command is `public` in commands.toml and unauthenticated by design —
     // it mints the very first owner. It must never delete anything: without
     // the two refusals below, anyone reaching the IPC (a stocker at the shop
@@ -227,6 +228,7 @@ pub(crate) fn first_launch_setup_at_path(
             leftovers.join(", ")
         )));
     }
+    continuity.replace_database();
     log::info!(
         "[SETUP] pin len={}, passphrase len={}, shop={}",
         pin.len(),
@@ -340,26 +342,36 @@ pub(crate) fn first_launch_setup_at_path(
 
     // --- Set state -------------------------------------------------------
     log::info!("[SETUP] Setting app state...");
-    *state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db_path.to_path_buf());
-    arm_audit_log(db.dek(), db_path);
-    *state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db);
-
     let user = User {
         id: 1,
         name: "Owner".into(),
         role: "owner".into(),
         is_active: true,
     };
-    *state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(user.clone());
-    *state.recovery_passphrase.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(Zeroizing::new(passphrase));
-
+    let mut db_guard = state.db.lock()
+        .map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+    let mut session = state.session.lock()
+        .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
+    let mut path = state.db_path.lock()
+        .map_err(|_| AppError::Internal("database path lock poisoned".into()))?;
+    let mut recovery = state.recovery_passphrase.lock()
+        .map_err(|_| AppError::Internal("recovery passphrase lock poisoned".into()))?;
+    crate::commands::settings::hydrate_session_settings(&db, state)?;
+    arm_audit_log(db.dek(), db_path);
+    *path = Some(db_path.to_path_buf());
+    *recovery = Some(Zeroizing::new(passphrase));
     state
         .last_activity
         .store(now_unix(), std::sync::atomic::Ordering::SeqCst);
+    *db_guard = Some(db);
+    state.replace_session(&mut session, Some(user.clone()));
+    continuity.authenticated(PinRole::Real);
 
     Ok(Session {
         user: Some(user),
         locked: false,
+        generation: state.session_generation().to_string(),
+        pin_role: Some(PinRole::Real),
     })
 }
 
@@ -463,6 +475,7 @@ pub fn restore_from_recovery(
     passphrase: String,
     new_pin: String,
 ) -> Result<Session, AppError> {
+    let mut continuity = state.auth_before_replacement()?;
     validate_owner_pin(&new_pin)?;
 
     let db_path = match state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?.clone() {
@@ -491,13 +504,13 @@ pub fn restore_from_recovery(
     };
 
     // Rewrap with the new PIN.
+    continuity.replace_database();
     keywrap::rewrap_pin(&mut row, &dek, &new_pin)?;
     write_keywrap_to_keystore(&db_path, &row)?;
 
     // Open the existing main DB. Strict opener: a present-but-unknown
     // database is refused, never wiped or re-created.
     let db = db::Db::open_existing(&db_path, &dek)?;
-    *state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db_path.clone());
 
     let user = db.with_conn(|conn: &Connection| {
         let mut stmt = conn.prepare(
@@ -513,21 +526,34 @@ pub fn restore_from_recovery(
         })
     })?;
 
-    arm_audit_log(db.dek(), &db_path);
-    *state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db);
-    *state.session.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(user.clone());
-    *state.failed_attempts.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
+    let mut db_guard = state.db.lock()
+        .map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+    let mut session = state.session.lock()
+        .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
+    let mut path = state.db_path.lock()
+        .map_err(|_| AppError::Internal("database path lock poisoned".into()))?;
+    let mut attempts = state.failed_attempts.lock()
+        .map_err(|_| AppError::Internal("failed attempts lock poisoned".into()))?;
     // Drops the whole lockout row: attempt counter, lockout window and the
     // deception flag. An owner who recovered after tripping deception mode was
     // otherwise still flagged, and previously that flag was a one-way door.
     clear_lockout_keystore(&db_path)?;
+    crate::commands::settings::hydrate_session_settings(&db, state.inner())?;
+    arm_audit_log(db.dek(), &db_path);
+    *path = Some(db_path);
+    *attempts = 0;
     state
         .last_activity
         .store(now_unix(), std::sync::atomic::Ordering::SeqCst);
+    *db_guard = Some(db);
+    state.replace_session(&mut session, Some(user.clone()));
+    continuity.authenticated(PinRole::Real);
 
     Ok(Session {
         user: Some(user),
         locked: false,
+        generation: state.session_generation().to_string(),
+        pin_role: Some(PinRole::Real),
     })
 }
 
@@ -1014,6 +1040,7 @@ mod tests {
         let pin = "123456".to_string();
         let passphrase = "very-strong-recovery-passphrase".to_string();
 
+        state.settings.lock().unwrap().insert("label.print_config_items".into(), "old layout".into());
         let session = first_launch_setup_at_path(
             &state,
             &db_path,
@@ -1027,6 +1054,11 @@ mod tests {
         .expect("first_launch_setup_at_path should succeed");
 
         assert_eq!(session.user.as_ref().unwrap().role, "owner");
+        {
+            let settings = state.settings.lock().unwrap();
+            assert_eq!(settings.get("shop_name"), Some(&"Test Shop".into()));
+            assert!(!settings.contains_key("label.print_config_items"));
+        }
         assert!(db_path.exists(), "DB file must exist after setup");
 
         let keystore_path = db_path.with_extension("keystore");

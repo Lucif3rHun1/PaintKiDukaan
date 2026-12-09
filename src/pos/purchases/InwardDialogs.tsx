@@ -2,19 +2,26 @@
 // share nothing but the fact that at most one is open at a time — which is
 // exactly what the barcode scanner needs to know, so the open state is a
 // single value rather than two flags.
-import { useState } from "react";
+import { useState, type RefObject } from "react";
 import { InlineDialog, UnsavedChangesModal, useUnsavedCloseGuard } from "../../components/ui";
 import { ItemForm } from "../../domain/items/ItemForm";
 import { VendorForm } from "../../domain/vendors/VendorForm";
 import type { Item, Vendor } from "../../domain/types";
+import type { InwardEditorDialog } from "../../lib/security/idleCheckpoint";
+import { bindIdleEditor } from "../../lib/security/idleEditor";
 
 export type InwardDialog = "vendor" | "item";
 
-export function useInwardDialogs() {
-  const [open, setOpen] = useState<InwardDialog | null>(null);
+export function useInwardDialogs(memory?: InwardEditorDialog | null) {
+  const [open, setOpen] = useState<InwardDialog | null>(memory?.kind ?? null);
+  const [restored, setRestored] = useState(memory);
   return {
     open,
-    setOpen,
+    restored,
+    setOpen(next: InwardDialog | null) {
+      setRestored(null);
+      setOpen(next);
+    },
     /** One barcode-scan listener at a time: scanning is off while a dialog is up. */
     anyOpen: open !== null,
   };
@@ -22,6 +29,8 @@ export function useInwardDialogs() {
 
 interface Props {
   open: InwardDialog | null;
+  restored?: InwardEditorDialog | null;
+  captureDialog: RefObject<(() => InwardEditorDialog | null) | null>;
   onClose: () => void;
   /** Prefills the new vendor's name. */
   vendorName: string;
@@ -29,8 +38,8 @@ interface Props {
   onItemCreated: (i: Item) => void;
 }
 
-export function InwardDialogs({ open, onClose, vendorName, onVendorCreated, onItemCreated }: Props) {
-  // Guards the item dialog only — VendorForm is out of scope for this pass.
+export function InwardDialogs({ open, restored, captureDialog, onClose, vendorName, onVendorCreated, onItemCreated }: Props) {
+  // The item dialog has a close guard; the vendor dialog keeps its existing close behavior.
   const guard = useUnsavedCloseGuard();
   const requestClose = () => guard.requestClose(onClose);
   return (
@@ -45,6 +54,7 @@ export function InwardDialogs({ open, onClose, vendorName, onVendorCreated, onIt
         {/* Mounted only while open, so each opening starts from the typed name. */}
         {open === "vendor" ? (
           <VendorForm
+            idle={bindIdleEditor("vendor", restored?.kind === "vendor" ? restored.fields : undefined, captureDialog)}
             defaultName={vendorName}
             onSaved={(v: Vendor) => {
               onClose();
@@ -62,8 +72,10 @@ export function InwardDialogs({ open, onClose, vendorName, onVendorCreated, onIt
         description="Add a SKU with full fields. The new item will be selected in the entry pad."
         size="lg"
       >
-        <div onChange={guard.markDirty}>
+        {open === "item" ? (
         <ItemForm
+          idle={bindIdleEditor("item", restored?.kind === "item" ? restored.fields : undefined, captureDialog)}
+          onDirty={guard.markDirty}
           onSaved={(it: Item) => {
             guard.clearDirty();
             onClose();
@@ -71,7 +83,7 @@ export function InwardDialogs({ open, onClose, vendorName, onVendorCreated, onIt
           }}
           onCancel={requestClose}
         />
-        </div>
+        ) : null}
       </InlineDialog>
 
       <UnsavedChangesModal

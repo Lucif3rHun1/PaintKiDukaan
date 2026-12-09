@@ -1,5 +1,4 @@
 import { zodResolver } from "@hookform/resolvers/zod";
-import { tauriInvoke as invoke } from "./tauri";
 import logo from "../../assets/logo-64.png";
 import { Eye, EyeOff } from "lucide-react";
 import { useState } from "react";
@@ -12,27 +11,12 @@ import {
   restoreFromRecoverySchema,
   type RestoreFromRecoveryInput,
 } from "./pin";
-import { type Role, type Session, type User, useSecurity } from "./state";
+import { restoreFromRecovery } from "./ipc";
+import { takeUiLease, useSecurity } from "./state";
 import { Alert, Button, Field } from "../../components/ui";
-
-interface RestoreResponse {
-  user?: { id?: number; name?: string; role?: Role } | null;
-  user_id?: number;
-  user_name?: string;
-  role?: Role;
-  locked?: boolean;
-}
 
 const inputClass =
   "h-11 w-full rounded-md border border-input bg-surface-sunken px-3 text-sm text-foreground outline-none transition-[color,background-color,border-color,box-shadow] duration-fast ease-standard placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
-
-function normalizeSession(result: RestoreResponse): Session {
-  const role: Role = result.user?.role ?? result.role ?? "stocker";
-  const name = result.user?.name ?? result.user_name ?? "Owner";
-  const id = result.user?.id ?? result.user_id ?? 0;
-  const user: User | null = result.user === null ? null : { id, name, role };
-  return { user, locked: result.locked ?? false, pinRole: "real" };
-}
 
 export function RestoreFromRecovery() {
   const [step, setStep] = useState<0 | 1>(0);
@@ -69,20 +53,16 @@ export function RestoreFromRecovery() {
   }
 
   async function onSubmit(input: RestoreFromRecoveryInput) {
+    const live = takeUiLease();
     setBackendError(null);
     try {
-      const session = normalizeSession(
-        await invoke<RestoreResponse>("restore_from_recovery", {
-          app: "master",
-          passphrase: input.passphrase,
-          new_pin: input.newPin,
-        }),
-      );
-      const security = useSecurity.getState();
-      security.setSession(session);
-      security.setPhase("unlocked");
+      const response = await restoreFromRecovery({
+        passphrase: input.passphrase,
+        new_pin: input.newPin,
+      });
+      if (live()) useSecurity.getState().acceptUnlock(response);
     } catch (error) {
-      setBackendError(extractError(error));
+      if (live()) setBackendError(extractError(error));
     }
   }
 

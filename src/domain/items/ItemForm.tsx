@@ -5,7 +5,7 @@
  * sale and inward counters.
  * Keyboard: F9 / Ctrl+S save, Esc cancels.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { PackageX, Printer } from "lucide-react";
 import {
@@ -30,7 +30,11 @@ import { listLocations, listSubLocations } from "../locations/api";
 import { listCategories } from "../categories/api";
 import { formatItemName } from "./display";
 import { seedLabels } from "../../barcodes/seed";
-import { useSecurity, type Role } from "../../lib/security/state";
+import { takeUiLease, useSecurity, type Role } from "../../lib/security/state";
+import { InterruptedWriteNotice } from "../../lib/security/appLock";
+import { useIdleEditor, type IdleEditorSlot } from "../../lib/security/idleEditor";
+import type { ItemMoneyField } from "../../lib/security/idleCheckpoint";
+import { useRawMoney } from "../../lib/security/useIdleCheckpoint";
 import { BarcodeThumb } from "../../components/ui/BarcodeThumb";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
@@ -38,6 +42,7 @@ import { withLastQuery } from "../../lib/hooks/useHashQuery";
 import { invalidateStockViews } from "../../lib/query";
 import type { Brand, Category, Item, SaleUnit, NewItem, Location, SubLocation } from "../types";
 import { listSaleUnits } from "../units/api";
+import { invalidateUnitViews } from "../../lib/query/invalidateList";
 import { extractError } from "../../lib/extractError";
 import { setNavGuardActions, useDirtyForm } from "../../pos/hooks";
 import { getPref, setPref } from "../../lib/storage";
@@ -47,39 +52,56 @@ interface Props {
   /** `openingError` is set when the item saved but its opening stock did not. */
   onSaved: (item: Item, openingError?: string) => void;
   onCancel: () => void;
+  onDirty?: () => void;
+  idle?: IdleEditorSlot<"item">;
 }
 
 type SourceList = "locations" | "brands" | "categories" | "saleUnits";
 
-export function ItemForm({ initial, onSaved, onCancel }: Props) {
+export function ItemForm({ initial, onSaved, onCancel, onDirty, idle }: Props) {
   const mode = initial ? "edit" : "create";
   const role = useSecurity((s) => s.session.user?.role ?? "stocker");
+  const isOwner = role === "owner";
+  const editor = useIdleEditor("item", initial ? routes.editItem(initial.id) : routes.newItem, idle, onDirty);
+  const { memory, write } = editor;
+  const prices = isOwner ? memory?.prices : undefined;
+  const raw = useRawMoney<ItemMoneyField>(prices?.raw);
   const formRef = useRef<HTMLFormElement>(null);
-  const [name, setName] = useState(initial?.name ?? "");
-  const [brandId, setBrandId] = useState<number | null>(
-    initial?.brand_id ?? getPref<number | null>("itemForm:lastBrand", null),
+  const [name, setName] = useState(memory?.name ?? initial?.name ?? "");
+  const [brandId, setBrandId] = useState<number | null>(() =>
+    memory ? memory.brandId : initial?.brand_id ?? getPref<number | null>("itemForm:lastBrand", null),
   );
   const [brands, setBrands] = useState<Brand[]>([]);
-  const [category, setCategory] = useState(initial?.category ?? getPref("itemForm:lastCategory", ""));
+  const [category, setCategory] = useState(() => memory?.category ?? initial?.category ?? getPref("itemForm:lastCategory", ""));
   const [categories, setCategories] = useState<Category[]>([]);
-  const [sellUnitId, setSellUnitId] = useState<number | null>(initial?.sell_unit_id ?? null);
-  const [sellUnitCode, setSellUnitCode] = useState<string>(initial?.sell_unit ?? getPref("itemForm:lastSaleUnit", "pcs"));
-  const [saleUnits, setSaleUnits] = useState<SaleUnit[]>([]);
-  const [unitsPerPack, setUnitsPerPack] = useState(initial?.units_per_pack?.toString() ?? "");
-  const [retailPricePaise, setRetailPricePaise] = useState(initial?.retail_price_paise ?? 0);
-  const [costPaise, setCostPaise] = useState(initial?.cost_paise ?? 0);
-  const [promoPricePaise, setPromoPricePaise] = useState<number | null>(initial?.promo_price_paise ?? null);
-  const [primaryLocationId, setPrimaryLocationId] = useState<number>(
-    initial?.primary_location_id ?? getPref("itemForm:lastLocation", 0),
+  const [sellUnitId, setSellUnitId] = useState<number | null>(memory ? memory.sellUnitId : initial?.sell_unit_id ?? null);
+  const [sellUnitCode, setSellUnitCode] = useState(() => memory?.sellUnitCode ?? initial?.sell_unit ?? getPref("itemForm:lastSaleUnit", "pcs"));
+  const queryClient = useQueryClient();
+  const saleUnitsQ = useQuery({ queryKey: ["sale-units"], queryFn: () => listSaleUnits() });
+  const saleUnits: SaleUnit[] = saleUnitsQ.data ?? [];
+  const [unitsPerPack, setUnitsPerPack] = useState(memory?.unitsPerPack ?? initial?.units_per_pack?.toString() ?? "");
+  const [retailPricePaise, setRetailPricePaise] = useState(prices?.retail ?? initial?.retail_price_paise ?? 0);
+  const [costPaise, setCostPaise] = useState(prices?.cost ?? initial?.cost_paise ?? 0);
+  const [promoPricePaise, setPromoPricePaise] = useState<number | null>(prices ? prices.promo : initial?.promo_price_paise ?? null);
+  const [primaryLocationId, setPrimaryLocationId] = useState(() =>
+    memory?.primaryLocationId ?? initial?.primary_location_id ?? getPref("itemForm:lastLocation", 0),
   );
-  const [subLocationId, setSubLocationId] = useState<number | null>(initial?.sub_location_id ?? null);
+  const [subLocationId, setSubLocationId] = useState<number | null>(memory ? memory.subLocationId : initial?.sub_location_id ?? null);
   const [subLocations, setSubLocations] = useState<SubLocation[]>([]);
-  const [position, setPosition] = useState(initial?.position ?? "");
-  const [labelLine1, setLabelLine1] = useState(initial?.label_line1 ?? "");
-  const [labelLine2, setLabelLine2] = useState(initial?.label_line2 ?? "");
-  const [minStock, setMinStock] = useState(initial?.min_stock?.toString() ?? "1");
+  const [position, setPosition] = useState(memory?.position ?? initial?.position ?? "");
+  const [labelLine1, setLabelLine1] = useState(memory?.labelLine1 ?? initial?.label_line1 ?? "");
+  const [labelLine2, setLabelLine2] = useState(memory?.labelLine2 ?? initial?.label_line2 ?? "");
+  const [minStock, setMinStock] = useState(memory?.minStock ?? initial?.min_stock?.toString() ?? "1");
   const [locations, setLocations] = useState<Location[]>([]);
-  const [loadFailed, setLoadFailed] = useState<Partial<Record<SourceList, boolean>>>({});
+  const [listFailed, setLoadFailed] = useState<Partial<Record<SourceList, boolean>>>({});
+  const loadFailed: Partial<Record<SourceList, boolean>> = saleUnitsQ.isError ? { ...listFailed, saleUnits: true } : listFailed;
+
+  useEffect(() => {
+    if (sellUnitId === null && sellUnitCode && sellUnitCode !== memory?.sellUnitCode) {
+      const match = saleUnitsQ.data?.find((su) => su.code === sellUnitCode);
+      if (match) setSellUnitId(match.id);
+    }
+  }, [saleUnitsQ.data, sellUnitId, sellUnitCode, memory]);
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
@@ -87,29 +109,37 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
   const [barcodeLoading, setBarcodeLoading] = useState(false);
   const [nameSuggestions, setNameSuggestions] = useState<Item[]>([]);
   const nameDebounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const [openingStock, setOpeningStock] = useState("0");
+  const [openingStock, setOpeningStock] = useState(memory?.openingStock ?? "0");
+
+  useLayoutEffect(() => editor.commit(() => {
+    const interruptedWrite = write.active.current || write.blocked;
+    if (!editor.dirty.current && !interruptedWrite && Object.keys(raw.current.current).length === 0) return null;
+    return {
+      name, brandId, category, sellUnitId, sellUnitCode, unitsPerPack, primaryLocationId, subLocationId,
+      position, labelLine1, labelLine2, minStock, openingStock, interruptedWrite,
+      prices: isOwner ? { retail: retailPricePaise, cost: costPaise, promo: promoPricePaise, raw: raw.current.current } : undefined,
+    };
+  }));
 
   function loadLists() {
+    const lease = takeUiLease();
+    const live = () => lease() && formRef.current !== null;
     // Independent catalogue fetches run in parallel; allSettled isolates
     // failures so one bad query doesn't blank the other dropdowns.
-    const lists: SourceList[] = ["locations", "brands", "categories", "saleUnits"];
+    const lists: SourceList[] = ["locations", "brands", "categories"];
+    void saleUnitsQ.refetch();
     Promise.allSettled([
       listLocations(false).then((locs) => {
+        if (!live()) return;
         setLocations(locs);
-        if (primaryLocationId === 0 && locs.length > 0) {
-          setPrimaryLocationId(locs[0].id);
+        if (!memory && locs.length > 0) {
+          setPrimaryLocationId((id) => id === 0 ? locs[0].id : id);
         }
       }),
-      listBrands().then((b) => setBrands(b)),
-      listCategories().then((c) => setCategories(c)),
-      listSaleUnits().then((u) => {
-        setSaleUnits(u);
-        if (sellUnitId === null && sellUnitCode) {
-          const match = u.find((su) => su.code === sellUnitCode);
-          if (match) setSellUnitId(match.id);
-        }
-      }),
+      listBrands().then((b) => { if (live()) setBrands(b); }),
+      listCategories().then((c) => { if (live()) setCategories(c); }),
     ]).then((results) => {
+      if (!live()) return;
       const failed: Partial<Record<SourceList, boolean>> = {};
       results.forEach((r, i) => {
         if (r.status === "rejected") {
@@ -124,31 +154,40 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
   useEffect(loadLists, []);
 
   useEffect(() => {
+    const live = takeUiLease();
+    let cancelled = false;
     if (primaryLocationId > 0) {
       listSubLocations(primaryLocationId)
-        .then((d) => setSubLocations(d ?? []))
+        .then((d) => { if (!cancelled && live()) setSubLocations(d ?? []); })
         .catch((e) => {
+          if (cancelled || !live()) return;
           console.error("[ItemForm] failed to load sub-locations", e);
           setSubLocations([]);
         });
     } else {
       setSubLocations([]);
     }
+    return () => { cancelled = true; };
   }, [primaryLocationId]);
 
   // Predict barcode when brand or name changes (create mode only).
   useEffect(() => {
     if (mode !== "create" || !name.trim()) {
+      setBarcodeLoading(false);
       return;
     }
+    const live = takeUiLease();
+    let cancelled = false;
     setBarcodeLoading(true);
     previewNextBarcode(brandId, name.trim())
-      .then((bc) => setPredictedBarcode(bc))
+      .then((bc) => { if (!cancelled && live()) setPredictedBarcode(bc); })
       .catch((e) => {
+        if (cancelled || !live()) return;
         console.error("[ItemForm] failed to predict barcode", e);
         setPredictedBarcode("");
       })
-      .finally(() => setBarcodeLoading(false));
+      .finally(() => { if (!cancelled && live()) setBarcodeLoading(false); });
+    return () => { cancelled = true; };
   }, [brandId, name, mode]);
 
   useEffect(() => {
@@ -156,13 +195,19 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
       setNameSuggestions([]);
       return;
     }
+    const live = takeUiLease();
+    let cancelled = false;
     clearTimeout(nameDebounceRef.current);
     nameDebounceRef.current = setTimeout(() => {
+      if (!live()) return;
       listItems({ query: name.trim(), limit: 5 })
-        .then((items) => setNameSuggestions(items))
-        .catch(() => setNameSuggestions([]));
+        .then((items) => { if (!cancelled && live()) setNameSuggestions(items); })
+        .catch(() => { if (!cancelled && live()) setNameSuggestions([]); });
     }, 300);
-    return () => clearTimeout(nameDebounceRef.current);
+    return () => {
+      cancelled = true;
+      clearTimeout(nameDebounceRef.current);
+    };
   }, [name, mode]);
 
   function validate(): boolean {
@@ -178,17 +223,18 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
     return Object.keys(e).length === 0;
   }
 
-  async function submit(): Promise<{ item: Item; openingError?: string } | null> {
-    if (busy) return null;
+  async function save(print = false) {
+    if (busy || write.blocked) return;
     setError(null);
     // A rejected price was never written through: saving it would write the
     // previous price instead of the one on screen.
-    if (hasRejectedMoneyEdit(formRef.current)) return null;
-    if (!validate()) return null;
+    if (hasRejectedMoneyEdit(formRef.current) || !validate()) return;
+    const attempt = write.begin();
+    if (!attempt) return;
+    const live = () => attempt.live() && formRef.current !== null;
     setNameSuggestions([]);
     setBusy(true);
     try {
-      const isOwner = role === "owner";
       const base = {
         name: name.trim(),
         brand_id: brandId,
@@ -208,8 +254,11 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
         position: position.trim() || null,
         min_stock: Number(minStock),
       };
+      let item: Item;
+      let openingError: string | undefined;
       if (!initial) {
-        const item = await createItem({ ...base, barcode: null } as NewItem);
+        item = await createItem({ ...base, barcode: null } as NewItem);
+        if (!live()) return;
         setPref("itemForm:lastBrand", brandId);
         setPref("itemForm:lastCategory", category);
         setPref("itemForm:lastSaleUnit", sellUnitCode);
@@ -224,41 +273,32 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
               notes: "Opening stock",
             });
           } catch (err) {
-            const openingError = extractError(err);
-            toast.warning(`Item saved, opening stock not recorded: ${openingError}`);
-            return { item, openingError };
+            openingError = extractError(err);
           }
         }
-        toast.success(`Added ${item.name}`);
-        return { item };
+      } else {
+        item = await updateItem(initial.id, base);
       }
-      const item = await updateItem(initial.id, base);
-      toast.success(`Updated ${item.name}`);
-      return { item };
+      if (!live()) return;
+      if (openingError) toast.warning(`Item saved, opening stock not recorded: ${openingError}`);
+      else toast.success(`${initial ? "Updated" : "Added"} ${item.name}`);
+      editor.dirty.current = false;
+      onSaved(item, openingError);
+      if (print && !openingError && attempt.live()) {
+        await seedLabels([{ item_id: item.id, qty: labelCount }], `Item ${item.sku_code ?? item.name}`, attempt.live);
+      }
     } catch (err) {
-      setError(extractError(err));
-      return null;
+      if (live()) setError(extractError(err));
     } finally {
-      setBusy(false);
+      attempt.finish();
+      if (live()) {
+        setBusy(false);
+        void invalidateUnitViews(queryClient);
+      }
     }
-  }
-
-  async function save() {
-    const res = await submit();
-    if (res) onSaved(res.item, res.openingError);
   }
 
   const labelCount = Math.floor(Number(openingStock) || 0);
-
-  async function handleSaveAndPrintLabel() {
-    const res = await submit();
-    if (!res) return;
-    onSaved(res.item, res.openingError);
-    // Labels are for stock on the shelf; without it the item page shows the failure.
-    if (!res.openingError) {
-      await seedLabels([{ item_id: res.item.id, qty: labelCount }], `Item ${res.item.sku_code ?? res.item.name}`);
-    }
-  }
 
   // The native <form onSubmit> handles Enter; F9 / Ctrl+S / Esc come from here.
   // The price fields write through on blur only: commit the pending one first.
@@ -282,6 +322,7 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
   return (
     <form
       ref={formRef}
+      onChange={editor.markDirty}
       onSubmit={(e) => {
         e.preventDefault();
         void save();
@@ -443,12 +484,13 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
               {role === "owner" ? (
                 <div className="grid grid-cols-3 gap-4">
                   <Field label="Retail price (₹)" required error={fieldErrors.retail_price_paise}>
-                    <MoneyInput value={retailPricePaise} min={0} onChange={setRetailPricePaise} required />
+                    <MoneyInput value={retailPricePaise} min={0} onChange={setRetailPricePaise} raw={raw.slot("retail")} required />
                   </Field>
                   <Field label="Promo price (₹)">
                     <MoneyInput
                       value={promoPricePaise ?? 0}
                       min={0}
+                      raw={raw.slot("promo")}
                       onChange={(paise) => setPromoPricePaise(paise === 0 ? null : paise)}
                     />
                   </Field>
@@ -457,7 +499,7 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
                     error={fieldErrors.cost_paise}
                     hint={costPaise > 0 && retailPricePaise < costPaise ? "Retail is below cost — selling at a loss" : undefined}
                   >
-                    <MoneyInput value={costPaise} min={0} onChange={setCostPaise} />
+                    <MoneyInput value={costPaise} min={0} onChange={setCostPaise} raw={raw.slot("cost")} />
                   </Field>
                 </div>
               ) : (
@@ -537,17 +579,18 @@ export function ItemForm({ initial, onSaved, onCancel }: Props) {
       </fieldset>
 
       {error && <Alert variant="destructive">{error}</Alert>}
+      {write.blocked && <InterruptedWriteNotice />}
 
       <div className="flex justify-end gap-2 border-t border-border pt-6">
-        <Button type="button" variant="secondary" onClick={onCancel} disabled={busy}>
+        <Button type="button" variant="secondary" onClick={onCancel} disabled={busy} shortcut="Esc">
           Cancel
         </Button>
         {mode === "create" && labelCount > 0 && (
-          <Button type="button" variant="secondary" icon={Printer} onClick={() => void handleSaveAndPrintLabel()} disabled={busy}>
+          <Button type="button" variant="secondary" icon={Printer} onClick={() => void save(true)} disabled={busy || write.blocked}>
             Save &amp; print {labelCount} labels
           </Button>
         )}
-        <Button type="submit" loading={busy} disabled={busy} shortcut="F9">
+        <Button type="submit" loading={busy} disabled={busy || write.blocked} shortcut="F9">
           {busy ? "Saving…" : "Save"}
         </Button>
       </div>
@@ -585,7 +628,7 @@ export function ItemFormPage({ id, role }: { id?: number; role: Role }) {
   }, [role, back.href]);
   if (role === "cashier") return null;
 
-  const item = itemQ.data;
+  const item = itemQ.data?.id === id ? itemQ.data : undefined;
   if (id !== undefined && !item) {
     return (
       <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -609,9 +652,10 @@ export function ItemFormPage({ id, role }: { id?: number; role: Role }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto">
       <PageHeader back={back} title={item ? `Edit ${item.name}` : "New item"} description={item?.sku_code} />
-      <div onChange={markDirty}>
       <ItemForm
+        key={id ?? "new"}
         initial={item ?? undefined}
+        onDirty={markDirty}
         onCancel={() => setHash(back.href)}
         onSaved={(saved, openingError) => {
           resetDirty();
@@ -620,7 +664,6 @@ export function ItemFormPage({ id, role }: { id?: number; role: Role }) {
           setHash(openingError ? `${href}?opening=${encodeURIComponent(openingError)}` : href);
         }}
       />
-      </div>
     </div>
   );
 }

@@ -21,10 +21,7 @@ use crate::session::{require_auth, require_role, Role, User};
 // Outstanding balance (impl + Tauri command).
 // -----------------------------------------------------------------------------
 
-pub fn vendor_outstanding_impl(
-    db: &Db,
-    id: i64,
-) -> AppResult<vendors::VendorOutstanding> {
+pub fn vendor_outstanding_impl(db: &Db, id: i64) -> AppResult<vendors::VendorOutstanding> {
     db.with_raw(|c| compute_outstanding_tx(c, id))
 }
 
@@ -57,14 +54,21 @@ pub fn vendor_outstanding(
     state: State<'_, AppState>,
     id: i64,
 ) -> AppResult<vendors::VendorOutstanding> {
+    let user = require_auth("vendor_outstanding", state.inner())?;
+    require_role(&user, &[Role::Owner, Role::Cashier])?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let user = require_auth("vendor_outstanding", state.inner())?;
-    require_role(&user, &[Role::Owner, Role::Cashier])?;
-    vendor_outstanding_impl(db, id)
+    let mut balance = vendor_outstanding_impl(db, id)?;
+    if !user.is_owner() {
+        // Zeroes preserve the numeric IPC fields; they are withheld totals, not real history.
+        balance.opening_balance = 0;
+        balance.total_purchases = 0;
+        balance.total_payments = 0;
+    }
+    Ok(balance)
 }
 
 // -----------------------------------------------------------------------------
@@ -196,10 +200,20 @@ pub fn record_vendor_payment_impl(
     // sorts after today's inward; a backdated one sits at local midnight.
     let today = today();
     if payload.date > today {
-        return Err(AppError::Validation("payment date cannot be in the future".into()));
+        return Err(AppError::Validation(
+            "payment date cannot be in the future".into(),
+        ));
     }
-    let created_at = if payload.date == today { now_epoch_ms() } else { date_to_ms(&payload.date) };
-    let reference = payload.reference.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let created_at = if payload.date == today {
+        now_epoch_ms()
+    } else {
+        date_to_ms(&payload.date)
+    };
+    let reference = payload
+        .reference
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     db.with_tx(|tx| {
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM vendors WHERE id = ?1)",
@@ -248,6 +262,44 @@ pub fn record_vendor_payment(
 mod tests {
     use super::*;
     use crate::db::Db;
+    use serde_json::json;
+    use tauri::Manager;
+
+    #[test]
+    fn vendor_outstanding_wire_keeps_balance_without_cashier_history() {
+        let state = AppState::default();
+        *state.db.lock().unwrap() = Some(seeded());
+        *state.session.lock().unwrap() = Some(crate::commands::auth::User {
+            id: 1,
+            name: "Test user".into(),
+            role: "cashier".into(),
+            is_active: true,
+        });
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+        let read = || serde_json::to_value(vendor_outstanding(state.clone(), 1).unwrap()).unwrap();
+        let expected = |outstanding, opening_balance, total_purchases, total_payments| {
+            json!({
+                "vendor_id": 1, "outstanding": outstanding, "opening_balance": opening_balance,
+                "total_purchases": total_purchases, "total_payments": total_payments
+            })
+        };
+        assert_eq!(read(), expected(7000, 0, 0, 0));
+        assert!(matches!(
+            record_vendor_payment(state.clone(), pay(1, 100, &today())),
+            Err(AppError::Unauthorized(_))
+        ));
+        state.session.lock().unwrap().as_mut().unwrap().role = "owner".into();
+        assert_eq!(read(), expected(7000, 1000, 8000, 2000));
+        let payment = record_vendor_payment(state.clone(), pay(1, 100, &today())).unwrap();
+        assert_eq!(
+            serde_json::to_value(payment).unwrap(),
+            expected(6900, 1000, 8000, 2100)
+        );
+    }
 
     #[test]
     fn compute_outstanding_with_payment() {
@@ -283,7 +335,11 @@ mod tests {
     }
 
     fn owner() -> User {
-        User { id: 1, name: "O".into(), role: Role::Owner }
+        User {
+            id: 1,
+            name: "O".into(),
+            role: Role::Owner,
+        }
     }
 
     fn pay(vendor_id: i64, amount: i64, date: &str) -> vendors::VendorPayment {
@@ -331,7 +387,16 @@ mod tests {
         let summary: Vec<_> = ledger
             .rows
             .iter()
-            .map(|r| (r.kind, r.date.as_str(), r.ref_no.as_deref(), r.debit_paise, r.credit_paise, r.balance_paise))
+            .map(|r| {
+                (
+                    r.kind,
+                    r.date.as_str(),
+                    r.ref_no.as_deref(),
+                    r.debit_paise,
+                    r.credit_paise,
+                    r.balance_paise,
+                )
+            })
             .collect();
         assert_eq!(
             summary,
@@ -369,7 +434,9 @@ mod tests {
     #[test]
     fn payment_rejects_a_future_date_and_keeps_todays_time() {
         let db = seeded();
-        let tomorrow = (chrono::Local::now() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let tomorrow = (chrono::Local::now() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
         let err = record_vendor_payment_impl(&db, &owner(), pay(1, 100, &tomorrow)).unwrap_err();
         assert!(err.to_string().contains("future"), "{err}");
 
@@ -383,7 +450,10 @@ mod tests {
             )
             .unwrap()
         });
-        assert!(created_at > date_to_ms(&today()), "today's payment keeps the time of day");
+        assert!(
+            created_at > date_to_ms(&today()),
+            "today's payment keeps the time of day"
+        );
         assert_eq!(reference, "UTR9");
         let ledger = vendor_ledger_impl(&db, 1, Some(&today()), None).unwrap();
         assert_eq!(ledger.rows.last().unwrap().balance_paise, 6900);
@@ -404,7 +474,14 @@ mod tests {
             .into_iter()
             .map(|r| (r.vendor.name, r.outstanding_paise))
             .collect();
-        assert_eq!(names, vec![("Asian".into(), 7000), ("Old".into(), 500), ("Berger".into(), 0)]);
+        assert_eq!(
+            names,
+            vec![
+                ("Asian".into(), 7000),
+                ("Old".into(), 500),
+                ("Berger".into(), 0)
+            ]
+        );
 
         q.filters.remove("include_inactive");
         q.filters.insert("has_balance".into(), true.into());

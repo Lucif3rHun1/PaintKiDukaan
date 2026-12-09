@@ -57,13 +57,16 @@ mod platform {
         use crate::commands::auth::AppState;
 
         let state = app.state::<AppState>();
-        match crate::commands::auth::lock_app(state.inner()) {
+        let generation = state.session_generation();
+        match crate::commands::auth::lock_app(state.inner(), generation) {
             // Nothing was unlocked, so there is nothing to lock.
-            Err(crate::error::AppError::Forbidden(_)) => {}
+            Ok(None) => {}
             Err(e) => log::warn!("session lock: app lock failed: {e}"),
-            Ok(()) => log::info!("session lock: locked the app after the Windows session locked"),
+            Ok(Some(notice)) => {
+                log::info!("session lock: locked the app after the Windows session locked");
+                let _ = app.emit("app://session-locked", notice);
+            }
         }
-        let _ = app.emit("app://session-locked", ());
     }
 
     pub fn spawn(app: AppHandle) {

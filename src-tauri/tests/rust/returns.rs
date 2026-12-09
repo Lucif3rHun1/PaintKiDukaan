@@ -30,9 +30,288 @@ fn ret(
             item_id: Some(ITEM_RED_ID),
             qty,
             refund_paise,
+            refund_line_paise: None,
             shade_note: None,
         }],
     }
+}
+
+fn exact_ret(sale_id: i64, lines: &[(i64, f64, i64)]) -> CreateSaleReturnPayload {
+    let total = lines.iter().map(|line| line.2).sum();
+    let modes = if total > 0 {
+        vec![pay("cash", total)]
+    } else {
+        vec![]
+    };
+    let mut payload = ret_lines(
+        sale_id,
+        lines.iter().map(|&(id, qty, _)| (id, qty, 0)).collect(),
+        modes,
+    );
+    for (line, &(_, _, amount)) in payload.lines.iter_mut().zip(lines) {
+        line.refund_line_paise = Some(amount);
+    }
+    payload
+}
+
+fn refund_state(db: &Db, sale_id: i64) -> (i64, i64, i64, i64, i64) {
+    db.with_raw(|c| {
+        c.query_row(
+            "SELECT total, paid_amount,
+                    (SELECT COUNT(*) FROM sale_returns),
+                    (SELECT COUNT(*) FROM sale_return_payments),
+                    (SELECT COALESCE(SUM(last_serial), 0) FROM daily_counters WHERE prefix = 'RET')
+             FROM sales WHERE id = ?1",
+            [sale_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+    })
+}
+
+#[test]
+fn bill_discount_caps_the_full_refund_and_mixed_tenders_reduce_only_cash_paid() {
+    let fx = setup();
+    let id = create_final_bill(
+        &fx.db,
+        CASHIER_ID,
+        NewSale {
+            bill_discount: 300,
+            ..final_sale(
+                Some(CUSTOMER_ID),
+                TEST_DAY,
+                500,
+                vec![pay("cash", 500)],
+                vec![item_line(ITEM_RED_ID, 3.0, 500)],
+            )
+        },
+    )
+    .unwrap();
+    let item = &sales::get(&fx.db, id).unwrap().unwrap().items[0];
+    assert_eq!(item.refund_net_paise, Some(1200));
+    assert_eq!(item.refunded_paise, Some(0));
+    let over = ret(id, item.id, 3.0, 500, vec![pay("balance", 1500)]);
+    assert!(matches!(
+        create_sale_return(&fx.db, OWNER_ID, over),
+        Err(sales::ReturnError::RefundExceedsPrice {
+            refund: 1500,
+            allowed: 1200,
+            ..
+        })
+    ));
+
+    let mut exact = exact_ret(id, &[(item.id, 3.0, 1200)]);
+    exact.payment_modes = vec![pay("cash", 500), pay("balance", 700)];
+    let return_id = create_sale_return(&fx.db, OWNER_ID, exact).unwrap();
+    let posted = sales::get_return(&fx.db, return_id).unwrap().unwrap();
+    assert_eq!(posted.refund_total, 1200);
+    assert_eq!(posted.lines[0].refund_line_paise, Some(1200));
+    assert_eq!(refund_state(&fx.db, id), (0, 0, 1, 2, 1));
+    assert_eq!(customer_outstanding_in_db(&fx.db, CUSTOMER_ID), 0);
+    assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), PRELOADED_STOCK);
+}
+
+#[test]
+fn invoice_discount_residue_follows_line_order_then_id_including_formula_lines() {
+    let fx = setup();
+    fx.db.with_raw(|c| {
+        c.execute(
+            "INSERT INTO sales (id, no, status, date, subtotal, bill_discount, total, paid_amount, user_id)
+             VALUES (1, 'INV-ALLOCATION', 'final', ?1, 9, 1, 8, 8, ?2)",
+            rusqlite::params![TEST_DAY, CASHIER_ID],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO sale_items (id, sale_id, kind, item_id, qty, price, line_discount, line_order)
+             VALUES (11, 1, 'item', ?1, 1, 4, 1, 1),
+                    (12, 1, 'formula', NULL, 1, 3, 0, 1),
+                    (13, 1, 'item', ?1, 1, 4, 1, 0)",
+            [ITEM_RED_ID],
+        )
+        .unwrap();
+    });
+    let sale = sales::get(&fx.db, 1).unwrap().unwrap();
+    let caps: Vec<_> = sale
+        .items
+        .iter()
+        .map(|line| (line.id, line.refund_net_paise))
+        .collect();
+    assert_eq!(caps, [(13, Some(3)), (11, Some(3)), (12, Some(2))]);
+    let payload = exact_ret(1, &[(11, 1.0, 3), (13, 1.0, 3)]);
+    create_sale_return(&fx.db, OWNER_ID, payload).unwrap();
+    assert_eq!(refund_state(&fx.db, 1), (2, 2, 1, 1, 1));
+}
+
+#[test]
+fn a_saturated_invoice_subtotal_does_not_offer_unverifiable_line_refunds() {
+    let fx = setup();
+    let maximum = i64::MAX;
+    let id = create_final_bill(
+        &fx.db,
+        CASHIER_ID,
+        NewSale {
+            bill_discount: maximum - 100,
+            ..final_sale(
+                None,
+                TEST_DAY,
+                100,
+                vec![pay("cash", 100)],
+                vec![item_line(ITEM_RED_ID, 1.0, maximum); 3],
+            )
+        },
+    )
+    .unwrap();
+    let sale = sales::get(&fx.db, id).unwrap().unwrap();
+    assert!(sale
+        .items
+        .iter()
+        .all(|line| { line.refund_cap_unknown == Some(true) && line.refund_net_paise.is_none() }));
+    let payload = exact_ret(id, &[(sale.items[0].id, 1.0, 1)]);
+    assert!(matches!(
+        create_sale_return(&fx.db, OWNER_ID, payload),
+        Err(sales::ReturnError::RefundCapUnknown(0))
+    ));
+    assert_eq!(refund_state(&fx.db, id), (100, 100, 0, 0, 0));
+}
+
+fn residue_sale(db: &Db) -> (i64, i64) {
+    let mut line = item_line(ITEM_RED_ID, 3.0, 1000);
+    line.line_discount = 1;
+    let id = create_final_bill(
+        db,
+        CASHIER_ID,
+        final_sale(None, TEST_DAY, 2999, vec![pay("cash", 2999)], vec![line]),
+    )
+    .unwrap();
+    (id, sale_item_ids(db, id)[0])
+}
+
+#[test]
+fn whole_and_split_returns_pay_the_same_exact_2999_paise() {
+    for parts in [&[(3.0, 2999)][..], &[(1.0, 999), (1.0, 1000), (1.0, 1000)]] {
+        let fx = setup();
+        let (id, item) = residue_sale(&fx.db);
+        for &(qty, amount) in parts {
+            let ret_id =
+                create_sale_return(&fx.db, OWNER_ID, exact_ret(id, &[(item, qty, amount)]))
+                    .unwrap();
+            let posted = sales::get_return(&fx.db, ret_id).unwrap().unwrap();
+            assert_eq!(posted.refund_total, amount);
+        }
+        let sale = sales::get(&fx.db, id).unwrap().unwrap();
+        assert_eq!((sale.total, sale.paid_amount), (0, 0));
+        assert_eq!(sale.items[0].refunded_paise, Some(2999));
+        assert_eq!(sale.items[0].returned_qty, 3.0);
+    }
+}
+
+#[test]
+fn exact_caps_track_duplicate_lines_and_allow_only_earned_catch_up() {
+    let fx = setup();
+    let (id, item) = residue_sale(&fx.db);
+    let too_much = exact_ret(id, &[(item, 1.0, 0), (item, 1.0, 2000)]);
+    assert!(matches!(
+        create_sale_return(&fx.db, OWNER_ID, too_much),
+        Err(sales::ReturnError::RefundExceedsPrice {
+            line: 1,
+            allowed: 1999,
+            ..
+        })
+    ));
+    assert_eq!(refund_state(&fx.db, id), (2999, 2999, 0, 0, 0));
+    let zero = create_sale_return(&fx.db, OWNER_ID, exact_ret(id, &[(item, 1.0, 0)])).unwrap();
+    let zero = sales::get_return(&fx.db, zero).unwrap().unwrap();
+    assert!(zero.payment_modes.is_empty());
+    assert_eq!(zero.lines[0].refund_line_paise, Some(0));
+    assert_eq!(
+        stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID),
+        PRELOADED_STOCK - 2.0
+    );
+
+    let too_much = exact_ret(id, &[(item, 1.0, 2000)]);
+    assert!(matches!(
+        create_sale_return(&fx.db, OWNER_ID, too_much),
+        Err(sales::ReturnError::RefundExceedsPrice { allowed: 1999, .. })
+    ));
+    let valid = exact_ret(id, &[(item, 1.0, 1999), (item, 1.0, 1000)]);
+    create_sale_return(&fx.db, OWNER_ID, valid).unwrap();
+    assert_eq!(refund_state(&fx.db, id), (0, 0, 2, 1, 2));
+    assert!(matches!(
+        create_sale_return(&fx.db, OWNER_ID, exact_ret(id, &[(item, 1.0, 0)])),
+        Err(sales::ReturnError::QtyExceedsSold { .. })
+    ));
+    assert_eq!(stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID), PRELOADED_STOCK);
+}
+
+#[test]
+fn exact_tender_mismatch_and_failed_payment_leave_return_transaction_untouched() {
+    let fx = setup();
+    let (id, item) = residue_sale(&fx.db);
+    let mut mismatch = exact_ret(id, &[(item, 3.0, 2999)]);
+    mismatch.payment_modes = vec![pay("cash", 2997)];
+    assert!(matches!(
+        create_sale_return(&fx.db, OWNER_ID, mismatch),
+        Err(sales::ReturnError::ModesSumMismatch {
+            got: 2997,
+            want: 2999
+        })
+    ));
+    fx.db.with_raw(|c| {
+        c.execute_batch(
+            "CREATE TRIGGER reject_return_tender BEFORE INSERT ON sale_return_payments
+             BEGIN SELECT RAISE(ABORT, 'test tender failure'); END;",
+        )
+        .unwrap();
+    });
+    assert!(matches!(
+        create_sale_return(&fx.db, OWNER_ID, exact_ret(id, &[(item, 3.0, 2999)])),
+        Err(sales::ReturnError::Db(_))
+    ));
+    assert_eq!(refund_state(&fx.db, id), (2999, 2999, 0, 0, 0));
+    assert_eq!(
+        stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID),
+        PRELOADED_STOCK - 3.0
+    );
+    assert_eq!(
+        sales::get(&fx.db, id).unwrap().unwrap().items[0].returned_qty,
+        0.0,
+    );
+}
+
+#[test]
+fn return_uses_its_event_day_for_the_closed_day_guard() {
+    use paintkiduakan_lib::error::AppError;
+
+    let fx = setup();
+    let (id, item) = residue_sale(&fx.db);
+    fx.db.with_raw(|c| {
+        c.execute(
+            "INSERT INTO day_close (day, location_id, created_at, updated_at) VALUES (?1, ?2, 0, 0)",
+            rusqlite::params![TEST_DAY, LOCATION_ID],
+        )
+        .unwrap();
+    });
+    let mut payload = exact_ret(id, &[(item, 3.0, 2999)]);
+    let err = create_sale_return(&fx.db, OWNER_ID, payload.clone()).unwrap_err();
+    assert!(matches!(AppError::from(err), AppError::Conflict(_)));
+    assert_eq!(refund_state(&fx.db, id), (2999, 2999, 0, 0, 0));
+    assert_eq!(
+        stock_qty(&fx.db, ITEM_RED_ID, LOCATION_ID),
+        PRELOADED_STOCK - 3.0
+    );
+
+    let next_day = chrono::NaiveDate::parse_from_str(TEST_DAY, "%Y-%m-%d")
+        .unwrap()
+        .succ_opt()
+        .unwrap()
+        .to_string();
+    payload.date = Some(next_day.clone());
+    let ret_id = create_sale_return(&fx.db, OWNER_ID, payload).unwrap();
+    assert_eq!(
+        sales::get_return(&fx.db, ret_id).unwrap().unwrap().date,
+        next_day
+    );
+    assert_eq!(refund_state(&fx.db, id), (0, 0, 1, 1, 1));
 }
 
 // ---- B1 -------------------------------------------------------------------
@@ -120,7 +399,7 @@ fn balance_refund_reduces_receivable_instead_of_crediting_customer() {
 // ---- B3 -------------------------------------------------------------------
 
 #[test]
-fn balance_refund_cannot_exceed_the_sale_total() {
+fn balance_refund_cannot_exceed_the_discounted_line() {
     let fx = setup();
     // 2 units @ ₹100 less a ₹50 bill discount = ₹150 receivable, unpaid.
     let sale_id = create_final_bill(
@@ -148,7 +427,10 @@ fn balance_refund_cannot_exceed_the_sale_total() {
         OWNER_ID,
         ret(sale_id, 1, 2.0, 10_000, vec![pay("balance", 20_000)]),
     );
-    assert!(matches!(res, Err(sales::ReturnError::OverRefund { .. })));
+    assert!(matches!(
+        res,
+        Err(sales::ReturnError::RefundExceedsPrice { .. })
+    ));
     assert_eq!(customer_outstanding_in_db(&fx.db, CUSTOMER_ID), 15_000);
 }
 
@@ -316,6 +598,7 @@ fn ret_lines(
                 item_id: None,
                 qty,
                 refund_paise,
+                refund_line_paise: None,
                 shade_note: None,
             })
             .collect(),

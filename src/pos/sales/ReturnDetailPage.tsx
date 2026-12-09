@@ -9,14 +9,15 @@ import { Button, Card, EmptyState, LoadError, Money, PageHeader, Skeleton } from
 import { getSaleReturn } from "../../domain/ipc";
 import type { SaleReturn } from "../../domain/types";
 import { CustomerChip } from "../../domain/customers/CustomerChip";
-import { computeLineValue } from "@/lib/cartMath";
-import { formatDateTimeFull, formatYyyymmdd } from "../../lib/date";
+import { formatDateTimeFull, formatYyyymmdd, todayLocalYyyymmdd } from "../../lib/date";
 import { useShortcut } from "../../lib/shortcuts";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
 import { withLastQuery } from "../../lib/hooks/useHashQuery";
+import { useSecurity } from "../../lib/security/state";
 import { safePrintReturnById } from "./printOrDownload";
 import { paymentModeLabel } from "./SplitPayment";
+import { savedRefundAmount } from "./refundable";
 
 export function ReturnDetailPage({ id }: { id: number }) {
   const back = { label: "Returns", href: withLastQuery(routes.returns) };
@@ -68,6 +69,8 @@ function ReturnDetail({
   back: { label: string; href: string };
   refreshError: ReactNode;
 }) {
+  const role = useSecurity((state) => state.session.user?.role);
+  const canOpenBill = role === "owner" || (role === "cashier" && ret.sale_date === todayLocalYyyymmdd());
   const [busy, setBusy] = useState(false);
   const print = () => {
     if (busy) return;
@@ -95,9 +98,11 @@ function ReturnDetail({
             <Button type="button" size="sm" icon={Printer} shortcut="Ctrl+P" disabled={busy} onClick={print}>
               Print
             </Button>
-            <Button type="button" size="sm" variant="outline" icon={Receipt} onClick={() => setHash(routes.sale(ret.sale_id))}>
-              Open bill
-            </Button>
+            {canOpenBill ? (
+              <Button type="button" size="sm" variant="outline" icon={Receipt} onClick={() => setHash(routes.sale(ret.sale_id))}>
+                Open bill
+              </Button>
+            ) : null}
           </>
         }
       />
@@ -111,10 +116,10 @@ function ReturnDetail({
               <thead className="border-b border-border text-left text-xs text-muted-foreground">
                 <tr>
                   <th className="w-8 py-2 text-center font-medium">#</th>
-                  <th className="py-2 font-medium">Item</th>
-                  <th className="py-2 text-right font-medium">Qty</th>
-                  <th className="py-2 text-right font-medium">Rate</th>
-                  <th className="py-2 text-right font-medium">Refund</th>
+                  <th className="py-2 pr-3 font-medium">Item</th>
+                  <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Qty</th>
+                  <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Rate</th>
+                  <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Refund</th>
                 </tr>
               </thead>
               <tbody>
@@ -125,33 +130,36 @@ function ReturnDetail({
                     </td>
                   </tr>
                 ) : null}
-                {ret.lines.map((line, idx) => (
-                  <tr key={`${line.sale_item_id}-${idx}`} className="border-b border-border align-middle">
-                    <td className="py-2 text-center text-xs text-muted-foreground tabular-nums">{idx + 1}</td>
-                    <td className="py-2">
-                      {line.item_id !== null ? (
-                        <a href={routes.item(line.item_id)} className="font-medium text-foreground underline-offset-2 hover:underline">
-                          {line.item_name}
-                        </a>
-                      ) : (
-                        <div className="font-medium text-foreground">{line.item_name}</div>
-                      )}
-                      {line.shade_note ? (
-                        <div className="text-xs text-muted-foreground">shade {line.shade_note}</div>
-                      ) : null}
-                    </td>
-                    <td className="py-2 text-right tabular-nums">
-                      {line.qty}
-                      {line.unit_type !== "pcs" ? ` ${line.unit_type}` : ""}
-                    </td>
-                    <td className="py-2 text-right">
-                      <Money paise={line.refund_paise} />
-                    </td>
-                    <td className="py-2 text-right">
-                      <Money paise={computeLineValue(line.qty, line.refund_paise, 0)} />
-                    </td>
-                  </tr>
-                ))}
+                {ret.lines.map((line, idx) => {
+                  const amount = savedRefundAmount(line);
+                  return (
+                    <tr key={`${line.sale_item_id}-${idx}`} className="border-b border-border align-middle">
+                      <td className="py-2 pr-3 text-center text-xs text-muted-foreground tabular-nums">{idx + 1}</td>
+                      <td className="py-2 pr-3">
+                        {line.item_id !== null ? (
+                          <a href={routes.item(line.item_id)} className="font-medium text-foreground underline-offset-2 hover:underline">
+                            {line.item_name}
+                          </a>
+                        ) : (
+                          <div className="font-medium text-foreground">{line.item_name}</div>
+                        )}
+                        {line.shade_note ? (
+                          <div className="text-xs text-muted-foreground">shade {line.shade_note}</div>
+                        ) : null}
+                      </td>
+                      <td className="py-2 pr-3 text-right whitespace-nowrap tabular-nums">
+                        {line.qty}
+                        {line.unit_type !== "pcs" ? ` ${line.unit_type}` : ""}
+                      </td>
+                      <td className="py-2 pr-3 text-right whitespace-nowrap">
+                        <Money paise={line.refund_paise} />
+                      </td>
+                      <td className="py-2 pr-3 text-right whitespace-nowrap">
+                        {amount === undefined ? "Unavailable" : <Money paise={amount} />}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -161,9 +169,11 @@ function ReturnDetail({
           <Card as="section" depth="flat" className="space-y-2 p-4">
             <h2 className="text-sm font-semibold text-foreground">Bill &amp; customer</h2>
             <p className="text-sm">
-              <a className="font-mono text-primary hover:underline" href={routes.sale(ret.sale_id)}>
-                {ret.sale_no}
-              </a>
+              {canOpenBill ? (
+                <a className="font-mono text-primary hover:underline" href={routes.sale(ret.sale_id)}>
+                  {ret.sale_no}
+                </a>
+              ) : <span className="font-mono">{ret.sale_no}</span>}
               {ret.sale_date ? <span className="text-muted-foreground"> · billed {formatYyyymmdd(ret.sale_date)}</span> : null}
             </p>
             <CustomerChip customerId={ret.customer_id} name={ret.customer_name} />

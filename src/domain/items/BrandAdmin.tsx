@@ -8,6 +8,8 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import { Tag } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import { invalidateCatalogLookups } from "../../lib/query/invalidateList";
 import { listBrands, createBrand, updateBrandCodePrefix, deactivateBrand } from "./api";
 import type { Brand } from "../types";
 import { extractError } from "../../lib/extractError";
@@ -20,6 +22,7 @@ interface Props {
 }
 
 export function BrandAdmin({ role }: Props) {
+  const queryClient = useQueryClient();
   const isOwner = role === "owner";
   const [brands, setBrands] = useState<Brand[]>([]);
   const [search, setSearch] = useState("");
@@ -79,6 +82,7 @@ export function BrandAdmin({ role }: Props) {
       setNewName("");
       setNewPrefix("");
       refresh();
+      void invalidateCatalogLookups(queryClient);
     } catch (e) {
       setError(extractError(e));
     } finally {
@@ -119,6 +123,7 @@ export function BrandAdmin({ role }: Props) {
       setSuccess("Saved.");
       setEditingId(null);
       refresh();
+      void invalidateCatalogLookups(queryClient);
     } catch (e) {
       setError(extractError(e));
     } finally {
@@ -133,6 +138,7 @@ export function BrandAdmin({ role }: Props) {
       await deactivateBrand(id);
       setSuccess("Brand deactivated.");
       refresh();
+      void invalidateCatalogLookups(queryClient);
     } catch (e) {
       setError(extractError(e));
     } finally {

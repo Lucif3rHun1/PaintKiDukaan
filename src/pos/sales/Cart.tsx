@@ -12,8 +12,11 @@ import { toTitleCase } from "../../lib/format/titleCase";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { computeLineValue } from "@/lib/cartMath";
 import { isDecimalUnit, type SaleKind } from "./useSaleDraft";
+import { useUnitPrecision } from "../../lib/unitPrecision";
 import type { CartLine } from "../types";
 import type { SaleUnit } from "../../domain/types";
+import type { MoneyInputProps } from "../../components/ui/MoneyInput";
+import type { SaleMoneyField } from "../../lib/security/idleCheckpoint";
 
 interface CartProps {
   lines: CartLine[];
@@ -25,6 +28,7 @@ interface CartProps {
   onQtyChange: (index: number, rawQty: number) => void;
   onAmountChange: (index: number, amountPaise: number) => void;
   onSetLastUsedUnit: (unit: string) => void;
+  moneySlot?: (key: Extract<SaleMoneyField, `line:${string}`>) => MoneyInputProps["raw"];
 }
 
 /** One row per line; DOM order is the Tab order: name (FBill), Qty, Rate, Disc, Amount (mtr/kg), remove. */
@@ -38,7 +42,9 @@ export function Cart({
   onQtyChange,
   onAmountChange,
   onSetLastUsedUnit,
+  moneySlot,
 }: CartProps) {
+  const precisionOf = useUnitPrecision();
   if (lines.length === 0) {
     return <EmptyState icon={ShoppingCart} title="Cart is empty" description="Scan or search an item (F2)." />;
   }
@@ -65,7 +71,7 @@ export function Cart({
         <tbody>
           {lines.map((l, i) => {
             const name = l.item_name ? toTitleCase(l.item_name) : `#${l.item_id}`;
-            const decUnit = isDecimalUnit(l.unit_type);
+            const decUnit = isDecimalUnit(l.unit_type, precisionOf);
             // Gross, as before: qty × rate. The net after the line discount shows under it.
             const gross = l.qty * l.price;
             return (
@@ -100,7 +106,7 @@ export function Cart({
                   <div className="flex items-center gap-1.5">
                     <QtyInput
                       value={l.qty}
-                      step={decUnit ? 0.001 : 1}
+                      precision={precisionOf(l.unit_type)}
                       min={decUnit ? 0.001 : 1}
                       ariaLabel={`Qty of ${name}`}
                       onChange={(v) => onQtyChange(i, v)}
@@ -123,11 +129,13 @@ export function Cart({
                   </div>
                 </td>
                 <td className="py-1.5 pr-2">
-                  <MoneyInput value={l.price} onChange={(v) => onUpdateLine(i, { price: v })} disabled={priceLocked} className="w-24" />
+                  <MoneyInput ariaLabel={`Rate for line ${i + 1}`} raw={moneySlot?.(`line:${i}:rate`)} value={l.price} onChange={(v) => onUpdateLine(i, { price: v })} disabled={priceLocked} className="w-24" />
                 </td>
                 <td className="py-1.5 pr-2">
                   <MoneyInput
                     value={l.line_discount}
+                    ariaLabel={`Discount for line ${i + 1}`}
+                    raw={moneySlot?.(`line:${i}:discount`)}
                     onChange={(v) => onUpdateLine(i, { line_discount: Math.max(0, v) })}
                     min={0}
                     disabled={priceLocked}
@@ -138,7 +146,7 @@ export function Cart({
                 <td className="whitespace-nowrap py-1.5 pr-2 text-right">
                   {decUnit ? (
                     // Editable for mtr/kg: typing an amount recomputes the qty.
-                    <MoneyInput value={gross} onChange={(v) => onAmountChange(i, v)} disabled={l.price <= 0} className="w-28" />
+                    <MoneyInput ariaLabel={`Amount for line ${i + 1}`} raw={moneySlot?.(`line:${i}:amount`)} value={gross} onChange={(v) => onAmountChange(i, v)} disabled={l.price <= 0} className="w-28" />
                   ) : (
                     <span className="inline-flex items-center gap-1">
                       <Lock className="size-3 text-muted-foreground" aria-label="Amount follows qty × rate" />

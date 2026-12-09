@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useSecurity } from "../../lib/security/state";
-import type { Sale } from "../types";
+import type { Sale, SaleItem } from "../types";
 
 const api = vi.hoisted(() => ({
   getSale: vi.fn(),
@@ -38,6 +39,11 @@ function monthsAgo(n: number): string {
 }
 
 function bill(): Sale {
+  const items: SaleItem[] = [
+    // 4 at ₹500 less ₹20 on the line: ₹495 a unit; 1 already back.
+    { id: 11, kind: "item", item_id: 101, formula_id: null, display_name: "Tractor Emulsion", sku_code: null, qty: 4, price: 50000, unit_type: "pcs", line_discount: 2000, shade_note: null, line_order: 0, returned_qty: 1, refund_net_paise: 198000, refunded_paise: 49500 },
+    { id: 12, kind: "formula", item_id: null, formula_id: 3, display_name: "Shade 1234", sku_code: null, qty: 1, price: 10000, unit_type: "pcs", line_discount: 0, shade_note: null, line_order: 1, returned_qty: 0 },
+  ];
   return {
     id: 7,
     no: "INV-0007",
@@ -55,12 +61,29 @@ function bill(): Sale {
     converted_from_id: null,
     user_id: 1,
     created_at: Date.now(),
-    items: [
-      // 4 at ₹500 less ₹20 on the line: ₹495 a unit; 1 already back.
-      { id: 11, kind: "item", item_id: 101, formula_id: null, display_name: "Tractor Emulsion", sku_code: null, qty: 4, price: 50000, unit_type: "pcs", line_discount: 2000, shade_note: null, line_order: 0, returned_qty: 1 },
-      { id: 12, kind: "formula", item_id: null, formula_id: 3, display_name: "Shade 1234", sku_code: null, qty: 1, price: 10000, unit_type: "pcs", line_discount: 0, shade_note: null, line_order: 1, returned_qty: 0 },
-    ],
+    items,
   };
+}
+
+function quoteBill(item: Partial<SaleItem>, billDiscount: number, remaining: number) {
+  const b = bill();
+  const line: SaleItem = { ...b.items[0], qty: 3, returned_qty: 0, refunded_paise: 0, ...item };
+  api.getSale.mockResolvedValue({ ...b, bill_discount: billDiscount, total: remaining, paid_amount: remaining, items: [line] });
+}
+
+async function selectQty(qty: number) {
+  renderPage("#/sales/return/new?preLink=7");
+  const input = await screen.findByLabelText("Return qty for Tractor Emulsion");
+  fireEvent.change(input, { target: { value: String(qty) } });
+  return input;
+}
+
+async function expectSavedAmount(amount: number, qty: number) {
+  fireEvent.click(screen.getByRole("button", { name: /save return/i }));
+  await waitFor(() => expect(ipc.createSalesReturn).toHaveBeenCalledWith(expect.objectContaining({
+    lines: [expect.objectContaining({ qty, refund_line_paise: amount })],
+    payment_modes: amount > 0 ? [{ mode: "cash", amount }] : [],
+  })));
 }
 
 function renderPage(hash: string) {
@@ -104,7 +127,7 @@ describe("ReturnPage", () => {
     await waitFor(() => expect(ipc.createSalesReturn).toHaveBeenCalledTimes(1));
     expect(ipc.createSalesReturn).toHaveBeenCalledWith({
       sale_id: 7,
-      lines: [{ sale_item_id: 11, qty: 2, refund_paise: 49500 }],
+      lines: [{ sale_item_id: 11, qty: 2, refund_paise: 49500, refund_line_paise: 99000 }],
       payment_modes: [
         { mode: "cash", amount: 50000 },
         { mode: "balance", amount: 49000 },
@@ -113,6 +136,101 @@ describe("ReturnPage", () => {
       owner_pin: "",
     });
     await waitFor(() => expect(window.location.hash).toBe("#/sales/return/42"));
+  });
+
+  it("refunds 1200 paise for all three 500-paise units after a 300-paise bill discount", async () => {
+    quoteBill({ price: 500, line_discount: 0, refund_net_paise: 1200 }, 300, 1200);
+    await selectQty(3);
+    await expectSavedAmount(1200, 3);
+  });
+
+  it("does not lose the last paise to the unit-rate display", async () => {
+    quoteBill({ price: 1000, line_discount: 1, refund_net_paise: 2999 }, 0, 2999);
+    await selectQty(3);
+    await expectSavedAmount(2999, 3);
+  });
+
+  it.each([
+    [0, 0, 999],
+    [1, 999, 1000],
+    [2, 1999, 1000],
+  ])("covers the exact remainder across three partials (%s previously returned)", async (returned_qty, refunded_paise, amount) => {
+    quoteBill({ price: 1000, line_discount: 0, refund_net_paise: 2999, returned_qty, refunded_paise }, 1, 2999 - refunded_paise);
+    await selectQty(1);
+    await expectSavedAmount(amount, 1);
+  });
+
+  it("caps owner rate edits even when the bill's remaining total is larger than this line's cap", async () => {
+    const user = userEvent.setup();
+    quoteBill({ price: 500, line_discount: 0, refund_net_paise: 1200 }, 300, 5000);
+    await selectQty(3);
+    const rate = screen.getByLabelText(/Refund rate for Tractor Emulsion/);
+    await user.clear(rate);
+    await user.type(rate, "10");
+    fireEvent.keyDown(rate, { key: "F9" });
+    await waitFor(() => expect(ipc.createSalesReturn).toHaveBeenCalledWith(expect.objectContaining({
+      lines: [{ sale_item_id: 11, qty: 3, refund_paise: 400, refund_line_paise: 1200 }],
+      payment_modes: [{ mode: "cash", amount: 1200 }],
+    })));
+  });
+
+  it("keeps exact quantity and amount available for retry after rejection", async () => {
+    quoteBill({ price: 1000, line_discount: 1, refund_net_paise: 2999 }, 0, 2999);
+    ipc.createSalesReturn.mockRejectedValueOnce(new Error("Return amount changed"));
+    const qty = await selectQty(3);
+    fireEvent.click(screen.getByRole("button", { name: /save return/i }));
+    expect(await screen.findByText("Return amount changed")).toBeInTheDocument();
+    expect(qty).toHaveValue(3);
+    await expectSavedAmount(2999, 3);
+    expect(ipc.createSalesReturn).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses thousandths for a partial quantity without losing a paise in the product", async () => {
+    const net = Number.MAX_SAFE_INTEGER;
+    quoteBill({ qty: 0.003, unit_type: "kg", refund_net_paise: net }, 0, net);
+    await selectQty(0.002);
+    await expectSavedAmount(6_004_799_503_160_660, 0.002);
+  });
+
+  it("restocks a zero-value line without tenders", async () => {
+    quoteBill({ price: 500, line_discount: 1500, refund_net_paise: 0 }, 0, 0);
+    await selectQty(1);
+    expect(screen.getByText("Restock only. No refund payment needed.")).toBeInTheDocument();
+    await expectSavedAmount(0, 1);
+  });
+
+  it("warns when prior refund is unverifiable but the backend certifies zero-value restock", async () => {
+    quoteBill({ refund_cap_unknown: true, refund_net_paise: 1200, refunded_paise: undefined, returned_qty: 1 }, 300, 1000);
+    await selectQty(1);
+    expect(screen.getByText(/Prior refund amount unavailable.*Owner review needed/)).toBeInTheDocument();
+    await expectSavedAmount(0, 1);
+  });
+
+  it("does not round up an unrepresentable legacy quantity during zero-value restock", async () => {
+    quoteBill({ refund_cap_unknown: true, refunded_paise: undefined, qty: 1.2345, unit_type: "kg" }, 0, 1000);
+    const qty = await selectQty(1.235);
+    expect(qty).toHaveValue(1.234);
+    await expectSavedAmount(0, 1.234);
+  });
+
+  it.each([[300, 0], [0, 1]])("does not guess a cap without wire fields (discount %s, prior qty %s)", async (discount, returned_qty) => {
+    quoteBill({ refund_net_paise: undefined, refunded_paise: undefined, returned_qty }, discount, 5000);
+    await selectQty(1);
+    expect(screen.getByText(/Refund amount unavailable.*owner to review/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /save return/i })).toBeDisabled();
+    fireEvent.keyDown(window, { key: "F9" });
+    expect(ipc.createSalesReturn).not.toHaveBeenCalled();
+  });
+
+  it("labels the safe old-backend rate fallback and sends no unsupported exact amount", async () => {
+    quoteBill({ price: 1000, line_discount: 1, refund_net_paise: undefined, refunded_paise: undefined }, 0, 2999);
+    await selectQty(3);
+    expect(screen.getByText("Legacy rate")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /save return/i }));
+    await waitFor(() => expect(ipc.createSalesReturn).toHaveBeenCalledWith(expect.objectContaining({
+      lines: [{ sale_item_id: 11, qty: 3, refund_paise: 999 }],
+      payment_modes: [{ mode: "cash", amount: 2997 }],
+    })));
   });
 
   it("caps a scan at what is left to return", async () => {

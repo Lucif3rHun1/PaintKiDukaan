@@ -10,6 +10,7 @@ use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQu
 use crate::error::{AppError, AppResult};
 use crate::session::{require_auth, require_role, Role};
 use rusqlite::params;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -136,7 +137,6 @@ pub struct NewItem {
     pub barcode: Option<String>,
 }
 
-
 /// Only the fields being changed. On the `Option<Option<_>>` fields `null`
 /// clears the value and a missing key keeps it.
 #[derive(Debug, Deserialize)]
@@ -176,6 +176,15 @@ pub struct ItemUpdate {
 /// so this is a passthrough. Purchase packaging is handled separately.
 pub fn to_base_units(qty: f64, _sell_unit: &str, _units_per_pack: Option<f64>) -> f64 {
     qty
+}
+
+/// Only use this when there is no matching `sale_units` row.
+pub(crate) fn legacy_qty_precision(code: &str) -> Option<i64> {
+    match code {
+        "pcs" => Some(0),
+        "mtr" | "kg" => Some(3),
+        _ => None,
+    }
 }
 
 /// Mint the next SKU and return it. Called inside the create_item transaction
@@ -254,14 +263,29 @@ pub fn to_title_case(input: &str) -> String {
         return trimmed.to_string();
     }
     // Sorted longest-first so "inch" matches before "in", "sqft" before "ft", etc.
-    const UNITS: &[&str] = &["sqft", "sqm", "inch", "ltr", "pcs", "nos", "ml", "kg", "gm", "mm", "cm", "ft", "pc", "no", "in", "l", "g", "m"];
+    const UNITS: &[&str] = &[
+        "sqft", "sqm", "inch", "ltr", "pcs", "nos", "ml", "kg", "gm", "mm", "cm", "ft", "pc", "no",
+        "in", "l", "g", "m",
+    ];
     const UNIT_CASING: &[(&str, &str)] = &[
-        ("sqft", "Sqft"), ("sqm", "Sqm"), ("inch", "Inch"),
-        ("ltr", "Ltr"), ("pcs", "Pcs"), ("nos", "Nos"),
-        ("ml", "ml"), ("kg", "Kg"), ("gm", "Gm"),
-        ("mm", "mm"), ("cm", "cm"), ("ft", "Ft"),
-        ("pc", "Pc"), ("no", "No"), ("in", "In"),
-        ("l", "L"), ("g", "G"), ("m", "m"),
+        ("sqft", "Sqft"),
+        ("sqm", "Sqm"),
+        ("inch", "Inch"),
+        ("ltr", "Ltr"),
+        ("pcs", "Pcs"),
+        ("nos", "Nos"),
+        ("ml", "ml"),
+        ("kg", "Kg"),
+        ("gm", "Gm"),
+        ("mm", "mm"),
+        ("cm", "cm"),
+        ("ft", "Ft"),
+        ("pc", "Pc"),
+        ("no", "No"),
+        ("in", "In"),
+        ("l", "L"),
+        ("g", "G"),
+        ("m", "m"),
     ];
 
     fn title_word(s: &str) -> String {
@@ -500,11 +524,21 @@ pub fn update_item(state: State<'_, AppState>, id: i64, patch: ItemUpdate) -> Ap
         if let Some(v) = patch.units_per_pack {
             add!("units_per_pack =", v)
         }
-        if let Some(v) = &patch.sell_unit {
-            add!("sell_unit =", v.clone())
-        }
         if let Some(v) = patch.sell_unit_id {
-            add!("sell_unit_id =", v)
+            let (code, label): (String, String) = tx
+                .query_row(
+                    "SELECT code, label FROM sale_units WHERE id = ?1",
+                    params![v],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| AppError::Validation("Unknown sale unit".into()))?;
+            add!("sell_unit_id =", v);
+            add!("sell_unit =", code.clone());
+            add!("unit_code =", code);
+            add!("unit_label =", label);
+        } else if let Some(v) = &patch.sell_unit {
+            add!("sell_unit =", v.clone())
         }
         if let Some(v) = patch.retail_price_paise {
             add!("retail_price_paise =", v)
@@ -576,11 +610,16 @@ pub fn list_items(state: State<'_, AppState>, filter: ItemFilter) -> AppResult<V
         sql.push_str(" AND i.is_active = 1");
     }
     if let Some(q) = &filter.query {
-        sql.push_str(" AND (LOWER(i.name) LIKE ?1 OR LOWER(i.sku_code) LIKE ?1 OR LOWER(i.barcode) LIKE ?1)");
+        sql.push_str(
+            " AND (LOWER(i.name) LIKE ?1 OR LOWER(i.sku_code) LIKE ?1 OR LOWER(i.barcode) LIKE ?1)",
+        );
         args.push(Box::new(format!("%{}%", case_fold_lower(q))));
     }
     if let Some(b) = &filter.brand {
-        sql.push_str(&format!(" AND COALESCE(b.name, i.brand) = ?{}", args.len() + 1));
+        sql.push_str(&format!(
+            " AND COALESCE(b.name, i.brand) = ?{}",
+            args.len() + 1
+        ));
         args.push(Box::new(b.clone()));
     }
     if let Some(c) = &filter.category {
@@ -589,7 +628,10 @@ pub fn list_items(state: State<'_, AppState>, filter: ItemFilter) -> AppResult<V
     }
     if filter.low_stock_only {
         sql.push_str(" AND ");
-        sql.push_str(&crate::commands::reports::stock_reorder_sql("COALESCE(sb.qty, 0)", "i.min_stock"));
+        sql.push_str(&crate::commands::reports::stock_reorder_sql(
+            "COALESCE(sb.qty, 0)",
+            "i.min_stock",
+        ));
     }
     sql.push_str(" ORDER BY i.name COLLATE NOCASE");
     let limit = filter.limit.unwrap_or(500).clamp(1, 500);
@@ -608,8 +650,17 @@ pub fn list_items(state: State<'_, AppState>, filter: ItemFilter) -> AppResult<V
 }
 
 const ITEMS_SORT_WHITELIST: &[&str] = &[
-    "name", "sku_code", "barcode", "category", "brand", "retail_price_paise",
-    "cost_paise", "current_qty", "min_stock", "created_at", "updated_at",
+    "name",
+    "sku_code",
+    "barcode",
+    "category",
+    "brand",
+    "retail_price_paise",
+    "cost_paise",
+    "current_qty",
+    "min_stock",
+    "created_at",
+    "updated_at",
 ];
 
 #[tauri::command(rename_all = "snake_case")]
@@ -678,7 +729,10 @@ pub fn cmd_list_items_paged(
             Some("low") => wheres.push(crate::commands::reports::stock_low_sql(QTY, "i.min_stock")),
             Some("out") => wheres.push(format!("{QTY} = 0")),
             Some("negative") => wheres.push(format!("{QTY} < 0")),
-            Some("reorder") => wheres.push(crate::commands::reports::stock_reorder_sql(QTY, "i.min_stock")),
+            Some("reorder") => wheres.push(crate::commands::reports::stock_reorder_sql(
+                QTY,
+                "i.min_stock",
+            )),
             _ => {}
         }
 
@@ -904,7 +958,11 @@ fn fetch_item_tx(tx: &rusqlite::Connection, id: i64) -> AppResult<Item> {
         .map_err(Into::into)
 }
 
-pub(crate) fn fetch_item_stripped(tx: &rusqlite::Connection, id: i64, role: &Role) -> AppResult<Item> {
+pub(crate) fn fetch_item_stripped(
+    tx: &rusqlite::Connection,
+    id: i64,
+    role: &Role,
+) -> AppResult<Item> {
     let mut item = fetch_item_tx(tx, id)?;
     item.strip_sensitive_for_role(role);
     Ok(item)
@@ -913,6 +971,43 @@ pub(crate) fn fetch_item_stripped(tx: &rusqlite::Connection, id: i64, role: &Rol
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tauri::Manager;
+
+    #[test]
+    fn update_item_refreshes_sale_unit_display_fields() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let unit_id = db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO items (sku_code, name, unit_code, unit_label, retail_price_paise, cost_paise, created_at, updated_at)
+                 VALUES ('SKU-1', 'Test item', 'pcs', 'Pcs', 100, 50, 0, 0);
+                 INSERT INTO sale_units (code, label, quantity_precision) VALUES ('litre', 'Litre', 3);",
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        });
+        let app = tauri::test::mock_builder()
+            .manage(AppState::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+        *state.db.lock().unwrap() = Some(db);
+        *state.session.lock().unwrap() = Some(crate::commands::auth::User {
+            id: 1,
+            name: "Owner".into(),
+            role: "owner".into(),
+            is_active: true,
+        });
+        let patch = serde_json::from_value(serde_json::json!({
+            "sell_unit_id": unit_id,
+            "sell_unit": "pcs"
+        }))
+        .unwrap();
+        let item = update_item(state, 1, patch).unwrap();
+        assert_eq!(item.sell_unit_id, Some(unit_id));
+        assert_eq!(item.sell_unit, "litre");
+        assert_eq!(item.unit_code, "litre");
+        assert_eq!(item.unit_label, "Litre");
+    }
 
     #[test]
     fn to_base_units_handles_box() {

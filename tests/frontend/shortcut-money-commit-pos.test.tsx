@@ -3,7 +3,7 @@
 // a shortcut that submitted without blurring saved the previous amount: the
 // bill kept the old tender, the old discount and the old rate.
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -25,6 +25,7 @@ vi.mock("../../src/lib/feedback/toast", () => ({
 
 import SalesPage from "../../src/pos/sales/SalesPage";
 import ReturnPage from "../../src/pos/sales/ReturnPage";
+import { HELD_BILLS_QUERY_KEY } from "../../src/lib/query/invalidateList";
 import { useSecurity } from "../../src/lib/security/state";
 
 const invoke = globalThis.__tauriInvokeMock;
@@ -45,8 +46,7 @@ function installIpc(handlers: Record<string, unknown>) {
   };
 }
 
-function wrapper() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+function wrapper(qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })) {
   return ({ children }: { children: React.ReactNode }) => (
     <QueryClientProvider client={qc}>{children}</QueryClientProvider>
   );
@@ -73,6 +73,7 @@ const BILL = {
       id: 11, kind: "item", item_id: 101, formula_id: null, display_name: "Tractor Emulsion",
       sku_code: null, qty: 2, price: 50000, unit_type: "pcs", line_discount: 500,
       shade_note: null, line_order: 0, returned_qty: 0,
+      refund_net_paise: 99500, refunded_paise: 0,
     },
   ],
 };
@@ -244,6 +245,125 @@ describe("sale amounts on the save shortcut", () => {
   });
 });
 
+describe("resuming a held bill", () => {
+  const held = { id: 7, no: "HB-0007", customer_id: null, bill_discount: 1000, lines: BILL.items };
+  let convert: ReturnType<typeof vi.fn>;
+  let ipc: ReturnType<typeof installIpc>;
+  let client: QueryClient;
+
+  beforeEach(() => {
+    localStorage.clear();
+    window.location.hash = "#/sales/held/7";
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(HELD_BILLS_QUERY_KEY, [held]);
+    convert = vi.fn().mockResolvedValue(42);
+    ipc = installIpc({
+      cmd_get_held_bill: held,
+      cmd_convert_held_to_final: convert,
+      cmd_get_sale: { id: 42, no: "INV-0042", total: 144500 },
+      list_items: [],
+      list_customers: [CUSTOMER],
+      customer_outstanding: { outstanding: 0 },
+      list_sale_units: [],
+      list_locations: [],
+      cmd_list_formulas: [],
+    });
+  });
+
+  function renderHeld(role: "owner" | "cashier" = "cashier") {
+    const user = { id: 1, name: "Operator", role };
+    useSecurity.getState().setSession({ user, locked: false, pinRole: "real" });
+    return render(<SalesPage user={user} heldId={7} />, { wrapper: wrapper(client) });
+  }
+
+  function expectNoOtherWrites() {
+    for (const cmd of ["cmd_create_sale", "cmd_park_sale", "cmd_delete_held_bill"]) {
+      expect(ipc.of(cmd)).toHaveLength(0);
+    }
+  }
+
+  it("sends the edited quantity, customer, discount and tender in one conversion", async () => {
+    const user = userEvent.setup();
+    renderHeld("owner");
+    const qty = await screen.findByRole("spinbutton", { name: "Qty of Tractor Emulsion" });
+    fireEvent.change(qty, { target: { value: "3" } });
+    await user.click(screen.getByRole("button", { name: "Change" }));
+    const picker = screen.getByRole("combobox", { name: "Search customer" });
+    await user.type(picker, "ram");
+    await user.click(await screen.findByRole("option", { name: /ramesh/i }));
+    pickCashTender();
+    const discount = billDiscountInput();
+    await typeAmount(user, discount, "50");
+
+    fireEvent.keyDown(discount, { key: "F9" });
+
+    expect(await screen.findByLabelText("Last saved")).toHaveTextContent("INV-0042");
+    expect(ipc.of("cmd_convert_held_to_final")).toHaveLength(1);
+    expect(ipc.last("cmd_convert_held_to_final")?.args).toMatchObject({
+      req: {
+        held_id: 7,
+        sale: {
+          kind: "final", customer_id: 5, bill_discount: 5000, paid_amount: 144500,
+          payment_modes: [{ mode: "cash", amount: 144500 }],
+          lines: [expect.objectContaining({ item_id: 101, qty: 3, price: 50000, line_discount: 500 })],
+        },
+      },
+    });
+    expectNoOtherWrites();
+    expect(client.getQueryState(HELD_BILLS_QUERY_KEY)?.isInvalidated).toBe(true);
+    expect(window.location.hash).toBe("#/sales/new");
+  });
+
+  it("keeps the edited cart dirty and the held source untouched after rejection", async () => {
+    convert.mockRejectedValueOnce(new Error("Not enough stock"));
+    renderHeld();
+    const qty = await screen.findByRole("spinbutton", { name: "Qty of Tractor Emulsion" });
+    fireEvent.change(qty, { target: { value: "4" } });
+    pickCashTender();
+    const save = screen.getByRole("button", { name: /save bill/i });
+    fireEvent.click(save);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not enough stock");
+    expect(qty).toHaveValue(4);
+    expect(save).toBeEnabled();
+    expect(window.location.hash).toBe("#/sales/held/7");
+    expect(client.getQueryData(HELD_BILLS_QUERY_KEY)).toEqual([held]);
+    expect(client.getQueryState(HELD_BILLS_QUERY_KEY)?.isInvalidated).toBe(false);
+    expectNoOtherWrites();
+
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(await screen.findByRole("button", { name: "Discard" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save as Draft" })).not.toBeInTheDocument();
+  });
+
+  it("blocks alternate kinds, reholding and duplicate saves before the first render", async () => {
+    let finish!: (id: number) => void;
+    convert.mockReturnValue(new Promise<number>((resolve) => { finish = resolve; }));
+    renderHeld();
+    await screen.findByRole("spinbutton", { name: "Qty of Tractor Emulsion" });
+    expect(screen.getByText(/you can’t hold it again or change the bill type/i)).toBeInTheDocument();
+    expect(screen.queryByRole("tablist", { name: "Sale type" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Hold" })).not.toBeInTheDocument();
+    pickCashTender();
+    const save = screen.getByRole("button", { name: /save bill/i });
+    const print = screen.getByRole("button", { name: /save & print/i });
+    act(() => {
+      fireEvent.click(save);
+      expect(print).toBeEnabled();
+      fireEvent.click(print);
+    });
+    fireEvent.keyDown(document.body, { key: "F9" });
+    fireEvent.keyDown(document.body, { key: "s", ctrlKey: true });
+    expect(ipc.of("cmd_convert_held_to_final")).toHaveLength(1);
+    expect(ipc.last("cmd_convert_held_to_final")?.args).toMatchObject({
+      req: { held_id: 7, sale: { kind: "final" } },
+    });
+    expectNoOtherWrites();
+    await act(async () => finish(42));
+    expect(await screen.findByLabelText("Last saved")).toHaveTextContent("INV-0042");
+  });
+});
+
 describe("return amounts on the save shortcut", () => {
   let ipc: ReturnType<typeof installIpc>;
 
@@ -288,7 +408,7 @@ describe("return amounts on the save shortcut", () => {
     const payload = ipc.last("cmd_create_sale_return")?.args.payload as {
       lines: { qty: number; refund_paise: number }[];
     };
-    expect(payload.lines).toEqual([{ sale_item_id: 11, qty: 2, refund_paise: 20000 }]);
+    expect(payload.lines).toEqual([{ sale_item_id: 11, qty: 2, refund_paise: 20000, refund_line_paise: 40000 }]);
   });
 
   it("keeps the typed tender and blocks the save when the tenders no longer cover the refund", async () => {

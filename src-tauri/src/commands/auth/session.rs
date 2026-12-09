@@ -10,10 +10,9 @@ use crate::error::AppError;
 
 use super::keystore::read_keywrap_from_keystore;
 use super::lockout::{
-    clear_lockout, current_lockout_until, handle_lockout, max_failed_attempts, read_deception_flag,
-    record_failed_attempt, set_deception_flag, validate_owner_pin, DECEPTION_THRESHOLD,
+    check_lockout, clear_lockout, read_deception_flag, record_pin_failure, validate_owner_pin,
 };
-use super::types::{now_unix, AppState, Session, User};
+use super::types::{AppState, Session, User};
 
 /// Return the current session (spec-shaped: `{ user, locked }`).
 ///
@@ -28,6 +27,7 @@ pub fn current_session(state: State<AppState>) -> Result<Session, AppError> {
 /// Used by privileged operations (e.g., backdated sales returns) that need
 /// an extra owner approval step.
 pub fn verify_owner_pin(state: &AppState, pin: &str) -> Result<(), AppError> {
+    let mut continuity = state.auth_before_replacement()?;
     validate_owner_pin(pin)?;
 
     let db_path = state
@@ -45,15 +45,7 @@ pub fn verify_owner_pin(state: &AppState, pin: &str) -> Result<(), AppError> {
 
     // Lockout check: mirror the same policy as unlock() — CWE custom #9.
     // Without this, backdated-return flows allow unlimited brute-force.
-    if let Some(locked_until_unix) = current_lockout_until(&db_path)? {
-        let now = now_unix();
-        if now < locked_until_unix {
-            return Err(AppError::LockedOut {
-                until: locked_until_unix * 1000,
-            });
-        }
-        clear_lockout(&db_path, state)?;
-    }
+    check_lockout(&db_path, state)?;
 
     let row = read_keywrap_from_keystore(&db_path)?;
     match keywrap::unwrap_with_pin(&row, pin) {
@@ -66,25 +58,7 @@ pub fn verify_owner_pin(state: &AppState, pin: &str) -> Result<(), AppError> {
             clear_lockout(&db_path, state)?;
             Ok(())
         }
-        Err(e) => {
-            // Record failed attempt and enforce lockout / deception.
-            let attempts = {
-                let mut failed = state
-                    .failed_attempts
-                    .lock()
-                    .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
-                *failed += 1;
-                *failed
-            };
-            record_failed_attempt(&db_path, attempts)?;
-            if attempts >= max_failed_attempts(state) {
-                handle_lockout(state, attempts)?;
-            }
-            if attempts == DECEPTION_THRESHOLD {
-                set_deception_flag(&db_path, true)?;
-            }
-            Err(e)
-        }
+        Err(e) => record_pin_failure(&db_path, state, &mut continuity, e),
     }
 }
 

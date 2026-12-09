@@ -23,7 +23,7 @@ import {
 } from "../../src/lib/money";
 import {
   autoRefundSplits,
-  netUnitRate,
+  refundQuote,
   returnBlockReason,
   returnableQty,
 } from "../../src/pos/sales/refundable";
@@ -150,25 +150,26 @@ describe("shop month sim: sales, returns, stock flow and outstanding", () => {
       }
       // Return flow on day 12 and 24: returnable math + fail-closed splits.
       if (d === 12 || d === 24) {
-        const line = saleItem({ qty: 4, returned_qty: 1, line_discount: 2000 });
-        expect(returnableQty(line)).toBe(3);
-        const rate = netUnitRate(line);
-        expect(rate).toBeLessThanOrEqual(Math.floor((4 * 50000 - 2000) / 4) + 1);
-        const refund = 3 * rate;
+        const line = saleItem({ qty: 4, returned_qty: 1, line_discount: 2000, refund_net_paise: 198000, refunded_paise: 49500 });
+        const qty = returnableQty(line, 0);
+        expect(qty).toBe(3);
+        const quote = refundQuote(line, qty, 0);
+        expect(quote).toMatchObject({ rate: 49500, amount: 148500, exact: true });
+        const refund = quote!.amount;
         const splits = autoRefundSplits(refund, { paid_amount: 200000, customer_id: 7 }, "cash");
         const assigned = splits.reduce((s, x) => s + x.amount, 0);
-        expect(assigned).toBeLessThanOrEqual(refund);
+        expect(assigned).toBe(refund);
         expect(
-          returnBlockReason({ total: refund, splits, paid: 200000, billTotal: 198000, pinMissing: false }),
+          returnBlockReason({ hasQty: qty > 0, total: refund, splits, paid: 200000, billTotal: 198000, pinMissing: false }),
         ).toBeNull();
         // Walk-in over-refund stays unassigned and blocks the save (fail-closed).
         const walk = autoRefundSplits(99000, { paid_amount: 50000, customer_id: null }, "cash");
         expect(walk).toEqual([{ mode: "cash", amount: 50000 }]);
         expect(
-          returnBlockReason({ total: 99000, splits: walk, paid: 50000, billTotal: 200000, pinMissing: false }),
-        ).not.toBeNull();
+          returnBlockReason({ hasQty: true, total: 99000, splits: walk, paid: 50000, billTotal: 200000, pinMissing: false }),
+        ).toBe("₹490.00 not assigned to a tender");
         // Stock comes back.
-        stock.set(101, (stock.get(101) ?? 0) + 3);
+        stock.set(101, (stock.get(101) ?? 0) + qty);
       }
     }
 

@@ -103,6 +103,10 @@ export const toast = {
       });
   },
   dismiss: removeToast,
+  clear: () => {
+    toasts = [];
+    emit();
+  },
 };
 
 // React hooks for Toaster component

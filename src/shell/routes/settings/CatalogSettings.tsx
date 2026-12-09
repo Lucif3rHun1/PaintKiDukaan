@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { invalidateUnitViews } from "../../../lib/query/invalidateList";
 
 import { toast } from "../../../lib/feedback/toast";
 import { Alert, Badge, Button, Card, DataTable, EmptyState, InlineDialog, LoadError, Section, TabsLegacy } from "../../../components/ui";
@@ -380,6 +381,7 @@ export function CatalogUnitsSettings() {
 }
 
 function SaleUnitsSettings() {
+  const queryClient = useQueryClient();
   const [units, setUnits] = useState<SaleUnit[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -416,6 +418,7 @@ function SaleUnitsSettings() {
       setNewLabel("");
       setNewPrecision(0);
       refresh();
+      void invalidateUnitViews(queryClient);
       toast.success("Sale unit created");
     } catch (e) {
       setError(extractError(e));
@@ -448,6 +451,7 @@ function SaleUnitsSettings() {
       });
       setEditingId(null);
       refresh();
+      void invalidateUnitViews(queryClient);
       toast.success("Sale unit updated");
     } catch (e) {
       setError(extractError(e));

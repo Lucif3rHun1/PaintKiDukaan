@@ -21,6 +21,15 @@ pub struct EditFbillPayload {
 }
 
 pub fn edit_fbill(db: &Db, user_id: i64, payload: EditFbillPayload) -> Result<i64, SaleError> {
+    edit_fbill_scoped(db, user_id, payload, false)
+}
+
+fn edit_fbill_scoped(
+    db: &Db,
+    user_id: i64,
+    payload: EditFbillPayload,
+    today_only: bool,
+) -> Result<i64, SaleError> {
     if payload.lines.is_empty() {
         return Err(SaleError::EmptyCart);
     }
@@ -75,8 +84,8 @@ pub fn edit_fbill(db: &Db, user_id: i64, payload: EditFbillPayload) -> Result<i6
         let now_epoch = chrono::Utc::now().timestamp_millis();
         let status: String = c
             .query_row(
-                "SELECT status FROM sales WHERE id = ?1",
-                params![payload.sale_id],
+                "SELECT status FROM sales WHERE id = ?1 AND (?2 IS NULL OR date = ?2)",
+                params![payload.sale_id, today_only.then(today)],
                 |r| r.get(0),
             )
             .optional()?
@@ -91,6 +100,7 @@ pub fn edit_fbill(db: &Db, user_id: i64, payload: EditFbillPayload) -> Result<i6
                 status
             )));
         }
+        validate_sale_units(c, SaleUnitLines::New(&payload.lines))?;
         let payment_json = serde_json::to_string(&payload.payment_modes).unwrap_or_else(|_| "[]".into());
         c.execute(
             "UPDATE sales SET subtotal = ?1, bill_discount = ?2, total = ?3, \
@@ -164,6 +174,6 @@ pub fn cmd_edit_sale(
         .session
         .lock()
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
-    let user_id = session.as_ref().ok_or(AppError::NotUnlocked)?.id;
-    edit_fbill(db, user_id, payload).map_err(AppError::from)
+    let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
+    edit_fbill_scoped(db, user.id, payload, user.role != "owner").map_err(AppError::from)
 }

@@ -11,12 +11,13 @@ use tauri::State;
 
 use crate::commands::auth::AppState;
 use crate::commands::customers;
+use crate::commands::day_close::ensure_posting_day_open;
 use crate::commands::purchases::ms_to_date;
-use crate::commands::sales::{date_to_ms, now_epoch_ms, today};
+use crate::commands::sales::date_to_ms;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
-use crate::session::{current_user, require_auth, require_role, Role};
+use crate::session::{require_auth, require_role, Role};
 
 /// One party-ledger line. `kind` is `sale` | `return` | `payment` for a
 /// customer and `purchase` | `payment` for a vendor; `source_id` is the id of
@@ -76,7 +77,11 @@ fn kind_rank(kind: &str) -> u8 {
 
 /// " · "-joined non-blank parts, or `None`.
 pub(crate) fn particulars(parts: [Option<String>; 3]) -> Option<String> {
-    let parts: Vec<String> = parts.into_iter().flatten().filter(|s| !s.trim().is_empty()).collect();
+    let parts: Vec<String> = parts
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
@@ -91,8 +96,12 @@ pub(crate) fn fold_period(
     to: Option<&str>,
 ) -> (i64, i64, Vec<LedgerRow>) {
     rows.sort_by(|a, b| {
-        (&a.date, a.created_at, kind_rank(a.kind), a.source_id)
-            .cmp(&(&b.date, b.created_at, kind_rank(b.kind), b.source_id))
+        (&a.date, a.created_at, kind_rank(a.kind), a.source_id).cmp(&(
+            &b.date,
+            b.created_at,
+            kind_rank(b.kind),
+            b.source_id,
+        ))
     });
 
     let from = from.filter(|d| !d.is_empty());
@@ -272,18 +281,33 @@ pub fn record_customer_payment_impl(
     if req.mode.trim().is_empty() {
         return Err(AppError::Validation("payment mode is required".into()));
     }
-    // Today keeps the real time so the payment sorts after today's bills; a
-    // backdated payment sits at that day's local midnight. A future date would
-    // count in the balance but fall outside the ledger's default period.
-    let today = today();
-    if req.date > today {
-        return Err(AppError::Validation("payment date cannot be in the future".into()));
-    }
-    let created_at = if req.date == today { now_epoch_ms() } else { date_to_ms(&req.date) };
-    let reference = req.reference.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let reference = req
+        .reference
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let customer_id = req.customer_id;
 
     db.with_conn_immediate(|c| -> AppResult<()> {
+        ensure_posting_day_open(c, &req.date)?;
+        // Use the same local clock sample for the day and its real-time stamp.
+        let now = chrono::Local::now();
+        let today = now.format("%Y-%m-%d").to_string();
+        if req.date > today {
+            return Err(AppError::Validation(
+                "payment date cannot be in the future".into(),
+            ));
+        }
+        let created_at = if req.date == today {
+            now.timestamp_millis()
+        } else {
+            date_to_ms(&req.date)
+        };
+        if ms_to_date(created_at) != req.date {
+            return Err(AppError::Validation(
+                "payment date could not be resolved in the local time zone".into(),
+            ));
+        }
         let exists: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM customers WHERE id = ?1)",
             params![customer_id],
@@ -326,6 +350,20 @@ pub fn record_customer_payment_impl(
 
 // ---- Tauri command wrappers ------------------------------------------------
 
+fn visible_outstanding(
+    mut balance: customers::CustomerOutstanding,
+    role: Role,
+) -> customers::CustomerOutstanding {
+    if role != Role::Owner {
+        // Zeroes preserve the numeric IPC fields; they are withheld totals, not real history.
+        balance.opening_balance_paise = 0;
+        balance.billed_total = 0;
+        balance.received_counter = 0;
+        balance.received_khata = 0;
+    }
+    balance
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn customer_ledger(
     state: State<'_, AppState>,
@@ -347,14 +385,16 @@ pub fn record_customer_payment(
     state: State<'_, AppState>,
     args: RecordCustomerPayment,
 ) -> AppResult<customers::CustomerOutstanding> {
-    ipc_auth::authorize_err("record_customer_payment", state.inner())?;
-    let user = current_user(state.inner())?;
+    let user = require_auth("record_customer_payment", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    record_customer_payment_impl(db, &user, args)
+    Ok(visible_outstanding(
+        record_customer_payment_impl(db, &user, args)?,
+        user.role,
+    ))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -362,24 +402,86 @@ pub fn customer_outstanding(
     state: State<'_, AppState>,
     id: i64,
 ) -> AppResult<customers::CustomerOutstanding> {
+    let user = require_auth("customer_outstanding", state.inner())?;
+    require_role(&user, &[Role::Owner, Role::Cashier])?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let user = require_auth("customer_outstanding", state.inner())?;
-    require_role(&user, &[Role::Owner, Role::Cashier])?;
-    customer_outstanding_impl(db, id)
+    Ok(visible_outstanding(
+        customer_outstanding_impl(db, id)?,
+        user.role,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::sales::{now_epoch_ms, today};
     use crate::db::Db;
     use crate::session::User;
+    use serde_json::json;
+    use tauri::Manager;
+
+    #[test]
+    fn customer_outstanding_wire_keeps_balance_without_cashier_history() {
+        let state = AppState::default();
+        *state.db.lock().unwrap() = Some(seeded());
+        *state.session.lock().unwrap() = Some(crate::commands::auth::User {
+            id: 1,
+            name: "Test user".into(),
+            role: "cashier".into(),
+            is_active: true,
+        });
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+        let read =
+            || serde_json::to_value(customer_outstanding(state.clone(), 1).unwrap()).unwrap();
+        let pay = || {
+            serde_json::to_value(
+                record_customer_payment(
+                    state.clone(),
+                    RecordCustomerPayment {
+                        customer_id: 1,
+                        amount: 100,
+                        mode: "cash".into(),
+                        date: today(),
+                        note: None,
+                        reference: None,
+                        sale_id: None,
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let expected = |outstanding,
+                        opening_balance_paise,
+                        billed_total,
+                        received_counter,
+                        received_khata| {
+            json!({
+                "customer_id": 1, "outstanding": outstanding, "opening_balance_paise": opening_balance_paise,
+                "billed_total": billed_total, "received_counter": received_counter, "received_khata": received_khata
+            })
+        };
+        assert_eq!(read(), expected(600, 0, 0, 0, 0));
+        assert_eq!(pay(), expected(500, 0, 0, 0, 0));
+        state.session.lock().unwrap().as_mut().unwrap().role = "owner".into();
+        assert_eq!(read(), expected(500, 100, 1200, 400, 400));
+        assert_eq!(pay(), expected(400, 100, 1200, 400, 500));
+    }
 
     fn owner() -> User {
-        User { id: 1, name: "O".into(), role: Role::Owner }
+        User {
+            id: 1,
+            name: "O".into(),
+            role: Role::Owner,
+        }
     }
 
     /// Customer 1 (opening 100), customer 2. Bills are inserted with explicit
@@ -437,7 +539,15 @@ mod tests {
         let summary: Vec<(&str, Option<&str>, i64, i64, i64)> = ledger
             .rows
             .iter()
-            .map(|r| (r.kind, r.ref_no.as_deref(), r.debit_paise, r.credit_paise, r.balance_paise))
+            .map(|r| {
+                (
+                    r.kind,
+                    r.ref_no.as_deref(),
+                    r.debit_paise,
+                    r.credit_paise,
+                    r.balance_paise,
+                )
+            })
             .collect();
         assert_eq!(
             summary,
@@ -460,7 +570,10 @@ mod tests {
         assert_eq!(ret1.particulars.as_deref(), Some("against INV-1"));
         let pay = &ledger.rows[4];
         assert_eq!(pay.date, "2026-04-08");
-        assert_eq!(pay.particulars.as_deref(), Some("against INV-1 · UTR42 · part"));
+        assert_eq!(
+            pay.particulars.as_deref(),
+            Some("against INV-1 · UTR42 · part")
+        );
         assert_eq!(pay.recorded_by.as_deref(), Some("O"));
         assert_eq!(ret1.recorded_by, None);
     }
@@ -512,13 +625,20 @@ mod tests {
         };
         // 3 = quotation, 4 = FBill, 5 = customer 2's bill.
         for bad in [3, 4, 5, 999] {
-            assert!(matches!(pay(bad), Err(AppError::Validation(_))), "sale {bad}");
+            assert!(
+                matches!(pay(bad), Err(AppError::Validation(_))),
+                "sale {bad}"
+            );
         }
         let before = now_epoch_ms();
         pay(2).unwrap();
         let at: i64 = db.with_raw(|c| {
-            c.query_row("SELECT created_at FROM customer_payments ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
-                .unwrap()
+            c.query_row(
+                "SELECT created_at FROM customer_payments ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
         });
         assert!(at >= before, "a payment dated today keeps the real time");
     }
@@ -526,7 +646,9 @@ mod tests {
     #[test]
     fn payment_cannot_be_dated_in_the_future() {
         let db = seeded();
-        let tomorrow = (chrono::Local::now() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let tomorrow = (chrono::Local::now() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
         let res = record_customer_payment_impl(
             &db,
             &owner(),

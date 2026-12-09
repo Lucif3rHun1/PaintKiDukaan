@@ -1,4 +1,7 @@
-use tauri::{Emitter, Manager};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tauri::{
+    Emitter, Listener, LogicalSize, Manager, PhysicalPosition, PhysicalRect, PhysicalSize,
+};
 
 pub mod commands;
 pub mod crypto;
@@ -110,6 +113,56 @@ fn log_frontend(
     Ok(())
 }
 
+fn startup_window_geometry(
+    work: &PhysicalRect<i32, u32>,
+    scale: f64,
+    frame: PhysicalSize<u32>,
+) -> Option<(PhysicalSize<u32>, LogicalSize<f64>, PhysicalPosition<i32>)> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+
+    // Fit the decorated window, not just its webview, inside the usable area.
+    let width = (f64::from(work.size.width) * 0.9).min(1920.0 * scale) as u32;
+    let height = (f64::from(work.size.height) * 0.9).min(1200.0 * scale) as u32;
+    if width <= frame.width || height <= frame.height {
+        return None;
+    }
+
+    let inner = PhysicalSize::new(width - frame.width, height - frame.height);
+    let logical = inner.to_logical::<f64>(scale);
+    let minimum = LogicalSize::new(logical.width.min(800.0), logical.height.min(480.0));
+    let position = PhysicalPosition::new(
+        work.position.x + ((work.size.width - width) / 2) as i32,
+        work.position.y + ((work.size.height - height) / 2) as i32,
+    );
+    Some((inner, minimum, position))
+}
+
+fn resize_startup_window(main: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let monitor = match main.current_monitor()? {
+        Some(monitor) => Some(monitor),
+        None => main.primary_monitor()?,
+    };
+    let Some(monitor) = monitor else {
+        return Ok(());
+    };
+    let inner = main.inner_size()?;
+    let outer = main.outer_size()?;
+    let frame = PhysicalSize::new(
+        outer.width.saturating_sub(inner.width),
+        outer.height.saturating_sub(inner.height),
+    );
+    if let Some((size, minimum, position)) =
+        startup_window_geometry(monitor.work_area(), monitor.scale_factor(), frame)
+    {
+        main.set_min_size(Some(minimum))?;
+        main.set_size(size)?;
+        main.set_position(position)?;
+    }
+    Ok(())
+}
+
 pub fn run() {
     // audit(F1): `--pkb-start-minimized` — autostart path on Windows. The
     // process starts, lands in the tray, never shows the window. Frontend
@@ -185,18 +238,14 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             // Ponytail: NSIS installer forwards --graceful-quit to a running instance.
             // We emit a quit-request event so the frontend can persist any dirty form state
-            // via cmd_save_draft, then ACK by exiting. If the frontend doesn't ACK within 3s
-            // (locked/hung), we still exit — the bounded wait is by design.
+            // via cmd_save_draft and quit. Only an unacknowledged request times out.
             if argv.iter().any(|a| a == "--graceful-quit") {
-                let handle = app.clone();
-                std::thread::spawn(move || {
-                    let _ = handle.emit("app://graceful-quit-requested", ());
-                    std::thread::sleep(std::time::Duration::from_millis(3000));
-                    crate::graceful_shutdown(&handle);
-                });
+                request_graceful_quit(app);
                 return;
             }
             if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.unminimize();
                 let _ = w.set_focus();
             }
         }))
@@ -344,6 +393,9 @@ pub fn run() {
             }
 
             if let Some(main) = app.get_webview_window("main") {
+                if let Err(e) = resize_startup_window(&main) {
+                    log::warn!("Startup window sizing failed (non-fatal): {e}");
+                }
                 // audit(F1): only show the window on a normal launch. Autostart
                 // passes --pkb-start-minimized; the user gets a tray-only app
                 // and brings it forward via tray left-click.
@@ -365,12 +417,25 @@ pub fn run() {
                 main.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        let h = handle_for_close.clone();
-                        std::thread::spawn(move || {
-                            let _ = h.emit("app://graceful-quit-requested", ());
-                            std::thread::sleep(std::time::Duration::from_millis(3000));
-                            crate::graceful_shutdown(&h);
-                        });
+                        request_graceful_quit(&handle_for_close);
+                    }
+                });
+                let quit_handle = handle.clone();
+                handle.listen("app://graceful-quit-acknowledged", move |event| {
+                    let Ok(reply) = serde_json::from_str::<QuitAcknowledgement>(event.payload())
+                    else {
+                        return;
+                    };
+                    if !claim_quit_request(&QUIT_GEN, reply.generation) {
+                        return;
+                    }
+                    // The native close request can finish on a clean lock/setup
+                    // screen. cmd_quit_app itself still requires an active role.
+                    if !reply.needs_confirmation {
+                        let state = quit_handle.state::<commands::auth::AppState>();
+                        if state.session.lock().is_ok_and(|session| session.is_none()) {
+                            graceful_shutdown(&quit_handle);
+                        }
                     }
                 });
             }
@@ -632,9 +697,64 @@ pub fn run() {
         // audit(F5): CloseRequested is now handled by the window-specific
         // handler registered in `setup` (main.on_window_event). It emits
         // `app://graceful-quit-requested` so the frontend can persist dirty
-        // drafts, waits 3 s, then calls `graceful_shutdown`. The previous
+        // drafts. Only an unacknowledged request calls `graceful_shutdown`
+        // after 3 s. The previous
         // RunEvent-level handler here raced with that and won — calling
         // `graceful_shutdown` after 300 ms before the frontend could save.
+    });
+}
+
+/// Odd values identify pending native close requests. Even values have no
+/// pending request, so a reply cannot claim a cancelled or already handled one.
+static QUIT_GEN: AtomicU64 = AtomicU64::new(0);
+
+const QUIT_FALLBACK_MS: u64 = 3000;
+
+#[derive(serde::Deserialize)]
+struct QuitAcknowledgement {
+    generation: u64,
+    needs_confirmation: bool,
+}
+
+/// Ask the frontend to save/discard and then quit via `cmd_quit_app`. The timer
+/// and the frontend race to claim the request. Acknowledging before displaying
+/// the unsaved-changes dialog gives the user as long as they need to answer.
+pub fn request_graceful_quit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let Ok(previous) = QUIT_GEN.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+        (current % 2 == 0).then(|| current.wrapping_add(1))
+    }) else {
+        return;
+    };
+    let generation = previous.wrapping_add(1);
+    let fallback_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(QUIT_FALLBACK_MS));
+        if claim_quit_request(&QUIT_GEN, generation) {
+            graceful_shutdown(&fallback_handle);
+        }
+    });
+    // Webview event delivery can block; it must not delay starting the timer.
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let _ = handle.emit_to("main", "app://graceful-quit-requested", generation);
+    });
+}
+
+fn claim_quit_request(quit_gen: &AtomicU64, generation: u64) -> bool {
+    generation % 2 == 1
+        && quit_gen
+            .compare_exchange(
+                generation,
+                generation.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+}
+
+fn cancel_pending_quit() {
+    let _ = QUIT_GEN.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+        (current % 2 == 1).then(|| current.wrapping_add(1))
     });
 }
 
@@ -654,9 +774,73 @@ pub fn run() {
 /// Do NOT use `app.exit(0)` from any quit trigger; route here instead so the
 /// hook-thread-leak fix applies uniformly.
 pub fn graceful_shutdown<R: tauri::Runtime>(_app_handle: &tauri::AppHandle<R>) -> ! {
+    cancel_pending_quit();
     scan::request_shutdown();
     std::thread::sleep(std::time::Duration::from_millis(300));
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod startup_window_tests {
+    use super::*;
+
+    #[test]
+    fn sizes_720p_1080p_and_1440p_inside_taskbar_work_area() {
+        for (width, height, expected_size, expected_position) in [
+            (1280, 720, (1136, 573), (64, 34)),
+            (1920, 1080, (1712, 897), (96, 52)),
+            (2560, 1440, (1904, 1161), (320, 100)),
+        ] {
+            let work = PhysicalRect {
+                position: PhysicalPosition::new(0, 0),
+                size: PhysicalSize::new(width, height - 40),
+            };
+            let (size, minimum, position) =
+                startup_window_geometry(&work, 1.0, PhysicalSize::new(16, 39)).unwrap();
+            assert_eq!((size.width, size.height), expected_size);
+            assert_eq!(minimum, LogicalSize::new(800.0, 480.0));
+            assert_eq!((position.x, position.y), expected_position);
+        }
+    }
+
+    #[test]
+    fn clamps_minimum_on_scaled_display_and_centers_from_work_area_origin() {
+        let work = PhysicalRect {
+            position: PhysicalPosition::new(-1240, 50),
+            size: PhysicalSize::new(1240, 670),
+        };
+        let (size, minimum, position) =
+            startup_window_geometry(&work, 1.5, PhysicalSize::new(24, 59)).unwrap();
+        assert_eq!(size, PhysicalSize::new(1092, 544));
+        assert_eq!(minimum, LogicalSize::new(728.0, 544.0 / 1.5));
+        assert_eq!(position, PhysicalPosition::new(-1178, 83));
+    }
+
+    #[test]
+    fn applies_logical_cap_at_monitor_scale() {
+        let work = PhysicalRect {
+            position: PhysicalPosition::new(0, 0),
+            size: PhysicalSize::new(3840, 2120),
+        };
+        let (size, minimum, position) =
+            startup_window_geometry(&work, 1.5, PhysicalSize::new(24, 59)).unwrap();
+        assert_eq!(size, PhysicalSize::new(2856, 1741));
+        assert_eq!(minimum, LogicalSize::new(800.0, 480.0));
+        assert_eq!(position, PhysicalPosition::new(480, 160));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn quit_acknowledgement_disarms_only_its_own_fallback() {
+    let quit_gen = AtomicU64::new(1);
+    assert!(claim_quit_request(&quit_gen, 1));
+    assert!(!claim_quit_request(&quit_gen, 1));
+    assert!(!claim_quit_request(&quit_gen, 2));
+
+    quit_gen.store(3, Ordering::SeqCst);
+    assert!(!claim_quit_request(&quit_gen, 1));
+    assert!(claim_quit_request(&quit_gen, 3));
 }
 
 #[cfg(test)]

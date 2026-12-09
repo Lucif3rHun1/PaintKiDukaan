@@ -10,6 +10,7 @@ import type { SaleReturn } from "../domain/types";
 import { formatRupeesFromPaise } from "../lib/money";
 import { amountInWords } from "../lib/amountInWords";
 import { toTitleCase } from "../lib/format/titleCase";
+import { savedRefundAmount } from "./sales/refundable";
 
 export const LOCKED_FORMAT = "CODE128" as const;
 const BARCODE_OPTIONS = {
@@ -351,8 +352,27 @@ export async function buildReceiptPdfBlob(spec: ReceiptSpec): Promise<Blob> {
   return buildReceiptPdf(spec).output("blob");
 }
 
-export async function printReceipt(spec: ReceiptSpec): Promise<void> {
-  buildReceiptPdf(spec).save(`sale-${spec.sale.no}.pdf`);
+export function downloadReceiptPdf(blob: Blob, filename: string, live: () => boolean): void {
+  if (!live()) return;
+  const a = document.createElement("a");
+  const url = URL.createObjectURL(blob);
+  try {
+    a.href = url;
+    a.download = filename;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    // jsPDF.save() defers the click, beyond the caller's lease check.
+    if (live()) a.click();
+  } finally {
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  }
+}
+
+export async function printReceipt(spec: ReceiptSpec, live: () => boolean = () => true): Promise<void> {
+  if (!live()) return;
+  const blob = await buildReceiptPdfBlob(spec);
+  downloadReceiptPdf(blob, `sale-${spec.sale.no}.pdf`, live);
 }
 
 export interface ReturnReceiptSpec {
@@ -476,7 +496,8 @@ export function buildReturnReceiptPdf(spec: ReturnReceiptSpec): jsPDF {
       doc.text(nameLines[i], tableX + 2, y + i * 4);
     }
     doc.text(String(line.qty), colQty, y, { align: "right" });
-    doc.text(paiseToPdfRupees(Math.round(line.qty * line.refund_paise)), colAmt, y, { align: "right" });
+    const amount = savedRefundAmount(line);
+    doc.text(amount === undefined ? "N/A" : paiseToPdfRupees(amount), colAmt, y, { align: "right" });
     y += rowH;
   }
   y += 2;
@@ -755,10 +776,12 @@ async function buildLabelPdfBlobInner(
 export async function printLabelBatch(
   batch: BatchLabel[],
   config: PrintConfig,
+  live: () => boolean = () => true,
 ): Promise<void> {
   if (batch.length === 0) return;
   try {
-    const blob = await buildLabelPdfBlob(batch, config);
+    const blob = await buildLabelPdfBlobInner(batch, config);
+    if (!live()) return;
     const url = URL.createObjectURL(blob);
     // Tauri 2's WKWebView (macOS) and WebView2 (Windows) both honour
     // location.assign with a blob URL as a download trigger — more reliable
@@ -772,11 +795,12 @@ export async function printLabelBatch(
     document.body.removeChild(a);
     // Fallback for webviews that block <a download>: open in new tab.
     setTimeout(() => {
-      if (!document.hidden) return;
+      if (!live() || !document.hidden) return;
       window.open(url, "_blank", "noopener");
     }, 50);
     setTimeout(() => URL.revokeObjectURL(url), 30_000);
   } catch (err) {
+    if (!live()) return;
     console.warn("printLabelBatch failed", err);
     throw err;
   }

@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback } from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { ErrorBoundary as ReactErrorBoundary } from "react-error-boundary";
 import { AlertTriangle, Home, RotateCcw } from "lucide-react";
 import { tauriInvoke, generateCorrelationId } from "../../lib/security/tauri";
@@ -6,6 +6,17 @@ import { Card } from "./Card";
 import { Button } from "./Button";
 import { cn } from "./cn";
 import { setHash } from "../../lib/navigate";
+import { routes } from "../../lib/routes";
+
+function useLocationHash(): string {
+  const [hash, setHashState] = useState(() => window.location.hash);
+  useEffect(() => {
+    const onChange = () => setHashState(window.location.hash);
+    window.addEventListener("hashchange", onChange);
+    return () => window.removeEventListener("hashchange", onChange);
+  }, []);
+  return hash;
+}
 
 interface ErrorFallbackProps {
   error: Error;
@@ -60,7 +71,7 @@ function ErrorFallback({ error, resetErrorBoundary, context }: ErrorFallbackProp
                 size="sm"
                 icon={Home}
                 onClick={() => {
-                  setHash("dashboard");
+                  setHash(routes.dashboard);
                   resetErrorBoundary();
                 }}
               >
@@ -111,8 +122,11 @@ export function ErrorBoundary({
     [context],
   );
 
+  const hash = useLocationHash();
+
   return (
     <ReactErrorBoundary
+      resetKeys={[hash]}
       fallbackRender={({ error, resetErrorBoundary }) =>
         fallback ?? (
           <ErrorFallback

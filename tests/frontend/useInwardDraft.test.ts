@@ -4,6 +4,8 @@
 // whose qty is already expanded to base units. All amounts are paise.
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createElement, type ReactNode } from "react";
 
 // Mock at the IPC boundary, not component level.
 vi.mock("../../src/pos/api", () => ({
@@ -15,6 +17,7 @@ vi.mock("../../src/pos/api", () => ({
 vi.mock("../../src/domain/units/api", () => ({
   getItemPackaging: vi.fn().mockResolvedValue([]),
   setItemPackaging: vi.fn().mockResolvedValue(undefined),
+  listSaleUnits: vi.fn().mockResolvedValue([]),
 }));
 vi.mock("../../src/lib/feedback/toast", () => ({
   toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
@@ -76,7 +79,10 @@ function line(over: Partial<DraftLine> = {}): DraftLine {
 }
 
 function setup(isOwner = true) {
-  return renderHook(() => useInwardDraft({ purchaseUnits: units, isOwner }));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const wrapper = ({ children }: { children: ReactNode }) =>
+    createElement(QueryClientProvider, { client }, children);
+  return renderHook(() => useInwardDraft({ purchaseUnits: units, isOwner }), { wrapper });
 }
 
 /** Bring the pad to a committable state: item picked, qty, cost, MRP. */

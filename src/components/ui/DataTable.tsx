@@ -45,7 +45,7 @@ export interface DataTableProps<T> {
 
 function alignClass(align?: "left" | "right" | "center"): string {
   if (align === "right") return "text-right tabular-nums";
-  if (align === "center") return "text-center";
+  if (align === "center") return "text-center tabular-nums";
   return "text-left";
 }
 
@@ -82,7 +82,7 @@ export function DataTable<T>({
           <tr className={stickyHeader ? "border-b border-border" : undefined}>
             {columns.map((col, i) => (
               <th
-                key={col.id ?? (typeof col.header === "string" ? col.header : undefined) ?? `col-${i}`}
+                key={col.id ?? `col-${i}`}
                 scope="col"
                 style={col.width ? { width: col.width, minWidth: col.width } : undefined}
                 className={cn(
@@ -145,9 +145,9 @@ export function DataTable<T>({
                  >
                 {columns.map((col, i) => (
                   <td
-                    key={col.id ?? (typeof col.header === "string" ? col.header : undefined) ?? `cell-${i}`}
+                    key={col.id ?? `cell-${i}`}
                     style={col.width ? { width: col.width, minWidth: col.width } : undefined}
-                    className={cn("h-9 px-3 py-2", alignClass(col.align), col.className)}
+                    className={cn("h-9 whitespace-nowrap px-3 py-2", alignClass(col.align), col.className)}
                   >
                       {col.cell(row, index)}
                     </td>

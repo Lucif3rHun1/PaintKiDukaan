@@ -17,12 +17,13 @@
 //! }
 //! ```
 
-use crate::commands::auth::{now_unix, AppState};
+use crate::commands::auth::{is_session_expired, lock_if_idle, now_unix, AppState};
 use crate::error::AppError;
 pub use crate::security::roles::Role;
 use std::sync::atomic::Ordering;
 use tauri::Manager;
 
+#[cfg(test)]
 const SESSION_TIMEOUT_SECS: u64 = 1800;
 
 // ---------------------------------------------------------------------------
@@ -405,7 +406,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_customer_metrics",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "lookup_customer",
@@ -417,7 +418,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "customer_ledger",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "record_customer_payment",
@@ -442,7 +443,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_vendor_metrics",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "get_vendor",
@@ -462,7 +463,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_vendor_ledger",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     // Sales
     CommandAcl {
@@ -602,67 +603,67 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     // Reports
     CommandAcl {
         name: "cmd_daily_sales",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_stock_report",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_stock_group_summary",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_sales_breakdown",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_outstanding_report",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_purchase_summary",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_expense_summary",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_comparison_metrics",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_top_items_sold",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_top_customers",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_top_items_purchased",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_top_vendors",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_stock_health_summary",
-        min_role: Role::Stocker,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_dead_stock",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_inventory_aging",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_payment_summary",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     // Sequences
     CommandAcl {
@@ -828,7 +829,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_list_formula_sales_paged",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     // Drafts (autosave-as-draft for POS forms)
     CommandAcl {
@@ -849,7 +850,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_receivable_aging",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_customer_spend_ranking",
@@ -861,7 +862,7 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_customer_history",
-        min_role: Role::Cashier,
+        min_role: Role::Owner,
     },
     CommandAcl {
         name: "cmd_read_session_logs",
@@ -918,19 +919,22 @@ pub fn authorize(cmd_name: &str, state: &AppState) -> Result<(), AppError> {
         return Ok(());
     }
 
-    // Idle timeout — clear session if idle too long.
-    let last = state.last_activity.load(Ordering::Relaxed);
-    let now = now_unix();
-    if last > 0 && now.saturating_sub(last) > SESSION_TIMEOUT_SECS {
-        log::warn!("authorize: session idle (>{SESSION_TIMEOUT_SECS}s), clearing");
-        let mut session = state
-            .session
-            .lock()
-            .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
-        *session = None;
-        return Err(AppError::Unauthorized(
-            "session expired due to inactivity".into(),
-        ));
+    // Idle timeout follows the same teardown as an explicit lock.
+    let generation = state.session_generation();
+    if is_session_expired(state) {
+        match lock_if_idle(state, generation) {
+            Ok(Some(_)) => {
+                log::warn!("authorize: session idle, cleared");
+                return Err(AppError::Unauthorized(
+                    "session expired due to inactivity".into(),
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("authorize: idle lock teardown failed");
+                return Err(e);
+            }
+        }
     }
 
     let session = state
@@ -1025,6 +1029,8 @@ mod tests {
         AppState {
             db: Mutex::new(None),
             session: Mutex::new(session),
+            session_generation: Default::default(),
+            continuity: Default::default(),
             last_activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             db_path: Mutex::new(None),
             failed_attempts: Mutex::new(0),
@@ -1131,7 +1137,8 @@ mod tests {
             "create_customer",
             "create_vendor",
             "create_item",
-            "cmd_daily_sales",
+            "cmd_list_sales_paged",
+            "cmd_sales_period_summary",
             "cmd_mint_next_sale_no",
             "get_setting",
             "cmd_list_alerts",
@@ -1142,6 +1149,46 @@ mod tests {
                 authorize(name, &state).is_ok(),
                 "cashier should access '{name}'"
             );
+        }
+    }
+
+    #[test]
+    fn dashboard_and_report_commands_are_owner_only() {
+        let cashier = make_state(Some("cashier"));
+        let owner = make_state(Some("owner"));
+        for name in [
+            "cmd_daily_sales",
+            "cmd_stock_report",
+            "cmd_stock_group_summary",
+            "cmd_sales_breakdown",
+            "cmd_outstanding_report",
+            "cmd_purchase_summary",
+            "cmd_expense_summary",
+            "cmd_comparison_metrics",
+            "cmd_top_items_sold",
+            "cmd_top_customers",
+            "cmd_top_items_purchased",
+            "cmd_top_vendors",
+            "cmd_stock_health_summary",
+            "cmd_dead_stock",
+            "cmd_inventory_aging",
+            "cmd_payment_summary",
+            "cmd_receivable_aging",
+            "cmd_inventory_turnover",
+            "cmd_customer_spend_ranking",
+            "cmd_category_mix",
+            "cmd_customer_history",
+            "cmd_list_formula_sales_paged",
+            "customer_ledger",
+            "cmd_vendor_ledger",
+            "cmd_customer_metrics",
+            "cmd_vendor_metrics",
+        ] {
+            assert!(matches!(
+                authorize_err(name, &cashier),
+                Err(AppError::Unauthorized(message)) if message.contains("insufficient role")
+            ));
+            assert!(authorize(name, &owner).is_ok(), "owner should run '{name}'");
         }
     }
 
@@ -1333,6 +1380,13 @@ mod tests {
     #[test]
     fn idle_session_expires_and_is_cleared() {
         let state = make_state(Some("owner"));
+        *state.db.lock().unwrap() = Some(crate::db::Db::open_in_memory().unwrap());
+        *state.backup_passphrase.lock().unwrap() = Some(zeroize::Zeroizing::new("test".into()));
+        {
+            let mut settings = state.settings.lock().unwrap();
+            settings.insert("shop_name".into(), "Previous shop".into());
+            settings.insert("scanner_min_length".into(), 9.into());
+        }
         state
             .last_activity
             .store(now_unix() - SESSION_TIMEOUT_SECS - 1, Ordering::Relaxed);
@@ -1348,6 +1402,11 @@ mod tests {
                 .is_none(),
             "expired session must be cleared, not merely denied"
         );
+        assert!(state.db.lock().unwrap().is_none());
+        assert!(state.backup_passphrase.lock().unwrap().is_none());
+        let settings = state.settings.lock().unwrap();
+        assert_eq!(settings.get("shop_name"), None);
+        assert_eq!(settings.get("scanner_min_length"), Some(&4.into()));
     }
 
     #[test]

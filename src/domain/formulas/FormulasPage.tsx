@@ -47,6 +47,7 @@ export function FormulasPage({ role }: { role: Role }) {
     initialSort: { field: "id_code", dir: "asc" },
     initialSearch: query.q,
     filters,
+    role,
     clientFn: listFormulasPaged,
   });
 
@@ -170,7 +171,7 @@ export function FormulasPage({ role }: { role: Role }) {
 
       <DataList
         source={list}
-        columns={columns}
+        columns={canEdit ? columns : columns.filter(({ id }) => id !== "sales_count" && id !== "last_sold_at")}
         keyExtractor={(f) => f.id}
         searchPlaceholder="Search by shade ID or name…"
         fill

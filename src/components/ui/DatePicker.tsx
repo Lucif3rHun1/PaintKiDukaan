@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useCallback, useId } from "react";
 import { Calendar, ChevronLeft, ChevronRight } from "lucide-react";
 import { cn } from "./cn";
 import { SHORT_MONTHS } from "../../lib/date";
@@ -39,6 +39,7 @@ function parseValue(value?: string) {
 }
 
 export function DatePicker({ value, onChange, placeholder = "Pick date", className, maxDate }: DatePickerProps) {
+  const dialogId = useId();
   const { year, month, day: selectedDay } = parseValue(value);
   const [open, setOpen] = useState(false);
   const [isClosing, setIsClosing] = useState(false);
@@ -102,6 +103,7 @@ export function DatePicker({ value, onChange, placeholder = "Pick date", classNa
     pushModalScope();
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape") return;
+      event.preventDefault();
       event.stopPropagation();
       closePicker();
       triggerRef.current?.focus();
@@ -151,7 +153,7 @@ export function DatePicker({ value, onChange, placeholder = "Pick date", classNa
         }}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-controls="date-picker-dialog"
+        aria-controls={dialogId}
         className={cn(
           "input flex w-full items-center gap-2 px-2 py-1 text-left text-sm",
           !value && "text-muted-foreground",
@@ -164,7 +166,7 @@ export function DatePicker({ value, onChange, placeholder = "Pick date", classNa
       {/* Popover */}
       {(open || isClosing) && (
         <div
-          id="date-picker-dialog"
+          id={dialogId}
           role="dialog"
           aria-label="Choose date"
           onTransitionEnd={(event) => {

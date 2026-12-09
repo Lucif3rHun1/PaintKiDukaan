@@ -15,12 +15,14 @@ import { invalidateCustomerViews, useServerListQuery } from "../../lib/query";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
+import { useIdleCheckpoint } from "../../lib/security/useIdleCheckpoint";
 import { useShortcut } from "../../lib/shortcuts";
+import { useNewOpener } from "../../lib/shortcuts/newActions";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
 import { toTitleCase } from "../../lib/format/titleCase";
 import { listCustomerMetrics, listCustomersPaged, updateCustomer, type CustomerListRow } from "./api";
 import { CustomerForm } from "./CustomerForm";
-import { PaymentForm } from "./PaymentForm";
+import { PartyPaymentDialog, useIdlePaymentTarget } from "./PaymentForm";
 
 interface Props {
   role: "owner" | "cashier" | "stocker";
@@ -32,8 +34,12 @@ export function CustomerList({ role }: Props) {
   const isOwner = role === "owner";
   const queryClient = useQueryClient();
   const [query, setQuery] = useHashQuery({ q: "", dues: "", flagged: "", archived: "" });
-  const [creating, setCreating] = useState(false);
-  const [payTarget, setPayTarget] = useState<CustomerListRow | null>(null);
+  const resume = useIdleCheckpoint("customer", routes.customers);
+  const payment = useIdlePaymentTarget(routes.customers);
+  const [creating, setCreating] = useState(role !== "stocker" && resume !== null);
+  const [payTarget, setPayTarget] = useState<{ id: number; name?: string } | null>(
+    role !== "stocker" && payment?.partyKind === "customer" && payment.saleId === null ? { id: payment.partyId } : null,
+  );
   const [archiveTarget, setArchiveTarget] = useState<CustomerListRow | null>(null);
   // The create form has no restorable draft: close guard is Discard + Cancel only.
   const createGuard = useUnsavedCloseGuard();
@@ -46,6 +52,7 @@ export function CustomerList({ role }: Props) {
   const metrics = useQuery({
     queryKey: ["list-metrics", "cmd_customer_metrics"],
     queryFn: listCustomerMetrics,
+    enabled: isOwner,
   });
 
   const filters = useMemo(() => ({
@@ -139,12 +146,13 @@ export function CustomerList({ role }: Props) {
     description: "Refresh list",
     onMatch: () => {
       void list.refetch();
-      void metrics.refetch();
+      if (isOwner) void metrics.refetch();
     },
   });
+  useNewOpener("customers", () => setCreating(true));
   useShortcut({ key: "F6", scope: "page", description: "New customer", onMatch: () => setCreating(true) });
 
-  const m = metrics.data;
+  const m = isOwner ? metrics.data : undefined;
   const narrowed = query.dues !== "" || query.flagged !== "" || query.archived !== "";
   const clearFilters = () => {
     list.setSearch("");
@@ -164,24 +172,26 @@ export function CustomerList({ role }: Props) {
         }
       />
 
-      <SummaryLine
-        loading={metrics.isLoading}
-        error={metrics.error}
-        onRetry={() => void metrics.refetch()}
-        segments={m ? [
-          { label: "Customers", value: m.active },
-          { label: "With dues", value: m.with_dues_count },
-          { label: "Receivable", value: <Money paise={m.receivable_total} /> },
-          {
-            label: "Flagged",
-            value: m.flagged ? (
-              <button type="button" className="underline underline-offset-2" onClick={() => setQuery({ flagged: "1" })}>
-                {m.flagged}
-              </button>
-            ) : 0,
-          },
-        ] : []}
-      />
+      {isOwner && (
+        <SummaryLine
+          loading={metrics.isLoading}
+          error={metrics.error}
+          onRetry={() => void metrics.refetch()}
+          segments={m ? [
+            { label: "Customers", value: m.active },
+            { label: "With dues", value: m.with_dues_count },
+            { label: "Receivable", value: <Money paise={m.receivable_total} /> },
+            {
+              label: "Flagged",
+              value: m.flagged ? (
+                <button type="button" className="underline underline-offset-2" onClick={() => setQuery({ flagged: "1" })}>
+                  {m.flagged}
+                </button>
+              ) : 0,
+            },
+          ] : []}
+        />
+      )}
 
       <DataList
         source={list}
@@ -227,9 +237,9 @@ export function CustomerList({ role }: Props) {
 
       <InlineDialog open={creating} onClose={requestCloseCreate} title="New customer" size="md">
         {creating ? (
-          <div onChange={createGuard.markDirty}>
           <CustomerForm
             role={role}
+            onDirty={createGuard.markDirty}
             onSaved={(c) => {
               closeCreate();
               void invalidateCustomerViews(queryClient);
@@ -238,7 +248,6 @@ export function CustomerList({ role }: Props) {
             }}
             onCancel={requestCloseCreate}
           />
-          </div>
         ) : null}
       </InlineDialog>
 
@@ -248,9 +257,7 @@ export function CustomerList({ role }: Props) {
         onCancel={createGuard.keepEditing}
       />
 
-      <InlineDialog open={payTarget !== null} onClose={() => setPayTarget(null)} title={`Record payment · ${payTarget ? toTitleCase(payTarget.name) : ""}`} size="md">
-        {payTarget ? <PaymentForm customer={payTarget} onSaved={() => setPayTarget(null)} onCancel={() => setPayTarget(null)} /> : null}
-      </InlineDialog>
+      <PartyPaymentDialog kind="customer" selection={payTarget} host={routes.customers} onClose={() => setPayTarget(null)} />
 
       <ConfirmDialog
         open={archiveTarget !== null}

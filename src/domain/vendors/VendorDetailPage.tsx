@@ -36,7 +36,8 @@ import { paymentModeLabel } from "../../pos/sales/SplitPayment";
 import type { VendorLedger } from "../types";
 import { fetchVendorLedger, getVendor, updateVendor, vendorOutstanding } from "./api";
 import { VendorForm } from "./VendorForm";
-import { PaymentForm } from "../customers/PaymentForm";
+import { PaymentForm, useIdlePaymentTarget } from "../customers/PaymentForm";
+import { useIdleCheckpoint } from "../../lib/security/useIdleCheckpoint";
 
 interface Props {
   id: number;
@@ -49,7 +50,13 @@ export function VendorDetailPage({ id, role }: Props) {
   const isOwner = role === "owner";
   const queryClient = useQueryClient();
   const [period, setPeriod] = useHashQuery({ from: fyStartLocal(), to: todayLocalYyyymmdd(), ref: "" });
-  const [dialog, setDialog] = useState<"edit" | "pay" | null>(null);
+  const resume = useIdleCheckpoint("vendor", routes.vendor(id));
+  const payment = useIdlePaymentTarget(routes.vendor(id));
+  const [dialog, setDialog] = useState<"edit" | "pay" | null>(() => {
+    if (!isOwner) return null;
+    if (resume) return "edit";
+    return payment?.partyKind === "vendor" && payment.partyId === id && payment.saleId === null ? "pay" : null;
+  });
 
   const vendorQ = useQuery({ queryKey: ["vendor", id], queryFn: () => getVendor(id) });
   const outstandingQ = useQuery({
@@ -59,10 +66,12 @@ export function VendorDetailPage({ id, role }: Props) {
   const ledgerQ = useQuery({
     queryKey: ["vendor-ledger", id, period.from, period.to],
     queryFn: () => fetchVendorLedger(id, period.from, period.to),
+    enabled: isOwner,
   });
 
+  const ownerLedger = isOwner ? ledgerQ.data : undefined;
   const ledger = useMemo<LedgerData | undefined>(() => {
-    const l = ledgerQ.data;
+    const l = ownerLedger;
     if (!l) return undefined;
     return {
       opening: l.opening_balance_paise,
@@ -81,14 +90,14 @@ export function VendorDetailPage({ id, role }: Props) {
         recordedBy: r.recorded_by,
       })),
     };
-  }, [ledgerQ.data]);
+  }, [ownerLedger]);
 
-  const vendor = vendorQ.data;
+  const vendor = vendorQ.data?.id === id ? vendorQ.data : undefined;
   const back = reportBack(period.ref, { label: "Vendors", href: withLastQuery(routes.vendors) });
   const newInward = () => setHash(`${routes.newInward}?vendor=${id}`);
 
   useShortcut({ key: "F4", scope: "page", description: "Edit vendor", onMatch: () => { if (vendor && isOwner) setDialog("edit"); } });
-  useShortcut({ key: "F6", scope: "page", description: "New inward from this vendor", onMatch: newInward });
+  useShortcut({ key: "F6", scope: "page", description: "New inward from this vendor", onMatch: () => { if (isOwner) newInward(); } });
   useShortcut({ key: "F7", scope: "page", description: "Pay vendor", onMatch: () => { if (vendor && isOwner) setDialog("pay"); } });
 
   async function toggleArchive(active: boolean, name: string) {
@@ -106,9 +115,9 @@ export function VendorDetailPage({ id, role }: Props) {
       <div className="flex min-h-0 flex-1 flex-col gap-3">
         <PageHeader back={back} title="Vendor" />
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          {[0, 1, 2, 3].map((i) => <Skeleton key={i} variant="card" className="h-24" />)}
+          {(isOwner ? [0, 1, 2, 3] : [0]).map((i) => <Skeleton key={i} variant="card" className="h-24" />)}
         </div>
-        <Skeleton variant="card" className="h-64" />
+        {isOwner ? <Skeleton variant="card" className="h-64" /> : null}
       </div>
     );
   }
@@ -149,7 +158,7 @@ export function VendorDetailPage({ id, role }: Props) {
                 Edit
               </Button>
             ) : null}
-            <Button type="button" size="sm" variant={isOwner ? "outline" : undefined} icon={PackagePlus} shortcut="F6" onClick={newInward}>
+            <Button type="button" size="sm" variant={isOwner ? "outline" : undefined} icon={PackagePlus} shortcut={isOwner ? "F6" : undefined} onClick={newInward}>
               New inward
             </Button>
             {isOwner ? (
@@ -182,50 +191,56 @@ export function VendorDetailPage({ id, role }: Props) {
         <MetricCard icon={Wallet} label="Payable" tone={o && o.outstanding > 0 ? "warning" : "success"} {...metricState}>
           {o ? <Money paise={o.outstanding} balance="payable" /> : null}
         </MetricCard>
-        <MetricCard icon={Receipt} label="Purchases" footer="All inward bills" {...metricState}>
-          {o ? <Money paise={o.total_purchases} /> : null}
-        </MetricCard>
-        <MetricCard icon={Banknote} label="Paid" tone="success" footer="All payments" {...metricState}>
-          {o ? <Money paise={o.total_payments} /> : null}
-        </MetricCard>
-        <MetricCard icon={Landmark} label="Opening" tone="info" footer="Before the first inward" {...metricState}>
-          {o ? <Money paise={o.opening_balance} balance="payable" /> : null}
-        </MetricCard>
+        {isOwner ? (
+          <>
+            <MetricCard icon={Receipt} label="Purchases" footer="All inward bills" {...metricState}>
+              {o ? <Money paise={o.total_purchases} /> : null}
+            </MetricCard>
+            <MetricCard icon={Banknote} label="Paid" tone="success" footer="All payments" {...metricState}>
+              {o ? <Money paise={o.total_payments} /> : null}
+            </MetricCard>
+            <MetricCard icon={Landmark} label="Opening" tone="info" footer="Before the first inward" {...metricState}>
+              {o ? <Money paise={o.opening_balance} balance="payable" /> : null}
+            </MetricCard>
+          </>
+        ) : null}
       </div>
 
-      <section aria-label="Ledger" className="flex min-h-0 flex-1 flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-foreground">Ledger</h2>
-          <div className="flex items-center gap-2">
-            <PeriodDropdown value={period} onChange={(from, to) => setPeriod({ from, to })} allowCustom />
-            <DownloadMenu
-              label="Export"
-              headers={["Date", "Type", "Ref", "Particulars", "Mode", "Billed", "Paid", "Payable"]}
-              rows={ledger ? ledgerExportRows(ledger) : []}
-              filename={`vendor-ledger-${id}-${period.from || "start"}-${period.to || "today"}`}
-              title={`Ledger · ${name}`}
-              subtitle={`${period.from || "Start"} to ${period.to || "today"}`}
-              onError={(e) => toast.error(extractError(e))}
-            />
-          </div>
-        </div>
-        <LedgerTable
-          ledger={ledger}
-          loading={ledgerQ.isLoading}
-          error={ledgerQ.error}
-          onRetry={() => void ledgerQ.refetch()}
-          debitLabel="Billed"
-          creditLabel="Paid"
-          balance="payable"
-          caption={`Ledger for ${name}`}
-          empty={
-            <div className="flex items-center justify-center gap-3 p-4 text-sm text-muted-foreground">
-              No inward bills or payments in this period
-              <Button type="button" size="sm" variant="outline" icon={PackagePlus} onClick={newInward}>New inward</Button>
+      {isOwner ? (
+        <section aria-label="Ledger" className="flex min-h-0 flex-1 flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-foreground">Ledger</h2>
+            <div className="flex items-center gap-2">
+              <PeriodDropdown value={period} onChange={(from, to) => setPeriod({ from, to })} allowCustom />
+              <DownloadMenu
+                label="Export"
+                headers={["Date", "Type", "Ref", "Particulars", "Mode", "Billed", "Paid", "Payable"]}
+                rows={ledger ? ledgerExportRows(ledger) : []}
+                filename={`vendor-ledger-${id}-${period.from || "start"}-${period.to || "today"}`}
+                title={`Ledger · ${name}`}
+                subtitle={`${period.from || "Start"} to ${period.to || "today"}`}
+                onError={(e) => toast.error(extractError(e))}
+              />
             </div>
-          }
-        />
-      </section>
+          </div>
+          <LedgerTable
+            ledger={ledger}
+            loading={ledgerQ.isLoading}
+            error={ledgerQ.error}
+            onRetry={() => void ledgerQ.refetch()}
+            debitLabel="Billed"
+            creditLabel="Paid"
+            balance="payable"
+            caption={`Ledger for ${name}`}
+            empty={
+              <div className="flex items-center justify-center gap-3 p-4 text-sm text-muted-foreground">
+                No inward bills or payments in this period
+                <Button type="button" size="sm" variant="outline" icon={PackagePlus} onClick={newInward}>New inward</Button>
+              </div>
+            }
+          />
+        </section>
+      ) : null}
 
       {vendor.notes ? (
         <p className="whitespace-pre-wrap text-sm text-muted-foreground">

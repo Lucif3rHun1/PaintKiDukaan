@@ -20,14 +20,14 @@ export function commitPendingMoneyEdit(scope: HTMLElement | null): void {
 /**
  * A rejected amount is never written through, so the field still holds the
  * last committed value: saving then would silently write an amount nobody
- * confirmed. MoneyInput marks that state with aria-invalid. Fields of another
- * modal (a dialog this scope isn't part of) don't count.
+ * confirmed. MoneyInput marks rejected and restored, not-yet-confirmed edits.
+ * Fields of another modal (a dialog this scope isn't part of) don't count.
  */
 export function hasRejectedMoneyEdit(scope: HTMLElement | null): boolean {
   if (!scope) return false;
   const scopeDialog = scope.closest("dialog");
   for (const field of scope.querySelectorAll<HTMLInputElement>(MONEY_INPUT)) {
-    if (field.getAttribute("aria-invalid") !== "true") continue;
+    if (field.getAttribute("aria-invalid") !== "true" && !field.hasAttribute("data-money-pending")) continue;
     if (field.closest("dialog") !== scopeDialog) continue;
     return true;
   }

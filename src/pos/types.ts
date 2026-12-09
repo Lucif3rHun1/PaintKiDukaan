@@ -13,7 +13,17 @@ export type PaymentSplit = Omit<
   import("../domain/types.generated.ts").PaymentSplit,
   "mode"
 > & { mode: PaymentMode };
-export type SaleItem = import("../domain/types.generated.ts").SaleItem;
+export type SaleItem = import("../domain/types.generated.ts").SaleItem & {
+  refund_net_paise?: number;
+  refunded_paise?: number;
+  refund_cap_unknown?: boolean;
+};
+export type CreateSaleReturnLine = import("../domain/types").CreateSaleReturnPayload["lines"][number] & {
+  refund_line_paise?: number;
+};
+export type SaleReturnLine = import("../domain/types").SaleReturnLine & {
+  refund_line_paise?: number;
+};
 
 // ---- Reports — handwritten until Rust reports types land in C6. ----
 
@@ -147,12 +157,10 @@ export interface ConvertQuotation {
   acknowledge_flag: boolean;
 }
 
-export interface ConvertHeldBill {
-  held_id: number;
-  paid_amount: number;
-  payment_modes: PaymentSplit[];
-  acknowledge_flag: boolean;
-}
+export type ConvertHeldBill = { held_id: number } & (
+  | { sale: NewSale & { kind: "final" } }
+  | { paid_amount: number; payment_modes: PaymentSplit[]; acknowledge_flag: boolean }
+);
 
 // ---- Inward / purchases ----
 

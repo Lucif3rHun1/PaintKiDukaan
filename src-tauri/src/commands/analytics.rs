@@ -191,7 +191,8 @@ pub fn category_mix(db: &Db, from_date: &str, to_date: &str) -> AppResult<Vec<Ca
         // Same net-line rule as `sales_breakdown`: round(qty × price) less
         // the line discount, floored at zero; returns come off on the
         // return date. Formula/custom lines (item_id NULL) land in
-        // '(uncategorised)' rather than vanishing.
+        // '(uncategorised)' rather than vanishing. Unverified legacy return
+        // amounts cannot be attributed to a category.
         let mut stmt = c.prepare(
             "SELECT COALESCE(NULLIF(i.category, ''), '(uncategorised)') AS category,
                     COALESCE(SUM(x.qty), 0) AS total_qty,
@@ -203,7 +204,7 @@ pub fn category_mix(db: &Db, from_date: &str, to_date: &str) -> AppResult<Vec<Ca
                  JOIN sales s ON s.id = si.sale_id
                  WHERE s.status = 'final' AND s.date BETWEEN ?1 AND ?2
                  UNION ALL
-                 SELECT si.item_id, -rl.qty, -rl.refund_paise
+                  SELECT si.item_id, -rl.qty, -rl.refund_line_paise
                  FROM sale_return_lines rl
                  JOIN sale_returns sr ON sr.id = rl.sale_return_id
                  JOIN sales s ON s.id = sr.sale_id
@@ -437,8 +438,9 @@ mod tests {
                 [],
             )?;
             c.execute(
-                "INSERT INTO sale_return_lines (sale_return_id, sale_item_id, qty, refund_paise, created_at)
-                 VALUES (1,1,0.2,200,30)",
+                "INSERT INTO sale_return_lines
+                     (sale_return_id, sale_item_id, qty, refund_paise, refund_line_paise, created_at)
+                 VALUES (1,1,0.2,999,200,30)",
                 [],
             )?;
             c.execute(

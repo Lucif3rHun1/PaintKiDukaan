@@ -1,9 +1,9 @@
 // New inward (template C): bill strip, scan row, entry pad, lines and a sticky
 // save footer. The receiving state lives in `useInwardDraft`; the
 // create-on-the-fly vendor and item dialogs live in `InwardDialogs`.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PackagePlus, Printer, Save } from "lucide-react";
 import {
   Alert,
@@ -26,12 +26,14 @@ import { ItemSearchInput, itemToSearchHit } from "@/components/ui/ItemSearchInpu
 import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { seedLabels } from "../../barcodes/seed";
 import { listLocations } from "../../domain/locations/api";
+import { getItem } from "../../domain/items/api";
 import { listPurchaseUnits } from "../../domain/units/api";
 import { listVendors } from "../../domain/vendors/api";
 import type { Vendor } from "../../domain/types";
 import { createInward, outstandingReport } from "../api";
 import { isDecimalUnit } from "../sales/useSaleDraft";
-import { todayLocalYyyymmdd } from "../../lib/date";
+import { useUnitPrecision } from "../../lib/unitPrecision";
+import { localYyyymmdd, todayLocalYyyymmdd } from "../../lib/date";
 import { extractError } from "../../lib/extractError";
 import { toast } from "../../lib/feedback/toast";
 import { formatQty } from "../../lib/format/qty";
@@ -45,10 +47,13 @@ import {
   invalidateVendorViews,
 } from "../../lib/query/invalidateList";
 import { routes } from "../../lib/routes";
-import { useSecurity } from "../../lib/security/state";
+import { takeUiLease, useSecurity } from "../../lib/security/state";
+import { InterruptedWriteNotice } from "../../lib/security/appLock";
+import type { InwardEditorDialog } from "../../lib/security/idleCheckpoint";
+import { hasRejectedMoneyEdit } from "../../lib/moneyEdit";
 import { isModalOpen, useShortcut } from "../../lib/shortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
-import { getPref, setPref } from "../../lib/storage";
+import { setPref } from "../../lib/storage";
 import { isAppError } from "../../lib/types";
 import { InwardDialogs, useInwardDialogs } from "./InwardDialogs";
 import { baseQty, lineTotalPaise, mrpChanged, toInwardLines, useInwardDraft } from "./useInwardDraft";
@@ -66,6 +71,7 @@ function focusFirst(selector: string): boolean {
 }
 
 export default function InwardPage() {
+  const precisionOf = useUnitPrecision();
   const queryClient = useQueryClient();
   const isOwner = useSecurity((s) => s.session.user?.role === "owner");
   const vendorsQ = useQuery({ queryKey: ["vendors"], queryFn: () => listVendors() });
@@ -77,19 +83,50 @@ export default function InwardPage() {
     queryFn: outstandingReport,
   });
 
-  const draft = useInwardDraft({ purchaseUnits: unitsQ.data ?? NO_UNITS, isOwner });
+  const captureDialog = useRef<(() => InwardEditorDialog | null) | null>(null);
+  const draft = useInwardDraft({
+    purchaseUnits: unitsQ.data ?? NO_UNITS, isOwner, captureDialog: () => captureDialog.current?.() ?? null,
+  });
   const { entry, lines } = draft;
+  const retainedItemIds = [...new Set(draft.memory ? [...draft.memory.lines, draft.memory.entry].map((line) => line.item_id).filter(Boolean) : [])];
+  const retainedItems = useQueries({
+    queries: retainedItemIds.map((id) => ({ queryKey: ["idle-resumed-item", id], queryFn: () => getItem(id) })),
+  });
+  const referencedItems = retainedItems.filter((_, i) =>
+    entry.item_id === retainedItemIds[i] || lines.some((line) => line.item_id === retainedItemIds[i]),
+  );
+  const unavailableItems = referencedItems.filter((record) => record.isError || record.data === null || record.data?.is_active === false);
+  const pendingItems = referencedItems.some((record) => record.isPending);
   const editing = draft.editingIndex != null;
-  const dialogs = useInwardDialogs();
+  const dialogs = useInwardDialogs(draft.memory?.dialog);
 
   const [vendorQuery, setVendorQuery] = useState("");
-  const [locationId, setLocationId] = useState(() => getPref<number | null>("inward:lastLocation", null));
+  const { locationId, setLocationId } = draft;
   const [busy, setBusy] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [duplicate, setDuplicate] = useState<{ message: string; print: boolean } | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [showExitModal, setShowExitModal] = useState(false);
   const [lineFocus, setLineFocus] = useState(0);
+  const [today, setToday] = useState(todayLocalYyyymmdd);
+
+  useEffect(() => {
+    let rollover: number;
+    function refreshToday() {
+      window.clearTimeout(rollover);
+      const now = new Date();
+      setToday(localYyyymmdd(now));
+      const midnight = new Date(now);
+      midnight.setHours(24, 0, 0, 0);
+      rollover = window.setTimeout(refreshToday, midnight.getTime() - now.getTime());
+    }
+    refreshToday();
+    window.addEventListener("focus", refreshToday);
+    return () => {
+      window.clearTimeout(rollover);
+      window.removeEventListener("focus", refreshToday);
+    };
+  }, []);
 
   const vendors = vendorsQ.data ?? [];
   const vendor = typeof draft.vendorId === "number" ? vendors.find((v) => v.id === draft.vendorId) : undefined;
@@ -114,7 +151,8 @@ export default function InwardPage() {
   }, [vendorsQ.isPending, vendorsQ.data, vendorQuery]);
 
   const locations = locationsQ.data ?? [];
-  const location = locations.find((l) => l.id === locationId) ?? locations[0];
+  const location = locations.find((l) => l.id === locationId) ?? (draft.memory && locationId !== null ? undefined : locations[0]);
+  const canSaveDraft = !draft.write.blocked && entry.item_id === 0 && !draft.raw.pending;
 
   const failedLoads = [
     { q: vendorsQ, what: "vendors" },
@@ -123,7 +161,10 @@ export default function InwardPage() {
   ].filter((f) => f.q.isError);
 
   const blockReason =
-    lines.length === 0 ? "Add at least one item"
+    draft.write.blocked ? "Check the inward records first"
+    : unavailableItems.length ? "Review items that could not be verified before saving"
+    : pendingItems ? "Checking resumed items…"
+    : lines.length === 0 ? "Add at least one item"
     : entry.item_id > 0 ? "Add or cancel the line in the pad"
     : !vendorPicked ? "Pick a vendor, or No vendor"
     : !location ? "Pick a location"
@@ -139,18 +180,19 @@ export default function InwardPage() {
   // Save/discard cores shared by the page exit dialog and the app-wide nav guard.
   // Write now: leaving unmounts autosave and cancels its pending 2 s save.
   async function persistInwardDraft() {
+    const live = takeUiLease();
     await draft.saveDraftNow();
-    draft.resetDirty();
+    if (live()) draft.resetDirty();
   }
 
   async function discardInwardDraft() {
     draft.resetDirty();
-    await draft.resetDraft();
+    if (!draft.write.blocked) await draft.resetDraft();
   }
 
   // ponytail: no dep array — the guard always needs the latest lines closure.
   useEffect(() => {
-    setNavGuardActions({ saveDraft: persistInwardDraft, discard: discardInwardDraft });
+    setNavGuardActions({ saveDraft: canSaveDraft ? persistInwardDraft : undefined, discard: discardInwardDraft });
     return () => setNavGuardActions(null);
   });
 
@@ -185,17 +227,20 @@ export default function InwardPage() {
 
   async function submit(print: boolean, allowDuplicate = false) {
     if (busy || blockReason || !location) return;
+    const write = draft.write.begin();
+    if (!write) return;
     setBusy(true);
     setSaveError(null);
     try {
       const res = await createInward({
         vendor_id: draft.vendorId ?? null,
-        date: draft.billDate,
+        date: isOwner ? draft.billDate : null,
         bill_number: draft.billNumber.trim() || null,
         notes: draft.notes.trim() || null,
         allow_duplicate_bill: allowDuplicate,
         lines: toInwardLines(lines, location.id),
       });
+      if (!write.live()) return;
       setPref("inward:lastVendor", draft.vendorId ?? null);
       setPref("inward:lastLocation", location.id);
       draft.resetDirty();
@@ -207,15 +252,18 @@ export default function InwardPage() {
       const href = routes.inwardEntry(res.id);
       toast.success({ message: `Inward ${res.purchase_number} saved`, href });
       if (print) {
-        await seedLabels(lines.map((l) => ({ item_id: l.item_id, qty: baseQty(l) })), `Inward ${res.purchase_number}`);
+        await seedLabels(lines.map((l) => ({ item_id: l.item_id, qty: baseQty(l) })), `Inward ${res.purchase_number}`, write.live);
       }
+      if (!write.live()) return;
       // Labels open #/barcodes; otherwise (or if nothing could be labelled) the new inward.
       if (window.location.hash === routes.newInward) setHash(href);
     } catch (e) {
+      if (!write.live()) return;
       if (isAppError(e) && e.existing_id != null) setDuplicate({ message: extractError(e), print });
       else setSaveError(extractError(e));
     } finally {
-      setBusy(false);
+      write.finish();
+      if (write.live()) setBusy(false);
     }
   }
 
@@ -225,6 +273,7 @@ export default function InwardPage() {
     e.preventDefault();
     e.stopPropagation();
     draft.cancelEdit();
+    draft.raw.clear();
     focusFirst(SCAN);
   }
 
@@ -236,7 +285,7 @@ export default function InwardPage() {
     if (e.key === "ArrowDown") focusRow(idx + 1);
     else if (e.key === "ArrowUp") focusRow(idx - 1);
     else if (e.key === "Enter") {
-      flushSync(() => draft.startEdit(idx));
+      flushSync(() => { draft.raw.clear(); draft.startEdit(idx); });
       focusFirst("#inward-qty");
     } else if (e.key === "Delete") {
       flushSync(() => draft.removeLine(lines[idx].row_id));
@@ -255,6 +304,12 @@ export default function InwardPage() {
       <PageHeader back={{ label: "Inward", href: exitHref, onBack: requestExit }} title="New inward" accent="green" />
 
       <div className="space-y-4 p-4">
+        {unavailableItems.length > 0 && (
+          <Alert variant="warning">
+            Some resumed items are unavailable. Remove missing lines or{" "}
+            <Button type="button" variant="ghost" onClick={() => unavailableItems.forEach((item) => void item.refetch())}>Retry</Button>
+          </Alert>
+        )}
         {failedLoads.length > 0 ? (
           <Alert variant="warning">
             Couldn't load {failedLoads.map((f) => f.what).join(", ")}.{" "}
@@ -342,8 +397,12 @@ export default function InwardPage() {
               autoComplete="off"
             />
           </Field>
-          <Field label="Bill date">
-            <DatePicker value={draft.billDate} onChange={draft.setBillDate} maxDate={todayLocalYyyymmdd()} />
+          <Field label="Bill date" htmlFor={isOwner ? undefined : "inward-bill-date"}>
+            {isOwner ? (
+              <DatePicker value={draft.billDate} onChange={draft.setBillDate} maxDate={today} />
+            ) : (
+              <input id="inward-bill-date" className="input h-10 w-full px-3" value={today} readOnly />
+            )}
           </Field>
           <Field label="Location" htmlFor="inward-location">
             <Select
@@ -380,7 +439,10 @@ export default function InwardPage() {
             <div className="min-w-0 flex-1">
               <ItemSearchInput
                 onPick={(hit) => {
-                  if (!("kind" in hit)) void draft.selectItem(hit);
+                  if (!("kind" in hit)) {
+                    draft.raw.clear();
+                    void draft.selectItem(hit);
+                  }
                 }}
                 allowOutOfStock
                 acceptFormula={false}
@@ -400,7 +462,7 @@ export default function InwardPage() {
               data-testid="inward-entry"
               onSubmit={(e) => {
                 e.preventDefault();
-                draft.commitEntry();
+                if (!pendingItems && !unavailableItems.length && !hasRejectedMoneyEdit(e.currentTarget)) draft.commitEntry();
               }}
               onKeyDown={onPadKeyDown}
               className="space-y-3 rounded-lg border border-border bg-muted/30 p-3"
@@ -410,7 +472,7 @@ export default function InwardPage() {
                 {entry.sku_code ? <span className="text-muted-foreground">· {entry.sku_code}</span> : null}
                 <Badge variant="muted">{unit}</Badge>
                 {editing ? <Badge variant="info">Editing</Badge> : null}
-                <button type="button" className="ml-auto text-xs underline" onClick={draft.cancelEdit}>
+                <button type="button" className="ml-auto text-xs underline" onClick={() => { draft.raw.clear(); draft.cancelEdit(); }}>
                   {editing ? "Cancel edit" : "Cancel"}
                 </button>
               </div>
@@ -435,8 +497,8 @@ export default function InwardPage() {
                     type="number"
                     autoFocus
                     min={0}
-                    step={isDecimalUnit(unit) ? 0.001 : 1}
-                    inputMode={isDecimalUnit(unit) ? "decimal" : "numeric"}
+                    step={isDecimalUnit(unit, precisionOf) ? 0.001 : 1}
+                    inputMode={isDecimalUnit(unit, precisionOf) ? "decimal" : "numeric"}
                     className="input h-9 w-full px-3"
                     value={entry.qty}
                     onChange={(e) => draft.setEntryQty(Number(e.target.value))}
@@ -451,17 +513,19 @@ export default function InwardPage() {
                     id="inward-per-pkg"
                     type="number"
                     min={1}
-                    step={isDecimalUnit(unit) ? 0.001 : 1}
+                    step={isDecimalUnit(unit, precisionOf) ? 0.001 : 1}
                     className="input h-9 w-full px-3"
                     value={entry.qty_per_purchase_unit}
                     onChange={(e) => draft.setEntryQtyPerPkg(Number(e.target.value))}
                   />
                 </Field>
                 <Field label={`Cost / ${unit}`}>
-                  <MoneyInput value={entry.cost_price} onChange={draft.setEntryCost} />
+                  <MoneyInput ariaLabel={`Cost per ${unit}`} raw={draft.raw.slot("cost")} value={entry.cost_price} onChange={draft.setEntryCost} />
                 </Field>
                 <Field label={`MRP / ${unit}`} hint={isOwner ? undefined : "Only the owner can change MRP"}>
                   <MoneyInput
+                    ariaLabel={`MRP per ${unit}`}
+                    raw={draft.raw.slot("retail")}
                     value={entry.retail_price}
                     onChange={draft.setEntryRetail}
                     required={isOwner}
@@ -487,16 +551,17 @@ export default function InwardPage() {
           {n === 0 ? (
             <EmptyState icon={PackagePlus} title="No items yet — scan or search an item" />
           ) : (
+            <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="text-left text-xs text-muted-foreground">
                 <tr>
-                  <th className="py-2 font-medium">Item</th>
-                  <th className="py-2 font-medium">Package</th>
-                  <th className="py-2 text-right font-medium">Qty</th>
-                  <th className="py-2 text-right font-medium">Cost / unit</th>
-                  <th className="py-2 text-right font-medium">Amount</th>
-                  <th className="py-2 text-right font-medium">MRP</th>
-                  <th className="py-2" aria-label="Remove" />
+                  <th className="py-2 pr-3 font-medium">Item</th>
+                  <th className="py-2 pr-3 font-medium">Package</th>
+                  <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Qty</th>
+                  <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Cost / unit</th>
+                  <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Amount</th>
+                  <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">MRP</th>
+                  <th className="py-2 pr-3" aria-label="Remove" />
                 </tr>
               </thead>
               <tbody>
@@ -507,7 +572,7 @@ export default function InwardPage() {
                     tabIndex={idx === Math.min(lineFocus, n - 1) ? 0 : -1}
                     onFocus={() => setLineFocus(idx)}
                     onKeyDown={(e) => onLineKeyDown(e, idx)}
-                    onClick={() => draft.startEdit(idx)}
+                    onClick={() => { draft.raw.clear(); draft.startEdit(idx); }}
                     title="Click or Enter to edit, Delete to remove"
                     className={cn(
                       "cursor-pointer border-t border-border hover:bg-muted/50",
@@ -515,16 +580,16 @@ export default function InwardPage() {
                       draft.editingIndex === idx && "bg-muted",
                     )}
                   >
-                    <td className="py-2">
+                    <td className="py-2 pr-3">
                       <span className="font-medium text-foreground">{l.item_name}</span>
                       {l.sku_code ? <span className="text-muted-foreground"> · {l.sku_code}</span> : null}
                       {draft.highlightedRowId === l.row_id ? <Badge variant="success" className="ml-2">Added</Badge> : null}
                       {mrpChanged(l) ? <Badge variant="warning" className="ml-2">MRP updated</Badge> : null}
                     </td>
-                    <td className="py-2">
+                    <td className="py-2 pr-3">
                       <Badge variant="muted">{draft.pkgLabelForLine(l)}</Badge>
                     </td>
-                    <td className="py-2 text-right tabular-nums">
+                    <td className="py-2 pr-3 text-right whitespace-nowrap tabular-nums">
                       {formatQty(baseQty(l), l.unit_type)}
                       {l.qty_per_purchase_unit !== 1 ? (
                         <span className="block text-xs text-muted-foreground">
@@ -532,10 +597,10 @@ export default function InwardPage() {
                         </span>
                       ) : null}
                     </td>
-                    <td className="py-2 text-right"><MoneyStatic paise={l.cost_price} /></td>
-                    <td className="py-2 text-right"><MoneyStatic paise={lineTotalPaise(l)} /></td>
-                    <td className="py-2 text-right"><MoneyStatic paise={l.retail_price} /></td>
-                    <td className="py-2 text-right">
+                    <td className="py-2 pr-3 text-right whitespace-nowrap"><MoneyStatic paise={l.cost_price} /></td>
+                    <td className="py-2 pr-3 text-right whitespace-nowrap"><MoneyStatic paise={lineTotalPaise(l)} /></td>
+                    <td className="py-2 pr-3 text-right whitespace-nowrap"><MoneyStatic paise={l.retail_price} /></td>
+                    <td className="py-2 pr-3 text-right whitespace-nowrap">
                       <Button
                         variant="ghost"
                         size="sm"
@@ -552,6 +617,7 @@ export default function InwardPage() {
                 ))}
               </tbody>
             </table>
+            </div>
           )}
         </Card>
       </div>
@@ -562,6 +628,7 @@ export default function InwardPage() {
             {saveError}
           </Alert>
         ) : null}
+        {draft.write.blocked && <InterruptedWriteNotice />}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
           <span className="text-muted-foreground">
             {n} line{n === 1 ? "" : "s"}
@@ -604,6 +671,8 @@ export default function InwardPage() {
 
       <InwardDialogs
         open={dialogs.open}
+        restored={dialogs.restored}
+        captureDialog={captureDialog}
         onClose={() => dialogs.setOpen(null)}
         vendorName={vendorQuery.trim()}
         onVendorCreated={(v) => {
@@ -623,6 +692,7 @@ export default function InwardPage() {
         onConfirm={() => {
           setConfirmClear(false);
           draft.clearLines();
+          draft.raw.clear();
           setSaveError(null);
           focusFirst(SCAN);
         }}
@@ -644,13 +714,15 @@ export default function InwardPage() {
 
       <UnsavedChangesModal
         open={showExitModal}
-        onSaveDraft={() => {
+        onSaveDraft={canSaveDraft ? () => {
           setShowExitModal(false);
-          void persistInwardDraft().then(leave, (e: unknown) => toast.error(extractError(e)));
-        }}
+          const live = takeUiLease();
+          void persistInwardDraft().then(() => { if (live()) leave(); }, (e: unknown) => { if (live()) toast.error(extractError(e)); });
+        } : undefined}
         onDiscard={() => {
           setShowExitModal(false);
-          void discardInwardDraft().then(leave);
+          const live = takeUiLease();
+          void discardInwardDraft().then(() => { if (live()) leave(); });
         }}
         onCancel={() => setShowExitModal(false)}
       />

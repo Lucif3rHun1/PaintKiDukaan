@@ -8,6 +8,8 @@ import { ipc } from "../shell/lib/ipc";
 import { printLabelBatch, THERMAL_SIZES, type BatchLabel, type ThermalSize } from "../pos/print";
 import { extractError } from "../lib/extractError";
 import { toast } from "../lib/feedback/toast";
+import type { LabelOperation } from "../lib/security/idleCheckpoint";
+import { useIdleWrite } from "../lib/security/useIdleCheckpoint";
 import { useLabelBatch, type HistoryRow } from "./seed";
 import { buildTsplJobs, expandBatch, groupForRecord, plural } from "./labelJobs";
 import { configFromSelect, formatFromSelect, type PrinterType } from "./usePrintConfig";
@@ -25,7 +27,8 @@ export interface BatchPrintSettings {
 
 export function usePrintBatch(settings: BatchPrintSettings) {
   const [busy, setBusy] = useState(false);
-  const busyRef = useRef(false);
+  const write = useIdleWrite();
+  const operation = useRef<LabelOperation | null>(null);
   const [printError, setPrintError] = useState<string | null>(null);
   const history = useQuery({
     queryKey: ["label-prints", "recent"],
@@ -33,32 +36,37 @@ export function usePrintBatch(settings: BatchPrintSettings) {
   });
 
   /** Send the rows one at a time; the ones not sent become `unsaved`, so a retry never duplicates one. */
-  async function saveHistory(rows: readonly HistoryRow[]): Promise<boolean> {
+  async function saveHistory(rows: readonly HistoryRow[], live: () => boolean): Promise<boolean> {
     let sent = 0;
     try {
       for (const row of rows) {
+        if (!live()) return false;
         await recordLabelPrint(row);
         sent++;
       }
       return true;
     } catch (e) {
-      console.warn("[labels] print history not saved:", e);
+      if (live()) console.warn("[labels] print history not saved:", e);
       return false;
     } finally {
-      useLabelBatch.getState().setUnsaved(rows.slice(sent));
-      void history.refetch();
+      if (live()) {
+        useLabelBatch.getState().setUnsaved(rows.slice(sent));
+        void history.refetch();
+      }
     }
   }
 
   /** The printer (or the PDF) took the job. Mark the batch printed before anything can fail, then
    *  record it once: a reprint is not a new print, and a failed history write never re-arms a full print. */
-  async function accepted(message: string, variant: "success" | "info" = "success") {
+  async function accepted(live: () => boolean, message: string, variant: "success" | "info" = "success") {
+    if (!live()) return;
     toast[variant](message);
     const s = useLabelBatch.getState();
     if (s.printed) return;
     const { printer, sizeChoice, labelsPerRow, tsplConfig } = settings;
     const format = formatFromSelect(printer, sizeChoice);
     s.markPrinted();
+    operation.current = "history";
     await saveHistory([...s.unsaved, ...groupForRecord(s.groups).map(({ itemId, label, qty }) => ({
       itemId,
       barcode: label.barcode ?? "",
@@ -70,34 +78,37 @@ export function usePrintBatch(settings: BatchPrintSettings) {
       printer,
       labelSize: sizeChoice,
       labelsPerRow,
-    }))]);
+    }))], live);
   }
 
-  async function run(job: (labels: BatchLabel[]) => Promise<void>) {
-    const { groups } = useLabelBatch.getState();
-    if (groups.length === 0 || busyRef.current) return;
-    busyRef.current = true;
+  async function run(kind: LabelOperation, job: (labels: BatchLabel[], live: () => boolean) => Promise<void>) {
+    const { groups, blockedOperation, unsaved } = useLabelBatch.getState();
+    if (blockedOperation || (kind === "history" ? unsaved.length === 0 : groups.length === 0)) return;
+    const attempt = write.begin();
+    if (!attempt) return;
+    operation.current = kind;
     setBusy(true);
     setPrintError(null);
     try {
-      await job(expandBatch(groups));
+      await job(kind === "history" ? [] : expandBatch(groups), attempt.live);
     } catch (e) {
-      setPrintError(`Failed: ${extractError(e)}`);
+      if (attempt.live()) setPrintError(`Failed: ${extractError(e)}`);
     } finally {
-      busyRef.current = false;
-      setBusy(false);
+      operation.current = null;
+      attempt.finish();
+      if (attempt.live()) setBusy(false);
     }
   }
 
-  const downloadPdf = (labels: BatchLabel[]) =>
-    printLabelBatch(labels, configFromSelect(settings.printer, settings.sizeChoice, settings.labelsPerRow));
+  const downloadPdf = (labels: BatchLabel[], live: () => boolean) =>
+    printLabelBatch(labels, configFromSelect(settings.printer, settings.sizeChoice, settings.labelsPerRow), live);
 
-  const handleDownload = () => run(async (labels) => {
-    await downloadPdf(labels);
-    await accepted(`Downloaded PDF with ${labels.length} label${plural(labels.length)}.`);
+  const handleDownload = () => run("download", async (labels, live) => {
+    await downloadPdf(labels, live);
+    await accepted(live, `Downloaded PDF with ${labels.length} label${plural(labels.length)}.`);
   });
 
-  const handlePrint = () => run(async (labels) => {
+  const handlePrint = () => run("print", async (labels, live) => {
     const { sizeChoice, cols, tsplConfig, defaultPrinterName } = settings;
     const isTauriApp = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -115,21 +126,26 @@ export function usePrintBatch(settings: BatchPrintSettings) {
       }
       if (jobs) {
         try {
-          for (const bytes of jobs) await ipc.printRaw(defaultPrinterName, bytes);
+          for (const bytes of jobs) {
+            if (!live()) return;
+            await ipc.printRaw(defaultPrinterName, bytes);
+          }
         } catch (rawErr) {
           // Name the real cause and stop: labels may already be on the roll, so
           // quietly reprinting the batch as a PDF would double-label items.
-          setPrintError(`Print failed on ${defaultPrinterName}: ${extractError(rawErr)}`);
+          if (live()) setPrintError(`Print failed on ${defaultPrinterName}: ${extractError(rawErr)}`);
           return;
         }
-        await accepted(`Sent ${labels.length} label${plural(labels.length)} to ${defaultPrinterName}.`);
+        await accepted(live, `Sent ${labels.length} label${plural(labels.length)} to ${defaultPrinterName}.`);
         return;
       }
     }
 
     // PDF — no default label printer, or not running in the desktop app.
-    await downloadPdf(labels);
+    operation.current = "download";
+    await downloadPdf(labels, live);
     await accepted(
+      live,
       defaultPrinterName
         ? "Direct thermal print unavailable on this platform — PDF downloaded instead."
         : "No default label printer configured — PDF downloaded.",
@@ -137,15 +153,12 @@ export function usePrintBatch(settings: BatchPrintSettings) {
     );
   });
 
-  async function retrySave() {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setBusy(true);
-    if (await saveHistory(useLabelBatch.getState().unsaved)) toast.success("Print history saved.");
+  const retrySave = () => run("history", async (_, live) => {
+    const saved = await saveHistory(useLabelBatch.getState().unsaved, live);
+    if (!live()) return;
+    if (saved) toast.success("Print history saved.");
     else toast.error("Print history still not saved.");
-    busyRef.current = false;
-    setBusy(false);
-  }
+  });
 
-  return { busy, printError, clearPrintError: () => setPrintError(null), history, handlePrint, handleDownload, retrySave };
+  return { busy, operation, printError, clearPrintError: () => setPrintError(null), history, handlePrint, handleDownload, retrySave };
 }

@@ -20,6 +20,8 @@ export interface MoneyInputProps {
   autoFocus?: boolean;
   /** Shown instead of 0.00 while not focused, e.g. "-" for an optional discount. */
   zeroLabel?: string;
+  raw?: { value: string | undefined; onChange: (value: string | undefined) => void };
+  ariaLabel?: string;
 }
 
 function formatEditableValue(paise: number): string {
@@ -41,11 +43,14 @@ export function MoneyInput({
   tone = "light",
   autoFocus,
   zeroLabel,
+  raw,
+  ariaLabel,
 }: MoneyInputProps) {
   const errorId = useId();
   const [focused, setFocused] = useState(false);
   const [invalid, setInvalid] = useState(false);
   const [display, setDisplay] = useState(() => idleValue(value, zeroLabel));
+  const showPending = raw?.value !== undefined && !focused && !invalid;
 
   useEffect(() => {
     // Never overwrite text the user has been told is invalid — that is what
@@ -54,24 +59,26 @@ export function MoneyInput({
   }, [focused, invalid, value, zeroLabel]);
 
   function commitValue() {
-    const raw = display.trim();
-    if (raw === "") {
+    const text = (raw?.value ?? display).trim();
+    if (text === "") {
       if (required) {
         setInvalid(true);
         return;
       }
       setInvalid(false);
+      raw?.onChange(undefined);
       onChange(0);
       setDisplay(zeroLabel != null ? "" : "0.00");
       return;
     }
 
-    const nextPaise = tryParseRupeesToPaise(raw);
+    const nextPaise = tryParseRupeesToPaise(text);
     if (nextPaise === null || (min != null && nextPaise < min)) {
       setInvalid(true);
       return;
     }
     setInvalid(false);
+    raw?.onChange(undefined);
     onChange(nextPaise);
     setDisplay(formatEditableValue(nextPaise));
   }
@@ -90,9 +97,10 @@ export function MoneyInput({
         <input
           type="text"
           inputMode="decimal"
-          value={display}
+          value={raw?.value ?? display}
           onChange={(event) => {
             setDisplay(event.target.value);
+            raw?.onChange(event.target.value);
             if (invalid) setInvalid(false);
           }}
           onFocus={() => {
@@ -112,8 +120,10 @@ export function MoneyInput({
           autoFocus={autoFocus}
           placeholder={zeroLabel}
           data-autofocus={autoFocus || undefined}
+          data-money-pending={raw?.value !== undefined || undefined}
+          aria-label={ariaLabel}
           aria-invalid={invalid || undefined}
-          aria-describedby={invalid ? errorId : undefined}
+          aria-describedby={invalid || showPending ? errorId : undefined}
           className={cn(
             "min-h-10 w-full rounded border px-2 py-1.5 text-right text-sm tabular-nums outline-none transition-colors disabled:cursor-not-allowed",
             invalid && "border-destructive text-destructive focus:border-destructive focus:ring-destructive/20",
@@ -129,6 +139,11 @@ export function MoneyInput({
       {invalid && (
         <p id={errorId} role="alert" className="mt-1 text-right text-xs text-destructive">
           Enter a valid amount
+        </p>
+      )}
+      {showPending && (
+        <p id={errorId} className="mt-1 text-right text-xs text-muted-foreground">
+          Focus and leave this amount to apply it.
         </p>
       )}
     </div>

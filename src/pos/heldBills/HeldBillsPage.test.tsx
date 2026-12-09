@@ -45,12 +45,13 @@ describe("HeldBillsPage", () => {
   });
 
   it("Delete asks first, then removes the held bill", async () => {
-    api.deleteHeldBill.mockResolvedValue(undefined);
+    api.deleteHeldBill.mockImplementation(async () => { api.listHeldBills.mockResolvedValue([]); });
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Delete HB-5" }));
     expect(api.deleteHeldBill).not.toHaveBeenCalled();
     fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
     await waitFor(() => expect(api.deleteHeldBill).toHaveBeenCalledWith(5));
+    expect(await screen.findByText("No held bills")).toBeInTheDocument();
   });
 
   it("shows an empty state when nothing is held", async () => {

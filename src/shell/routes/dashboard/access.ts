@@ -30,10 +30,6 @@ export function roleCanReadBusiness(role: Role): boolean {
 }
 
 export function roleCanReadInventoryAnalytics(role: Role): boolean {
-  return role !== "stocker";
-}
-
-export function roleCanReadInventoryTurnover(role: Role): boolean {
   return role === "owner";
 }
 

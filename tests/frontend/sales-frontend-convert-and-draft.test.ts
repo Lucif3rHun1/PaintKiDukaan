@@ -2,7 +2,17 @@
 // write behind "Save as Draft". The tender rules mirror Rust
 // `convert_quotation` / `validate_paid`. All amounts are paise.
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { renderHook, act, waitFor } from "@testing-library/react";
+import { renderHook as renderHookBare, act, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createElement, type ReactNode } from "react";
+
+// useSaleDraft reads sale-unit precision through React Query.
+const renderHook = <T>(cb: () => T) => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const wrapper = ({ children }: { children: ReactNode }) =>
+    createElement(QueryClientProvider, { client }, children);
+  return renderHookBare(cb, { wrapper });
+};
 
 // Mock at the IPC boundary, not component level.
 vi.mock("../../src/pos/api", () => ({
@@ -13,6 +23,9 @@ vi.mock("../../src/pos/api", () => ({
 }));
 vi.mock("../../src/domain/ipc", () => ({
   getCustomer: vi.fn().mockResolvedValue(null),
+}));
+vi.mock("../../src/domain/units/api", () => ({
+  listSaleUnits: vi.fn().mockResolvedValue([]),
 }));
 vi.mock("../../src/lib/feedback/toast", () => ({
   toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn(), info: vi.fn() },

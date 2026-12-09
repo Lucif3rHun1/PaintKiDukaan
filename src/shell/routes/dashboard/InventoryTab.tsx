@@ -23,7 +23,7 @@ import { formatQty, formatQtyNumber } from "../../../lib/format/qty";
 import { useMediaQuery } from "../../../lib/hooks/useMediaQuery";
 import { routes } from "../../../lib/routes";
 import { useSecurity } from "../../../lib/security/state";
-import { roleCanReadInventoryAnalytics, roleCanReadInventoryTurnover } from "./access";
+import { roleCanReadInventoryAnalytics } from "./access";
 
 /** listItems' row cap (items.rs). */
 const LIST_ITEMS_LIMIT = 500;
@@ -76,47 +76,14 @@ function ReorderCard({
 
 export function InventoryTab() {
   const role = useSecurity((s) => s.session.user?.role ?? "stocker");
-  const canReadAnalytics = roleCanReadInventoryAnalytics(role);
-  const canReadTurnover = roleCanReadInventoryTurnover(role);
-  const [byGroupMode, setByGroupMode] = useState<"value" | "qty">("value");
-  const [showAllGroups, setShowAllGroups] = useState(false);
-  const [period, setPeriod] = useState(() => ({ from: shiftDaysLocal(6), to: todayLocalYyyymmdd() }));
-  const { from, to } = resolvePeriod(period);
-  const label = periodLabel(period);
-  const analytics = { ...DASH_QUERY_OPTS, enabled: canReadAnalytics };
-
   const brands = useQuery({ queryKey: ["brands"], queryFn: listBrands });
   const reorder = useQuery({
     queryKey: ["dashboard", "reorder"],
     queryFn: async () => sortReorder(await listItems({ low_stock_only: true })),
     ...DASH_QUERY_OPTS,
   });
-  const stockHealth = useQuery({ queryKey: ["dashboard", "stockHealth"], queryFn: () => stockHealthSummary(), ...analytics });
-  const agingQuery = useQuery({ queryKey: ["dashboard", "inventoryAging"], queryFn: () => inventoryAging(), ...analytics });
-  const turnoverQuery = useQuery({
-    queryKey: ["dashboard", "inventoryTurnover"],
-    queryFn: () => inventoryTurnover(),
-    ...DASH_QUERY_OPTS,
-    enabled: canReadTurnover,
-  });
-  // Keys carry the resolved range, shared with the Business tab's entries.
-  const periodSales = useQuery({ queryKey: ["dashboard", "dailySales", from, to], queryFn: () => dailySales(from, to), ...analytics });
-  const deadStockQuery = useQuery({ queryKey: ["dashboard", "deadStock", 60], queryFn: () => deadStock(60), ...analytics });
-  const topSold = useQuery({ queryKey: ["dashboard", "topItemsSold", from, to], queryFn: () => topItemsSold(from, to, 5), ...analytics });
-  const topPurchased = useQuery({
-    queryKey: ["dashboard", "topItemsPurchased", from, to],
-    queryFn: () => topItemsPurchased(from, to, 5),
-    ...analytics,
-  });
-  // Only the brand/category rollup: `stockReport` also carries one row per
-  // (item, location) with no LIMIT, far too much to parse twice a minute.
-  const stockGroupsQuery = useQuery({ queryKey: ["dashboard", "stockGroups"], queryFn: () => stockGroupSummary(), ...analytics });
 
-  const isMobile = useMediaQuery("(max-width: 767px)");
-  const [showAll, setShowAll] = useState(false);
-  const condensed = isMobile && !showAll;
-
-  if (!canReadAnalytics) {
+  if (!roleCanReadInventoryAnalytics(role)) {
     return (
       <section aria-labelledby="inventory-attention-title" className="min-w-0 space-y-3">
         <div className="rounded-lg bg-surface-panel px-3 py-2 ring-1 ring-foreground/10">
@@ -136,6 +103,40 @@ export function InventoryTab() {
       </section>
     );
   }
+
+  return <InventoryAnalytics reorder={reorder} brands={brands.data ?? []} />;
+}
+
+function InventoryAnalytics({ reorder, brands }: { reorder: UseQueryResult<Item[]>; brands: Brand[] }) {
+  const [byGroupMode, setByGroupMode] = useState<"value" | "qty">("value");
+  const [showAllGroups, setShowAllGroups] = useState(false);
+  const [period, setPeriod] = useState(() => ({ from: shiftDaysLocal(6), to: todayLocalYyyymmdd() }));
+  const { from, to } = resolvePeriod(period);
+  const label = periodLabel(period);
+
+  const stockHealth = useQuery({ queryKey: ["dashboard", "stockHealth"], queryFn: () => stockHealthSummary(), ...DASH_QUERY_OPTS });
+  const agingQuery = useQuery({ queryKey: ["dashboard", "inventoryAging"], queryFn: () => inventoryAging(), ...DASH_QUERY_OPTS });
+  const turnoverQuery = useQuery({
+    queryKey: ["dashboard", "inventoryTurnover"],
+    queryFn: () => inventoryTurnover(),
+    ...DASH_QUERY_OPTS,
+  });
+  // Keys carry the resolved range, shared with the Business tab's entries.
+  const periodSales = useQuery({ queryKey: ["dashboard", "dailySales", from, to], queryFn: () => dailySales(from, to), ...DASH_QUERY_OPTS });
+  const deadStockQuery = useQuery({ queryKey: ["dashboard", "deadStock", 60], queryFn: () => deadStock(60), ...DASH_QUERY_OPTS });
+  const topSold = useQuery({ queryKey: ["dashboard", "topItemsSold", from, to], queryFn: () => topItemsSold(from, to, 5), ...DASH_QUERY_OPTS });
+  const topPurchased = useQuery({
+    queryKey: ["dashboard", "topItemsPurchased", from, to],
+    queryFn: () => topItemsPurchased(from, to, 5),
+    ...DASH_QUERY_OPTS,
+  });
+  // Only the brand/category rollup: `stockReport` also carries one row per
+  // (item, location) with no LIMIT, far too much to parse twice a minute.
+  const stockGroupsQuery = useQuery({ queryKey: ["dashboard", "stockGroups"], queryFn: () => stockGroupSummary(), ...DASH_QUERY_OPTS });
+
+  const isMobile = useMediaQuery("(max-width: 767px)");
+  const [showAll, setShowAll] = useState(false);
+  const condensed = isMobile && !showAll;
 
   const health = stockHealth.data;
   const attention = health ? health.low_count + health.zero_count + health.negative_count : 0;
@@ -187,23 +188,21 @@ export function InventoryTab() {
         </div>
       ) : undefined,
     },
-    ...(canReadTurnover
-      ? [{
-          id: "inventory-turnover",
-          label: `Turnover · ${label}`,
-          icon: TrendingUp,
-          tone: "primary" as const,
-          ...regionState(turnoverQuery, periodSales),
-          value: turnoverQuery.data && periodSales.data ? (
-            <span className="font-semibold tabular-nums">
-              {turnoverQuery.data.stock_value_paise > 0
-                ? `${(periodSales.data.grand_total / turnoverQuery.data.stock_value_paise).toFixed(1)}×`
-                : "—"}
-            </span>
-          ) : null,
-          footer: <p className="text-xs text-muted-foreground">Period sales ÷ stock at cost</p>,
-        }]
-      : []),
+    {
+      id: "inventory-turnover",
+      label: `Turnover · ${label}`,
+      icon: TrendingUp,
+      tone: "primary",
+      ...regionState(turnoverQuery, periodSales),
+      value: turnoverQuery.data && periodSales.data ? (
+        <span className="font-semibold tabular-nums">
+          {turnoverQuery.data.stock_value_paise > 0
+            ? `${(periodSales.data.grand_total / turnoverQuery.data.stock_value_paise).toFixed(1)}×`
+            : "—"}
+        </span>
+      ) : null,
+      footer: <p className="text-xs text-muted-foreground">Period sales ÷ stock at cost</p>,
+    },
   ];
 
   return (
@@ -214,7 +213,7 @@ export function InventoryTab() {
 
       <TopMetricsRow
         label="Stock metrics"
-        gridClassName={`grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 ${canReadTurnover ? "lg:grid-cols-4" : "lg:grid-cols-3"}`}
+        gridClassName="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4"
         metrics={metrics}
       />
 
@@ -229,7 +228,7 @@ export function InventoryTab() {
       <section className={`grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-3 ${condensed ? "hidden" : ""}`}>
         <ReorderCard
           query={reorder}
-          brands={brands.data ?? []}
+          brands={brands}
           rows={10}
           headerAction={<a href={`${routes.items}?stock=reorder`} className={HEADER_LINK_CLASS}>View all</a>}
           className="lg:col-span-2"

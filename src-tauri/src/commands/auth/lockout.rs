@@ -7,26 +7,27 @@
 
 use std::path::Path;
 
-use chrono::{Duration, Utc};
+use rusqlite::OptionalExtension;
 
 use crate::db::keywrap;
 use crate::error::AppError;
 
-use super::keystore::{default_lockout_row, read_lockout_from_keystore, write_lockout_to_keystore};
+use super::continuity::Continuity;
+use super::keystore::{
+    clear_pin_failures_keystore, default_lockout_row, open_keystore_for_db_write,
+    read_lockout_from_keystore, write_lockout_to_keystore,
+};
 use super::types::{now_unix, AppState, Session};
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Default maximum wrong PIN attempts before lockout triggers (spec §4.4 / §9.8).
-const DEFAULT_MAX_FAILED_ATTEMPTS: u32 = 5;
-
 /// Number of cumulative wrong owner-PIN attempts that trips deception mode.
 /// Once set, `verify_owner_pin` refuses every in-app owner approval until a
 /// successful unlock clears the flag. `unlock` itself deliberately does NOT
 /// short-circuit — see the note in `commands::unlock`. The trip count is
-/// independent of `DEFAULT_MAX_FAILED_ATTEMPTS` so the policy survives
+/// independent of the configured failure limit so the policy survives
 /// changes to lockout.
 pub(crate) const DECEPTION_THRESHOLD: u32 = 3;
 
@@ -56,20 +57,7 @@ pub fn validate_owner_pin(pin: &str) -> Result<(), AppError> {
 
 /// Read the configured max-failed-attempts from settings (falls back to default).
 pub(crate) fn max_failed_attempts(state: &AppState) -> u32 {
-    let settings = match state.settings.lock() {
-        Ok(g) => g,
-        Err(e) => {
-            log::warn!("max_failed_attempts: settings lock poisoned: {e}");
-            return DEFAULT_MAX_FAILED_ATTEMPTS;
-        }
-    };
-    let raw = settings
-        .get("failed_attempts_lockout")
-        .and_then(|v| v.as_u64());
-    match raw {
-        Some(0) | None => DEFAULT_MAX_FAILED_ATTEMPTS,
-        Some(n) => n.min(20) as u32,
-    }
+    crate::commands::settings::failed_attempts_lockout(state)
 }
 
 /// Check whether the session has exceeded `SESSION_TIMEOUT_SECS` idle time.
@@ -87,49 +75,62 @@ pub(crate) fn is_session_expired(state: &AppState) -> bool {
 /// Auto-locks if the session has been idle longer than `SESSION_TIMEOUT_SECS`.
 pub(crate) fn build_session(state: &AppState) -> Result<Session, AppError> {
     // Auto-lock on idle timeout: treat as if user called lock().
-    if is_session_expired(state)
-        && state
-            .session
-            .lock()
-            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
-            .is_some()
-    {
-        log::info!("[AUTH] session idle timeout (>{SESSION_TIMEOUT_SECS}s), auto-locking");
-        // Same order as the explicit `lock()` command: the audit sink's key is
-        // derived from the DEK, so it must not outlive the unlocked session in
-        // memory. Idle auto-lock is a lock; it has to drop it too.
-        crate::obs::close_audit_log();
-        *state
-            .db
-            .lock()
-            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-        *state
-            .session
-            .lock()
-            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-        *state
-            .recovery_passphrase
-            .lock()
-            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-        *state
-            .backup_passphrase
-            .lock()
-            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+    let generation = state.session_generation();
+    if is_session_expired(state) {
+        super::commands::lock_if_idle(state, generation)?;
     }
-    let db_locked = state
+    let continuity = state.auth_transition();
+    let db = state
         .db
         .lock()
-        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
-        .is_none();
+        .map_err(|_| AppError::Internal("database lock poisoned".into()))?;
     let user = state
         .session
         .lock()
         .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
         .clone();
     Ok(Session {
+        pin_role: user.as_ref().and(continuity.pin_role()),
         user,
-        locked: db_locked,
+        locked: db.is_none(),
+        generation: state.session_generation().to_string(),
     })
+}
+
+pub(super) fn check_lockout(db_path: &Path, state: &AppState) -> Result<(), AppError> {
+    if let Some(until) = current_lockout_until(db_path)? {
+        if now_unix() < until {
+            return Err(AppError::LockedOut {
+                until: until * 1000,
+            });
+        }
+        clear_lockout(db_path, state)?;
+    }
+    Ok(())
+}
+
+pub(super) fn record_pin_failure<T>(
+    db_path: &Path,
+    state: &AppState,
+    continuity: &mut Continuity,
+    error: AppError,
+) -> Result<T, AppError> {
+    let attempts = {
+        let mut failed = state
+            .failed_attempts
+            .lock()
+            .map_err(|_| AppError::Internal("failed attempts lock poisoned".into()))?;
+        *failed = failed.saturating_add(1);
+        *failed
+    };
+    record_failed_attempt(db_path, attempts)?;
+    if attempts == DECEPTION_THRESHOLD {
+        set_deception_flag(db_path, true)?;
+    }
+    if attempts >= max_failed_attempts(state) {
+        apply_lockout(state, continuity, db_path, attempts)?;
+    }
+    Err(error)
 }
 
 /// Persist every failed PIN attempt to the sidecar so the counter survives
@@ -142,44 +143,58 @@ pub(crate) fn record_failed_attempt(db_path: &Path, attempts: u32) -> Result<(),
 
 /// Apply the configured lockout action after too many wrong PINs.
 ///
-/// Policy is read from the unencrypted keystore sidecar so it is available
-/// even when the main DB is locked. Defaults match the spec defaults.
-/// - `"timeout"`: store `locked_until = now + exponential_backoff_minutes`
-///   in the sidecar AND zeroize DEK in RAM.
-/// - `"wipe"`:    zeroize DEK in RAM + delete the keywrap row from the
-///   keystore (forcing recovery passphrase + backup to rebuild).
-pub(crate) fn handle_lockout(state: &AppState, attempts: u32) -> Result<(), AppError> {
+/// The sealed sidecar keeps the policy available when the main database locks.
+fn apply_lockout(
+    state: &AppState,
+    continuity: &mut Continuity,
+    db_path: &Path,
+    attempts: u32,
+) -> Result<(), AppError> {
+    let until = start_lockout(db_path, attempts)
+        .map_err(|_| AppError::Internal("could not persist PIN lockout".into()));
+    let mut db = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+    let mut session = state
+        .session
+        .lock()
+        .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
+    // A failure while already locked must not discard its ordinary-lock proof.
+    // A lockout of a live DB/session never creates such a proof.
+    if session.is_some() || db.is_some() {
+        continuity.invalidate_lineage();
+        super::commands::teardown_session(state, continuity, &mut db, &mut session)?;
+    }
+    Err(AppError::LockedOut { until: until? })
+}
+
+#[cfg(test)]
+fn handle_lockout(state: &AppState, attempts: u32) -> Result<(), AppError> {
     let db_path = state
         .db_path
         .lock()
         .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
         .clone()
         .ok_or(AppError::NoDb)?;
-    let lockout = read_lockout_from_keystore(&db_path).unwrap_or_else(|_| default_lockout_row());
-    let action = lockout.action.clone();
-    let base_minutes = lockout.base_minutes as u64;
+    apply_lockout(state, &mut state.auth_transition(), &db_path, attempts)
+}
 
-    // Index into exponential backoff array by attempts / MAX.
-    let max = max_failed_attempts(state);
-    let idx = ((attempts / max) as usize).saturating_sub(1);
-    let backoff_minutes = LOCKOUT_BACKOFF_MINUTES
-        .get(idx)
-        .copied()
-        .unwrap_or(*LOCKOUT_BACKOFF_MINUTES.last().unwrap())
-        .max(base_minutes);
+fn start_lockout(db_path: &Path, attempts: u32) -> Result<u64, AppError> {
+    let conn = open_keystore_for_db_write(db_path)?;
+    let tx = conn.unchecked_transaction()?;
+    let mut row = keywrap::read_lockout(&tx, 1)
+        .optional()?
+        .unwrap_or_else(default_lockout_row);
+    let now = now_unix() as i64;
+    if let Some(until) = row.locked_until.filter(|&until| until > now) {
+        return Ok((until as u64).saturating_mul(1000));
+    }
 
-    let locked_until_dt = Utc::now() + Duration::minutes(backoff_minutes as i64);
-    let locked_until_unix = locked_until_dt.timestamp();
-
-    // Always zeroize the decrypted DB handle and session on lockout.
-    *state
-        .db
-        .lock()
-        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-    *state
-        .session
-        .lock()
-        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+    let served = keywrap::read_lockout_count(&tx, row.user_id)?;
+    let idx = served.clamp(0, LOCKOUT_BACKOFF_MINUTES.len() as i64 - 1) as usize;
+    let backoff_minutes = (LOCKOUT_BACKOFF_MINUTES[idx] as i64).max(row.base_minutes);
+    let until = now.saturating_add(backoff_minutes.saturating_mul(60));
 
     // Interim fail-closed policy (owner-approved 2026-11-30): the destructive
     // "wipe" lockout action is disabled. A sidecar row that still carries
@@ -188,26 +203,21 @@ pub(crate) fn handle_lockout(state: &AppState, attempts: u32) -> Result<(), AppE
     // is refused and the ordinary time-based lockout applies instead:
     // nothing is deleted, no snapshot is taken, and the failure counter keeps
     // counting towards the next window.
-    if action == "wipe" {
+    if row.action == "wipe" {
         log::error!(
             "[LOCKOUT] destructive 'wipe' action refused: {}",
             crate::security::destructive_policy::LEGACY_WIPE_ACTION_REFUSED
         );
     }
 
-    let row = keywrap::LockoutRow {
-        user_id: 1,
-        failed_attempts: attempts as i64,
-        locked_until: Some(locked_until_unix),
-        wipe_on_next_fail: false,
-        action,
-        base_minutes: lockout.base_minutes,
-        deception_mode: lockout.deception_mode,
-    };
-    write_lockout_to_keystore(&db_path, &row)?;
-    Err(AppError::LockedOut {
-        until: locked_until_unix as u64 * 1000,
-    })
+    row.failed_attempts = attempts as i64;
+    row.locked_until = Some(until);
+    row.wipe_on_next_fail = false;
+    keywrap::write_lockout(&tx, &row)?;
+    keywrap::bump_lockout_count(&tx, row.user_id)?;
+    tx.commit()?;
+    conn.close()?;
+    Ok((until as u64).saturating_mul(1000))
 }
 
 /// If the sidecar lockouts table has a `locked_until` in the future, return it.
@@ -220,16 +230,25 @@ pub(crate) fn current_lockout_until(db_path: &Path) -> Result<Option<u64>, AppEr
     Ok(row.locked_until.map(|u| u as u64))
 }
 
-/// Clear the sidecar lockout row and reset in-memory failed attempts.
-/// Also clears the deception flag — a successful owner unlock after
-/// exceeding the threshold means the owner is legitimately present.
+/// Clear the window, failures and deception flag without resetting backoff.
 pub(crate) fn clear_lockout(db_path: &Path, state: &AppState) -> Result<(), AppError> {
-    *state
+    clear_after_pin_unlock(db_path, state, false)
+}
+
+/// Only the real owner PIN resets the escalation ladder.
+pub(super) fn clear_after_pin_unlock(
+    db_path: &Path,
+    state: &AppState,
+    real_pin: bool,
+) -> Result<(), AppError> {
+    let mut attempts = state
         .failed_attempts
         .lock()
-        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
-    set_deception_flag(db_path, false)?;
-    super::keystore::clear_lockout_keystore(db_path)
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+    clear_pin_failures_keystore(db_path, real_pin)
+        .map_err(|_| AppError::Internal("could not clear PIN lockout".into()))?;
+    *attempts = 0;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -314,13 +333,82 @@ mod tests {
 
     #[test]
     fn test_max_failed_attempts_is_five() {
-        assert_eq!(DEFAULT_MAX_FAILED_ATTEMPTS, 5);
+        assert_eq!(max_failed_attempts(&AppState::default()), 5);
     }
 
     #[test]
     fn test_lockout_backoff_schedule_matches_spec() {
         // Spec §9.8: exponential 15 → 30 → 60 → 240 → 1440 minutes.
         assert_eq!(LOCKOUT_BACKOFF_MINUTES, &[15, 30, 60, 240, 1440]);
+    }
+
+    /// The escalation ladder must survive the lock window expiring.
+    ///
+    /// Persist each new window separately from the counter that expiry clears.
+    #[test]
+    fn lockout_backoff_escalates_across_window_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("paintkiduakan.db");
+        let state = super::super::types::AppState::default();
+        *state.db_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(db_path.clone());
+
+        // Seed the sidecar so the keystore is proven usable before asserting.
+        keystore_or_skip!(super::super::keystore::write_lockout_to_keystore(
+            &db_path,
+            &keywrap::LockoutRow {
+                user_id: 1,
+                failed_attempts: 0,
+                locked_until: None,
+                wipe_on_next_fail: false,
+                action: "timeout".into(),
+                base_minutes: 15,
+                deception_mode: 0,
+            },
+        ));
+
+        let minutes_until = |err: AppError| -> i64 {
+            match err {
+                AppError::LockedOut { until } => {
+                    let now_ms = (now_unix() as i64) * 1000;
+                    (until as i64 - now_ms).div_euclid(60_000)
+                }
+                other => panic!("expected LockedOut, got {other:?}"),
+            }
+        };
+
+        let first = minutes_until(handle_lockout(&state, 5).expect_err("first lockout"));
+        assert!(
+            (14..=16).contains(&first),
+            "first lockout must be the 15-minute tier, got {first}"
+        );
+
+        // Simulate the expiry branch before the next batch of wrong PINs.
+        clear_lockout(&db_path, &state).expect("expire the window");
+
+        for tier in [30, 60, 240, 1440, 1440] {
+            let until = handle_lockout(&state, 5).expect_err("next lockout");
+            let duplicate = handle_lockout(&state, 6).expect_err("active window");
+            assert_eq!(until.to_string(), duplicate.to_string());
+            let minutes = minutes_until(until);
+            assert!(
+                (tier - 1..=tier + 1).contains(&minutes),
+                "tier {tier}, got {minutes}"
+            );
+            clear_lockout(&db_path, &state).expect("expire the window");
+        }
+
+        clear_after_pin_unlock(&db_path, &state, false).expect("non-real unlock");
+        let capped =
+            minutes_until(handle_lockout(&state, 5).expect_err("lockout after non-real PIN"));
+        assert!((1439..=1441).contains(&capped));
+
+        // A successful real PIN unlock puts the ladder back to the start.
+        clear_after_pin_unlock(&db_path, &state, true).expect("reset the ladder");
+        let third = minutes_until(handle_lockout(&state, 5).expect_err("third lockout"));
+        assert!(
+            (14..=16).contains(&third),
+            "after a successful unlock the ladder starts over at 15 minutes, got {third}"
+        );
     }
 
     #[test]

@@ -3,6 +3,8 @@
 // src-tauri/src/commands/sales/helpers.rs. All amounts are paise.
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createElement, type ReactNode } from "react";
 
 // Mock at the IPC boundary, not component level.
 vi.mock("../../src/pos/api", () => ({
@@ -13,6 +15,9 @@ vi.mock("../../src/pos/api", () => ({
 }));
 vi.mock("../../src/domain/ipc", () => ({
   getCustomer: vi.fn().mockResolvedValue(null),
+}));
+vi.mock("../../src/domain/units/api", () => ({
+  listSaleUnits: vi.fn().mockResolvedValue([]),
 }));
 vi.mock("../../src/lib/feedback/toast", () => ({
   toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
@@ -41,7 +46,10 @@ function hit(over: Partial<ItemSearchHit> = {}): ItemSearchHit {
 }
 
 function setup() {
-  return renderHook(() => useSaleDraft({}));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const wrapper = ({ children }: { children: ReactNode }) =>
+    createElement(QueryClientProvider, { client }, children);
+  return renderHook(() => useSaleDraft({}), { wrapper });
 }
 
 beforeEach(() => {

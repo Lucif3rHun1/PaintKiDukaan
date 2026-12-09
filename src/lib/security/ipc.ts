@@ -11,6 +11,7 @@
  */
 import { invoke } from "../ipc";
 import type {
+  AuthSessionResponse,
   ChangeDecoyPinArgs,
   ChangeDuressPinArgs,
   PdeStatus,
@@ -21,15 +22,15 @@ import type {
 
 // ── Auth: owner PIN unlock / cashier/stocker login ────────────────────────
 
-export async function unlock(input: { pin: string }): Promise<UnlockResult> {
-  return invoke<UnlockResult>("unlock", { pin: input.pin });
+export async function unlock(input: { pin: string; staff_pin?: string }): Promise<UnlockResult> {
+  return invoke<UnlockResult>("unlock", input);
 }
 
 export async function loginUser(
   name: string,
   pin: string,
-): Promise<UnlockResult> {
-  return invoke<UnlockResult>("login_user", { name, pin });
+): Promise<AuthSessionResponse> {
+  return invoke<AuthSessionResponse>("login_user", { name, pin });
 }
 
 // ── Owner PIN / recovery passphrase management live in pin.ts ────────────
@@ -49,18 +50,10 @@ export interface FirstLaunchSetupInput {
   gstin?: string | null;
 }
 
-export interface FirstLaunchSetupResponse {
-  user?: { id?: number; name?: string; role?: Role } | null;
-  user_id?: number;
-  user_name?: string;
-  role?: Role;
-  locked?: boolean;
-}
-
 export async function firstLaunchSetup(
   input: FirstLaunchSetupInput,
-): Promise<FirstLaunchSetupResponse> {
-  return invoke<FirstLaunchSetupResponse>("first_launch_setup", {
+): Promise<AuthSessionResponse> {
+  return invoke<AuthSessionResponse>("first_launch_setup", {
     pin: input.pin,
     passphrase: input.passphrase,
     shop_name: input.shop_name,
@@ -77,8 +70,8 @@ export interface RestoreFromRecoveryInput {
 
 export async function restoreFromRecovery(
   input: RestoreFromRecoveryInput,
-): Promise<FirstLaunchSetupResponse> {
-  return invoke<FirstLaunchSetupResponse>("restore_from_recovery", {
+): Promise<AuthSessionResponse> {
+  return invoke<AuthSessionResponse>("restore_from_recovery", {
     app: "master",
     ...input,
   });
@@ -162,8 +155,12 @@ export async function getPdeStatus(): Promise<PdeStatus> {
 
 // ── Lock / activity / session-switch ──────────────────────────────────────
 
-export async function lock(): Promise<void> {
-  await invoke<void>("lock");
+export interface LockAcknowledgement {
+  source_generation: string;
+}
+
+export async function lock(sourceGeneration: string): Promise<LockAcknowledgement | null> {
+  return invoke<LockAcknowledgement | null>("lock", { source_generation: sourceGeneration });
 }
 
 export async function touchActivity(): Promise<void> {

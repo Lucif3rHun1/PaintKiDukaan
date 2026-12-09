@@ -1,6 +1,7 @@
 //! Shared sales types, cart math, row mappers, and stock helpers.
 use crate::commands::_stock_movements::{insert_stock_movement, StockMovementKind};
 use crate::commands::customers;
+use crate::commands::items::legacy_qty_precision;
 use crate::error::AppError;
 use chrono::{Local, NaiveDate};
 use rusqlite::params;
@@ -51,15 +52,22 @@ pub struct SaleItem {
     pub sku_code: Option<String>,
     pub qty: f64,
     pub price: i64,
-    pub unit_type: String, // "pcs" | "mtr" | "kg"
+    pub unit_type: String, // sale-unit code recorded on the bill
     pub line_discount: i64,
     pub shade_note: Option<String>,
     pub line_order: i64,
     /// Aggregated qty already returned across all prior returns for this
-    /// sale_item. Computed via LEFT JOIN to sale_return_lines. Defaults to 0
-    /// when no returns exist. Use `qty - returned_qty` for refundable headroom.
+    /// sale_item. Use `qty - returned_qty` for quantity headroom.
     #[serde(default)]
     pub returned_qty: f64,
+    /// Original line value after both discounts, if known. Present only for final bills.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refund_net_paise: Option<i64>,
+    /// Sum of prior exact line refunds. Omitted when the cap cannot be verified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refunded_paise: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refund_cap_unknown: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +121,10 @@ pub enum SaleError {
     EmptyCart,
     #[error("line {0}: qty must be > 0")]
     BadLineQty(usize),
+    #[error("line {0}: use a known sale unit that matches the item")]
+    BadLineUnit(i64),
+    #[error("line {0}: qty must match the sale unit's precision")]
+    BadLinePrecision(i64),
     #[error("line {0}: price must be >= 0")]
     BadLinePrice(usize),
     #[error("paid_amount must be >= 0")]
@@ -129,6 +141,8 @@ pub enum SaleError {
     QuotationNotFound(i64),
     #[error("held bill not found: {0}")]
     HeldNotFound(i64),
+    #[error("only active owners and cashiers can finalize held bills")]
+    InvalidHeldActor,
     #[error("only held bills can be resumed or discarded (sale {0} is {1})")]
     NotAHeldBill(i64, String),
     #[error("only quotations can be converted (sale {0} is {1})")]
@@ -137,6 +151,8 @@ pub enum SaleError {
     AlreadyConverted { quotation_id: i64, sale_id: i64 },
     #[error("invalid kind: {0} (expected 'quotation', 'final', 'fbill', or 'held')")]
     InvalidKind(String),
+    #[error("{0}")]
+    PostingDay(#[source] AppError),
     #[error("insufficient stock for item '{item_name}' (id={item_id}): available {available}, need {requested}")]
     InsufficientStock {
         item_id: i64,
@@ -158,6 +174,8 @@ impl From<SaleError> for AppError {
         match e {
             SaleError::EmptyCart
             | SaleError::BadLineQty(_)
+            | SaleError::BadLineUnit(_)
+            | SaleError::BadLinePrecision(_)
             | SaleError::BadLinePrice(_)
             | SaleError::NegativePaid
             | SaleError::PaidExceedsTotal { .. }
@@ -170,6 +188,8 @@ impl From<SaleError> for AppError {
             | SaleError::NotAQuotation(_, _)
             | SaleError::AlreadyConverted { .. }
             | SaleError::InvalidKind(_) => AppError::Validation(e.to_string()),
+            SaleError::InvalidHeldActor => AppError::Forbidden(e.to_string()),
+            SaleError::PostingDay(error) => error,
             SaleError::InsufficientStock {
                 item_name,
                 available,
@@ -298,15 +318,13 @@ pub(crate) fn load_items(c: &rusqlite::Connection, sale_id: i64) -> anyhow::Resu
                 COALESCE(si.display_name, COALESCE(b.name || ' · ' || i.name, i.name), f.id_code, '') AS display_name,
                 i.sku_code,
                 si.qty, si.price, si.unit_type, si.line_discount,
-                si.shade_note, si.line_order,
-                COALESCE((SELECT SUM(srl.qty) FROM sale_return_lines srl
-                          WHERE srl.sale_item_id = si.id), 0.0) AS returned_qty
+                si.shade_note, si.line_order
          FROM sale_items si
          LEFT JOIN items i ON i.id = si.item_id
          LEFT JOIN brands b ON b.id = i.brand_id
          LEFT JOIN formulas f ON f.id = si.formula_id
          WHERE si.sale_id = ?1
-         ORDER BY si.line_order",
+         ORDER BY si.line_order, si.id",
     )?;
     let rows = stmt.query_map(params![sale_id], |r| {
         Ok(SaleItem {
@@ -322,10 +340,23 @@ pub(crate) fn load_items(c: &rusqlite::Connection, sale_id: i64) -> anyhow::Resu
             line_discount: r.get(9)?,
             shade_note: r.get(10)?,
             line_order: r.get(11)?,
-            returned_qty: r.get(12)?,
+            returned_qty: 0.0,
+            refund_net_paise: None,
+            refunded_paise: None,
+            refund_cap_unknown: None,
         })
     })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut items = rows.collect::<Result<Vec<_>, _>>()?;
+    let refunds = super::return_sale::load_refund_lines(c, sale_id)?;
+    for item in &mut items {
+        if let Some(line) = refunds.get(&item.id) {
+            item.returned_qty = line.returned_qty;
+            item.refund_net_paise = line.refund_net_paise;
+            item.refunded_paise = line.refunded_paise;
+            item.refund_cap_unknown = line.refunded_paise.is_none().then_some(true);
+        }
+    }
+    Ok(items)
 }
 
 /// `SELECT {cols}` over sales `s` with its customer `c` and its `bill_paid` row
@@ -432,6 +463,84 @@ impl<'a> From<&'a CartLine> for StockLineRef<'a> {
 /// must never make the planner reach for another bin. Six orders of magnitude
 /// below the smallest quantity this shop can physically sell.
 const QTY_EPSILON: f64 = 1e-9;
+
+pub(super) enum SaleUnitLines<'a> {
+    New(&'a [CartLine]),
+    Finalizing(i64),
+}
+
+/// Validate incoming codes against the catalog. A stored bill keeps its code;
+/// when finalizing it, check the quantity against the unit used by stock now.
+pub(super) fn validate_sale_units(
+    conn: &rusqlite::Connection,
+    lines: SaleUnitLines<'_>,
+) -> Result<(), SaleError> {
+    let (cart_json, source_id) = match lines {
+        SaleUnitLines::New(cart) => {
+            let input: Vec<_> = cart
+                .iter()
+                .map(|l| (l.item_id, l.formula_id, &l.kind, l.qty, &l.unit_type))
+                .collect();
+            (
+                Some(serde_json::to_string(&input).map_err(anyhow::Error::from)?),
+                None,
+            )
+        }
+        SaleUnitLines::Finalizing(id) => (None, Some(id)),
+    };
+    let mut stmt = conn.prepare(
+        "WITH lines(line_order, item_id, formula_id, kind, qty, unit_type) AS (
+             SELECT key, value->>0, value->>1, value->>2, value->>3, value->>4
+             FROM json_each(?1)
+             UNION ALL
+             SELECT line_order, item_id, formula_id, kind, qty, unit_type
+             FROM sale_items WHERE sale_id = ?2
+         )
+         SELECT l.line_order, l.qty, l.unit_type, supplied.quantity_precision, l.item_id,
+                COALESCE(stock.code, i.sell_unit),
+                COALESCE(stock.quantity_precision, legacy.quantity_precision)
+         FROM lines l
+         LEFT JOIN sale_units supplied ON supplied.code = l.unit_type
+         LEFT JOIN formulas f ON l.kind = 'formula' AND l.item_id IS NULL AND f.id = l.formula_id
+         LEFT JOIN items i ON i.id = COALESCE(l.item_id, f.base_item_id)
+         LEFT JOIN sale_units stock ON stock.id = i.sell_unit_id
+         LEFT JOIN sale_units legacy ON i.sell_unit_id IS NULL AND legacy.code = i.sell_unit
+         ORDER BY l.line_order",
+    )?;
+    let mut rows = stmt.query(params![cart_json, source_id])?;
+    while let Some(row) = rows.next()? {
+        let index: i64 = row.get(0)?;
+        let qty: f64 = row.get(1)?;
+        let code: String = row.get(2)?;
+        let supplied: Option<i64> = row.get(3)?;
+        let item_id: Option<i64> = row.get(4)?;
+        let stock_code: Option<String> = row.get(5)?;
+        let stock_precision: Option<i64> = row.get(6)?;
+        let matches_precision = |precision| match precision {
+            0 => qty.fract() == 0.0,
+            3 => qty >= 0.001 && (qty - (qty * 1000.0).round() / 1000.0).abs() <= QTY_EPSILON,
+            _ => false,
+        };
+        if source_id.is_none() {
+            let precision = supplied.ok_or(SaleError::BadLineUnit(index))?;
+            if item_id.is_some() && stock_code.as_deref() != Some(code.as_str()) {
+                return Err(SaleError::BadLineUnit(index));
+            }
+            if !matches_precision(precision) {
+                return Err(SaleError::BadLinePrecision(index));
+            }
+        }
+        if let Some(stock_code) = stock_code {
+            let precision = stock_precision
+                .or_else(|| legacy_qty_precision(&stock_code))
+                .ok_or(SaleError::BadLineUnit(index))?;
+            if qty <= 0.0 || !matches_precision(precision) {
+                return Err(SaleError::BadLinePrecision(index));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Plan the bins a sale line of `requested` units is drawn from, in the shop's
 /// picking preference: an open bin before a closed one, then a bin that can

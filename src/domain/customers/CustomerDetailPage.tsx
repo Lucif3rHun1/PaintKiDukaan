@@ -33,13 +33,14 @@ import { useHashQuery, withLastQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { invalidateCustomerViews } from "../../lib/query";
 import { recordHref, reportBack, routes } from "../../lib/routes";
+import { useIdleCheckpoint } from "../../lib/security/useIdleCheckpoint";
 import { useShortcut } from "../../lib/shortcuts";
 import { paymentModeLabel } from "../../pos/sales/SplitPayment";
 import { getCustomer } from "../ipc";
 import type { CustomerLedgerRow, CustomerUpdate } from "../types";
 import { customerOutstanding, fetchCustomerLedger, updateCustomer } from "./api";
 import { CustomerForm } from "./CustomerForm";
-import { PaymentForm } from "./PaymentForm";
+import { PaymentForm, useIdlePaymentTarget } from "./PaymentForm";
 
 interface Props {
   id: number;
@@ -49,9 +50,16 @@ interface Props {
 const KIND_LABEL: Record<CustomerLedgerRow["kind"], string> = { sale: "Bill", return: "Return", payment: "Payment" };
 
 export function CustomerDetailPage({ id, role }: Props) {
+  const isOwner = role === "owner";
   const queryClient = useQueryClient();
   const [period, setPeriod] = useHashQuery({ from: fyStartLocal(), to: todayLocalYyyymmdd(), ref: "" });
-  const [dialog, setDialog] = useState<"edit" | "pay" | null>(null);
+  const resume = useIdleCheckpoint("customer", routes.customer(id));
+  const payment = useIdlePaymentTarget(routes.customer(id));
+  const [dialog, setDialog] = useState<"edit" | "pay" | null>(() => {
+    if (role === "stocker") return null;
+    if (resume) return "edit";
+    return payment?.partyKind === "customer" && payment.partyId === id && payment.saleId === null ? "pay" : null;
+  });
   // The edit form has no restorable draft: close guard is Discard + Cancel only.
   const editGuard = useUnsavedCloseGuard();
   const closeEdit = () => {
@@ -68,10 +76,12 @@ export function CustomerDetailPage({ id, role }: Props) {
   const ledgerQ = useQuery({
     queryKey: ["customer-ledger", id, period.from, period.to],
     queryFn: () => fetchCustomerLedger(id, period.from, period.to),
+    enabled: isOwner,
   });
 
+  const ownerLedger = isOwner ? ledgerQ.data : undefined;
   const ledger = useMemo<LedgerData | undefined>(() => {
-    const l = ledgerQ.data;
+    const l = ownerLedger;
     if (!l) return undefined;
     return {
       opening: l.opening_balance_paise,
@@ -90,10 +100,10 @@ export function CustomerDetailPage({ id, role }: Props) {
         recordedBy: r.recorded_by,
       })),
     };
-  }, [ledgerQ.data]);
+  }, [ownerLedger]);
 
-  const customer = customerQ.data;
-  const billed = ledgerQ.data?.rows.reduce((sum, r) => sum + (r.kind === "sale" ? r.debit_paise : 0), 0);
+  const customer = customerQ.data?.id === id ? customerQ.data : undefined;
+  const billed = ownerLedger?.rows.reduce((sum, r) => sum + (r.kind === "sale" ? r.debit_paise : 0), 0);
   const back = reportBack(period.ref, { label: "Customers", href: withLastQuery(routes.customers) });
   const newSale = () => setHash(`${routes.newSale}?customer=${id}`);
 
@@ -116,9 +126,9 @@ export function CustomerDetailPage({ id, role }: Props) {
       <div className="flex min-h-0 flex-1 flex-col gap-3">
         <PageHeader back={back} title="Customer" />
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          {[0, 1, 2, 3].map((i) => <Skeleton key={i} variant="card" className="h-24" />)}
+          {(isOwner ? [0, 1, 2, 3] : [0]).map((i) => <Skeleton key={i} variant="card" className="h-24" />)}
         </div>
-        <Skeleton variant="card" className="h-64" />
+        {isOwner ? <Skeleton variant="card" className="h-64" /> : null}
       </div>
     );
   }
@@ -169,7 +179,7 @@ export function CustomerDetailPage({ id, role }: Props) {
             <Button type="button" size="sm" icon={Banknote} shortcut="F7" onClick={() => setDialog("pay")}>
               Record payment
             </Button>
-            {role === "owner" ? (
+            {isOwner ? (
               <ActionMenu
                 label="More actions"
                 items={[
@@ -199,63 +209,69 @@ export function CustomerDetailPage({ id, role }: Props) {
         <MetricCard icon={Wallet} label="Balance due" tone={o && o.outstanding > 0 ? "destructive" : "success"} {...metricState}>
           {o ? <Money paise={o.outstanding} balance="receivable" /> : null}
         </MetricCard>
-        <MetricCard
-          icon={Receipt}
-          label="Billed"
-          footer="Gross bills in this period"
-          loading={ledgerQ.isLoading}
-          error={ledgerQ.error}
-          onRetry={() => void ledgerQ.refetch()}
-        >
-          {billed != null ? <Money paise={billed} /> : null}
-        </MetricCard>
-        <MetricCard
-          icon={Banknote}
-          label="Received"
-          tone="success"
-          footer={o ? <>At counter <Money paise={o.received_counter} /> · Payments <Money paise={o.received_khata} /></> : null}
-          {...metricState}
-        >
-          {o ? <Money paise={o.received_counter + o.received_khata} /> : null}
-        </MetricCard>
-        <MetricCard icon={Landmark} label="Opening" tone="info" footer="Before the first bill" {...metricState}>
-          {o ? <Money paise={o.opening_balance_paise} balance="receivable" /> : null}
-        </MetricCard>
+        {isOwner ? (
+          <>
+            <MetricCard
+              icon={Receipt}
+              label="Billed"
+              footer="Gross bills in this period"
+              loading={ledgerQ.isLoading}
+              error={ledgerQ.error}
+              onRetry={() => void ledgerQ.refetch()}
+            >
+              {billed != null ? <Money paise={billed} /> : null}
+            </MetricCard>
+            <MetricCard
+              icon={Banknote}
+              label="Received"
+              tone="success"
+              footer={o ? <>At counter <Money paise={o.received_counter} /> · Payments <Money paise={o.received_khata} /></> : null}
+              {...metricState}
+            >
+              {o ? <Money paise={o.received_counter + o.received_khata} /> : null}
+            </MetricCard>
+            <MetricCard icon={Landmark} label="Opening" tone="info" footer="Before the first bill" {...metricState}>
+              {o ? <Money paise={o.opening_balance_paise} balance="receivable" /> : null}
+            </MetricCard>
+          </>
+        ) : null}
       </div>
 
-      <section aria-label="Ledger" className="flex min-h-0 flex-1 flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-foreground">Ledger</h2>
-          <div className="flex items-center gap-2">
-            <PeriodDropdown value={period} onChange={(from, to) => setPeriod({ from, to })} allowCustom />
-            <DownloadMenu
-              label="Export"
-              headers={["Date", "Type", "Ref", "Particulars", "Mode", "Billed", "Received", "Balance"]}
-              rows={ledger ? ledgerExportRows(ledger) : []}
-              filename={`ledger-${customer.phone}-${period.from || "start"}-${period.to || "today"}`}
-              title={`Ledger · ${name}`}
-              subtitle={`${period.from || "Start"} to ${period.to || "today"}`}
-              onError={(e) => toast.error(extractError(e))}
-            />
-          </div>
-        </div>
-        <LedgerTable
-          ledger={ledger}
-          loading={ledgerQ.isLoading}
-          error={ledgerQ.error}
-          onRetry={() => void ledgerQ.refetch()}
-          debitLabel="Billed"
-          creditLabel="Received"
-          balance="receivable"
-          caption={`Ledger for ${name}`}
-          empty={
-            <div className="flex items-center justify-center gap-3 p-4 text-sm text-muted-foreground">
-              No bills or payments in this period
-              <Button type="button" size="sm" variant="outline" icon={Plus} onClick={newSale}>New sale</Button>
+      {isOwner ? (
+        <section aria-label="Ledger" className="flex min-h-0 flex-1 flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-foreground">Ledger</h2>
+            <div className="flex items-center gap-2">
+              <PeriodDropdown value={period} onChange={(from, to) => setPeriod({ from, to })} allowCustom />
+              <DownloadMenu
+                label="Export"
+                headers={["Date", "Type", "Ref", "Particulars", "Mode", "Billed", "Received", "Balance"]}
+                rows={ledger ? ledgerExportRows(ledger) : []}
+                filename={`ledger-${customer.phone}-${period.from || "start"}-${period.to || "today"}`}
+                title={`Ledger · ${name}`}
+                subtitle={`${period.from || "Start"} to ${period.to || "today"}`}
+                onError={(e) => toast.error(extractError(e))}
+              />
             </div>
-          }
-        />
-      </section>
+          </div>
+          <LedgerTable
+            ledger={ledger}
+            loading={ledgerQ.isLoading}
+            error={ledgerQ.error}
+            onRetry={() => void ledgerQ.refetch()}
+            debitLabel="Billed"
+            creditLabel="Received"
+            balance="receivable"
+            caption={`Ledger for ${name}`}
+            empty={
+              <div className="flex items-center justify-center gap-3 p-4 text-sm text-muted-foreground">
+                No bills or payments in this period
+                <Button type="button" size="sm" variant="outline" icon={Plus} onClick={newSale}>New sale</Button>
+              </div>
+            }
+          />
+        </section>
+      ) : null}
 
       {customer.notes ? (
         <p className="text-sm text-muted-foreground">
@@ -268,9 +284,10 @@ export function CustomerDetailPage({ id, role }: Props) {
           saved payment never leaves stale values behind. */}
       <InlineDialog open={dialog === "edit"} onClose={requestCloseEdit} title="Edit customer" size="md">
         {dialog === "edit" ? (
-          <div onChange={editGuard.markDirty}>
           <CustomerForm
+            key={id}
             initial={customer}
+            onDirty={editGuard.markDirty}
             role={role}
             onSaved={(c) => {
               closeEdit();
@@ -279,7 +296,6 @@ export function CustomerDetailPage({ id, role }: Props) {
             }}
             onCancel={requestCloseEdit}
           />
-          </div>
         ) : null}
       </InlineDialog>
 

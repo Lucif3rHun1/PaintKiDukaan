@@ -1540,6 +1540,7 @@ pub async fn restore<R: tauri::Runtime>(
     path: String,
     passphrase: Option<String>,
 ) -> Result<(), String> {
+    let source_generation = state.session_generation();
     let witness = authorize_owner_session(state.inner())?;
     let canonical = canonicalize_and_validate_path(&path)
         .map_err(|e| format!("restore failed: {e}"))?;
@@ -1552,13 +1553,30 @@ pub async fn restore<R: tauri::Runtime>(
     // Acquire BEFORE any KDF or snapshot cost: one conflict error, no queue.
     // Held across reauth/verify/commit inside the blocking worker.
     let permit = acquire_operation().map_err(restore_codec_err)?;
-    let plan = plan_existing_restore(state.inner(), &witness, canonical, phrase)?;
+    let (plan, reservation) = {
+        let mut continuity = state.auth_before_replacement().map_err(owner_err)?;
+        if state.session_generation() != source_generation {
+            return Err("restore failed: owner session changed".into());
+        }
+        let plan = plan_existing_restore(state.inner(), &witness, canonical, phrase)?;
+        (plan, continuity.reserve_replacement())
+    };
     let local_dek = plan.local_dek.clone();
     let dest_db = plan.dest_db.clone();
     // No state guard crosses the await: the worker owns the plan + permit.
-    let result = tokio::task::spawn_blocking(move || run_existing_restore_blocking(plan, permit))
-        .await
-        .map_err(|_| "restore failed: interrupted".to_string())?;
+    let worker_reservation = reservation.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _reservation = worker_reservation;
+        run_existing_restore_blocking(plan, permit)
+    })
+    .await
+    .map_err(|_| "restore failed: interrupted".to_string())?;
+    let _continuity = state.auth_transition();
+    if state.session_generation() != source_generation {
+        // A lock during restore already dropped the session. Never republish a
+        // live connection or its old DEK behind that locked session.
+        return result;
+    }
     // Reopen the live Db under the preserved local DEK on every path, so a
     // failed restore never leaves the app wedged behind `None`.
     match crate::db::Db::open_existing(&dest_db, &local_dek) {
@@ -1773,10 +1791,71 @@ pub async fn restore_into_first_launch<R: tauri::Runtime>(
     if let Err(e) = ipc_auth::authorize_err("restore_into_first_launch", state.inner()) {
         return Err(e.to_string());
     }
+    let (plan, permit, reservation) =
+        plan_fresh_restore(state.inner(), &app, path, passphrase, new_pin)?;
+    let dest_db = plan.dest_db.clone();
+    let (src_dek, _meta) = tokio::task::spawn_blocking({
+        let reservation = reservation.clone();
+        move || {
+            let _reservation = reservation;
+            run_fresh_restore_blocking(plan, permit)
+        }
+    })
+    .await
+    .map_err(|_| "restore failed: interrupted".to_string())??;
+    // Any reopen failure is fail-closed: the journal already committed the
+    // verified generation, and the next boot reconciles forward.
+    let db = crate::db::Db::open_existing(&dest_db, &src_dek)
+        .map_err(|_| "restore failed: storage error".to_string())?;
+    let owner: (i64, String) = db
+        .with_raw(|c| {
+            c.query_row(
+                "SELECT id, name FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .map_err(|_| "restore failed: storage error".to_string())?;
+    let user = crate::commands::auth::User {
+        id: owner.0,
+        name: owner.1,
+        role: "owner".into(),
+        is_active: true,
+    };
+    let mut continuity = state.auth_transition();
+    let mut live_db = state
+        .db
+        .lock()
+        .map_err(|_| "restore failed: storage error".to_string())?;
+    let mut session = state
+        .session
+        .lock()
+        .map_err(|_| "restore failed: storage error".to_string())?;
+    let mut db_path = state
+        .db_path
+        .lock()
+        .map_err(|_| "restore failed: storage error".to_string())?;
+    *db_path = Some(dest_db);
+    *live_db = Some(db);
+    state.replace_session(&mut session, Some(user));
+    continuity.authenticated(PinRole::Real);
+    state
+        .last_activity
+        .store(crate::commands::auth::now_unix(), std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+fn plan_fresh_restore<R: tauri::Runtime>(
+    state: &AppState,
+    app: &tauri::AppHandle<R>,
+    path: String,
+    passphrase: Option<String>,
+    new_pin: Option<String>,
+) -> Result<(FreshRestorePlan, BackupOpPermit, std::sync::Arc<()>), String> {
+    let mut continuity = state.auth_before_replacement().map_err(owner_err)?;
     // Bootstrap window: no live database, no keystore, no session, no Db.
     // Anything present means this is not a fresh install — refuse.
     let in_session = state
-        .inner()
         .session
         .lock()
         .map(|g| g.is_some())
@@ -1784,11 +1863,10 @@ pub async fn restore_into_first_launch<R: tauri::Runtime>(
     if in_session {
         return Err("restore failed: not a fresh install".into());
     }
-    if state.inner().db.lock().map(|g| g.is_some()).unwrap_or(true) {
+    if state.db.lock().map(|g| g.is_some()).unwrap_or(true) {
         return Err("restore failed: not a fresh install".into());
     }
     let raw_dest = match state
-        .inner()
         .db_path
         .lock()
         .map_err(|e| format!("lock poisoned: {e}"))?
@@ -1843,49 +1921,12 @@ pub async fn restore_into_first_launch<R: tauri::Runtime>(
         archive: canonical,
         phrase,
         new_pin: pin,
-        dest_db: dest_db.clone(),
+        dest_db,
         dest_keystore: dest_keystore.clone(),
         roots,
         generation,
     };
-    let (src_dek, _meta) =
-        tokio::task::spawn_blocking(move || run_fresh_restore_blocking(plan, permit))
-            .await
-            .map_err(|_| "restore failed: interrupted".to_string())??;
-    // Publish the restored database as live: strict open, owner row, session.
-    // Any failure here is fail-closed — the journal already committed the
-    // verified generation, and the next boot reconciles forward.
-    let db = crate::db::Db::open_existing(&dest_db, &src_dek)
-        .map_err(|_| "restore failed: storage error".to_string())?;
-    let owner: (i64, String) = db
-        .with_raw(|c| {
-            c.query_row(
-                "SELECT id, name FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-        })
-        .map_err(|_| "restore failed: storage error".to_string())?;
-    if let Ok(mut g) = state.inner().db_path.lock() {
-        *g = Some(dest_db);
-    }
-    if let Ok(mut g) = state.inner().db.lock() {
-        *g = Some(db);
-    }
-    let user = crate::commands::auth::User {
-        id: owner.0,
-        name: owner.1,
-        role: "owner".into(),
-        is_active: true,
-    };
-    if let Ok(mut g) = state.inner().session.lock() {
-        *g = Some(user);
-    }
-    state
-        .inner()
-        .last_activity
-        .store(crate::commands::auth::now_unix(), std::sync::atomic::Ordering::SeqCst);
-    Ok(())
+    Ok((plan, permit, continuity.reserve_replacement()))
 }
 
 /// Decrypt and verify a `.pkb2` envelope without modifying the live database.
@@ -2532,7 +2573,8 @@ mod poc_tests {
         // Lock clears both RAM credential caches.
         *state.backup_passphrase.lock().unwrap() =
             Some(zeroize::Zeroizing::new("typed-cache".to_string()));
-        crate::commands::auth::lock(state.clone()).unwrap();
+        crate::commands::auth::lock(state.clone(), state.session_generation().to_string())
+            .unwrap();
         assert!(state.backup_passphrase.lock().unwrap().is_none());
         assert!(state.recovery_passphrase.lock().unwrap().is_none());
         // And a locked session refuses before any cost.
@@ -2620,6 +2662,9 @@ mod restore_tests {
         let (app, _dir, db_path) = fixture_app();
         let state = app.state::<super::AppState>();
         plant_owner_session(&state);
+        crate::commands::auth::lock(state.clone(), state.session_generation().to_string()).unwrap();
+        let before_restore = crate::commands::auth::unlock(state.clone(), OWNER_PIN.into(), None)
+            .expect("owner PIN opens the original DB");
         add_staffer(&state, "Cashier", "cashier", "111111");
         assert!(user_active(state.inner(), "Cashier"));
 
@@ -2690,6 +2735,12 @@ mod restore_tests {
             !left.iter().any(|n| n.contains(".restore-stage-")),
             "stage removed: {left:?}"
         );
+        crate::commands::auth::lock(state.clone(), before_restore.generation)
+            .unwrap()
+            .expect("existing restore preserves the active session's lock wire");
+        let after_restore = crate::commands::auth::unlock(state.clone(), OWNER_PIN.into(), None)
+            .expect("unchanged local PIN opens the restored DB");
+        assert!(after_restore.resume_from_generation.is_none());
         test_kdf::set(None);
     }
 

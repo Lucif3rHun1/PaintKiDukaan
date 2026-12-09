@@ -1,7 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use parking_lot::RwLock;
 use rusqlite::Connection;
@@ -11,6 +11,7 @@ use tauri::State;
 
 use crate::commands::auth::AppState;
 use crate::db::Db;
+use crate::error::AppError;
 use crate::security::ipc_auth;
 use crate::security::roles::Role;
 
@@ -24,8 +25,10 @@ fn devices_store() -> &'static RwLock<Vec<Device>> {
 /// singleton). Used to (a) write through to SQL on `set_setting`, and
 /// (b) hydrate the in-memory HashMap from SQL at unlock.
 ///
-/// Keys NOT in this map (e.g. `scanner_*`, `gstin`, `security.*`) are
-/// runtime-only — they live in the HashMap until process exit, by design.
+/// Keys NOT in this map (e.g. `scanner_*`, `label.print_config_*`) fall back
+/// to the generic `kv_settings` table so they survive a restart. The
+/// `security.*` family is the one exception: it is session-only by design
+/// (see `is_session_only`).
 fn sql_col_for(key: &str) -> Option<&'static str> {
     match key {
         "shop_name" => Some("shop_name"),
@@ -41,6 +44,81 @@ fn sql_col_for(key: &str) -> Option<&'static str> {
         "backup_interval_hours" => Some("backup_interval_hours"),
         "backup_retention_count" => Some("backup_retention_count"),
         _ => None,
+    }
+}
+
+/// Settings that are session-scoped by design and must never be written to
+/// disk. The Safety-Settings screen states this out loud ("applied for this
+/// session"), so persisting them would contradict what the owner was told.
+fn is_session_only(key: &str) -> bool {
+    key.starts_with("security.")
+}
+
+/// Persist a setting that has no dedicated column in the `settings` row.
+///
+/// The value is stored as JSON so the exact in-memory shape (string, number,
+/// bool, object) survives a restart. Legacy quote layers are already
+/// stripped by [`normalize_setting_value`] before this runs, so the stored
+/// JSON is what the cache holds — reading it back yields the same value.
+fn write_kv_setting(db: &Db, key: &str, value: &Value) -> rusqlite::Result<()> {
+    db.with_conn(|conn: &Connection| {
+        conn.execute(
+            "INSERT INTO kv_settings (setting_key, value, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(setting_key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![key, value.to_string(), now_unix_ms()],
+        )?;
+        Ok(())
+    })
+}
+
+/// Read every persisted key/value setting. Corrupt rows are skipped: one bad
+/// row must not cost the owner the rest of their settings.
+fn read_kv_settings(conn: &Connection, out: &mut Vec<(String, Value)>) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("SELECT setting_key, value FROM kv_settings")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let Ok(key) = row.get::<_, String>(0) else {
+            continue;
+        };
+        if is_session_only(&key) || sql_col_for(&key).is_some() {
+            continue;
+        }
+        let Ok(raw) = row.get::<_, String>(1) else {
+            continue;
+        };
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => out.push((key, v)),
+            Err(_) => log::warn!("[settings] skipping unreadable stored value"),
+        }
+    }
+    Ok(())
+}
+
+fn settings_defaults() -> HashMap<String, Value> {
+    let defaults = crate::commands::auth::BoundedSettings::default();
+    let mut guard = defaults.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
+}
+
+/// The lock screen still enforces the last threshold. Every other setting
+/// reverts to its default until a new session hydrates its own database.
+pub(crate) fn clear_settings(state: &AppState) {
+    let mut settings = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+    let threshold = settings.remove("failed_attempts_lockout");
+    *settings = settings_defaults();
+    if let Some(threshold) = threshold {
+        settings.insert("failed_attempts_lockout".into(), threshold);
+    }
+}
+
+pub(crate) fn failed_attempts_lockout(state: &AppState) -> u32 {
+    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+    match settings
+        .get("failed_attempts_lockout")
+        .and_then(Value::as_u64)
+    {
+        Some(n) if n > 0 => n.min(20) as u32,
+        _ => 5,
     }
 }
 
@@ -203,18 +281,17 @@ pub fn get_setting(state: State<'_, AppState>, key: String) -> Result<String, St
 pub fn set_setting(state: State<'_, AppState>, key: String, value: Value) -> Result<(), String> {
     ipc_auth::authorize_err("set_setting", state.inner())?;
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let db = db_guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotUnlocked.to_string())?;
+    let user = crate::session::current_user(state.inner()).map_err(|e| e.to_string())?;
+    crate::session::require_role(&user, &[Role::Owner]).map_err(|e| e.to_string())?;
     let mut settings_guard = state.settings.lock().map_err(|e| e.to_string())?;
-    set_setting_impl(
-        db_guard.as_ref().map(|d| d as &Db),
-        &mut settings_guard,
-        &key,
-        value,
-    )
+    set_setting_impl(Some(db), &mut settings_guard, &key, value)
 }
 
 /// Pure (no Tauri-state) implementation of [`set_setting`]. Performs type
-/// validation, writes through to the SQL `settings` row when the key maps to
-/// a real column, and otherwise inserts into the in-memory HashMap. Used by
+/// validation, writes through to SQL except for session-only keys. Used by
 /// the Tauri command above and by integration tests in `tests/rust/`.
 pub fn set_setting_impl(
     db: Option<&Db>,
@@ -229,38 +306,45 @@ pub fn set_setting_impl(
     if let Some(col) = sql_col_for(key) {
         let db = db.ok_or_else(|| "database not unlocked".to_string())?;
         validate_sql_value_type(col, &value)?;
-        write_sql_setting(db, col, &value).map_err(|e| e.to_string())?;
+        write_sql_setting(db, col, &value).map_err(|_| "could not persist setting".to_string())?;
+    } else if !is_session_only(key) {
+        // No dedicated column: persist through the generic key/value table so
+        // the setting survives a restart. `security.*` is session-scoped by
+        // design and stays in memory only.
+        let db = db.ok_or_else(|| "database not unlocked".to_string())?;
+        write_kv_setting(db, key, &value).map_err(|_| "could not persist setting".to_string())?;
     }
     settings.insert(key.to_string(), value);
     Ok(())
 }
 
-/// Hydrate SQL-backed settings from the singleton `settings` row into the
-/// in-memory HashMap. Called once after `state.db = Some(db)` at unlock.
-/// Idempotent: safe to call repeatedly. Failures are logged and ignored —
-/// the HashMap retains its existing defaults if SQL is unreadable.
-pub fn hydrate_settings_from_sql(db: &Db, settings: &Mutex<HashMap<String, Value>>) {
-    let snapshot = match read_sql_settings_snapshot(db) {
-        Ok(s) => s,
-        Err(e) => {
-            log::warn!("[settings] hydrate failed: {e}");
-            return;
-        }
-    };
-    let mut guard = match settings.lock() {
-        Ok(g) => g,
-        Err(e) => {
-            log::warn!("[settings] hydrate lock poisoned: {e}");
-            return;
-        }
-    };
-    for (k, v) in snapshot {
-        guard.insert(k, normalize_setting_value(v));
+/// Merge persisted values into an existing standalone cache.
+pub fn hydrate_settings_from_sql(db: &Db, settings: &std::sync::Mutex<HashMap<String, Value>>) {
+    match read_settings_snapshot(db) {
+        Ok(snapshot) => settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(snapshot),
+        Err(_) => log::warn!("[settings] database settings unreadable"),
     }
 }
 
-fn read_sql_settings_snapshot(db: &Db) -> rusqlite::Result<Vec<(String, Value)>> {
-    db.with_raw(|conn| -> rusqlite::Result<Vec<(String, Value)>> {
+/// Replace the session cache before publishing the new database and user.
+pub(crate) fn hydrate_session_settings(db: &Db, state: &AppState) -> Result<(), AppError> {
+    let snapshot = read_settings_snapshot(db)
+        .map_err(|_| AppError::Internal("could not read database settings".into()))?;
+    let mut next = settings_defaults();
+    next.extend(snapshot);
+    let mut settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::Internal("settings lock poisoned".into()))?;
+    *settings = next;
+    Ok(())
+}
+
+fn read_settings_snapshot(db: &Db) -> rusqlite::Result<Vec<(String, Value)>> {
+    db.with_conn(|conn| {
         let cols = [
             "shop_name",
             "address",
@@ -272,22 +356,28 @@ fn read_sql_settings_snapshot(db: &Db) -> rusqlite::Result<Vec<(String, Value)>>
             "failed_attempts_lockout",
             "alerts_retention_days",
             "gstin",
+            "backup_interval_hours",
+            "backup_retention_count",
         ];
+        let sql = format!("SELECT {} FROM settings WHERE id = 1", cols.join(", "));
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
         let mut out: Vec<(String, Value)> = Vec::with_capacity(cols.len());
-        for col in cols {
-            let sql = format!("SELECT {col} FROM settings WHERE id = 1");
-            // NULL cells are skipped so the HashMap keeps its runtime default.
-            let v: Option<Value> = conn.query_row(&sql, [], row_to_value).ok().flatten();
-            if let Some(v) = v {
-                out.push((col.to_string(), v));
+        if let Some(row) = rows.next()? {
+            for (index, col) in cols.into_iter().enumerate() {
+                // NULL cells are skipped so the cache keeps its defaults.
+                if let Some(v) = row_to_value(row, index)? {
+                    out.push((col.to_string(), normalize_setting_value(v)));
+                }
             }
         }
+        read_kv_settings(conn, &mut out)?;
         Ok(out)
     })
 }
 
-fn row_to_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Value>> {
-    let v: rusqlite::types::Value = row.get(0)?;
+fn row_to_value(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<Value>> {
+    let v: rusqlite::types::Value = row.get(index)?;
     Ok(match v {
         rusqlite::types::Value::Null => None,
         rusqlite::types::Value::Integer(i) => Some(Value::Number(i.into())),
@@ -397,6 +487,7 @@ fn now_unix_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn stocker_reads_only_the_label_defaults() {
@@ -621,6 +712,185 @@ mod tests {
             Some(&Value::String("Quoted Shop".into()))
         );
         assert_eq!(guard.get("phone"), Some(&Value::String("123".into())));
+    }
+
+    #[test]
+    fn kv_settings_round_trip_through_a_restart() {
+        // A key with no column in the `settings` row used to live in RAM only
+        // and was gone after a restart. It now goes through `kv_settings`, so
+        // a fresh hydration reads the same value back.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shop.db");
+        let key = [42; 32];
+        let db = Db::create_new(&path, &key).expect("encrypted db");
+        // Simulate a known database from before M-INLINE-049.
+        db.with_raw(|conn| conn.execute_batch("DROP TABLE kv_settings"))
+            .unwrap();
+        drop(db);
+        let db = Db::open_existing(&path, &key).expect("migrate old database");
+        let settings = Mutex::new(HashMap::<String, Value>::new());
+        set_setting_impl(
+            Some(&db),
+            &mut settings.lock().unwrap_or_else(|e| e.into_inner()),
+            "scanner_min_length",
+            Value::Number(7.into()),
+        )
+        .expect("write");
+        set_setting_impl(
+            Some(&db),
+            &mut settings.lock().unwrap_or_else(|e| e.into_inner()),
+            "label.print_config_custom",
+            Value::String("{\"size\":\"50x25\"}".into()),
+        )
+        .expect("write");
+        let layout = serde_json::json!({"printer": "thermal", "sizeChoice": "50x25"});
+        set_setting_impl(
+            Some(&db),
+            &mut settings.lock().unwrap(),
+            "label.print_config_items",
+            layout.clone(),
+        )
+        .expect("write config object");
+
+        drop(db);
+        let db = Db::open_existing(&path, &key).expect("reopen encrypted database");
+        let fresh = Mutex::new(HashMap::<String, Value>::new());
+        hydrate_settings_from_sql(&db, &fresh);
+        let guard = fresh.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            guard.get("scanner_min_length"),
+            Some(&Value::Number(7.into())),
+            "a column-less setting must survive a restart"
+        );
+        assert_eq!(
+            guard.get("label.print_config_custom"),
+            Some(&Value::String("{\"size\":\"50x25\"}".into())),
+            "a string setting must come back as a string, not as parsed JSON"
+        );
+        assert_eq!(guard.get("label.print_config_items"), Some(&layout));
+    }
+
+    #[test]
+    fn session_only_settings_are_never_persisted() {
+        // The Safety-Settings screen says "applied for this session": the
+        // `security.*` family must never reach the disk.
+        let db = Db::open_in_memory().expect("mem db");
+        let settings = Mutex::new(HashMap::<String, Value>::new());
+        set_setting_impl(
+            Some(&db),
+            &mut settings.lock().unwrap_or_else(|e| e.into_inner()),
+            "security.wipe_timeout_minutes",
+            Value::Number(15.into()),
+        )
+        .expect("write");
+
+        db.with_raw(|c| {
+            let n: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM kv_settings WHERE setting_key LIKE 'security.%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "session-only settings must not be written to disk");
+            c.execute_batch(
+                "INSERT INTO settings (id, shop_name, created_at, updated_at)
+                 VALUES (1, 'Current shop', 0, 0);
+                 INSERT INTO kv_settings (setting_key, value, updated_at) VALUES
+                 ('security.wipe_timeout_minutes', '15', 0),
+                 ('shop_name', '\"Shadow shop\"', 0);",
+            )
+            .unwrap();
+        });
+
+        let fresh = Mutex::new(HashMap::<String, Value>::new());
+        hydrate_settings_from_sql(&db, &fresh);
+        let guard = fresh.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            guard.get("security.wipe_timeout_minutes"),
+            None,
+            "session-only settings must not come back after a restart"
+        );
+        assert_eq!(
+            guard.get("shop_name"),
+            Some(&Value::String("Current shop".into()))
+        );
+    }
+
+    #[test]
+    fn clear_settings_drops_database_values_but_keeps_policy() {
+        // H1: a locked app must not keep values read out of the shop
+        // database — the next unlock may open the duress decoy. Policy that
+        // the locked screen still enforces has to survive.
+        let state = crate::commands::auth::AppState::default();
+        {
+            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert("shop_name".into(), Value::String("Acme Paints".into()));
+            guard.insert("gstin".into(), Value::String("27AAPFU0939F1ZV".into()));
+            guard.insert("failed_attempts_lockout".into(), Value::Number(3.into()));
+            guard.insert("scanner_min_length".into(), Value::Number(7.into()));
+            guard.insert(
+                "label.print_config_items".into(),
+                Value::String("private".into()),
+            );
+            guard.insert(
+                "security.hostile_response".into(),
+                Value::String("warn".into()),
+            );
+        }
+
+        clear_settings(&state);
+
+        let guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            guard.get("shop_name"),
+            None,
+            "shop values must not survive a lock"
+        );
+        assert_eq!(guard.get("gstin"), None);
+        assert_eq!(
+            guard.get("failed_attempts_lockout"),
+            Some(&Value::Number(3.into())),
+            "the lockout threshold is enforced while locked and must survive"
+        );
+        assert_eq!(
+            guard.get("security.hostile_response"),
+            None,
+            "session-scoped policy must end at lock"
+        );
+        assert_eq!(guard.get("label.print_config_items"), None);
+        assert_eq!(
+            guard.get("scanner_min_length"),
+            Some(&Value::Number(4.into())),
+            "runtime defaults must be restored after a clear"
+        );
+
+        drop(guard);
+        let next_db = Db::open_in_memory().expect("another database without custom settings");
+        hydrate_session_settings(&next_db, &state).unwrap();
+        let guard = state.settings.lock().unwrap();
+        assert_eq!(guard.get("failed_attempts_lockout"), None);
+        assert_eq!(guard.get("shop_name"), None);
+        assert_eq!(guard.get("label.print_config_items"), None);
+        assert_eq!(
+            guard.get("scanner_min_length"),
+            Some(&Value::Number(4.into()))
+        );
+    }
+
+    #[test]
+    fn failed_session_hydration_does_not_replace_the_cache() {
+        let db = Db::open_in_memory().unwrap();
+        let state = AppState::default();
+        state
+            .settings
+            .lock()
+            .unwrap()
+            .insert("failed_attempts_lockout".into(), 3.into());
+        db.with_raw(|conn| conn.execute_batch("DROP TABLE kv_settings"))
+            .unwrap();
+        assert!(hydrate_session_settings(&db, &state).is_err());
+        assert_eq!(failed_attempts_lockout(&state), 3);
     }
 
     #[test]

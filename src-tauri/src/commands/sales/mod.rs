@@ -161,6 +161,7 @@ mod tests {
             item_id: None,
             qty,
             refund_paise,
+            refund_line_paise: None,
             shade_note: None,
         }
     }
@@ -538,6 +539,181 @@ mod tests {
             )
             .unwrap_or(0.0)
         })
+    }
+
+    fn seed_custom_sale_units(db: &Db) {
+        seed_standalone_returns_env(db);
+        db.with_raw(|c| {
+            c.execute_batch(
+                "INSERT INTO sale_units (code, label, quantity_precision)
+                 VALUES ('unit', 'Custom Unit', 3), ('piece', 'Piece', 0);
+                 UPDATE items SET sell_unit_id = (SELECT id FROM sale_units WHERE code = 'unit')
+                 WHERE id = 1;
+                 INSERT INTO stock_balances (item_id, location_id, qty, updated_at)
+                 VALUES (1, 1, 100, 0);",
+            )
+            .unwrap();
+        });
+    }
+
+    fn unit_sale(kind: &str, code: &str, qty: f64) -> NewSale {
+        let mut item = line(qty, 1000, 0);
+        item.unit_type = code.into();
+        let paid = if matches!(kind, "final" | "fbill") {
+            line_value(&item)
+        } else {
+            0
+        };
+        NewSale {
+            customer_id: None,
+            kind: kind.into(),
+            date: None,
+            bill_discount: 0,
+            paid_amount: paid,
+            payment_modes: if paid > 0 {
+                vec![PaymentSplit {
+                    mode: "cash".into(),
+                    amount: paid,
+                }]
+            } else {
+                vec![]
+            },
+            validity_days: None,
+            acknowledge_flag: false,
+            lines: vec![item],
+        }
+    }
+
+    fn fbill_edit(sale_id: i64, sale: NewSale) -> EditFbillPayload {
+        EditFbillPayload {
+            sale_id,
+            lines: sale.lines,
+            bill_discount: sale.bill_discount,
+            customer_id: sale.customer_id,
+            paid_amount: sale.paid_amount,
+            payment_modes: sale.payment_modes,
+        }
+    }
+
+    #[test]
+    fn custom_sale_units_survive_creates_edits_and_copies() {
+        let db = Db::open_in_memory().unwrap();
+        seed_custom_sale_units(&db);
+        let final_id = create_final_bill(&db, 1, unit_sale("final", "unit", 1.234)).unwrap();
+        let qid = create_quotation(&db, 1, unit_sale("quotation", "unit", 1.234)).unwrap();
+        let hid = park_sale(&db, 1, unit_sale("held", "unit", 1.234)).unwrap();
+        let fid = create_fbill(&db, 1, unit_sale("fbill", "unit", 1.234)).unwrap();
+        let edit = fbill_edit(fid, unit_sale("fbill", "unit", 2.345));
+        assert_eq!(edit_fbill(&db, 1, edit).unwrap(), fid);
+        assert!((item_stock(&db, 1) - 98.766).abs() < 1e-9);
+
+        let use_unit = |code| {
+            db.with_raw(|c| {
+            c.execute(
+                "UPDATE items SET sell_unit_id = (SELECT id FROM sale_units WHERE code = ?1) WHERE id = 1",
+                [code],
+            ).unwrap();
+        })
+        };
+        let quote_req = || ConvertQuotation {
+            quotation_id: qid,
+            paid_amount: 1234,
+            payment_modes: vec![PaymentSplit {
+                mode: "cash".into(),
+                amount: 1234,
+            }],
+            acknowledge_flag: false,
+        };
+        let held_req = || ConvertHeld {
+            held_id: hid,
+            paid_amount: 1234,
+            payment_modes: vec![PaymentSplit {
+                mode: "cash".into(),
+                amount: 1234,
+            }],
+            acknowledge_flag: false,
+        };
+        use_unit("piece");
+        assert!(matches!(
+            convert_quotation(&db, 1, quote_req()),
+            Err(SaleError::BadLinePrecision(0))
+        ));
+        assert!(matches!(
+            convert_held_to_final(&db, 1, held_req()),
+            Err(SaleError::BadLinePrecision(0))
+        ));
+        let copy = convert_to_fbill(&db, 1, final_id).unwrap();
+        assert!((item_stock(&db, 1) - 98.766).abs() < 1e-9);
+
+        use_unit("kg");
+        let quote_final = convert_quotation(&db, 1, quote_req()).unwrap();
+        let held_final = convert_held_to_final(&db, 1, held_req()).unwrap();
+        assert!((item_stock(&db, 1) - 96.298).abs() < 1e-9);
+        for id in [final_id, qid, fid, copy, quote_final, held_final] {
+            let row = get(&db, id).unwrap().unwrap();
+            assert_eq!(row.items[0].unit_type, "unit");
+            assert_eq!(row.items[0].qty, if id == fid { 2.345 } else { 1.234 });
+        }
+        assert!(get_held_bill(&db, hid).unwrap().is_none());
+    }
+
+    #[test]
+    fn new_sales_reject_unknown_mismatched_and_overprecise_units() {
+        let db = Db::open_in_memory().unwrap();
+        seed_custom_sale_units(&db);
+        let fid = create_fbill(&db, 1, unit_sale("fbill", "unit", 1.234)).unwrap();
+        assert!(matches!(
+            create_final_bill(&db, 1, unit_sale("final", "unit", 1.2345)),
+            Err(SaleError::BadLinePrecision(0))
+        ));
+        db.with_raw(|c| {
+            c.execute_batch(
+                "UPDATE items SET sell_unit = 'unit',
+                    sell_unit_id = (SELECT id FROM sale_units WHERE code = 'piece') WHERE id = 1;
+                 INSERT INTO formulas (id_code, with_base, base_item_id, retail_price_paise)
+                 VALUES ('F-1', 1, 1, 1000);",
+            )
+            .unwrap();
+        });
+        for (kind, create) in [
+            (
+                "final",
+                create_final_bill as fn(&Db, i64, NewSale) -> Result<i64, SaleError>,
+            ),
+            ("quotation", create_quotation),
+            ("held", park_sale),
+            ("fbill", create_fbill),
+        ] {
+            assert!(matches!(
+                create(&db, 1, unit_sale(kind, "piece", 1.5)),
+                Err(SaleError::BadLinePrecision(0))
+            ));
+            assert!(matches!(
+                create(&db, 1, unit_sale(kind, "unit", 1.5)),
+                Err(SaleError::BadLineUnit(0))
+            ));
+        }
+        let edit = fbill_edit(fid, unit_sale("fbill", "piece", 1.5));
+        assert!(matches!(
+            edit_fbill(&db, 1, edit),
+            Err(SaleError::BadLinePrecision(0))
+        ));
+        let mut custom = unit_sale("fbill", "unknown", 1.0);
+        custom.lines[0].item_id = None;
+        assert!(matches!(
+            create_fbill(&db, 1, custom),
+            Err(SaleError::BadLineUnit(0))
+        ));
+        let mut formula = unit_sale("final", "unit", 1.5);
+        formula.lines[0].kind = "formula".into();
+        formula.lines[0].item_id = None;
+        formula.lines[0].formula_id = Some(1);
+        assert!(matches!(
+            create_final_bill(&db, 1, formula),
+            Err(SaleError::BadLinePrecision(0))
+        ));
+        assert_eq!(get(&db, fid).unwrap().unwrap().items[0].qty, 1.234);
+        assert_eq!(item_stock(&db, 1), 100.0);
     }
 
     /// Availability was summed across every bin but the movement always landed

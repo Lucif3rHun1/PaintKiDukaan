@@ -13,6 +13,7 @@
 //! - [`commands`]: every `#[tauri::command]` the frontend calls
 
 mod commands;
+mod continuity;
 mod keystore;
 mod lockout;
 mod session;
@@ -47,7 +48,9 @@ pub use lockout::validate_owner_pin;
 // resolves them at the same path as the command function, so we
 // re-export them here to keep `commands::auth::app_bootstrap` invokable
 // from `lib.rs`'s `invoke_handler!`.
-pub use commands::lock_app;
+#[cfg(windows)]
+pub(crate) use commands::lock_app;
+pub(crate) use commands::lock_if_idle;
 pub use commands::{
     __cmd__app_bootstrap, __cmd__change_pin, __cmd__create_user, __cmd__delete_user,
     __cmd__list_users, __cmd__lock, __cmd__login_user, __cmd__logout_for_switch,
@@ -60,6 +63,10 @@ pub use commands::{
     create_user, delete_user, list_users, lock, login_user, logout_for_switch, touch_activity,
     unlock, wipe_and_reset,
 };
+#[doc(hidden)]
+pub use continuity::Continuity;
+pub(crate) use lockout::is_session_expired;
+pub use types::LockNotice;
 
 // `current_session` is defined in `session.rs` (it wraps `build_session`).
 pub use session::{__cmd__current_session, __tauri_command_name_current_session, current_session};

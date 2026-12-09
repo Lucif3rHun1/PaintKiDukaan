@@ -12,6 +12,7 @@
  */
 import { invoke } from "../../lib/ipc";
 import { tauriInvoke } from "../../lib/security/tauri";
+import type { Bootstrap } from "../../lib/types";
 import type { SecurityPolicy, UpdatePromptKind } from "../../domain/types";
 import type { NewPrinterInput, PrinterRecord, DiscoveredPrinter } from "../routes/settings/printing-types";
 export type { DiscoveredPrinter };
@@ -30,13 +31,7 @@ export interface Session {
   locked: boolean;
 }
 
-export type Bootstrap =
-  | { kind: "loading" }
-  | { kind: "first_launch" }
-  | { kind: "locked" }
-  | { kind: "unlocked"; user: string; user_id: number; role: Role }
-  | { kind: "keystore_error"; reason: string }
-  | { kind: "error"; message: string };
+export type { Bootstrap };
 
 export type ScanTarget = "sales" | "inward" | "stocktake" | "locked" | null;
 
@@ -68,7 +63,7 @@ export interface TestRestoreResult {
 
 export interface MasterHealth {
   checked_at: string;
-  overall: "ok" | "warn" | "error" | string;
+  overall: "ok" | "warn" | "fail" | "error" | string;
   app: {
     version: string;
     webview2: string;
@@ -94,9 +89,9 @@ export interface MasterHealth {
     connected_devices: number;
   };
   ops: {
-    day_close_age_hours: number;
-    low_stock_count: number;
-    pending_sales: number;
+    day_close_age_hours: number | null;
+    low_stock_count: number | null;
+    pending_sales: number | null;
   };
 }
 

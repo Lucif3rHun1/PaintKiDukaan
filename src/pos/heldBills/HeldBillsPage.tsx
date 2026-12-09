@@ -2,7 +2,7 @@
 // counter (#/sales/held/:id); Delete removes it after confirmation.
 
 import { useMemo, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pause, Play, Trash2 } from "lucide-react";
 
 import { Badge, Button, DataList, EmptyState, Money, PageHeader } from "../../components/ui";
@@ -11,19 +11,21 @@ import { ConfirmDialog } from "../../shell/components/ConfirmDialog";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { setHash } from "../../lib/navigate";
+import { HELD_BILLS_QUERY_KEY, invalidateHeldBills } from "../../lib/query/invalidateList";
 import { routes } from "../../lib/routes";
 import { deleteHeldBill, listHeldBills } from "../api";
 import type { HeldBill } from "../types";
 
 export function HeldBillsPage() {
-  const list = useQuery({ queryKey: ["held-bills"], queryFn: listHeldBills });
+  const queryClient = useQueryClient();
+  const list = useQuery({ queryKey: HELD_BILLS_QUERY_KEY, queryFn: listHeldBills });
   const [pending, setPending] = useState<HeldBill | null>(null);
 
   const remove = useMutation({
     mutationFn: (id: number) => deleteHeldBill(id),
     onSuccess: () => {
       toast.success("Held bill deleted");
-      void list.refetch();
+      void invalidateHeldBills(queryClient);
     },
     onError: (e: unknown) => toast.error(extractError(e)),
     onSettled: () => setPending(null),

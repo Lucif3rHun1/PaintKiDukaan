@@ -41,7 +41,8 @@ vi.mock("@tanstack/react-virtual", () => ({
 
 import { DayCloseDetailPage } from "../../src/pos/dayClose/DayCloseDetailPage";
 import { DayCloseListPage } from "../../src/pos/dayClose/DayCloseListPage";
-import { reopenDay } from "../../src/pos/api";
+import { listReturnsPaged, listSalesPaged, reopenDay } from "../../src/pos/api";
+import type { Sale } from "../../src/pos/types";
 
 function renderPage(page: ReactNode) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -54,6 +55,31 @@ describe("Day close pages", () => {
     renderPage(<DayCloseListPage />);
     fireEvent.click(await screen.findByText("Counted twice"));
     await waitFor(() => expect(window.location.hash).toBe("#/day-close/2020-01-15"));
+  });
+
+  it("shows only finalized bills in the day drilldown", async () => {
+    const day = "2020-01-15";
+    const kinds: Sale["status"][] = ["final", "fbill", "quotation", "held"];
+    const sales = kinds.map((status, id): Sale => ({
+      id: id + 1, no: `TEST-${status}`, status, date: day, customer_id: null, customer_name: null,
+      subtotal: 10000, bill_discount: 0, total: 10000, paid_amount: 10000, effective_paid: 10000,
+      payment_modes: [], validity_days: null, converted_from_id: null, user_id: 1, created_at: 0, items: [],
+    }));
+    vi.mocked(listSalesPaged).mockImplementationOnce(async ({ filters }) => {
+      const rows = sales.filter((sale) => !filters?.status || sale.status === filters.status);
+      return { rows, total: rows.length };
+    });
+    renderPage(<DayCloseDetailPage day={day} />);
+
+    expect(await screen.findByRole("link", { name: "Open invoice TEST-final" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Bills (1)" })).toBeVisible();
+    expect(screen.getAllByRole("link", { name: /^Open invoice TEST-/ })).toHaveLength(1);
+    expect(listSalesPaged).toHaveBeenLastCalledWith(expect.objectContaining({
+      filters: { from_date: day, to_date: day, status: "final" },
+    }));
+    expect(listReturnsPaged).toHaveBeenLastCalledWith(expect.objectContaining({
+      filters: { from_date: day, to_date: day },
+    }));
   });
 
   it("reopening a day needs a reason, reopens its rows, then goes to Close Day for that date", async () => {

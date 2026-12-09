@@ -20,7 +20,7 @@ import {
   type FirstLaunchRestoreInput,
   recoveryPassphraseSchema,
 } from "./pin";
-import { type Role, useSecurity } from "./state";
+import { isSessionGeneration, takeUiLease, type Role, useSecurity } from "./state";
 import { ipc } from "../../shell/lib/ipc";
 import { fieldError } from "../validation";
 import { Alert, Button } from "../../components/ui";
@@ -111,25 +111,31 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
     }
     setBackendError(null);
     setLoading(true);
+    const live = takeUiLease();
     try {
       // Fresh install: there is no installed owner, so the artifact phrase
       // plus a NEW owner PIN unlocks the copy. Never the owner-verified
       // path — nothing installed could verify against.
       await ipc.restoreIntoFirstLaunch(input.envelopePath.trim(), input.passphrase, input.newPin);
+      if (!live()) return;
       const boot = await ipc.appBootstrap();
+      if (!live()) return;
       const security = useSecurity.getState();
 
       if (boot.kind === "locked") {
-        security.setSession({ user: null, locked: true, pinRole: "real" });
+        security.setSession({ user: null, locked: true, pinRole: null });
         security.setPhase("locked");
         onCancel();
         return;
       }
 
-      if (boot.kind === "unlocked") {
-        const role = isRole(boot.role) ? boot.role : "owner";
-        security.setSession({ user: { id: boot.user_id, name: boot.user, role }, locked: false, pinRole: "real" });
-        security.setPhase("unlocked");
+      if (boot.kind === "unlocked" && isRole(boot.role) && boot.pin_role && isSessionGeneration(boot.generation)) {
+        security.acceptSession({
+          user: { id: boot.user_id, name: boot.user, role: boot.role },
+          locked: false,
+          pinRole: boot.pin_role,
+          generation: boot.generation,
+        });
         onCancel();
         return;
       }
@@ -143,6 +149,7 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
       setBackendError(boot.kind === "error" ? sanitizeBackupError(boot.message) : "Restore completed but app returned an unexpected state. Please restart.");
       setLoading(false);
     } catch (error) {
+      if (!live()) return;
       // Never leak the selected path: sanitize before display.
       setBackendError(sanitizeBackupError(error));
       setLoading(false);

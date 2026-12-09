@@ -2,21 +2,28 @@
 // (customer, item, shade formula). They share nothing but the fact that at
 // most one is open at a time — which is exactly what the barcode scanner
 // needs to know, so the open state is a single value rather than three flags.
-import { useState } from "react";
+import { useState, type RefObject } from "react";
 import { InlineDialog, UnsavedChangesModal, useUnsavedCloseGuard } from "../../components/ui";
 import { CustomerForm } from "../../domain/customers/CustomerForm";
 import { ItemForm } from "../../domain/items/ItemForm";
 import { FormulaForm } from "../../domain/formulas/FormulaForm";
 import { toast } from "../../lib/feedback/toast";
 import type { Customer, Formula, Item } from "../../domain/types";
+import type { SaleEditorDialog } from "../../lib/security/idleCheckpoint";
+import { bindIdleEditor } from "../../lib/security/idleEditor";
 
 export type SaleDialog = "customer" | "item" | "formula";
 
-export function useSaleDialogs() {
-  const [open, setOpen] = useState<SaleDialog | null>(null);
+export function useSaleDialogs(memory?: SaleEditorDialog | null) {
+  const [open, setOpen] = useState<SaleDialog | null>(memory?.kind ?? null);
+  const [restored, setRestored] = useState(memory);
   return {
     open,
-    setOpen,
+    restored,
+    setOpen(next: SaleDialog | null) {
+      setRestored(null);
+      setOpen(next);
+    },
     /** One barcode-scan listener at a time: scanning is off while a dialog is up. */
     anyOpen: open !== null,
   };
@@ -24,6 +31,8 @@ export function useSaleDialogs() {
 
 interface Props {
   open: SaleDialog | null;
+  restored?: SaleEditorDialog | null;
+  captureDialog: RefObject<(() => SaleEditorDialog | null) | null>;
   onClose: () => void;
   role: "owner" | "cashier" | "stocker";
   onCustomerCreated: (c: Customer) => void;
@@ -33,6 +42,8 @@ interface Props {
 
 export function SaleDialogs({
   open,
+  restored,
+  captureDialog,
   onClose,
   role,
   onCustomerCreated,
@@ -54,8 +65,9 @@ export function SaleDialogs({
         size="md"
       >
         {open === "customer" ? (
-          <div onChange={guard.markDirty}>
           <CustomerForm
+            idle={bindIdleEditor("customer", restored?.kind === "customer" ? restored.fields : undefined, captureDialog)}
+            onDirty={guard.markDirty}
             onSaved={(c: Customer) => {
               guard.clearDirty();
               onClose();
@@ -65,7 +77,6 @@ export function SaleDialogs({
             onCancel={requestClose}
             role={role}
           />
-          </div>
         ) : null}
       </InlineDialog>
 
@@ -78,8 +89,9 @@ export function SaleDialogs({
         size="lg"
       >
         {open === "item" ? (
-          <div onChange={guard.markDirty}>
           <ItemForm
+            idle={bindIdleEditor("item", restored?.kind === "item" ? restored.fields : undefined, captureDialog)}
+            onDirty={guard.markDirty}
             onSaved={(item: Item) => {
               guard.clearDirty();
               onClose();
@@ -88,7 +100,6 @@ export function SaleDialogs({
             }}
             onCancel={requestClose}
           />
-          </div>
         ) : null}
       </InlineDialog>
 
@@ -100,8 +111,9 @@ export function SaleDialogs({
         size="md"
       >
         {open === "formula" ? (
-          <div onChange={guard.markDirty}>
           <FormulaForm
+            idle={bindIdleEditor("formula", restored?.kind === "formula" ? restored.fields : undefined, captureDialog)}
+            onDirty={guard.markDirty}
             onSaved={(f: Formula) => {
               guard.clearDirty();
               onClose();
@@ -110,7 +122,6 @@ export function SaleDialogs({
             }}
             onCancel={requestClose}
           />
-          </div>
         ) : null}
       </InlineDialog>
 

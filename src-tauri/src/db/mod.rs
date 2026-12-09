@@ -3,6 +3,9 @@
 pub mod keywrap;
 pub mod list;
 pub mod migrations;
+mod file_identity;
+
+pub(crate) use file_identity::FileIdentity;
 
 /// Canonical final schema for a fresh database — the only schema the binary
 /// embeds, and the one every install actually has. It *replaced* the older
@@ -270,6 +273,13 @@ impl Db {
     /// count then mismatches, `Db::open` returns Err, and the shop's app never
     /// opens its database again.
     fn run_inline_migrations(conn: &Connection) -> rusqlite::Result<()> {
+        // The older sale_items rebuilds copy live IDs but not deleted IDs.
+        let original_sale_items_seq: Option<i64> = conn.query_row(
+            "SELECT max(seq) FROM sqlite_sequence WHERE name = 'sale_items'",
+            [],
+            |r| r.get(0),
+        )?;
+
         // -- Inline migrations for marker-DBs --------------------------------
         // Marker-DBs keep their old column constraints, so targeted ALTERs
         // bring them forward. Each migration must be idempotent (safe to
@@ -974,12 +984,17 @@ impl Db {
         // M-INLINE-020: Rename default sale unit code from "unit" to "pcs" (guard: runs once).
         // Atomic — both the simple UPDATE and the sale_items table recreation must succeed or
         // roll back together, otherwise we'd leave a half-renamed schema behind.
+        // When both codes exist, "unit" is a custom unit, not the legacy default.
         {
             let needs_unit_rename: bool = conn
                 .query_row(
-                    "SELECT COUNT(*) > 0 FROM sale_units WHERE code = 'unit'
+                    "SELECT EXISTS (SELECT 1 FROM sale_units WHERE code = 'unit'
                       OR EXISTS (SELECT 1 FROM sale_items WHERE unit_type = 'unit')
-                      OR EXISTS (SELECT 1 FROM items WHERE sell_unit = 'unit')",
+                      OR EXISTS (SELECT 1 FROM items WHERE sell_unit = 'unit'))
+                     AND NOT (
+                         EXISTS (SELECT 1 FROM sale_units WHERE code = 'unit')
+                         AND EXISTS (SELECT 1 FROM sale_units WHERE code = 'pcs')
+                     )",
                     [],
                     |r| r.get(0),
                 )
@@ -1721,6 +1736,29 @@ impl Db {
         // Harmless, since surrounding quotes are never intentional here.
         crate::commands::settings::strip_legacy_quotes_from_settings(conn)?;
 
+        // M-INLINE-049: generic key/value settings table.
+        //
+        // Settings without a dedicated column in the `settings` singleton row
+        // (scanner tuning, label print configs) used to live only in RAM and
+        // were gone after a restart. `kv_settings` gives them a home: the key
+        // is the setting name, the value is the JSON encoding of the stored
+        // value, so the exact type (string, number, bool, object) survives.
+        //
+        // `CREATE TABLE IF NOT EXISTS` — idempotent, and a no-op on a fresh
+        // database that already got the table from `schema_final.sql`.
+        // Rollback limit: the table can be dropped and the rows lost, but
+        // nothing else reads it, so no other data depends on it.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS kv_settings (
+               setting_key TEXT PRIMARY KEY,
+               value       TEXT NOT NULL,
+               updated_at  INTEGER NOT NULL
+             );",
+        )?;
+
+        Self::allow_catalog_sale_units(conn, original_sale_items_seq)?;
+        Self::add_exact_return_amounts(conn)?;
+
         // M-INLINE-044: `stock_balances.qty` must never be driven below zero.
         //
         // `stock_movements_ai` is the only production writer of
@@ -1766,6 +1804,149 @@ impl Db {
         )?;
 
         Ok(())
+    }
+
+    /// M-INLINE-051: preserve exact line amounts without rewriting historic totals.
+    /// Unreconciled legacy lines stay NULL and need owner review before any further payout.
+    /// An older binary ignores the new column; do not downgrade after posting exact refunds.
+    fn add_exact_return_amounts(conn: &Connection) -> rusqlite::Result<()> {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sale_return_lines')
+                           WHERE name = 'refund_line_paise')",
+            [],
+            |r| r.get(0),
+        )?;
+        if present {
+            return Ok(());
+        }
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "ALTER TABLE sale_return_lines ADD COLUMN refund_line_paise
+             INTEGER CHECK(refund_line_paise >= 0)",
+            [],
+        )?;
+        {
+            let mut legacy = tx.prepare(
+                "SELECT rl.id, sr.id, sr.refund_total_paise, rl.qty, rl.refund_paise
+                 FROM sale_return_lines rl JOIN sale_returns sr ON sr.id = rl.sale_return_id
+                 ORDER BY sr.id, rl.id",
+            )?;
+            let lines = legacy
+                .query_map([], |r| {
+                    let qty = r.get::<_, f64>(3)?;
+                    let rate = r.get::<_, i64>(4)?;
+                    let rounded = (qty * rate as f64).round();
+                    let amount =
+                        (qty.is_finite() && qty > 0.0 && rate >= 0 && rounded < i64::MAX as f64)
+                            .then_some(rounded as i64);
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        amount,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut update =
+                tx.prepare("UPDATE sale_return_lines SET refund_line_paise = ?1 WHERE id = ?2")?;
+            for doc in lines.chunk_by(|a, b| a.1 == b.1) {
+                // Trust the old rate formula only when it reconciles to the recorded payout/credit.
+                if doc
+                    .iter()
+                    .try_fold(0i64, |sum, row| sum.checked_add(row.3?))
+                    == Some(doc[0].2)
+                {
+                    for &(id, _, _, amount) in doc {
+                        update.execute(rusqlite::params![amount, id])?;
+                    }
+                }
+            }
+        }
+        tx.commit()
+    }
+
+    /// M-INLINE-050: unit codes on receipts are snapshots, not a fixed allowlist.
+    fn allow_catalog_sale_units(
+        conn: &Connection,
+        original_seq: Option<i64>,
+    ) -> rusqlite::Result<()> {
+        const OLD_CHECK: &str = " CHECK(unit_type IN ('pcs','mtr','kg'))";
+        const COLUMNS: &str = "id, sale_id, kind, item_id, formula_id, display_name, qty, price, \
+                               unit_type, line_discount, shade_note, line_order, created_at, created_by";
+        let ddl: String = conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sale_items'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !ddl.contains(OLD_CHECK) {
+            return Ok(());
+        }
+        // Historical timestamp rebuilds omitted this check. Keep it where installed.
+        let discount_check = if ddl.contains("CHECK(line_discount >= 0)") {
+            " CHECK(line_discount >= 0)"
+        } else {
+            ""
+        };
+
+        // Drop the original without renaming it first, so return FKs still target sale_items.
+        conn.pragma_update(None, "foreign_keys", false)?;
+        let result = (|| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let live_seq: Option<i64> = tx.query_row(
+                "SELECT max(seq) FROM sqlite_sequence WHERE name = 'sale_items'",
+                [],
+                |r| r.get(0),
+            )?;
+            tx.execute_batch(&format!(
+                "CREATE TABLE sale_items_m050 (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE NO ACTION,
+                     kind TEXT NOT NULL DEFAULT 'item' CHECK(kind IN ('item','formula')),
+                     item_id INTEGER REFERENCES items(id) ON DELETE NO ACTION,
+                     formula_id INTEGER REFERENCES formulas(id) ON DELETE NO ACTION,
+                     display_name TEXT,
+                     qty REAL NOT NULL CHECK(qty > 0),
+                     price INTEGER NOT NULL CHECK(price >= 0),
+                     unit_type TEXT NOT NULL DEFAULT 'pcs',
+                     line_discount INTEGER NOT NULL DEFAULT 0{discount_check},
+                     shade_note TEXT,
+                     line_order INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER) * 1000),
+                     created_by INTEGER REFERENCES users(id) ON DELETE NO ACTION
+                 );
+                 INSERT INTO sale_items_m050 ({COLUMNS}) SELECT {COLUMNS} FROM sale_items;
+                 DROP TABLE sale_items;
+                 ALTER TABLE sale_items_m050 RENAME TO sale_items;
+                 CREATE INDEX idx_sale_items_sale_id ON sale_items(sale_id);
+                 CREATE INDEX idx_sale_items_item_id ON sale_items(item_id);
+                 CREATE INDEX idx_sale_items_formula_id ON sale_items(formula_id);"
+            ))?;
+            if let Some(seq) = original_seq.max(live_seq) {
+                let changed = tx.execute(
+                    "UPDATE sqlite_sequence SET seq = max(seq, ?1) WHERE name = 'sale_items'",
+                    [seq],
+                )?;
+                if changed == 0 {
+                    tx.execute(
+                        "INSERT INTO sqlite_sequence(name, seq) VALUES ('sale_items', ?1)",
+                        [seq],
+                    )?;
+                }
+            }
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+                    Some("Foreign key check failed during sale unit migration".into()),
+                ));
+            }
+            tx.commit()
+        })();
+        conn.pragma_update(None, "foreign_keys", true)?;
+        result
     }
 
     /// Return `true` when the database at `conn` has never been initialised.

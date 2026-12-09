@@ -7,7 +7,6 @@ import {
   Button,
   Card,
   EmptyState,
-  InlineDialog,
   LoadError,
   Money,
   PageHeader,
@@ -18,7 +17,7 @@ import { safeDownloadSalePdfById, safePrintSaleById, safeShareSalePdfById } from
 import { ConvertQuotationDialog, ConvertToFbillDialog } from "./ConvertDialogs";
 import { KIND_LABEL, saleStatus } from "./saleStatus";
 import { CustomerChip } from "../../domain/customers/CustomerChip";
-import { PaymentForm } from "../../domain/customers/PaymentForm";
+import { PartyPaymentDialog, useIdlePaymentTarget } from "../../domain/customers/PaymentForm";
 import { paymentModeLabel } from "./SplitPayment";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { toTitleCase } from "../../lib/format/titleCase";
@@ -34,12 +33,12 @@ export function SaleDetailPage({ id }: { id: number }) {
   const back = { label: "Sales", href: withLastQuery(routes.sales) };
   const query = useQuery({ queryKey: ["sale", id], queryFn: () => getSale(id) });
 
-  if (query.data) {
+  if (query.data?.id === id) {
     // A failed refresh keeps the loaded bill on screen, with a note.
     const refreshError = query.isError ? (
       <LoadError compact error={query.error} title="Couldn't refresh" onRetry={() => void query.refetch()} className="px-4 pt-3" />
     ) : null;
-    return <SaleDetail sale={query.data} back={back} refreshError={refreshError} />;
+    return <SaleDetail key={id} sale={query.data} back={back} refreshError={refreshError} />;
   }
 
   const backButton = (
@@ -82,15 +81,22 @@ function SaleDetail({
   refreshError: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
-  const [dialog, setDialog] = useState<"quotation" | "fbill" | "payment" | null>(null);
   const isBill = sale.status === "final";
   const isQuotation = sale.status === "quotation";
   const status = saleStatus(sale);
   const due = sale.total - sale.effective_paid;
   // Walk-in bills are paid in full at the counter, so only a customer's bill can be owed.
   const customerId = isBill && due > 0 ? sale.customer_id : null;
+  const host = routes.sale(sale.id);
+  const payment = useIdlePaymentTarget(host);
+  const resumable = isBill && payment?.partyKind === "customer" && payment.partyId === sale.customer_id && payment.saleId === sale.id;
+  const [dialog, setDialog] = useState<"quotation" | "fbill" | "payment" | null>(resumable ? "payment" : null);
+  const [checkingPayment, setCheckingPayment] = useState(resumable);
   const recordPayment = () => {
-    if (customerId !== null) setDialog("payment");
+    if (customerId !== null) {
+      setCheckingPayment(false);
+      setDialog("payment");
+    }
   };
   useShortcut({ key: "F7", scope: "page", description: "Record payment", onMatch: recordPayment });
 
@@ -209,12 +215,12 @@ function SaleDetail({
                 <thead className="border-b border-border text-left text-xs text-muted-foreground">
                   <tr>
                     <th className="w-8 py-2 text-center font-medium">#</th>
-                    <th className="py-2 font-medium">Item</th>
-                    <th className="py-2 text-right font-medium">Qty</th>
-                    {hasReturnedLines ? <th className="py-2 text-right font-medium">Ret</th> : null}
-                    <th className="py-2 text-right font-medium">Rate</th>
-                    <th className="py-2 text-right font-medium">Disc</th>
-                    <th className="py-2 text-right font-medium">Amount</th>
+                    <th className="py-2 pr-3 font-medium">Item</th>
+                    <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Qty</th>
+                    {hasReturnedLines ? <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Ret</th> : null}
+                    <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Rate</th>
+                    <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Disc</th>
+                    <th className="py-2 pr-3 text-right whitespace-nowrap font-medium">Amount</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -231,8 +237,8 @@ function SaleDetail({
                   ) : null}
                   {sale.items.map((line, idx) => (
                     <tr key={line.id} className="border-b border-border align-middle">
-                      <td className="py-2 text-center text-xs text-muted-foreground tabular-nums">{idx + 1}</td>
-                      <td className="py-2">
+                      <td className="py-2 pr-3 text-center text-xs text-muted-foreground tabular-nums">{idx + 1}</td>
+                      <td className="py-2 pr-3">
                         <div className="font-medium text-foreground">{line.display_name}</div>
                         {line.sku_code || line.shade_note ? (
                           <div className="text-xs text-muted-foreground">
@@ -242,20 +248,20 @@ function SaleDetail({
                           </div>
                         ) : null}
                       </td>
-                      <td className="py-2 text-right tabular-nums">
+                      <td className="py-2 pr-3 text-right whitespace-nowrap tabular-nums">
                         {line.qty}
                         {line.unit_type && line.unit_type !== "pcs" ? ` ${line.unit_type}` : ""}
                       </td>
                       {hasReturnedLines ? (
-                        <td className="py-2 text-right tabular-nums">{line.returned_qty > 0 ? line.returned_qty : "—"}</td>
+                        <td className="py-2 pr-3 text-right whitespace-nowrap tabular-nums">{line.returned_qty > 0 ? line.returned_qty : "—"}</td>
                       ) : null}
-                      <td className="py-2 text-right">
+                      <td className="py-2 pr-3 text-right whitespace-nowrap">
                         <Money paise={line.price} />
                       </td>
-                      <td className="py-2 text-right">
+                      <td className="py-2 pr-3 text-right whitespace-nowrap">
                         {line.line_discount > 0 ? <Money paise={line.line_discount} /> : <span className="text-muted-foreground">—</span>}
                       </td>
-                      <td className="py-2 text-right">
+                      <td className="py-2 pr-3 text-right whitespace-nowrap">
                         <Money paise={computeLineValue(line.qty, line.price, line.line_discount)} />
                       </td>
                     </tr>
@@ -336,23 +342,18 @@ function SaleDetail({
         }}
       />
       <ConvertToFbillDialog sale={dialog === "fbill" ? sale : null} onClose={() => setDialog(null)} />
-      <InlineDialog
-        open={dialog === "payment"}
+      <PartyPaymentDialog
+        kind="customer"
+        selection={dialog === "payment" && isBill && sale.customer_id !== null && (!checkingPayment || resumable)
+          ? { id: sale.customer_id, name: checkingPayment ? undefined : sale.customer_name ?? "" }
+          : null}
+        host={host}
         onClose={() => setDialog(null)}
-        title={`Record payment · ${sale.no}`}
-        description={`${toTitleCase(sale.customer_name ?? "")} · bill total ${formatRupeesFromPaise(sale.total)} · paid ${formatRupeesFromPaise(sale.effective_paid)} · due ${formatRupeesFromPaise(due)}`}
-        size="md"
-      >
-        {dialog === "payment" && customerId !== null ? (
-          <PaymentForm
-            customer={{ id: customerId, name: sale.customer_name ?? "" }}
-            saleId={sale.id}
-            defaultAmount={due}
-            onSaved={() => setDialog(null)}
-            onCancel={() => setDialog(null)}
-          />
-        ) : null}
-      </InlineDialog>
+        sale={{
+          id: sale.id, due, title: `Record payment · ${sale.no}`,
+          description: `${toTitleCase(sale.customer_name ?? "")} · bill total ${formatRupeesFromPaise(sale.total)} · paid ${formatRupeesFromPaise(sale.effective_paid)} · due ${formatRupeesFromPaise(due)}`,
+        }}
+      />
     </div>
   );
 }

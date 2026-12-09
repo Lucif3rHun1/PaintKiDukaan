@@ -11,6 +11,7 @@
 //! - id=2 / role='decoy'  → decoy PIN wraps DEK_decoy
 //! - id=3 / role='duress' → duress PIN wraps DEK_decoy (same DEK as decoy)
 
+use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -93,11 +94,32 @@ CREATE TABLE IF NOT EXISTS lockouts (
   action TEXT NOT NULL DEFAULT 'timeout',
   base_minutes INTEGER NOT NULL DEFAULT 15,
   deception_mode INTEGER NOT NULL DEFAULT 0
+);
+-- Escalation counter: how many lockouts this shop has served since the last
+-- real owner PIN unlock. Clearing an expired window or a staff session's
+-- failures must not clear this count (spec 9.8: 15 -> 30 -> 60 -> 240 -> 1440).
+CREATE TABLE IF NOT EXISTS lockout_escalation (
+  user_id INTEGER PRIMARY KEY,
+  lockout_count INTEGER NOT NULL DEFAULT 0
 );";
 
 /// Migrate an existing single-row keywrap table (pre-PDE) to the new schema
 /// with `role` and `pin_verifier` columns. Idempotent: no-op if already migrated.
 pub fn migrate_keystore_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
+    // The `lockouts` sidecar table gains columns over time. Every column the
+    // current code reads must exist on every sidecar, old or new, so the
+    // migration adds the missing ones instead of assuming a fresh file.
+    let has_deception_mode = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('lockouts') WHERE name = 'deception_mode')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if !has_deception_mode {
+        conn.execute_batch(
+            "ALTER TABLE lockouts ADD COLUMN deception_mode INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+
     // ponytail: prepare() defers column validation in SQLite — always returns Ok.
     // execute() runs the statement and actually checks column existence.
     let has_role = conn.execute("SELECT role FROM keywrap LIMIT 0", []).is_ok();
@@ -413,6 +435,39 @@ pub fn write_lockout(conn: &Connection, row: &LockoutRow) -> Result<(), rusqlite
 /// Delete the lockout row for `user_id`.
 pub fn clear_lockout(conn: &Connection, user_id: i64) -> Result<(), rusqlite::Error> {
     conn.execute("DELETE FROM lockouts WHERE user_id = ?1", [user_id])?;
+    Ok(())
+}
+
+/// How many lockouts this user has served since the last successful unlock.
+///
+/// Independent of the current window, so clearing a window does not reset it.
+pub fn read_lockout_count(conn: &Connection, user_id: i64) -> Result<i64, rusqlite::Error> {
+    let count = conn
+        .query_row(
+            "SELECT lockout_count FROM lockout_escalation WHERE user_id = ?1",
+            [user_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(count.unwrap_or(0))
+}
+
+/// Record one more lockout for `user_id`.
+pub fn bump_lockout_count(conn: &Connection, user_id: i64) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO lockout_escalation (user_id, lockout_count) VALUES (?1, 1) \
+         ON CONFLICT(user_id) DO UPDATE SET lockout_count = MIN(lockout_count, 9223372036854775806) + 1",
+        [user_id],
+    )?;
+    Ok(())
+}
+
+/// Reset the escalation ladder — called on a successful unlock.
+pub fn reset_lockout_count(conn: &Connection, user_id: i64) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "DELETE FROM lockout_escalation WHERE user_id = ?1",
+        [user_id],
+    )?;
     Ok(())
 }
 

@@ -4,7 +4,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
 
 use parking_lot::RwLock;
@@ -15,6 +16,9 @@ use zeroize::Zeroizing;
 use crate::commands::updater::UpdateCoordinator;
 use crate::db;
 use crate::db::keywrap::PinRole;
+use crate::error::AppError;
+
+use super::continuity::Continuity;
 
 // ---------------------------------------------------------------------------
 // Session & AppState
@@ -34,6 +38,13 @@ pub struct User {
 pub struct Session {
     pub user: Option<User>,
     pub locked: bool,
+    pub generation: String,
+    pub pin_role: Option<PinRole>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LockNotice {
+    pub source_generation: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,6 +54,9 @@ pub struct UnlockResult {
     pub locked: bool,
     pub pin_role: PinRole,
     pub wipe_triggered: bool,
+    pub generation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_from_generation: Option<String>,
 }
 
 const SETTINGS_LRU_CAP: usize = 1024;
@@ -151,6 +165,10 @@ impl Drop for BoundedSettingsGuard<'_> {
 pub struct AppState {
     pub db: Mutex<Option<db::Db>>,
     pub session: Mutex<Option<User>>,
+    #[doc(hidden)]
+    pub session_generation: AtomicU64,
+    #[doc(hidden)]
+    pub continuity: parking_lot::Mutex<Continuity>,
     pub last_activity: Arc<std::sync::atomic::AtomicU64>,
     pub db_path: Mutex<Option<PathBuf>>,
     pub failed_attempts: Mutex<u32>,
@@ -182,11 +200,43 @@ pub struct AppState {
     pub updater: Arc<UpdateCoordinator>,
 }
 
+impl AppState {
+    pub(crate) fn session_generation(&self) -> u64 {
+        self.session_generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn auth_transition(&self) -> parking_lot::MutexGuard<'_, Continuity> {
+        self.continuity.lock()
+    }
+
+    pub(crate) fn auth_before_replacement(
+        &self,
+    ) -> Result<parking_lot::MutexGuard<'_, Continuity>, AppError> {
+        let continuity = self.auth_transition();
+        if continuity.replacing_database() {
+            return Err(AppError::Conflict("Database restore is in progress".into()));
+        }
+        Ok(continuity)
+    }
+
+    /// Change the session and invalidate its old generation before releasing the guard.
+    pub(crate) fn replace_session(
+        &self,
+        session: &mut MutexGuard<'_, Option<User>>,
+        next: Option<User>,
+    ) {
+        **session = next;
+        self.session_generation.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 impl Default for AppState {
     fn default() -> Self {
         Self {
             db: Mutex::new(None),
             session: Mutex::new(None),
+            session_generation: AtomicU64::new(0),
+            continuity: parking_lot::Mutex::default(),
             last_activity: Arc::new(std::sync::atomic::AtomicU64::new(now_unix())),
             db_path: Mutex::new(None),
             failed_attempts: Mutex::new(0),
@@ -216,6 +266,8 @@ pub enum Bootstrap {
         user_id: i64,
         user: String,
         role: String,
+        generation: String,
+        pin_role: PinRole,
     },
     /// Keystore file exists but could not be decrypted (DPAPI/keychain mismatch).
     /// The DB is intact — do NOT auto-wipe. Let the user confirm an explicit wipe

@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { HELD_BILLS_QUERY_KEY } from "../../lib/query/invalidateList";
 import type { CartLine, Sale } from "../types";
 
 const api = vi.hoisted(() => ({
@@ -52,6 +53,7 @@ function renderPage(editSaleId?: number) {
       <SalesPage user={{ id: 1, name: "Cashier", role: "cashier" }} editSaleId={editSaleId} />
     </QueryClientProvider>,
   );
+  return queryClient;
 }
 
 const press = (key: string, target: Element | Document = document.body) => fireEvent.keyDown(target, { key });
@@ -165,9 +167,11 @@ describe("SalesPage", () => {
 
   it("holds the cart as a held bill and clears it for the next customer", async () => {
     api.parkSale.mockResolvedValue(9);
-    renderPage();
+    const queryClient = renderPage();
     await addItemByKeyboard();
 
+    queryClient.setQueryDefaults(HELD_BILLS_QUERY_KEY, { gcTime: Infinity });
+    queryClient.setQueryData(HELD_BILLS_QUERY_KEY, []);
     fireEvent.click(screen.getByRole("button", { name: /^hold/i }));
     await waitFor(() => expect(api.parkSale).toHaveBeenCalledTimes(1));
     expect(api.parkSale.mock.calls[0][0]).toMatchObject({
@@ -178,6 +182,7 @@ describe("SalesPage", () => {
     });
     expect(await screen.findByText("Cart is empty")).toBeInTheDocument();
     expect(api.createSale).not.toHaveBeenCalled();
+    expect(queryClient.getQueryState(HELD_BILLS_QUERY_KEY)?.isInvalidated).toBe(true);
   });
 
   it("Esc asks first, and Discard deletes the saved draft", async () => {

@@ -8,6 +8,7 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::commands::auth::AppState;
+use crate::commands::sales::today;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::session::{require_auth, Role};
@@ -53,7 +54,12 @@ const LEDGER_SQL: &str = "
            CASE sm.ref_kind WHEN 'sale' THEN s.no WHEN 'return' THEN sr.no WHEN 'purchase' THEN p.purchase_number END,
            CASE sm.ref_kind WHEN 'sale' THEN sc.name WHEN 'return' THEN rc.name WHEN 'purchase' THEN v.name END,
            sm.note, u.name,
-           ?3 - SUM(sm.qty) OVER (ORDER BY sm.created_at DESC, sm.id DESC ROWS UNBOUNDED PRECEDING) + sm.qty
+           ?3 - SUM(sm.qty) OVER (ORDER BY sm.created_at DESC, sm.id DESC ROWS UNBOUNDED PRECEDING) + sm.qty,
+           CASE sm.ref_kind
+               WHEN 'sale' THEN s.date
+               WHEN 'return' THEN sr.date
+               WHEN 'purchase' THEN date(COALESCE(p.bill_date, p.created_at) / 1000.0, 'unixepoch', 'localtime')
+           END
     FROM stock_movements sm
     JOIN stock_movement_kinds k ON k.id = sm.kind_id
     LEFT JOIN locations l ON l.id = sm.location_id
@@ -76,6 +82,18 @@ pub fn item_ledger(
     with_parties: bool,
     limit: i64,
     offset: i64,
+) -> AppResult<ItemLedgerPage> {
+    item_ledger_with_scope(db, item_id, location_id, with_parties, limit, offset, None)
+}
+
+fn item_ledger_with_scope(
+    db: &Db,
+    item_id: i64,
+    location_id: Option<i64>,
+    with_parties: bool,
+    limit: i64,
+    offset: i64,
+    allowed_day: Option<&str>,
 ) -> AppResult<ItemLedgerPage> {
     db.with_raw(|c| {
         let balances = c
@@ -101,6 +119,13 @@ pub fn item_ledger(
         let rows = c
             .prepare(LEDGER_SQL)?
             .query_map(params![item_id, location_id, current, limit, offset], |r| {
+                let ref_kind: Option<String> = r.get(6)?;
+                let show_ref = match (allowed_day, ref_kind.as_deref()) {
+                    (Some(day), Some("sale" | "return" | "purchase")) => {
+                        r.get::<_, Option<String>>(13)?.as_deref() == Some(day)
+                    }
+                    _ => true,
+                };
                 Ok(ItemLedgerRow {
                     id: r.get(0)?,
                     created_at: r.get(1)?,
@@ -108,10 +133,10 @@ pub fn item_ledger(
                     location_name: r.get(3)?,
                     kind: r.get(4)?,
                     qty: r.get(5)?,
-                    ref_kind: r.get(6)?,
-                    ref_id: r.get(7)?,
-                    ref_no: r.get(8)?,
-                    party_name: if with_parties { r.get(9)? } else { None },
+                    ref_kind,
+                    ref_id: if show_ref { r.get(7)? } else { None },
+                    ref_no: if show_ref { r.get(8)? } else { None },
+                    party_name: if show_ref && with_parties { r.get(9)? } else { None },
                     note: r.get(10)?,
                     user_name: r.get(11)?,
                     balance_after: r.get(12)?,
@@ -136,13 +161,15 @@ pub fn cmd_item_ledger_paged(
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    item_ledger(
+    let day = (!user.is_owner()).then(today);
+    item_ledger_with_scope(
         db,
         item_id,
         location_id,
         user.role != Role::Stocker,
         limit.unwrap_or(50).clamp(1, 200),
         offset.unwrap_or(0).max(0),
+        day.as_deref(),
     )
 }
 
@@ -150,6 +177,8 @@ pub fn cmd_item_ledger_paged(
 mod tests {
     use super::*;
     use crate::commands::_stock_movements::{insert_stock_movement, StockMovementKind};
+    use serde_json::Value;
+    use tauri::Manager;
 
     fn seeded() -> Db {
         let db = Db::open_in_memory().unwrap();
@@ -169,26 +198,151 @@ mod tests {
     }
 
     #[test]
+    fn item_ledger_redacts_past_and_unresolved_refs_without_hiding_stock() {
+        let db = seeded();
+        db.with_raw(|c| {
+            c.execute(
+                "INSERT INTO customers (name, created_at, updated_at) VALUES ('Test customer', 0, 0)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO sales (no, status, customer_id, user_id, date)
+                 VALUES ('INV-OLD', 'final', 1, 1, '2000-01-01'), ('INV-TODAY', 'final', 1, 1, ?1)",
+                [today()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO sale_returns (sale_id, no, date, refund_total_paise, created_at, created_by)
+                 VALUES (1, 'RET-OLD', '2000-01-01', 100, 0, 1), (1, 'RET-TODAY', ?1, 100, 0, 1)",
+                [today()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO purchases (purchase_number, vendor_id, location_id, total_paise, created_by, created_at, updated_at)
+                 VALUES ('PINV-TODAY', 1, 1, 0, 1, ?1, ?1)",
+                [chrono::Utc::now().timestamp_millis()],
+            )
+            .unwrap();
+            for (kind, ref_id, qty, ts) in [
+                (StockMovementKind::Sale, 1, -2.0, 101),
+                (StockMovementKind::Sale, 2, -3.0, 102),
+                (StockMovementKind::Return, 1, 2.0, 103),
+                (StockMovementKind::Return, 2, 3.0, 104),
+                (StockMovementKind::Return, 99, 1.0, 105),
+                (StockMovementKind::Purchase, 2, 4.0, 106),
+            ] {
+                insert_stock_movement(c, 1, 1, qty, kind, Some(ref_id), None, ts, 1).unwrap();
+            }
+        });
+        let state = AppState::default();
+        *state.db.lock().unwrap() = Some(db);
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+        for role in ["cashier", "stocker", "owner"] {
+            *state.session.lock().unwrap() = Some(crate::commands::auth::User {
+                id: 1,
+                name: "Test user".into(),
+                role: role.into(),
+                is_active: true,
+            });
+            let page = serde_json::to_value(
+                cmd_item_ledger_paged(state.clone(), 1, None, None, None).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(page["total"], 9);
+            let balances = page["balances"].as_array().unwrap();
+            for (location_id, qty) in [(1, 12.0), (2, 2.0)] {
+                let balance = balances
+                    .iter()
+                    .find(|balance| balance["location_id"] == location_id)
+                    .unwrap();
+                assert_eq!(balance["qty"], qty);
+            }
+            let rows = page["rows"].as_array().unwrap();
+            let row = |ts| rows.iter().find(|row| row["created_at"] == ts).unwrap();
+            for (ts, id, no, qty) in [
+                (101, 1, "INV-OLD", -2.0),
+                (102, 2, "INV-TODAY", -3.0),
+                (103, 1, "RET-OLD", 2.0),
+                (104, 2, "RET-TODAY", 3.0),
+            ] {
+                let row = row(ts);
+                assert_eq!(row["qty"], qty);
+                if role == "owner" || matches!(ts, 102 | 104) {
+                    assert_eq!(row["ref_id"], id);
+                    assert_eq!(row["ref_no"], no);
+                    if role == "stocker" {
+                        assert_eq!(row["party_name"], Value::Null);
+                    } else {
+                        assert_eq!(row["party_name"], "Test customer");
+                    }
+                } else {
+                    for field in ["ref_id", "ref_no", "party_name"] {
+                        assert_eq!(row[field], Value::Null);
+                    }
+                }
+            }
+            if role != "owner" {
+                assert_eq!(row(105)["ref_id"], Value::Null);
+                for field in ["ref_id", "ref_no", "party_name"] {
+                    assert_eq!(row(10)[field], Value::Null);
+                }
+            } else {
+                assert_eq!(row(10)["ref_id"], 1);
+                assert_eq!(row(10)["ref_no"], "PINV-0001");
+                assert_eq!(row(10)["party_name"], "Berger");
+            }
+            assert_eq!(row(10)["qty"], 3.0);
+            assert_eq!(row(106)["ref_no"], "PINV-TODAY");
+        }
+    }
+
+    #[test]
     fn newest_balance_matches_stock_balances_even_when_seeded() {
         let db = seeded();
         let all = item_ledger(&db, 1, None, true, 50, 0).unwrap();
         assert_eq!(all.total, 3);
         let bal: Vec<f64> = all.rows.iter().map(|r| r.balance_after).collect();
-        assert_eq!(bal, vec![9.0, 7.0, 8.0], "newest first, ending at 5 seeded + 3 + 2 - 1");
+        assert_eq!(
+            bal,
+            vec![9.0, 7.0, 8.0],
+            "newest first, ending at 5 seeded + 3 + 2 - 1"
+        );
         let inward = &all.rows[2];
-        assert_eq!((inward.kind.as_str(), inward.ref_no.as_deref(), inward.party_name.as_deref()), ("purchase", Some("PINV-0001"), Some("Berger")));
+        assert_eq!(
+            (
+                inward.kind.as_str(),
+                inward.ref_no.as_deref(),
+                inward.party_name.as_deref()
+            ),
+            ("purchase", Some("PINV-0001"), Some("Berger"))
+        );
         assert_eq!(inward.user_name.as_deref(), Some("Ravi"));
         assert_eq!(all.rows[1].note.as_deref(), Some("Damaged"));
-        let by_loc: Vec<(&str, f64)> = all.balances.iter().map(|b| (b.location_name.as_str(), b.qty)).collect();
+        let by_loc: Vec<(&str, f64)> = all
+            .balances
+            .iter()
+            .map(|b| (b.location_name.as_str(), b.qty))
+            .collect();
         assert_eq!(by_loc, vec![("Godown", 2.0), ("Shop", 7.0)]);
 
         let shop = item_ledger(&db, 1, Some(1), false, 50, 0).unwrap();
         assert_eq!(shop.total, 2);
         assert_eq!(shop.rows[0].balance_after, 7.0);
-        assert_eq!(shop.rows[1].party_name, None, "a stocker never gets party names");
+        assert_eq!(
+            shop.rows[1].party_name, None,
+            "a stocker never gets party names"
+        );
 
         let page2 = item_ledger(&db, 1, None, true, 1, 1).unwrap();
-        assert_eq!(page2.rows[0].balance_after, 7.0, "balance is computed before paging");
+        assert_eq!(
+            page2.rows[0].balance_after, 7.0,
+            "balance is computed before paging"
+        );
     }
 
     #[test]
@@ -196,14 +350,27 @@ mod tests {
         use crate::commands::purchases::{adjust_stock, AdjustStockRequest};
         let db = seeded();
         // Shop holds 7; the shelf count says 4, so the dialog sends -3.
-        let req = AdjustStockRequest { item_id: 1, qty: -3.0, location_id: 1, notes: Some("Physical count: shelf".into()) };
+        let req = AdjustStockRequest {
+            item_id: 1,
+            qty: -3.0,
+            location_id: 1,
+            notes: Some("Physical count: shelf".into()),
+        };
         assert_eq!(adjust_stock(&db, 1, req).unwrap().new_qty, 6.0);
         let page = item_ledger(&db, 1, None, true, 50, 0).unwrap();
         let top = &page.rows[0];
-        assert_eq!((top.kind.as_str(), top.qty, top.note.as_deref()), ("adjustment", -3.0, Some("Physical count: shelf")));
+        assert_eq!(
+            (top.kind.as_str(), top.qty, top.note.as_deref()),
+            ("adjustment", -3.0, Some("Physical count: shelf"))
+        );
         assert_eq!(top.balance_after, 6.0);
 
-        let too_many = AdjustStockRequest { item_id: 1, qty: -5.0, location_id: 1, notes: None };
+        let too_many = AdjustStockRequest {
+            item_id: 1,
+            qty: -5.0,
+            location_id: 1,
+            notes: None,
+        };
         let err = crate::error::AppError::from(adjust_stock(&db, 1, too_many).unwrap_err());
         assert_eq!(err.user_message(), "only 4 in stock at this location");
     }

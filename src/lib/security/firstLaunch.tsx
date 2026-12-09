@@ -1,5 +1,4 @@
 import { zodResolver } from "@hookform/resolvers/zod";
-import { tauriInvoke as invoke } from "./tauri";
 import logo from "../../assets/logo-128.png";
 import {
   AlertCircle,
@@ -32,11 +31,10 @@ import {
 import { FirstLaunchRestore } from "./firstLaunchRestore";
 import { fieldError } from "../validation";
 import { PdeSetupWizard } from "./pdeSetup";
-import { type Role, type Session, type User, useSecurity } from "./state";
-import { firstLaunchSetup, type FirstLaunchSetupResponse } from "./ipc";
+import { sessionFromAuth, takeUiLease, type Session, useSecurity } from "./state";
+import { firstLaunchSetup } from "./ipc";
 import { Alert, Button } from "../../components/ui";
 
-type SetupResponse = FirstLaunchSetupResponse;
 type Step = "path" | "shop" | "pin" | "passphrase" | "inventory" | "pde"
 type FreshStep = Exclude<Step, "path">
 
@@ -73,14 +71,6 @@ const PREVIOUS_STEP: Record<FreshStep, Step> = {
 const inputClass =
   "h-11 w-full rounded-md border border-input bg-surface-sunken px-3 text-sm text-foreground outline-none transition-[color,background-color,border-color,box-shadow] duration-fast ease-standard placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
 const labelClass = "text-sm font-medium text-foreground";
-
-function normalizeSession(result: SetupResponse): Session {
-  const role: Role = result.user?.role ?? result.role ?? "stocker";
-  const name = result.user?.name ?? result.user_name ?? "Owner";
-  const id = result.user?.id ?? result.user_id ?? 0;
-  const user: User | null = result.user === null ? null : { id, name, role };
-  return { user, locked: result.locked ?? false, pinRole: "real" };
-}
 
 function StepIndicator({ current }: { current: number }) {
   return (
@@ -179,31 +169,31 @@ export function FirstLaunch() {
   }
 
   async function onSubmit(input: FirstLaunchInput) {
+    const live = takeUiLease();
     setBackendError(null);
     try {
-      const session = normalizeSession(
-        await invoke<SetupResponse>("first_launch_setup", {
-          pin: input.pin,
-          passphrase: input.passphrase,
-          shop_name: input.shopName,
-          address: input.address,
-          phone: input.phone,
-          gstin: input.gstin || null,
-        }),
-      );
+      const response = await firstLaunchSetup({
+        pin: input.pin,
+        passphrase: input.passphrase,
+        shop_name: input.shopName,
+        address: input.address,
+        phone: input.phone,
+        gstin: input.gstin || null,
+      });
+      if (!live()) return;
+      const session = sessionFromAuth(response);
+      if (!session.user || session.locked || !session.generation) {
+        throw new Error("Could not verify the new session. Quit and reopen the app.");
+      }
       setSessionData(session);
       setStep("pde");
     } catch (error) {
-      setBackendError(extractError(error));
+      if (live()) setBackendError(extractError(error));
     }
   }
 
   const finalizeSetup = useCallback(() => {
-    if (sessionData) {
-      const security = useSecurity.getState();
-      security.setSession(sessionData);
-      security.setPhase("unlocked");
-    }
+    if (sessionData) useSecurity.getState().acceptSession(sessionData);
   }, [sessionData]);
 
   if (showRestore) {

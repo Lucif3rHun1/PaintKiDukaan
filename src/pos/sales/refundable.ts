@@ -1,20 +1,71 @@
 import { computeLineValue } from "../../lib/cartMath";
 import { formatRupeesFromPaise } from "../../lib/money";
-import type { PaymentMode, PaymentSplit, Sale, SaleItem } from "../types";
+import type { PaymentMode, PaymentSplit, Sale, SaleItem, SaleReturnLine } from "../types";
 
-/** What is left to return on a bill line. Formula lines take no returns (ADR-013). */
-export function returnableQty(item: SaleItem): number {
-  if (item.kind === "formula") return 0;
-  return Math.max(0, Math.round((item.qty - item.returned_qty) * 1000) / 1000);
+const SCALE = 1000n;
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+export const RETURN_QTY_EPSILON = 1e-9;
+
+function paise(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-/**
- * The most a return may refund per unit: the line's value after its own
- * discount, per unit, in whole paise. Rounding down keeps qty × rate within
- * the backend's per-line cap.
- */
-export function netUnitRate(item: SaleItem): number {
-  return item.qty > 0 ? Math.floor(computeLineValue(item.qty, item.price, item.line_discount) / item.qty) : 0;
+function toMilli(qty: number) {
+  const milli = Math.round(qty * Number(SCALE));
+  return paise(milli) && Math.abs(qty - milli / Number(SCALE)) <= RETURN_QTY_EPSILON ? BigInt(milli) : null;
+}
+
+/** What is left to return on a bill line. Formula lines take no returns (ADR-013). */
+export function returnableQty(item: SaleItem, precision: number): number {
+  if (item.kind === "formula") return 0;
+  const factor = 10 ** precision;
+  return Math.max(0, Math.floor((item.qty - item.returned_qty + RETURN_QTY_EPSILON) * factor) / factor);
+}
+
+export function refundQuote(item: SaleItem, qty: number, billDiscount: number, editedRate?: number) {
+  const requested = toMilli(qty);
+  if (requested === null) return null;
+  if (item.refund_cap_unknown) return { rate: 0, maxRate: 0, amount: 0, exact: true };
+  const sold = toMilli(item.qty);
+  const returned = toMilli(item.returned_qty);
+  if (sold === null || sold === 0n || returned === null || returned + requested > sold) return null;
+
+  const { refund_net_paise: net, refunded_paise: refunded } = item;
+  if (paise(net) && paise(refunded)) {
+    if (requested === 0n) return { rate: 0, maxRate: 0, amount: 0, exact: true };
+    const remaining = BigInt(net) * (returned + requested) / sold - BigInt(refunded);
+    const cap = remaining > 0n ? remaining : 0n;
+    // The reference rate may round; the default whole-line amount never does.
+    const nominalRate = (cap * SCALE + requested - 1n) / requested;
+    const maxRate = Number(nominalRate > MAX_SAFE ? MAX_SAFE : nominalRate);
+    const rate = paise(editedRate) ? Math.min(editedRate, maxRate) : maxRate;
+    const editedAmount = (BigInt(rate) * requested + SCALE / 2n) / SCALE;
+    return { rate, maxRate, amount: Number(rate === maxRate || editedAmount > cap ? cap : editedAmount), exact: true };
+  }
+
+  // An older backend only accepts a rate. Use it only when there is no
+  // bill discount or prior refund to allocate, and don't claim paise accuracy.
+  if (net !== undefined || refunded !== undefined || billDiscount !== 0 || returned !== 0n ||
+      !paise(item.price) || !paise(item.line_discount)) return null;
+  const gross = computeLineValue(item.qty, item.price, 0);
+  if (!paise(gross)) return null;
+  const ownNet = BigInt(Math.max(0, gross - item.line_discount));
+  const cap = ownNet * requested / sold;
+  // Find a whole-paise rate whose rounded legacy amount won't exceed the cap.
+  let legacyRate = ownNet * SCALE / sold;
+  if (requested > 0n) {
+    const capRate = (cap * SCALE + SCALE / 2n - 1n) / requested;
+    if (capRate < legacyRate) legacyRate = capRate;
+  }
+  const maxRate = Number(legacyRate > MAX_SAFE ? MAX_SAFE : legacyRate);
+  const rate = paise(editedRate) ? Math.min(editedRate, maxRate) : maxRate;
+  const amount = computeLineValue(qty, rate, 0);
+  return paise(amount) && BigInt(amount) <= cap ? { rate, maxRate, amount, exact: false } : null;
+}
+
+/** Legacy line totals may disagree with the stored refund; never reconstruct them from the rate. */
+export function savedRefundAmount({ refund_line_paise: amount }: SaleReturnLine): number | undefined {
+  return paise(amount) ? amount : undefined;
 }
 
 /**
@@ -36,6 +87,7 @@ export function autoRefundSplits(
 
 /** Why the return can't be saved yet, in the order the cashier fixes things; null when it can. */
 export function returnBlockReason(r: {
+  hasQty: boolean;
   total: number;
   splits: PaymentSplit[];
   /** What is still paid on the bill: the most that can be paid back out. */
@@ -43,8 +95,12 @@ export function returnBlockReason(r: {
   billTotal: number;
   pinMissing: boolean;
 }): string | null {
-  if (r.total <= 0) return "Enter a quantity to return";
+  if (!r.hasQty) return "Enter a quantity to return";
+  if (![r.total, r.paid, r.billTotal, ...r.splits.map((s) => s.amount)].every(paise)) {
+    return "Refund amounts are outside the supported range";
+  }
   const assigned = r.splits.reduce((sum, s) => sum + s.amount, 0);
+  if (!paise(assigned)) return "Refund amounts are outside the supported range";
   if (assigned < r.total) return `${formatRupeesFromPaise(r.total - assigned)} not assigned to a tender`;
   if (assigned > r.total) return `Tenders are ${formatRupeesFromPaise(assigned - r.total)} more than the refund`;
   const paidOut = r.splits.filter((s) => s.mode !== "balance").reduce((sum, s) => sum + s.amount, 0);

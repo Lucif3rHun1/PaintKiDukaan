@@ -282,14 +282,18 @@ function ScannerForm({ initial }: { initial: ScannerConfig }) {
 
   async function save() {
     if (saving) return;
+    if (![minLength, avgMs].every((value) => Number.isSafeInteger(value) && value >= 1)) {
+      setError("Minimum length and average ms per character must be positive whole numbers.");
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
-      await saveSetting(ipc.setSetting, "scanner_min_length", minLength);
-      await saveSetting(ipc.setSetting, "scanner_avg_ms_per_char", avgMs);
+      await ipc.setSetting("scanner_min_length", minLength);
+      await ipc.setSetting("scanner_avg_ms_per_char", avgMs);
       await saveSetting(ipc.setSetting, "scanner_terminator", terminator);
-      await saveSetting(ipc.setSetting, "scanner_timeout_ms", timeoutMs);
-      await saveSetting(ipc.setSetting, "scanner_max_sd_ms", maxSdMs);
+      await ipc.setSetting("scanner_timeout_ms", timeoutMs);
+      await ipc.setSetting("scanner_max_sd_ms", maxSdMs);
       toast.success("Scanner settings saved");
     } catch (e) {
       setError(extractError(e));
@@ -311,12 +315,12 @@ function ScannerForm({ initial }: { initial: ScannerConfig }) {
   }
 
   useShortcut({ key: "F9", scope: "page", description: "Save scanner settings", onMatch: () => void save() });
-  useShortcut({ key: "F6", scope: "page", description: "Fire test scan", onMatch: () => void fireScan() });
+  useShortcut({ key: "F8", scope: "page", description: "Fire test scan", onMatch: () => void fireScan() });
 
   return (
     <div className="space-y-4">
       {error ? <Alert variant="destructive" title="Scanner action failed">{error}</Alert> : null}
-      <Section title="Scanner behaviour" description="Fine-tune how the scanner reads barcode input.">
+      <Section title="Scanner behaviour" description="Minimum length and average time per character identify scans. Terminator and advanced settings are saved but not used for scan detection.">
         <Card depth="flat" className="bg-surface-sunken">
           <Card.Body className="grid gap-3 md:grid-cols-2">
           <Field label="Min length (chars)">
@@ -401,7 +405,7 @@ function ScannerForm({ initial }: { initial: ScannerConfig }) {
               }
             }}
           />
-          <Button onClick={fireScan} disabled={testInput.trim().length === 0} shortcut="F6">
+          <Button onClick={fireScan} disabled={testInput.trim().length === 0} shortcut="F8">
             <Barcode className="h-4 w-4" /> Fire scan
           </Button>
         </div>

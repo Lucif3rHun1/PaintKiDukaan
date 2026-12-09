@@ -213,9 +213,9 @@ export function SalesReport() {
         <PeriodDropdown value={period} onChange={choose} allowCustom />
         <ShortcutsHint
           shortcuts={[
-            { key: "T", label: "Today" },
-            { key: "W", label: "Last 7 days" },
-            { key: "M", label: "This month" },
+            { key: "t", label: "Today" },
+            { key: "w", label: "Last 7 days" },
+            { key: "m", label: "This month" },
           ]}
         />
         <DownloadMenu

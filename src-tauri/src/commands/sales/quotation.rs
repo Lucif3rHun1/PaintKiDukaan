@@ -1,6 +1,7 @@
 //! Quotation create + convert-to-final.
 use super::helpers::*;
 use crate::commands::auth::AppState;
+use crate::commands::day_close::ensure_posting_day_open;
 use crate::commands::{customers, sequences};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -49,6 +50,7 @@ pub fn create_quotation(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, Sal
     let date = sale.date.unwrap_or_else(today);
 
     let id = db.with_conn_immediate(|c| -> Result<i64, SaleError> {
+        validate_sale_units(c, SaleUnitLines::New(&sale.lines))?;
         let id: i64 = c.query_row(
             "INSERT INTO sales
                 (no,customer_id,date,status,subtotal,bill_discount,total,
@@ -104,13 +106,19 @@ pub fn create_quotation(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, Sal
 /// Convert a quotation to a final bill. Creates new INV-no, inserts stock
 /// movements, links back via converted_from_id.
 pub fn convert_quotation(db: &Db, user_id: i64, req: ConvertQuotation) -> Result<i64, SaleError> {
-    let date = today();
+    convert_quotation_scoped(db, user_id, req, false)
+}
 
+fn convert_quotation_scoped(
+    db: &Db,
+    user_id: i64,
+    req: ConvertQuotation,
+    today_only: bool,
+) -> Result<i64, SaleError> {
     let (new_id, _customer_id) =
         db.with_conn_immediate(|c| -> Result<(i64, Option<i64>), SaleError> {
-            // M3: mint sequence inside the transaction so a rollback doesn't waste a number.
-            let no = sequences::mint_next_sale_no_with_conn(c, sequences::Kind::SaleInv)
-                .map_err(SaleError::Other)?;
+            let date = today();
+            let allowed_day = today_only.then_some(date.as_str());
             let default_location: i64 = c.query_row(
                 "SELECT id FROM locations WHERE is_active = 1 ORDER BY id LIMIT 1",
                 [],
@@ -118,9 +126,9 @@ pub fn convert_quotation(db: &Db, user_id: i64, req: ConvertQuotation) -> Result
             )?;
             let row = c
                 .query_row(
-                    "SELECT id,customer_id,subtotal,bill_discount,total,status
-                 FROM sales WHERE id = ?1",
-                    params![req.quotation_id],
+                     "SELECT id,customer_id,subtotal,bill_discount,total,status
+                  FROM sales WHERE id = ?1 AND (?2 IS NULL OR date = ?2)",
+                    params![req.quotation_id, allowed_day],
                     |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
@@ -149,19 +157,26 @@ pub fn convert_quotation(db: &Db, user_id: i64, req: ConvertQuotation) -> Result
             // goods that left the shop once. Checked inside the same BEGIN
             // IMMEDIATE transaction, so a concurrent double-invoke serialises
             // and the loser sees the row.
-            let already_converted: Option<i64> = c
+            let already_converted: Option<(i64, String)> = c
                 .query_row(
-                    "SELECT id FROM sales WHERE converted_from_id = ?1 LIMIT 1",
+                    "SELECT id, date FROM sales WHERE converted_from_id = ?1 LIMIT 1",
                     params![qid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if let Some(existing) = already_converted {
+            if let Some((existing, existing_day)) = already_converted {
+                if today_only && existing_day != date {
+                    return Err(SaleError::QuotationNotFound(qid));
+                }
                 return Err(SaleError::AlreadyConverted {
                     quotation_id: qid,
                     sale_id: existing,
                 });
             }
+            ensure_posting_day_open(c, &date).map_err(SaleError::PostingDay)?;
+            // M3: mint sequence inside the transaction so a rollback doesn't waste a number.
+            let no = sequences::mint_next_sale_no_with_conn(c, sequences::Kind::SaleInv)
+                .map_err(SaleError::Other)?;
             let customer = match cust {
                 Some(id) => Some(
                     customers::get_by_id(c, id)
@@ -193,6 +208,7 @@ pub fn convert_quotation(db: &Db, user_id: i64, req: ConvertQuotation) -> Result
                     )));
                 }
             }
+            validate_sale_units(c, SaleUnitLines::Finalizing(qid))?;
             let payment_json =
                 serde_json::to_string(&req.payment_modes).unwrap_or_else(|_| "[]".into());
             let new_id: i64 = c.query_row(
@@ -286,6 +302,5 @@ pub fn cmd_convert_quotation(
         .lock()
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
     let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
-    let user_id = user.id;
-    convert_quotation(db, user_id, req).map_err(AppError::from)
+    convert_quotation_scoped(db, user.id, req, user.role != "owner").map_err(AppError::from)
 }

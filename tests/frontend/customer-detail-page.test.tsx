@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -65,35 +65,64 @@ vi.mock("@tanstack/react-virtual", () => ({
 import { CustomerDetailPage } from "../../src/domain/customers/CustomerDetailPage";
 import { fetchCustomerLedger, recordCustomerPayment } from "../../src/domain/customers/api";
 
+function renderPage(role: "owner" | "cashier") {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const view = render(
+    <QueryClientProvider client={qc}>
+      <CustomerDetailPage id={1} role={role} />
+    </QueryClientProvider>,
+  );
+  return { qc, ...view };
+}
+
+async function collectPayment(container: HTMLElement) {
+  fireEvent.click(screen.getByRole("button", { name: /record payment/i }));
+  const amount = await waitFor(() => {
+    const el = container.ownerDocument.querySelector<HTMLInputElement>('form input[inputmode="decimal"]');
+    expect(el).not.toBeNull();
+    return el as HTMLInputElement;
+  });
+  fireEvent.change(amount, { target: { value: "2000" } });
+  fireEvent.blur(amount);
+  fireEvent.submit(amount.closest("form") as HTMLFormElement);
+
+  await waitFor(() =>
+    expect(recordCustomerPayment).toHaveBeenCalledWith(
+      expect.objectContaining({ customer_id: 1, amount: 200000, mode: "upi", date: todayLocalYyyymmdd(), sale_id: null }),
+    ),
+  );
+}
+
+const initialOutstanding = state.outstanding;
+
 describe("CustomerDetailPage", () => {
-  it("links ledger rows to their bills and refreshes the ledger after a payment", async () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const { container } = render(
-      <QueryClientProvider client={qc}>
-        <CustomerDetailPage id={1} role="cashier" />
-      </QueryClientProvider>,
-    );
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.outstanding = initialOutstanding;
+  });
+
+  it("links the owner's ledger rows to bills and refreshes the ledger after a payment", async () => {
+    const { qc, container } = renderPage("owner");
 
     expect((await screen.findByRole("link", { name: "INV-10" })).getAttribute("href")).toBe("#/sales/10");
     expect(screen.getByRole("link", { name: "RET-3" }).getAttribute("href")).toBe("#/sales/return/3");
     expect(fetchCustomerLedger).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getAllByRole("button", { name: /record payment/i })[0]);
-    const amount = await waitFor(() => {
-      const el = container.ownerDocument.querySelector<HTMLInputElement>('form input[inputmode="decimal"]');
-      expect(el).not.toBeNull();
-      return el as HTMLInputElement;
-    });
-    fireEvent.change(amount, { target: { value: "2000" } });
-    fireEvent.blur(amount);
-    fireEvent.submit(amount.closest("form") as HTMLFormElement);
-
-    await waitFor(() =>
-      expect(recordCustomerPayment).toHaveBeenCalledWith(
-        expect.objectContaining({ customer_id: 1, amount: 200000, mode: "upi", date: todayLocalYyyymmdd(), sale_id: null }),
-      ),
-    );
+    await collectPayment(container);
     await waitFor(() => expect(fetchCustomerLedger).toHaveBeenCalledTimes(2));
     expect(qc.getQueryData<CustomerOutstanding>(["customer-outstanding", 1])?.outstanding).toBe(100000);
+  });
+
+  it("lets a cashier see and collect the balance without fetching or showing history", async () => {
+    state.outstanding = { ...initialOutstanding, billed_total: 0, received_counter: 0 };
+    const { container } = renderPage("cashier");
+
+    expect(await screen.findByText("₹3,000.00")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Ledger" })).toBeNull();
+    for (const label of ["Billed", "Received", "Opening"]) expect(screen.queryByText(label)).toBeNull();
+
+    await collectPayment(container);
+    expect(await screen.findByText("₹1,000.00")).toBeTruthy();
+    expect(fetchCustomerLedger).not.toHaveBeenCalled();
   });
 });

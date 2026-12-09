@@ -110,6 +110,15 @@ CREATE TABLE settings (
 -- (default_location_id intentionally absent — locations.is_default is the
 --  single source of truth, enforced by uniq_one_default_location below.)
 
+-- A5. Generic key/value settings (settings without a dedicated column)
+-- The key is the setting name; the value is the JSON encoding of the stored
+-- value, so strings, numbers, booleans and objects all survive a restart.
+CREATE TABLE kv_settings (
+  setting_key TEXT PRIMARY KEY,
+  value       TEXT NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+
 -- =====================================================================
 -- SECTION B — Locations & topology
 -- =====================================================================
@@ -304,7 +313,7 @@ CREATE TABLE items (
   unit_code           TEXT    NOT NULL,           -- denormalized for cashier projection
   unit_label          TEXT    NOT NULL,           -- denormalized for cashier projection
   unit                TEXT    NOT NULL DEFAULT 'pc',  -- denormalized unit code (legacy compat)
-  sell_unit           TEXT    NOT NULL DEFAULT 'pcs', -- "pcs", "mtr", or "kg"
+  sell_unit           TEXT    NOT NULL DEFAULT 'pcs', -- display code from sale_units
   retail_price_paise  INTEGER NOT NULL CHECK(retail_price_paise >= 0),
   cost_paise          INTEGER NOT NULL CHECK(cost_paise >= 0),
   promo_price_paise   INTEGER CHECK(promo_price_paise >= 0),
@@ -597,7 +606,7 @@ CREATE TABLE sale_items (
   formula_id    INTEGER REFERENCES formulas(id) ON DELETE NO ACTION,
   qty           REAL NOT NULL CHECK(qty > 0),
   price         INTEGER NOT NULL CHECK(price >= 0),
-  unit_type     TEXT    NOT NULL DEFAULT 'pcs' CHECK(unit_type IN ('pcs','mtr','kg')),
+  unit_type     TEXT    NOT NULL DEFAULT 'pcs',
   line_discount INTEGER NOT NULL DEFAULT 0 CHECK(line_discount >= 0),
   shade_note    TEXT,
   line_order    INTEGER NOT NULL DEFAULT 0,
@@ -682,7 +691,8 @@ CREATE TABLE sale_return_lines (
   refund_paise     INTEGER NOT NULL CHECK(refund_paise >= 0),
   shade_note       TEXT,
   created_at       INTEGER NOT NULL,
-  created_by       INTEGER REFERENCES users(id) ON DELETE NO ACTION
+  created_by       INTEGER REFERENCES users(id) ON DELETE NO ACTION,
+  refund_line_paise INTEGER CHECK(refund_line_paise >= 0) -- NULL: legacy amount could not be verified
 );
 -- M-INLINE-031: index for return-line lookup by sale_item
 CREATE INDEX IF NOT EXISTS idx_sale_return_lines_sale_item_id ON sale_return_lines(sale_item_id);
@@ -1045,7 +1055,7 @@ INSERT INTO items_fts(rowid, name, sku_code, barcode, brand)
 --   * Items sell_unit migrated: pc/box/bundle/roll/L/ml → unit, kg/g → kg, sqft/sqm → mtr
 --   * Box items: prices divided by units_per_pack, units_per_pack set to 1
 --   * stock_balances.qty, stock_movements.qty, sale_items.qty, purchase_items.qty: INTEGER → REAL
---   * sale_items.unit_type CHECK: 'unit','box' → 'unit','mtr','kg'
+--   * sale_items.unit_type stores the sale-unit code at the time of billing
 --   * New columns on items: sell_unit_id, min_stock (REAL)
 --   * unit_conversions table dropped
 -- =====================================================================
@@ -1204,7 +1214,7 @@ BEGIN
   SELECT RAISE(ABORT, 'stock_movements is append-only');
 END;
 
--- N14. Recreate sale_items with REAL qty and new unit_type CHECK
+-- N14. Recreate sale_items with REAL qty
 CREATE TABLE IF NOT EXISTS sale_items_new (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   sale_id       INTEGER NOT NULL REFERENCES sales(id) ON DELETE NO ACTION,
@@ -1214,7 +1224,7 @@ CREATE TABLE IF NOT EXISTS sale_items_new (
   display_name  TEXT,
   qty           REAL NOT NULL CHECK(qty > 0),
   price         INTEGER NOT NULL CHECK(price >= 0),
-  unit_type     TEXT    NOT NULL DEFAULT 'pcs' CHECK(unit_type IN ('pcs','mtr','kg')),
+  unit_type     TEXT    NOT NULL DEFAULT 'pcs',
   line_discount INTEGER NOT NULL DEFAULT 0 CHECK(line_discount >= 0),
   shade_note    TEXT,
   line_order    INTEGER NOT NULL DEFAULT 0,

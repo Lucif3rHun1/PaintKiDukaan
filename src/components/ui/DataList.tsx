@@ -191,9 +191,17 @@ export function cellStyle<T>(col: ColumnDef<T>): React.CSSProperties | undefined
   return { flex: "0 1 auto", minWidth: 0 };
 }
 
+const ACTIONS_WIDTH = "3rem";
+
+function rowMinWidth<T>(cols: ColumnDef<T>[], hasActions: boolean): string | undefined {
+  const parts = cols.map((c) => (c.flex ? c.minWidth : c.width) ?? "0px");
+  if (hasActions) parts.push(ACTIONS_WIDTH);
+  return parts.length ? `calc(${parts.join(" + ")})` : undefined;
+}
+
 export function alignClass(align?: "left" | "right" | "center"): string {
-  if (align === "right") return "text-right tabular-nums";
-  if (align === "center") return "text-center";
+  if (align === "right") return "justify-end text-right tabular-nums";
+  if (align === "center") return "justify-center text-center";
   return "text-left";
 }
 
@@ -424,6 +432,7 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
     : null;
 
   const finalColumns: ColumnDef<T>[] = checkboxColumn ? [checkboxColumn, ...visibleColumns] : visibleColumns;
+  const tableMinWidth = rowMinWidth(finalColumns, Boolean(rowActions));
 
   return (
     <div className={cn("flex min-h-0 flex-col gap-3", fill && "flex-1", className)} data-testid={testId}>
@@ -487,7 +496,7 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
         }
       >
         {caption ? <div className="sr-only">{caption}</div> : null}
-        <div className="surface-translucent sticky top-0 z-10 flex [box-shadow:inset_0_-1px_0_0_theme(colors.border)] text-left text-xs uppercase text-muted-foreground" role="row">
+        <div style={{ minWidth: tableMinWidth }} className="surface-translucent sticky top-0 z-10 flex [box-shadow:inset_0_-1px_0_0_theme(colors.border)] text-left text-xs uppercase text-muted-foreground" role="row">
           {finalColumns.map((col, colIdx) => {
             const colSortField = col.sortable ? col.sortField : undefined;
             const isSorted = colSortField != null && colSortField === sortField;
@@ -558,9 +567,9 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
               </div>
             );
           })}
-          {rowActions ? <div role="columnheader" className="ml-auto w-12 px-3 py-2" aria-label="Actions" /> : null}
+          {rowActions ? <div role="columnheader" className="ml-auto w-12 shrink-0 px-3 py-2" aria-label="Actions" /> : null}
         </div>
-        <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative" }}>
+        <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative", minWidth: tableMinWidth }}>
           {isLoading ? (
             <div className="p-3">
               <SkeletonRow count={8} />
@@ -638,13 +647,13 @@ function DataListInner<T>(props: Omit<DataListProps<T>, "source"> & { source: In
                       role="gridcell"
                       aria-colindex={ci + 1}
                       style={cellStyle(col)}
-                      className={cn("flex items-center px-3", alignClass(col.align), col.className)}
+                      className={cn("flex min-w-0 items-center overflow-hidden whitespace-nowrap px-3", alignClass(col.align), col.className)}
                     >
                       {col.cell(row, realIndex)}
                     </div>
                   ))}
                   {rowActions ? (
-                    <div className="ml-auto flex items-center pr-2" onClick={(e) => e.stopPropagation()}>
+                    <div className="ml-auto flex w-12 shrink-0 items-center justify-end pr-2" onClick={(e) => e.stopPropagation()}>
                       {rowActions(row, realIndex)}
                     </div>
                   ) : null}

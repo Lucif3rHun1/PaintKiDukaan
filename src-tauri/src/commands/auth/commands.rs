@@ -7,20 +7,22 @@
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 use tauri::{AppHandle, Manager, State};
+use zeroize::Zeroizing;
 
 use crate::crypto::kdf::{self, random_salt};
 use crate::db;
 use crate::db::keywrap;
 use crate::error::AppError;
 
+use super::continuity::Continuity;
 use super::keystore::{
     read_keywrap_from_keystore, read_lockout_from_keystore, write_keywrap_to_keystore,
 };
 use super::lockout::{
-    clear_lockout, current_lockout_until, handle_lockout, max_failed_attempts,
-    record_failed_attempt, set_deception_flag, validate_owner_pin, DECEPTION_THRESHOLD,
+    check_lockout, clear_after_pin_unlock, clear_lockout, is_session_expired, record_pin_failure,
+    set_deception_flag, validate_owner_pin,
 };
-use super::types::{now_unix, AppState, Bootstrap, Session, UnlockResult, User};
+use super::types::{now_unix, AppState, Bootstrap, LockNotice, Session, UnlockResult, User};
 
 // ---------------------------------------------------------------------------
 // Bootstrap / wipe
@@ -80,6 +82,7 @@ pub fn app_bootstrap<R: tauri::Runtime>(
     app: AppHandle<R>,
     state: State<AppState>,
 ) -> Result<Bootstrap, AppError> {
+    let mut continuity = state.auth_before_replacement()?;
     let app_dir = app
         .path()
         .app_data_dir()
@@ -95,6 +98,9 @@ pub fn app_bootstrap<R: tauri::Runtime>(
         .map(|d| d.join(crate::obs!("in.paintkiduakan.master")))
         .filter(|p| p != &app_dir && p.exists())
         .unwrap_or_else(|| app_dir.clone());
+    if std::fs::symlink_metadata(crate::backup_v2::journal::journal_path_for(&db_path)).is_ok() {
+        continuity.replace_database();
+    }
     if let Err(e) = reconcile_before_bootstrap(&db_path, &[app_dir.clone(), second_root]) {
         // Still record the path so recovery/unlock flows can resolve files;
         // the error itself stops normal bootstrap.
@@ -166,6 +172,8 @@ pub fn app_bootstrap<R: tauri::Runtime>(
             user_id: s.id,
             user: s.name.clone(),
             role: s.role.clone(),
+            generation: state.session_generation().to_string(),
+            pin_role: continuity.pin_role().ok_or(AppError::NotUnlocked)?,
         }),
     }
 }
@@ -211,7 +219,22 @@ pub fn wipe_and_reset<R: tauri::Runtime>(
 /// that *creates* the session — calling `authorize` here would deny every
 /// caller and brick login. The PIN check plus `lockout` is the enforcement.
 #[tauri::command(rename_all = "snake_case")]
-pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppError> {
+pub fn unlock(
+    state: State<AppState>,
+    pin: String,
+    staff_pin: Option<String>,
+) -> Result<UnlockResult, AppError> {
+    let pin = Zeroizing::new(pin);
+    let staff_pin = staff_pin.map(Zeroizing::new);
+    let mut continuity = state.auth_before_replacement()?;
+    if state
+        .session
+        .lock()
+        .map_err(|_| AppError::Internal("session lock poisoned".into()))?
+        .is_some()
+    {
+        return Err(AppError::Conflict("App is already unlocked".into()));
+    }
     let db_path = {
         let guard = state
             .db_path
@@ -221,16 +244,10 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
     };
 
     validate_owner_pin(&pin)?;
-
-    if let Some(locked_until_unix) = current_lockout_until(&db_path)? {
-        let now = now_unix();
-        if now < locked_until_unix {
-            return Err(AppError::LockedOut {
-                until: locked_until_unix * 1000,
-            });
-        }
-        clear_lockout(&db_path, &state)?;
+    if let Some(pin) = staff_pin.as_ref() {
+        validate_owner_pin(pin)?;
     }
+    check_lockout(&db_path, &state)?;
 
     // Deliberately NO deception short-circuit here. `try_unlock` below weighs
     // the real keywrap row alongside the decoy and duress rows, so the owner's
@@ -266,20 +283,60 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
             };
             // Strict opener: unlock never creates, wipes, or re-keys.
             let db = db::Db::open_existing(&opened_path, &unlock.dek).map_err(AppError::Db)?;
-
-            let user = db.with_conn(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id, name, role FROM users WHERE is_active = 1 ORDER BY id LIMIT 1",
-                )?;
-                stmt.query_row([], |r| {
-                    Ok(User {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        role: r.get(2)?,
-                        is_active: true,
-                    })
+            let candidate = continuity.matching_candidate(db.file_identity(), unlock.role);
+            let user = if let Some(pin) = staff_pin.as_ref() {
+                // The DB connection stays local until the exact previous staff
+                // account verifies. Never publish an intermediate owner.
+                let id_role = candidate
+                    .filter(|candidate| matches!(candidate.role.as_str(), "cashier" | "stocker"))
+                    .map(|candidate| {
+                        UserLookup::IdRole(candidate.user_id, candidate.role.as_str())
+                    });
+                match verify_user_pin(&db, id_role, pin) {
+                    Ok(user) => user,
+                    Err(AppError::WrongPin) => {
+                        return record_pin_failure(
+                            &db_path,
+                            &state,
+                            &mut continuity,
+                            AppError::WrongPin,
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                db.with_raw(|conn| {
+                    conn.query_row(
+                        "SELECT id, name, role FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id LIMIT 1",
+                        [],
+                        |r| {
+                            Ok(User {
+                                id: r.get(0)?,
+                                name: r.get(1)?,
+                                role: r.get(2)?,
+                                is_active: true,
+                            })
+                        },
+                    )
                 })
-            })?;
+                .map_err(|_| AppError::Internal("Could not read active owner".into()))?
+            };
+            let resume_from_generation = candidate.and_then(|candidate| candidate.resume(&user));
+
+            let mut db_guard = state
+                .db
+                .lock()
+                .map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+            let mut session = state
+                .session
+                .lock()
+                .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
+            clear_after_pin_unlock(
+                &db_path,
+                &state,
+                staff_pin.is_none() && unlock.role == keywrap::PinRole::Real,
+            )?;
+            crate::commands::settings::hydrate_session_settings(&db, &state)?;
 
             // Arm the encrypted, hash-chained audit sink. Before this, every
             // `obs::audit_event` call in the app wrote to the plain session log
@@ -302,32 +359,15 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
                 log::warn!("[AUTH] audit log unavailable, events go to session log only: {e}");
             }
 
-            *state
-                .db
-                .lock()
-                .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = Some(db);
-            crate::commands::settings::hydrate_settings_from_sql(
-                state
-                    .db
-                    .lock()
-                    .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
-                    .as_ref()
-                    .ok_or(AppError::NotUnlocked)?,
-                &state.settings,
-            );
-            *state
-                .session
-                .lock()
-                .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? =
-                Some(user.clone());
-            *state
-                .failed_attempts
-                .lock()
-                .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
-            clear_lockout(&db_path, &state)?;
             state
                 .last_activity
                 .store(now_unix(), std::sync::atomic::Ordering::SeqCst);
+            *db_guard = Some(db);
+            state.replace_session(&mut session, Some(user.clone()));
+            continuity.authenticated(unlock.role);
+            let generation = state.session_generation().to_string();
+            drop(session);
+            drop(db_guard);
 
             // A clock moved backwards between runs can make an already-closed
             // business day look open again. An in-process baseline cannot see
@@ -352,82 +392,129 @@ pub fn unlock(state: State<AppState>, pin: String) -> Result<UnlockResult, AppEr
                 locked: false,
                 pin_role: unlock.role,
                 wipe_triggered: unlock.wipe_triggered,
+                generation,
+                resume_from_generation,
             })
         }
-        Err(e) => {
-            let attempts = {
-                let mut failed = state
-                    .failed_attempts
-                    .lock()
-                    .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
-                *failed += 1;
-                *failed
-            };
-
-            record_failed_attempt(&db_path, attempts)?;
-
-            if attempts == DECEPTION_THRESHOLD {
-                set_deception_flag(&db_path, true)?;
-            }
-
-            if attempts >= max_failed_attempts(&state) {
-                handle_lockout(&state, attempts)?;
-            }
-
-            Err(e)
-        }
+        Err(e) => record_pin_failure(&db_path, &state, &mut continuity, e),
     }
 }
 
 /// Lock the database — drops the DEK (zeroized via Drop) and the cached
 /// recovery passphrase (Zeroizing clears the bytes on reassignment).
+/// A retry can confirm the same teardown only while that session is still locked.
 #[tauri::command(rename_all = "snake_case")]
-pub fn lock(state: State<AppState>) -> Result<(), AppError> {
-    lock_app(state.inner())
+pub fn lock(
+    state: State<AppState>,
+    source_generation: String,
+) -> Result<Option<LockNotice>, AppError> {
+    let generation = source_generation
+        .parse::<u64>()
+        .ok()
+        .filter(|generation| generation.to_string() == source_generation)
+        .ok_or_else(|| AppError::Validation("Invalid session generation".into()))?;
+    lock_generation(state.inner(), generation, LockKind::Request)
+}
+
+#[derive(PartialEq, Eq)]
+enum LockKind {
+    Request,
+    #[cfg(any(windows, test))]
+    Native,
+    Idle,
 }
 
 /// The lock teardown.
 ///
 /// Callable from outside a Tauri command, so the Windows session-lock
 /// watcher can lock the app without the frontend asking for it.
-pub fn lock_app(state: &AppState) -> Result<(), AppError> {
-    // Ponytail: require active session to lock — prevents unauthenticated DoS
-    {
-        let guard = state
-            .session
-            .lock()
-            .map_err(|_| AppError::Internal("session mutex poisoned".into()))?;
-        guard
-            .as_ref()
-            .ok_or(AppError::Forbidden("no active session".into()))?;
-    }
-    if let Some(ref p) = *state
-        .db_path
+#[cfg(any(windows, test))]
+pub(crate) fn lock_app(state: &AppState, generation: u64) -> Result<Option<LockNotice>, AppError> {
+    lock_generation(state, generation, LockKind::Native)
+}
+
+pub(crate) fn lock_if_idle(
+    state: &AppState,
+    generation: u64,
+) -> Result<Option<LockNotice>, AppError> {
+    lock_generation(state, generation, LockKind::Idle)
+}
+
+fn lock_generation(
+    state: &AppState,
+    generation: u64,
+    kind: LockKind,
+) -> Result<Option<LockNotice>, AppError> {
+    let mut continuity = state.auth_transition();
+    let mut db = state
+        .db
         .lock()
-        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
+        .map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+    let mut session = state
+        .session
+        .lock()
+        .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
+    let notice = || LockNotice {
+        source_generation: generation.to_string(),
+    };
+    let Some(user) = session.as_ref() else {
+        return Ok((kind == LockKind::Request
+            && db.is_none()
+            && continuity.acknowledged_lock(generation))
+        .then(notice));
+    };
+    if state.session_generation() != generation
+        || (kind == LockKind::Idle && !is_session_expired(state))
     {
-        let _ = set_deception_flag(p, false);
+        return Ok(None);
     }
+    if !continuity.replacing_database() {
+        if let Some(ref p) = *state
+            .db_path
+            .lock()
+            .map_err(|_| AppError::Internal("database path lock poisoned".into()))?
+        {
+            let _ = set_deception_flag(p, false);
+        }
+    }
+    continuity.record_lock(
+        generation,
+        user,
+        db.as_ref().and_then(db::Db::file_identity),
+    );
+    if let Err(error) = teardown_session(state, &mut continuity, &mut db, &mut session) {
+        continuity.invalidate_lineage();
+        return Err(error);
+    }
+    continuity.acknowledge_lock(generation);
+    Ok(Some(notice()))
+}
+
+pub(super) fn teardown_session(
+    state: &AppState,
+    continuity: &mut Continuity,
+    db: &mut Option<db::Db>,
+    session: &mut std::sync::MutexGuard<'_, Option<User>>,
+) -> Result<(), AppError> {
     // The audit sink's key is derived from the DEK; it must not outlive the
     // unlocked session in memory. Flushes any buffered entries on the way out.
     crate::obs::close_audit_log();
-    *state
-        .db
-        .lock()
-        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-    *state
-        .session
-        .lock()
-        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-    *state
-        .recovery_passphrase
-        .lock()
-        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-    *state
-        .backup_passphrase
-        .lock()
-        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
-    Ok(())
+    *db = None;
+    state.replace_session(session, None);
+    continuity.close_database();
+    crate::commands::settings::clear_settings(state);
+    let clear = |secret: &std::sync::Mutex<Option<Zeroizing<String>>>| match secret.lock() {
+        Ok(mut guard) => {
+            *guard = None;
+            Ok(())
+        }
+        Err(mut poisoned) => {
+            **poisoned.get_mut() = None;
+            Err(AppError::Internal("passphrase lock poisoned".into()))
+        }
+    };
+    let recovery = clear(&state.recovery_passphrase);
+    recovery.and(clear(&state.backup_passphrase))
 }
 
 /// Update the last-activity timestamp (called by frontend on user interaction).
@@ -614,40 +701,37 @@ pub fn list_users(state: State<AppState>) -> Result<Vec<User>, AppError> {
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn logout_for_switch(state: State<AppState>) -> Result<Vec<User>, AppError> {
-    {
-        let session = state
-            .session
-            .lock()
-            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
-        session.as_ref().ok_or(AppError::NotUnlocked)?;
-    }
-
-    let users = {
-        let db = state
-            .db
-            .lock()
-            .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
-        let db = db.as_ref().ok_or(AppError::NotUnlocked)?;
-        db.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, role, is_active FROM users WHERE is_active = 1 ORDER BY role, name",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok(User {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    role: r.get(2)?,
-                    is_active: r.get::<_, i64>(3)? != 0,
-                })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()
-        })?
-    };
-
-    *state
+    let mut continuity = state.auth_before_replacement()?;
+    let db_guard = state
+        .db
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+    let db = db_guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    let mut session = state
         .session
         .lock()
-        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = None;
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
+    session.as_ref().ok_or(AppError::NotUnlocked)?;
+
+    let users = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, role, is_active FROM users WHERE is_active = 1 ORDER BY role, name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(User {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                role: r.get(2)?,
+                is_active: r.get::<_, i64>(3)? != 0,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+    })?;
+
+    state.replace_session(&mut session, None);
+    continuity.invalidate_lineage();
+    // Keep the DB open for staff authentication, but hydrate only after login.
+    crate::commands::settings::clear_settings(&state);
     Ok(users)
 }
 
@@ -699,6 +783,8 @@ pub fn delete_user(state: State<AppState>, user_id: i64) -> Result<(), AppError>
 /// Enforces the same lockout/backoff policy as owner unlock (CWE custom #9).
 #[tauri::command(rename_all = "snake_case")]
 pub fn login_user(state: State<AppState>, name: String, pin: String) -> Result<Session, AppError> {
+    let pin = Zeroizing::new(pin);
+    let mut continuity = state.auth_before_replacement()?;
     validate_owner_pin(&pin)?;
 
     // Check active lockout (same policy as owner unlock — CWE custom #9).
@@ -713,96 +799,28 @@ pub fn login_user(state: State<AppState>, name: String, pin: String) -> Result<S
     // not, while the flag was up — and `clear_lockout` on the success path
     // below, the only thing that would have lowered it, sat past the early
     // return. The lockout gate is what rate-limits this door.
-    if let Some(locked_until_unix) = current_lockout_until(&db_path)? {
-        let now = now_unix();
-        if now < locked_until_unix {
-            return Err(AppError::LockedOut {
-                until: locked_until_unix * 1000,
-            });
-        }
-        clear_lockout(&db_path, &state)?;
-    }
+    check_lockout(&db_path, &state)?;
 
-    let db = state
+    let db_guard = state
         .db
         .lock()
         .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
-    let db = db.as_ref().ok_or(AppError::NotUnlocked)?;
+    let db = db_guard.as_ref().ok_or(AppError::NotUnlocked)?;
 
-    // Look up user by name.
-    let user = db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, name, role, pin_salt, pin_verifier \
-             FROM users WHERE name = ?1 AND is_active = 1 LIMIT 1",
-        )?;
-        stmt.query_row(rusqlite::params![name], |r| {
-            let id: i64 = r.get(0)?;
-            let name: String = r.get(1)?;
-            let role: String = r.get(2)?;
-            let salt: Vec<u8> = r.get(3)?;
-            let verifier: Vec<u8> = r.get(4)?;
-            Ok((id, name, role, salt, verifier))
-        })
-    });
-
-    let (id, name, role, salt, verifier) = match user {
-        Ok(u) => u,
-        Err(_) => {
-            // CWE-208: equalize timing — run dummy KDF so username-not-found
-            // takes the same time as a real login (~500ms Argon2id).
-            let dummy_salt = kdf::random_salt();
-            let params = kdf::KdfParams::PIN;
-            let mut dummy_kek = kdf::derive_pin_kek(&pin, &dummy_salt, &params)
-                .map_err(|e| AppError::Crypto(e.to_string()))?;
-            kdf::zeroize_key(&mut dummy_kek);
-            return Err(AppError::WrongPin);
+    let authenticated_user = match verify_user_pin(db, Some(UserLookup::Name(&name)), &pin) {
+        Ok(user) => user,
+        Err(AppError::WrongPin) => {
+            drop(db_guard);
+            return record_pin_failure(&db_path, &state, &mut continuity, AppError::WrongPin);
         }
+        Err(err) => return Err(err),
     };
-
-    // Derive KEK from input PIN and compare against stored verifier.
-    let params = kdf::KdfParams::PIN;
-    let mut kek =
-        kdf::derive_pin_kek(&pin, &salt, &params).map_err(|e| AppError::Crypto(e.to_string()))?;
-    let derived_verifier = kek.to_vec();
-    kdf::zeroize_key(&mut kek);
-
-    // CWE-208: constant-time compare to prevent timing side-channel.
-    if derived_verifier.ct_eq(&verifier).unwrap_u8() == 0 {
-        // Record failed attempt and enforce lockout (CWE custom #9).
-        let attempts = {
-            let mut failed = state
-                .failed_attempts
-                .lock()
-                .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
-            *failed += 1;
-            *failed
-        };
-        record_failed_attempt(&db_path, attempts)?;
-        if attempts >= max_failed_attempts(&state) {
-            handle_lockout(&state, attempts)?;
-        }
-        if attempts == DECEPTION_THRESHOLD {
-            set_deception_flag(&db_path, true)?;
-        }
-        return Err(AppError::WrongPin);
-    }
-
-    let authenticated_user = User {
-        id,
-        name,
-        role,
-        is_active: true,
-    };
-    *state
+    let mut session = state
         .session
         .lock()
-        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? =
-        Some(authenticated_user.clone());
-    *state
-        .failed_attempts
-        .lock()
-        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))? = 0;
+        .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
     clear_lockout(&db_path, &state)?;
+    crate::commands::settings::hydrate_session_settings(db, &state)?;
     // `last_activity` is process-global, not per-session: without this stamp a
     // user-switch after a quiet spell inherits the previous user's stale
     // timestamp and `authorize` expires the brand-new session on its first
@@ -810,11 +828,86 @@ pub fn login_user(state: State<AppState>, name: String, pin: String) -> Result<S
     state
         .last_activity
         .store(now_unix(), std::sync::atomic::Ordering::SeqCst);
+    state.replace_session(&mut session, Some(authenticated_user.clone()));
+    let pin_role = continuity.pin_role();
+    if let Some(pin_role) = pin_role {
+        continuity.authenticated(pin_role);
+    } else {
+        continuity.invalidate_lineage();
+    }
 
     Ok(Session {
         user: Some(authenticated_user),
         locked: false,
+        generation: state.session_generation().to_string(),
+        pin_role,
     })
+}
+
+enum UserLookup<'a> {
+    Name(&'a str),
+    IdRole(i64, &'a str),
+}
+
+fn verify_user_pin(
+    db: &db::Db,
+    lookup: Option<UserLookup<'_>>,
+    pin: &str,
+) -> Result<User, AppError> {
+    use rusqlite::OptionalExtension;
+
+    let row = db
+        .with_raw(|conn| {
+            let read = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    User {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        role: r.get(2)?,
+                        is_active: true,
+                    },
+                    r.get::<_, Vec<u8>>(3)?,
+                    Zeroizing::new(r.get::<_, Vec<u8>>(4)?),
+                ))
+            };
+            match lookup {
+                Some(UserLookup::Name(name)) => conn
+                    .query_row(
+                        "SELECT id, name, role, pin_salt, pin_verifier FROM users \
+                         WHERE name = ?1 AND is_active = 1 LIMIT 1",
+                        [name],
+                        read,
+                    )
+                    .optional(),
+                Some(UserLookup::IdRole(id, role)) => conn
+                    .query_row(
+                        "SELECT id, name, role, pin_salt, pin_verifier FROM users \
+                         WHERE id = ?1 AND role = ?2 AND is_active = 1",
+                        rusqlite::params![id, role],
+                        read,
+                    )
+                    .optional(),
+                None => Ok(None),
+            }
+        })
+        .map_err(|_| AppError::Internal("Could not read user credentials".into()))?;
+    // Run the KDF even when no account matches; do not expose which check failed.
+    let dummy_salt = kdf::random_salt();
+    let salt = row
+        .as_ref()
+        .map_or(dummy_salt.as_slice(), |r| r.1.as_slice());
+    let derived = Zeroizing::new(
+        kdf::derive_pin_kek(pin, salt, &kdf::KdfParams::PIN)
+            .map_err(|_| AppError::Crypto("Could not verify PIN".into()))?,
+    );
+    match row {
+        Some((user, _, verifier))
+            if derived.as_slice().ct_eq(verifier.as_slice()).unwrap_u8() == 1 =>
+        {
+            Ok(user)
+        }
+        _ => Err(AppError::WrongPin),
+    }
 }
 
 #[cfg(test)]
@@ -824,6 +917,182 @@ mod tests {
     use crate::commands::recovery::first_launch_setup_at_path;
     use crate::db::keywrap::PinRole;
     use tauri::Manager;
+
+    fn continuity_shop() -> Option<(tauri::App<tauri::test::MockRuntime>, tempfile::TempDir)> {
+        let app = tauri::test::mock_app();
+        app.manage(AppState::default());
+        let root = tempfile::tempdir().unwrap();
+        if let Err(e) = first_launch_setup_at_path(
+            app.state::<AppState>().inner(),
+            &root.path().join("pkb.db"),
+            "123456".into(),
+            "correct horse battery staple".into(),
+            "Continuity Test Shop".into(),
+            String::new(),
+            String::new(),
+            None,
+        ) {
+            assert!(e.to_string().contains("keyring"), "first-launch setup: {e}");
+            eprintln!("keyring cannot hold a secret here — skipping");
+            return None;
+        }
+        Some((app, root))
+    }
+
+    #[test]
+    fn continuity_owner_survives_wrong_pin_backoff_and_repeated_lock() {
+        let Some((app, root)) = continuity_shop() else {
+            return;
+        };
+        let state = app.state::<AppState>();
+        let generation = state.session_generation();
+        let source = generation.to_string();
+        let wrong = (generation + 1).to_string();
+        assert!(lock(state.clone(), wrong.clone()).unwrap().is_none());
+        let locked = lock_app(state.inner(), generation).unwrap().unwrap();
+        assert_eq!(locked.source_generation, source);
+        assert!(state.db.lock().unwrap().is_none());
+        assert!(state.recovery_passphrase.lock().unwrap().is_none());
+        assert!(lock_app(state.inner(), generation).unwrap().is_none());
+        assert!(lock(state.clone(), wrong).unwrap().is_none());
+        for _ in 0..2 {
+            assert_eq!(
+                lock(state.clone(), source.clone())
+                    .unwrap()
+                    .unwrap()
+                    .source_generation,
+                source
+            );
+        }
+
+        let path = root.path().join("pkb.db");
+        for _ in 1..5 {
+            assert!(matches!(
+                unlock(state.clone(), "654321".into(), None),
+                Err(AppError::WrongPin)
+            ));
+        }
+        assert!(matches!(
+            unlock(state.clone(), "654321".into(), None),
+            Err(AppError::LockedOut { .. })
+        ));
+        assert!(matches!(
+            unlock(state.clone(), "123456".into(), None),
+            Err(AppError::LockedOut { .. })
+        ));
+        let mut row = read_lockout_from_keystore(&path).unwrap();
+        row.locked_until = Some(now_unix() as i64 - 1);
+        crate::commands::auth::write_lockout_to_keystore(&path, &row).unwrap();
+
+        let resumed = unlock(state.clone(), "123456".into(), None).unwrap();
+        assert_eq!(
+            resumed.resume_from_generation.as_deref(),
+            Some(source.as_str())
+        );
+        assert_ne!(resumed.generation, source);
+        assert!(lock(state.clone(), source).unwrap().is_none());
+        assert!(state.db.lock().unwrap().is_some());
+        assert!(state.session.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn continuity_failed_teardown_never_acknowledges_and_wipes_both_secrets() {
+        let app = tauri::test::mock_app();
+        app.manage(AppState::default());
+        let state = app.state::<AppState>();
+        *state.db.lock().unwrap() = Some(db::Db::open_in_memory().unwrap());
+        *state.session.lock().unwrap() = Some(User {
+            id: 1,
+            name: "Owner".into(),
+            role: "owner".into(),
+            is_active: true,
+        });
+        *state.backup_passphrase.lock().unwrap() = Some(Zeroizing::new("test".into()));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut recovery = state.recovery_passphrase.lock().unwrap();
+            *recovery = Some(Zeroizing::new("test".into()));
+            panic!("poison recovery passphrase guard");
+        }));
+
+        let source = state.session_generation().to_string();
+        assert!(lock(state.clone(), source.clone()).is_err());
+        assert!(lock(state.clone(), source).unwrap().is_none());
+        assert!(state.db.lock().unwrap().is_none());
+        assert!(state.session.lock().unwrap().is_none());
+        assert!(state.backup_passphrase.lock().unwrap().is_none());
+        assert!(state
+            .recovery_passphrase
+            .lock()
+            .unwrap_err()
+            .into_inner()
+            .is_none());
+    }
+
+    #[test]
+    fn continuity_staff_requires_exact_account_and_never_publishes_owner() {
+        let Some((app, root)) = continuity_shop() else {
+            return;
+        };
+        let state = app.state::<AppState>();
+        let cashier = create_user(
+            state.clone(),
+            "Cashier".into(),
+            "cashier".into(),
+            "223456".into(),
+        )
+        .unwrap();
+        create_user(
+            state.clone(),
+            "Other".into(),
+            "cashier".into(),
+            "323456".into(),
+        )
+        .unwrap();
+        logout_for_switch(state.clone()).unwrap();
+        let logged_in = login_user(state.clone(), "Cashier".into(), "223456".into()).unwrap();
+        let dek = Zeroizing::new(*state.db.lock().unwrap().as_ref().unwrap().dek());
+        lock(state.clone(), logged_in.generation.clone()).unwrap();
+        let locked_generation = state.session_generation();
+
+        // Valid DB PIN and another staff PIN cannot clear the first attempt.
+        for attempts in 1..=2 {
+            assert!(matches!(
+                unlock(state.clone(), "123456".into(), Some("323456".into())),
+                Err(AppError::WrongPin)
+            ));
+            assert_eq!(state.session_generation(), locked_generation);
+            assert!(state.session.lock().unwrap().is_none());
+            assert!(state.db.lock().unwrap().is_none());
+            assert_eq!(*state.failed_attempts.lock().unwrap(), attempts);
+        }
+        let resumed = unlock(state.clone(), "123456".into(), Some("223456".into())).unwrap();
+        assert_eq!(
+            resumed.resume_from_generation.as_deref(),
+            Some(logged_in.generation.as_str())
+        );
+        assert_eq!(resumed.user.unwrap().id, cashier.id);
+        assert_eq!(state.session_generation(), locked_generation + 1);
+        assert_eq!(*state.failed_attempts.lock().unwrap(), 0);
+
+        lock(state.clone(), resumed.generation).unwrap();
+        let db = db::Db::open_existing(&root.path().join("pkb.db"), &dek).unwrap();
+        db.with_raw(|c| {
+            c.execute(
+                "UPDATE users SET role = 'stocker' WHERE id = ?1",
+                [cashier.id],
+            )
+        })
+        .unwrap();
+        drop(db);
+        assert!(matches!(
+            unlock(state.clone(), "123456".into(), Some("223456".into())),
+            Err(AppError::WrongPin)
+        ));
+        assert!(state.session.lock().unwrap().is_none());
+        let owner = unlock(state.clone(), "123456".into(), None).unwrap();
+        assert_eq!(owner.user.unwrap().role, "owner");
+        assert!(owner.resume_from_generation.is_none());
+    }
 
     /// Blocker regression. `DECEPTION_THRESHOLD` (3) fires below the lockout
     /// threshold (5), so the flag was raised with no lockout window to expire,
@@ -867,19 +1136,23 @@ mod tests {
         }
 
         // Back at the lock screen, three typos later.
-        *state.session.lock().unwrap() = None;
-        *state.db.lock().unwrap() = None;
+        lock_app(state.inner(), state.session_generation()).unwrap();
+        let sidecar = super::super::keystore::open_keystore_for_db_write(&db_path).unwrap();
+        keywrap::bump_lockout_count(&sidecar, 1).unwrap();
+        sidecar.close().unwrap();
         set_deception_flag(&db_path, true).unwrap();
         assert!(read_deception_flag(&db_path).unwrap(), "precondition");
 
-        let result =
-            unlock(state.clone(), "123456".into()).expect("the real PIN must still open the DB");
+        let result = unlock(state.clone(), "123456".into(), None)
+            .expect("the real PIN must still open the DB");
         assert_eq!(result.pin_role, PinRole::Real, "must open the real DB");
         assert!(!result.wipe_triggered);
         assert!(
             !read_deception_flag(&db_path).unwrap(),
             "a correct real PIN must clear the deception flag, not leave a one-way door"
         );
+        let sidecar = super::super::keystore::open_keystore_for_db_read(&db_path).unwrap();
+        assert_eq!(keywrap::read_lockout_count(&sidecar, 1).unwrap(), 0);
     }
 
     /// Regression (F-01): the bootstrap branch that wiped a database whose

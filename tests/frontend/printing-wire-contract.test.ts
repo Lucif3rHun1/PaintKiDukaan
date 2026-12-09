@@ -24,7 +24,7 @@ import {
 import { buildTsplJobs } from "../../src/barcodes/labelJobs";
 import { DEFAULT_TSPL_CONFIG } from "../../src/pos/tsplConfig";
 import { estimateCode128Dots, fitNarrowModule } from "../../src/pos/tspl";
-import type { Sale } from "../../src/pos/types";
+import type { Sale, SaleReturnLine } from "../../src/pos/types";
 import type { SaleReturn } from "../../src/domain/types";
 import type { BatchLabel } from "../../src/pos/print";
 
@@ -68,6 +68,34 @@ describe("buildReceiptData — the cmd_print_receipt wire contract", () => {
     expect(typeof data.created_at).toBe("number");
   });
 
+  it("prints all three quantity decimals on sale and return slips", () => {
+    const measuredSale: Sale = {
+      ...sale, subtotal: 1234, total: 1234, paid_amount: 1234, effective_paid: 1234,
+      payment_modes: [{ mode: "cash", amount: 1234 }],
+      items: [{
+        id: 11, kind: "item", item_id: 42, formula_id: null, display_name: "Putty", sku_code: null,
+        qty: 1.234, unit_type: "kg", price: 1000, line_discount: 0, shade_note: null, line_order: 0, returned_qty: 0,
+      }],
+    };
+    const ret: SaleReturn = {
+      id: 5, no: "R-0002", sale_id: 1, date: sale.date, refund_total: 1234, reason: null,
+      payment_modes: [{ mode: "cash", amount: 1234 }], created_at: sale.created_at,
+      created_by: 1, created_by_name: null, sale_no: sale.no, sale_date: sale.date,
+      customer_id: null, customer_name: null, customer_phone: null,
+      lines: [{
+        sale_item_id: 11, item_id: 42, item_name: "Putty", qty: 1.234, unit_type: "kg",
+        refund_paise: 1000, refund_line_paise: 1234, shade_note: null,
+      }],
+    };
+    expect([
+      buildReceiptData(measuredSale, settings).items[0],
+      buildReturnReceiptData(ret, settings).items[0],
+    ]).toMatchObject([
+      { qty: "1.234", unit: "kg", line_total: "Rs.12.34" },
+      { qty: "1.234", unit: "kg", line_total: "Rs.12.34" },
+    ]);
+  });
+
   it("sends created_at as a number for a return slip too", () => {
     const ret = {
       id: 5,
@@ -82,6 +110,24 @@ describe("buildReceiptData — the cmd_print_receipt wire contract", () => {
     const data = buildReturnReceiptData(ret, settings);
     expect(typeof data.created_at).toBe("number");
     expect(data.created_at).toBe(ret.created_at);
+  });
+
+  it("prints exact saved refund amounts, including zero, and marks unknown lines", () => {
+    const line: SaleReturnLine = {
+      sale_item_id: 11, item_id: 42, item_name: "Paint", qty: 3, unit_type: "pcs",
+      refund_paise: 1000, refund_line_paise: 2999, shade_note: null,
+    };
+    const lines: SaleReturnLine[] = [line, { ...line, refund_line_paise: 0 }, { ...line, refund_line_paise: undefined }];
+    const ret: SaleReturn = {
+      id: 5, no: "R-0002", sale_id: 1, date: "2026-09-21", refund_total: 2999, reason: null,
+      payment_modes: [{ mode: "cash", amount: 2999 }], created_at: 1_758_412_800_000,
+      created_by: 1, created_by_name: null, sale_no: "INV-0001", sale_date: "2026-09-21",
+      customer_id: null, customer_name: null, customer_phone: null,
+      lines,
+    };
+    const data = buildReturnReceiptData(ret, settings);
+    expect(data.items.map((item) => item.line_total)).toEqual(["Rs.29.99", "Rs.0.00", "N/A"]);
+    expect(data.total).toBe("Rs.29.99");
   });
 });
 

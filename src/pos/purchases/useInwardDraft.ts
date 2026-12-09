@@ -16,8 +16,12 @@ import { todayLocalYyyymmdd } from "../../lib/date";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { getPref } from "../../lib/storage";
+import { useUnitPrecision } from "../../lib/unitPrecision";
 import type { InwardLine, ItemSearchHit } from "../types";
 import type { ItemPurchasePackaging, PurchaseUnit } from "../../domain/types";
+import { takeUiLease } from "../../lib/security/state";
+import { useCommitIdleCheckpoint, useIdleCheckpoint, useIdleWrite, useRawMoney } from "../../lib/security/useIdleCheckpoint";
+import type { InwardEditorDialog, InwardMoneyField } from "../../lib/security/idleCheckpoint";
 
 const DRAFT_KEY = "purchase";
 
@@ -28,7 +32,8 @@ export interface DraftLine {
   item_name: string;
   sku_code: string;
   qty: number;
-  unit_type: "pcs" | "mtr" | "kg";
+  /** Sale-unit code; its quantity_precision decides integer vs decimal qty. */
+  unit_type: string;
   unit_code: string;
   cost_price: number;
   retail_price: number;
@@ -61,12 +66,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isDraftLine(value: unknown): value is DraftLine {
   if (!isRecord(value)) return false;
-  const ut = value.unit_type;
   return (
     typeof value.row_id === "string" &&
     typeof value.item_id === "number" &&
     typeof value.qty === "number" &&
-    (ut === "pcs" || ut === "mtr" || ut === "kg") &&
+    typeof value.unit_type === "string" &&
     typeof value.unit_code === "string" &&
     typeof value.cost_price === "number" &&
     typeof value.retail_price === "number" &&
@@ -164,24 +168,44 @@ interface UseInwardDraftOptions {
   purchaseUnits: readonly PurchaseUnit[];
   /** Owner: prefill the last purchase cost and allow MRP changes. */
   isOwner: boolean;
+  captureDialog?: () => InwardEditorDialog | null;
 }
 
-export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions) {
-  const [lines, setLines] = useState<DraftLine[]>([]);
-  const [entry, setEntry] = useState<DraftLine>(emptyEntry);
-  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+export function useInwardDraft({ purchaseUnits, isOwner, captureDialog }: UseInwardDraftOptions) {
+  const resume = useIdleCheckpoint("inward", DRAFT_KEY);
+  const memory = resume?.fields;
+  const write = useIdleWrite(memory?.interruptedWrite);
+  const raw = useRawMoney<InwardMoneyField>(memory?.raw);
+  const precisionOf = useUnitPrecision();
+  const [lines, setLines] = useState<DraftLine[]>(memory?.lines ?? []);
+  const [entry, setEntry] = useState<DraftLine>(() => memory?.entry ?? emptyEntry());
+  const [editingIndex, setEditingIndex] = useState<number | null>(memory?.editingIndex ?? null);
   const [highlightedRowId, setHighlightedRowId] = useState<string | null>(null);
   const [zeroCostWarned, setZeroCostWarned] = useState(false);
   // "New inward" from a vendor's page opens `#/inward/new?vendor=<id>`.
   const [vendorId, setVendorId] = useState<InwardVendor>(() => {
+    if (memory) return memory.vendorId;
     const fromLink = Number(new URLSearchParams(window.location.hash.split("?")[1]).get("vendor"));
     return fromLink > 0 ? fromLink : (getPref<number | null>("inward:lastVendor", null) ?? undefined);
   });
-  const [billNumber, setBillNumber] = useState("");
-  const [billDate, setBillDate] = useState(todayLocalYyyymmdd);
-  const [notes, setNotes] = useState("");
+  const [locationId, setLocationId] = useState(() => memory ? memory.locationId : getPref<number | null>("inward:lastLocation", null));
+  const [headerEdited, setHeaderEdited] = useState(memory?.headerEdited ?? false);
+  const [billNumber, setBillNumber] = useState(memory?.billNumber ?? "");
+  const [billDate, setBillDate] = useState(() => memory?.billDate ?? todayLocalYyyymmdd());
+  const [notes, setNotes] = useState(memory?.notes ?? "");
   const [restored, setRestored] = useState(false);
   const [itemPackagingMap, setItemPackagingMap] = useState<Map<number, ItemPurchasePackaging[]>>(new Map());
+
+  useEffect(() => {
+    if (!memory?.entry.item_id) return;
+    let cancelled = false;
+    const live = takeUiLease();
+    const id = memory.entry.item_id;
+    void getItemPackaging(id).then((pkgs) => {
+      if (!cancelled && live()) setItemPackagingMap((prev) => new Map(prev).set(id, pkgs));
+    }).catch(() => { /* Keep the entered packaging; the backend validates it when saved. */ });
+    return () => { cancelled = true; };
+  }, [memory]);
 
   useEffect(() => {
     if (!highlightedRowId) return;
@@ -197,12 +221,32 @@ export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions
 
   const { isDirty, markDirty, resetDirty } = useDirtyForm();
   const { draft: savedDraft, loading: draftLoading, status: draftStatus, resetDraft } =
-    useAutosave(DRAFT_KEY, draftData);
+    useAutosave(DRAFT_KEY, write.blocked ? null : draftData, memory != null);
 
+  const dirty = headerEdited || lines.length > 0 || entry.item_id > 0 || editingIndex !== null
+    || entry.qty !== 1 || entry.cost_price !== 0 || entry.retail_price !== 0
+    || notes !== "" || billNumber !== "" || raw.pending;
   useEffect(() => {
-    if (draftLoading) return;
-    if (lines.length > 0 || notes.trim() !== "" || billNumber.trim() !== "") markDirty();
-  }, [lines, notes, billNumber, draftLoading, markDirty]);
+    if (dirty) markDirty();
+    else resetDirty();
+  }, [dirty, markDirty, resetDirty]);
+
+  useCommitIdleCheckpoint("inward", DRAFT_KEY, resume, () => {
+    const interruptedWrite = write.active.current || write.blocked;
+    const dialog = captureDialog?.();
+    if (!dirty && !interruptedWrite && !dialog && Object.keys(raw.current.current).length === 0) return null;
+    const projectLine = ({
+      row_id, item_id, item_name, sku_code, qty, unit_type, unit_code, cost_price, retail_price,
+      last_retail, purchase_unit_id, qty_per_purchase_unit,
+    }: DraftLine) => ({
+      row_id, item_id, item_name, sku_code, qty, unit_type, unit_code, cost_price, retail_price,
+      last_retail, purchase_unit_id, qty_per_purchase_unit,
+    });
+    return {
+      vendorId, locationId, headerEdited, billNumber, billDate, notes, editingIndex, interruptedWrite,
+      lines: lines.map(projectLine), entry: projectLine(entry), raw: raw.current.current, dialog,
+    };
+  });
 
   // Only the list's "Draft · Open" (`#/inward/new?restore=1`) brings the draft
   // back, once; New inward starts empty. The query is dropped so a reload or
@@ -211,7 +255,7 @@ export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions
   useEffect(() => {
     window.history.replaceState(null, "", window.location.pathname + window.location.hash.split("?")[0]);
   }, []);
-  const restoreChecked = useRef(false);
+  const restoreChecked = useRef(memory != null);
   useEffect(() => {
     if (draftLoading || restoreChecked.current) return;
     restoreChecked.current = true;
@@ -286,9 +330,9 @@ export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions
    *  the hit, so any item in the catalogue can be received, not just a page. */
   const selectItem = useCallback(
     async (hit: ItemSearchHit) => {
+      const live = takeUiLease();
       const itemId = hit.id;
-      const unitType: DraftLine["unit_type"] =
-        hit.sell_unit === "mtr" || hit.sell_unit === "kg" ? hit.sell_unit : "pcs";
+      const unitType = hit.sell_unit || "pcs";
       setZeroCostWarned(false);
       setEntry((e) => ({
         ...e,
@@ -297,7 +341,7 @@ export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions
         sku_code: hit.sku_code,
         unit_code: hit.unit_code,
         unit_type: unitType,
-        qty: isDecimalUnit(unitType) ? e.qty : Math.max(1, Math.round(e.qty)),
+        qty: isDecimalUnit(unitType, precisionOf) ? e.qty : Math.max(1, Math.round(e.qty)),
         cost_price: hit.cost_paise,
         retail_price: hit.retail_price_paise,
         last_retail: hit.retail_price_paise,
@@ -309,6 +353,7 @@ export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions
         isOwner ? lastCost(itemId).catch(() => null) : null,
         getItemPackaging(itemId).catch(() => [] as ItemPurchasePackaging[]),
       ]);
+      if (!live()) return;
       setItemPackagingMap((prev) => new Map(prev).set(itemId, packaging));
       const defaultPkg = packaging[0];
       setEntry((e) =>
@@ -323,7 +368,7 @@ export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions
           : e,
       );
     },
-    [isOwner],
+    [isOwner, precisionOf],
   );
 
   // Local-only. The chosen packaging is persisted in `commitEntry`, so arrowing
@@ -345,9 +390,9 @@ export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions
       ...p,
       // 2.5 pcs is not a thing; kg and mtr take decimals. Floors at 0, not 1,
       // so clearing the field while typing still works.
-      qty: isDecimalUnit(p.unit_type) ? Math.max(0, raw) : Math.max(0, Math.round(raw)),
+      qty: isDecimalUnit(p.unit_type, precisionOf) ? Math.max(0, raw) : Math.max(0, Math.round(raw)),
     }));
-  }, []);
+  }, [precisionOf]);
 
   const setEntryQtyPerPkg = useCallback((raw: number) => {
     setEntry((p) => ({ ...p, qty_per_purchase_unit: Math.max(1, raw || 1) }));
@@ -365,11 +410,12 @@ export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions
   const persistEntryPackaging = useCallback((entryToSave: DraftLine) => {
     const { item_id: itemId, purchase_unit_id: pkgId, item_name: name } = entryToSave;
     if (itemId <= 0 || !pkgId) return;
+    const live = takeUiLease();
     void setItemPackaging(itemId, pkgId, entryToSave.qty_per_purchase_unit)
-      .then(() => getItemPackaging(itemId))
-      .then((pkgs) => setItemPackagingMap((prev) => new Map(prev).set(itemId, pkgs)))
+      .then(() => live() ? getItemPackaging(itemId) : null)
+      .then((pkgs) => { if (pkgs && live()) setItemPackagingMap((prev) => new Map(prev).set(itemId, pkgs)); })
       .catch((e: unknown) => {
-        toast.error(`Failed to save packaging for ${name}: ${extractError(e)}`);
+        if (live()) toast.error(`Failed to save packaging for ${name}: ${extractError(e)}`);
       });
   }, []);
 
@@ -458,15 +504,17 @@ export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions
     setBillNumber("");
     setBillDate(todayLocalYyyymmdd());
     setNotes("");
+    setHeaderEdited(false);
     void resetDraft();
     setRestored(false);
   }, [resetDraft]);
 
   return {
     // header
-    vendorId, setVendorId,
+    vendorId, setVendorId: (id: InwardVendor) => { setVendorId(id); setHeaderEdited(true); },
+    locationId, setLocationId: (id: number) => { setLocationId(id); setHeaderEdited(true); },
     billNumber, setBillNumber,
-    billDate, setBillDate,
+    billDate, setBillDate: (date: string) => { setBillDate(date); setHeaderEdited(true); },
     notes, setNotes,
     // lines
     lines, entry, editingIndex, highlightedRowId, zeroCostWarned,
@@ -477,6 +525,6 @@ export function useInwardDraft({ purchaseUnits, isOwner }: UseInwardDraftOptions
     // draft / dirty
     restored, discardRestored,
     resetDraft, saveDraftNow,
-    isDirty, resetDirty,
+    isDirty, resetDirty, raw, write, memory,
   };
 }

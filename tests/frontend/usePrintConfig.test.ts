@@ -1,8 +1,9 @@
 // Behaviour tests for the bulk-label print settings: the preset rules that keep
 // a label size valid for its printer, the column count that survives a trip
 // through laser, and the per-tab save/load handoff. Mocked at the IPC boundary.
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { renderHook, act, waitFor } from "@testing-library/react";
+import { createElement } from "react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { render, renderHook, act, screen, waitFor, within } from "@testing-library/react";
 
 vi.mock("../../src/domain/items/api", () => ({
   getSetting: vi.fn().mockResolvedValue(null),
@@ -19,7 +20,9 @@ import {
   usePrintConfig,
   type ComposeTab,
 } from "../../src/barcodes/usePrintConfig";
+import { Toaster } from "../../src/components/ui/Toaster";
 import { getSetting } from "../../src/domain/items/api";
+import { useSecurity, type Role } from "../../src/lib/security/state";
 import { ipc } from "../../src/shell/lib/ipc";
 import { DEFAULT_TSPL_CONFIG } from "../../src/pos/tsplConfig";
 
@@ -27,10 +30,26 @@ function setup(tab: ComposeTab = "items") {
   return renderHook((t: ComposeTab) => usePrintConfig(t), { initialProps: tab });
 }
 
+function authenticate(role: Role) {
+  const security = useSecurity.getState();
+  security.setSession({ user: { id: 1, name: "Test user", role }, locked: false, pinRole: "real" });
+  security.setPhase("unlocked");
+}
+
+async function advanceAutosave() {
+  await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  useSecurity.getState().reset();
   vi.mocked(getSetting).mockResolvedValue(null);
+  vi.mocked(ipc.setSetting).mockResolvedValue(undefined);
   vi.mocked(ipc.getDefaultPrinter).mockResolvedValue(null);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("parseSectionConfig", () => {
@@ -39,6 +58,15 @@ describe("parseSectionConfig", () => {
     expect(parseSectionConfig("")).toBeNull();
     expect(parseSectionConfig("{not json")).toBeNull();
     expect(parseSectionConfig("42")).toBeNull();
+  });
+
+  it("rejects malformed fields, arrays, and values encoded more than twice", () => {
+    expect(parseSectionConfig('{"printer":"invalid"}')).toBeNull();
+    expect(parseSectionConfig('{"sizeChoice":[]}')).toBeNull();
+    expect(parseSectionConfig('{"labelsPerRow":"invalid"}')).toBeNull();
+    expect(parseSectionConfig("[]")).toBeNull();
+    expect(parseSectionConfig(JSON.stringify("{not json"))).toBeNull();
+    expect(parseSectionConfig(JSON.stringify(JSON.stringify('{"printer":"thermal"}')))).toBeNull();
   });
 
   it("keeps only the fields that were actually stored", () => {
@@ -171,10 +199,11 @@ describe("usePrintConfig — auto-fit", () => {
 });
 
 describe("usePrintConfig — loading saved settings", () => {
-  it("applies the items-tab config on mount", async () => {
+  it.each([false, true])("applies the items-tab config on mount (legacy encoding: %s)", async (legacy) => {
+    const config = JSON.stringify({ printer: "thermal", sizeChoice: "40x30", labelsPerRow: 2 });
     vi.mocked(getSetting).mockImplementation(async (key: string) =>
       key === "label.print_config_items"
-        ? JSON.stringify({ printer: "thermal", sizeChoice: "40x30", labelsPerRow: 2 })
+        ? (legacy ? JSON.stringify(config) : config)
         : null,
     );
 
@@ -220,6 +249,7 @@ describe("usePrintConfig — loading saved settings", () => {
 
 describe("usePrintConfig — per-tab settings", () => {
   it("saves the departing tab's settings and loads the arriving tab's", async () => {
+    authenticate("owner");
     const { result, rerender } = setup("items");
     act(() => result.current.setSizeChoice("100x50"));
     await waitFor(() => expect(result.current.rollW).toBe(100));
@@ -233,7 +263,7 @@ describe("usePrintConfig — per-tab settings", () => {
     await waitFor(() =>
       expect(ipc.setSetting).toHaveBeenCalledWith(
         "label.print_config_items",
-        expect.stringContaining("100x50"),
+        { printer: "thermal", sizeChoice: "100x50", labelsPerRow: 1, tsplConfig: DEFAULT_TSPL_CONFIG },
       ),
     );
     await waitFor(() => expect(result.current.sizeChoice).toBe("25x25"));
@@ -271,5 +301,91 @@ describe("usePrintConfig — per-tab settings", () => {
     // The stale custom-tab read finally lands; it must not clobber the items tab.
     await act(async () => { releaseCustom(JSON.stringify({ sizeChoice: "25x25" })); });
     expect(result.current.sizeChoice).toBe("38x25");
+  });
+});
+
+describe("usePrintConfig — autosave permissions and feedback", () => {
+  beforeEach(() => vi.useFakeTimers());
+
+  it("does not write when an owner only loads settings and switches tabs", async () => {
+    authenticate("owner");
+    vi.mocked(getSetting).mockImplementation(async (key) => JSON.stringify({
+      printer: "thermal",
+      sizeChoice: key === "label.print_config_custom" ? "25x25" : "40x30",
+    }));
+    const { result, rerender } = setup();
+
+    await advanceAutosave();
+    expect(result.current.sizeChoice).toBe("40x30");
+    rerender("custom");
+    await advanceAutosave();
+    expect(result.current.sizeChoice).toBe("25x25");
+    expect(ipc.setSetting).not.toHaveBeenCalled();
+  });
+
+  it("writes the edited owner config once as an object", async () => {
+    authenticate("owner");
+    const { result, rerender } = setup();
+
+    act(() => result.current.setLabelsPerRow(3));
+    await advanceAutosave();
+    rerender("custom");
+    await advanceAutosave();
+
+    expect(ipc.setSetting).toHaveBeenCalledExactlyOnceWith(
+      "label.print_config_items",
+      { printer: "thermal", sizeChoice: "50x25", labelsPerRow: 3, tsplConfig: DEFAULT_TSPL_CONFIG },
+    );
+  });
+
+  it("announces a rejected write and keeps the edit available", async () => {
+    authenticate("owner");
+    vi.mocked(ipc.setSetting).mockRejectedValueOnce(new Error("disk full"));
+    render(createElement(Toaster));
+    const { result, rerender } = setup();
+
+    act(() => result.current.setSizeChoice("100x50"));
+    await advanceAutosave();
+    expect(within(screen.getByRole("alert")).getByText("Couldn't save label settings: disk full")).toBeInTheDocument();
+
+    rerender("custom");
+    rerender("items");
+    expect(result.current.sizeChoice).toBe("100x50");
+  });
+
+  it.each(["cashier", "stocker", "loading"] as const)(
+    "keeps edits local for %s",
+    async (role) => {
+      if (role === "loading") useSecurity.getState().setSession({
+        user: { id: 1, name: "Test user", role: "owner" }, locked: false, pinRole: "real",
+      });
+      else authenticate(role);
+      const { result, rerender } = setup();
+
+      act(() => {
+        result.current.setSizeChoice("100x50");
+        result.current.setLabelsPerRow(3);
+      });
+      await advanceAutosave();
+      rerender("custom");
+      act(() => result.current.setPrinter("laser-a4"));
+      expect(result.current.cols).toBe(1);
+      rerender("items");
+
+      expect(result.current.sizeChoice).toBe("100x50");
+      expect(result.current.cols).toBe(3);
+      expect(ipc.setSetting).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rechecks the current role before writing a pending owner edit", async () => {
+    authenticate("owner");
+    const { result, rerender } = setup();
+    act(() => result.current.setLabelsPerRow(3));
+
+    act(() => authenticate("cashier"));
+    await advanceAutosave();
+    rerender("custom");
+    expect(ipc.setSetting).not.toHaveBeenCalled();
   });
 });

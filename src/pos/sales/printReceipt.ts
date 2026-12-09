@@ -1,12 +1,15 @@
 import { ipc } from "../../shell/lib/ipc";
 import type { Sale } from "../types";
 import type { SaleReturn } from "../../domain/types";
-import { buildReceiptPdfBlob, printReceipt as printReceiptPdf } from "../print";
+import { buildReceiptPdfBlob, downloadReceiptPdf, printReceipt as printReceiptPdf } from "../print";
 import type { DiscoveredPrinter } from "../../shell/routes/settings/printing-types";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { computeLineValue } from "@/lib/cartMath";
+import { formatQtyNumber } from "../../lib/format/qty";
 import { toTitleCase } from "../../lib/format/titleCase";
+import { savedRefundAmount } from "./refundable";
+import { takeUiLease } from "../../lib/security/state";
 
 export interface ReceiptPrintSettings {
   /** Saved printer object selected for receipts. Null/empty falls back to PDF. */
@@ -70,7 +73,7 @@ export function buildReceiptData(sale: Sale, settings: ReceiptPrintSettings) {
     items: (sale.items ?? []).map((it) => ({
       name: toTitleCase(it.display_name ?? "Item"),
       sku: it.sku_code ?? null,
-      qty: formatQty(it.qty ?? 0),
+      qty: formatQtyNumber(it.qty ?? 0),
       unit: it.unit_type ?? "unit",
       unit_price: formatRupeesForThermal(it.price ?? 0),
       line_total: formatRupeesForThermal(computeLineValue(it.qty ?? 0, it.price ?? 0, it.line_discount ?? 0)),
@@ -86,11 +89,6 @@ export function buildReceiptData(sale: Sale, settings: ReceiptPrintSettings) {
       amount: formatRupeesForThermal(p.amount ?? 0),
     })),
   };
-}
-
-function formatQty(qty: number): string {
-  if (Number.isInteger(qty)) return `${qty}`;
-  return qty.toFixed(2);
 }
 
 /** Format paise as Rs.XX.XX (safe for ESC/POS which uses CP437 — no ₹ glyph). */
@@ -124,50 +122,43 @@ function isThermalPaper(size: string | null | undefined): boolean {
 export async function printSaleReceipt(
   sale: Sale,
   settings: ReceiptPrintSettings,
+  live = takeUiLease(),
 ): Promise<PrintReceiptResult> {
-  const payload = buildReceiptData(sale, settings);
-
+  if (!live()) return { destination: "pdf" };
   if (
     isWindows() &&
     isThermalPaper(settings.receiptPaperSize) &&
     settings.receiptPrinter &&
     settings.receiptPrinter.trim().length > 0
   ) {
-    await ipc.printEscPosReceipt(settings.receiptPrinter, payload);
+    await ipc.printEscPosReceipt(settings.receiptPrinter, buildReceiptData(sale, settings));
     return { destination: "thermal" };
   }
 
+  const spec = {
+    shop_name: settings.shopName,
+    shop_address: settings.shopAddress,
+    shop_phone: settings.shopPhone,
+    shop_gstin: settings.shopGstin,
+    paper_size: settings.receiptPaperSize,
+    header: settings.receiptHeader,
+    footer: settings.receiptFooter,
+    terms: settings.receiptTerms,
+    sale,
+  };
   let devPdfPath: string | undefined;
   let printErr: unknown;
   try {
-    await printReceiptPdf({
-      shop_name: settings.shopName,
-      shop_address: settings.shopAddress,
-      shop_phone: settings.shopPhone,
-      shop_gstin: settings.shopGstin,
-      paper_size: settings.receiptPaperSize,
-      header: settings.receiptHeader,
-      footer: settings.receiptFooter,
-      terms: settings.receiptTerms,
-      sale,
-    });
+    await printReceiptPdf(spec, live);
   } catch (e) {
     // ponytail: browser print failed (e.g. popup blocked) — fall back to dev PDF on non-Windows
     printErr = e;
-    if (!isWindows()) {
+    if (live() && !isWindows()) {
       try {
-        const blob = await buildReceiptPdfBlob({
-          shop_name: settings.shopName,
-          shop_address: settings.shopAddress,
-          shop_phone: settings.shopPhone,
-          shop_gstin: settings.shopGstin,
-          paper_size: settings.receiptPaperSize,
-          header: settings.receiptHeader,
-          footer: settings.receiptFooter,
-          terms: settings.receiptTerms,
-          sale,
-        });
+        const blob = await buildReceiptPdfBlob(spec);
+        if (!live()) return { destination: "pdf" };
         const base64 = await blobToBase64(blob);
+        if (!live()) return { destination: "pdf" };
         devPdfPath = await ipc.printReceiptDev(sale.id, base64);
         printErr = undefined;
       } catch (fallbackErr) {
@@ -176,6 +167,7 @@ export async function printSaleReceipt(
     }
   }
 
+  if (!live()) return { destination: "pdf" };
   // Nothing printed and nothing written to disk — reject so the caller's
   // "Receipt not printed" toast fires instead of a silent success.
   if (printErr) throw printErr;
@@ -230,14 +222,17 @@ export function buildReturnReceiptData(ret: SaleReturn, settings: ReceiptPrintSe
     sale_number: `RET ${ret.no}`,
     created_at: ret.created_at ?? 0,
     customer_name: ret.customer_name ? toTitleCase(ret.customer_name) : null,
-    items: ret.lines.map((it) => ({
-      name: toTitleCase(it.item_name),
-      sku: null,
-      qty: formatQty(it.qty),
-      unit: it.unit_type,
-      unit_price: formatRupeesForThermal(it.refund_paise),
-      line_total: formatRupeesForThermal(Math.round(it.qty * it.refund_paise)),
-    })),
+    items: ret.lines.map((it) => {
+      const amount = savedRefundAmount(it);
+      return {
+        name: toTitleCase(it.item_name),
+        sku: null,
+        qty: formatQtyNumber(it.qty),
+        unit: it.unit_type,
+        unit_price: formatRupeesForThermal(it.refund_paise),
+        line_total: amount === undefined ? "N/A" : formatRupeesForThermal(amount),
+      };
+    }),
     subtotal: formatRupeesForThermal(refundTotal),
     discount: formatRupeesForThermal(0),
     total: formatRupeesForThermal(refundTotal),
@@ -253,20 +248,21 @@ export function buildReturnReceiptData(ret: SaleReturn, settings: ReceiptPrintSe
 export async function printReturnReceipt(
   ret: SaleReturn,
   settings: ReceiptPrintSettings,
+  live = takeUiLease(),
 ): Promise<PrintReceiptResult> {
-  const payload = buildReturnReceiptData(ret, settings);
-
+  if (!live()) return { destination: "pdf" };
   if (
     isWindows() &&
     isThermalPaper(settings.receiptPaperSize) &&
     settings.receiptPrinter &&
     settings.receiptPrinter.trim().length > 0
   ) {
-    await ipc.printEscPosReceipt(settings.receiptPrinter, payload);
+    await ipc.printEscPosReceipt(settings.receiptPrinter, buildReturnReceiptData(ret, settings));
     return { destination: "thermal" };
   }
 
   const { buildReturnReceiptPdfBlob } = await import("../print");
+  if (!live()) return { destination: "pdf" };
   const blob = await buildReturnReceiptPdfBlob({
     shop_name: settings.shopName,
     shop_address: settings.shopAddress,
@@ -279,15 +275,7 @@ export async function printReturnReceipt(
     returnData: ret,
   });
 
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `return-${ret.no}.pdf`;
-  a.rel = "noopener";
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  downloadReceiptPdf(blob, `return-${ret.no}.pdf`, live);
 
   return { destination: "pdf" };
 }
@@ -295,15 +283,17 @@ export async function printReturnReceipt(
 export async function safePrintReturnReceipt(
   ret: SaleReturn,
   settings: ReceiptPrintSettings,
+  live = takeUiLease(),
 ): Promise<void> {
   try {
-    const result = await printReturnReceipt(ret, settings);
+    const result = await printReturnReceipt(ret, settings, live);
+    if (!live()) return;
     if (result.destination === "thermal") {
       toast.success(`Return receipt sent to ${settings.receiptPrinter ?? "thermal printer"}`);
     } else {
       toast.success("Return receipt PDF downloaded");
     }
   } catch (e: unknown) {
-    toast.warning(`Print failed: ${extractError(e)}`);
+    if (live()) toast.warning(`Print failed: ${extractError(e)}`);
   }
 }

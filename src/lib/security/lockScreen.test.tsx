@@ -20,6 +20,7 @@ describe("LockScreen account switcher", () => {
       user: { id: 1, name: "Owner", role: "owner" },
       locked: false,
       pin_role: "real",
+      generation: "2",
     });
 
     render(<LockScreen />);
@@ -43,6 +44,7 @@ describe("LockScreen account switcher", () => {
       user: { id: 2, name: "Asha", role: "cashier" },
       locked: false,
       pin_role: "real",
+      generation: "2",
     });
 
     render(<LockScreen />);

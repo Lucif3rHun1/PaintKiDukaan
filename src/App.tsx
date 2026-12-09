@@ -1,19 +1,20 @@
-import { ipc as shellIpc } from "./shell/lib/ipc";
-import { lock, logoutForSwitch as securityLogoutForSwitch, touchActivity } from "./lib/security/ipc";
+import { cmdQuitApp, ipc as shellIpc } from "./shell/lib/ipc";
+import { type LockAcknowledgement, logoutForSwitch as securityLogoutForSwitch, touchActivity } from "./lib/security/ipc";
 import { toast } from "./lib/feedback/toast";
 import { Button, EmptyState, PageHeader, SkeletonRow, Toaster } from "./components/ui";
 import logo from "./assets/logo-64.png";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { emit, listen } from "@tauri-apps/api/event";
 import { z } from "zod";
 
 /* ── Security UI ─────────────────────────────────────────── */
+import { AppLockStatus, applyNativeSessionLock, applyTrayLockRequest, requestAppLock } from "./lib/security/appLock";
+import { clearIdleCheckpoint } from "./lib/security/idleCheckpoint";
 import { FirstLaunch } from "./lib/security/firstLaunch";
 import { KeystoreError, wipeErrorMessage } from "./lib/security/keystoreError";
 import { LockScreen } from "./lib/security/lockScreen";
 import { RestoreFromRecovery } from "./lib/security/restoreFromRecovery";
-import { type Bootstrap, LOCKED_SESSION, type User, useSecurity } from "./lib/security/state";
+import { isSessionGeneration, LOCKED_SESSION, takeUiLease, useSecurity } from "./lib/security/state";
 import { RoleGuard } from "./lib/security/roleGuard";
 import { queryClient } from "./lib/query/queryClient";
 
@@ -30,12 +31,21 @@ import { extractError } from "./lib/extractError";
 import { setHash } from "./lib/navigate";
 import { useUpdater } from "./shell/hooks/useUpdater";
 
-export function requestGracefulQuit(requestConfirmation: () => void): void {
-  if (isAnyFormDirty()) {
+async function requestGracefulQuit(
+  generation: number,
+  requestConfirmation: () => void,
+  guardPending = false,
+): Promise<void> {
+  const needsConfirmation = guardPending || isAnyFormDirty();
+  await emit("app://graceful-quit-acknowledged", {
+    generation,
+    needs_confirmation: needsConfirmation,
+  });
+  if (needsConfirmation || isAnyFormDirty()) {
     requestConfirmation();
     return;
   }
-  void getCurrentWindow().close();
+  await cmdQuitApp();
 }
 
 /* Route pages are split into per-route Vite chunks via React.lazy so the
@@ -133,7 +143,8 @@ const BootstrapUnlockedSchema = z.object({
   user: z.string().min(1).max(64),
   role: z.enum(["owner", "cashier", "stocker"]),
   pin_role: z.enum(["real", "decoy", "duress"]).optional(),
-});
+  generation: z.string().refine(isSessionGeneration).optional(),
+}).refine((value) => value.generation === undefined || value.pin_role !== undefined);
 
 function RouteFallback() {
   return (
@@ -153,6 +164,7 @@ export default function App() {
   const session = useSecurity((s) => s.session);
   const setPhase = useSecurity((s) => s.setPhase);
   const setSession = useSecurity((s) => s.setSession);
+  const acceptSession = useSecurity((s) => s.acceptSession);
   const setLoginUsers = useSecurity((s) => s.setLoginUsers);
   const updater = useUpdater(phase === "unlocked");
   const lastTouchAt = useRef(0);
@@ -162,35 +174,51 @@ export default function App() {
   const route = parseHash(hash);
   const [showNavGuard, setShowNavGuard] = useState(false);
   const [pendingNav, setPendingNav] = useState<string | null>(null);
-  const [pendingQuit, setPendingQuit] = useState(false);
+  const pendingQuit = useRef(false);
+  const guardBusy = useRef(false);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     let unlistenLock: (() => void) | undefined;
-    (async () => {
-      unlisten = await listen("app://graceful-quit-requested", () => {
-        requestGracefulQuit(() => {
-          setPendingQuit(true);
-          setShowNavGuard(true);
-        });
-      });
-      // The Windows session locked. The backend already dropped the key, so
-      // the app goes back to the lock screen without waiting for a command
-      // to fail.
-      unlistenLock = await listen("app://session-locked", () => {
-        setSession(LOCKED_SESSION);
-        setPhase("locked");
-      });
-    })();
+    let unlistenTrayLock: (() => void) | undefined;
+    void listen<number>("app://graceful-quit-requested", ({ payload }) => {
+      if (disposed) return;
+      void requestGracefulQuit(payload, () => {
+        if (disposed) return;
+        pendingQuit.current = true;
+        setShowNavGuard(true);
+      }, pendingQuit.current || guardBusy.current)
+        .catch((e) => toast.error(`Could not quit: ${extractError(e)}`));
+    }).then((dispose) => {
+      if (disposed) dispose();
+      else unlisten = dispose;
+    }).catch((e) => console.error("Could not listen for quit requests:", e));
+    void listen<LockAcknowledgement>("tray:lock", ({ payload }) => {
+      if (!disposed) applyTrayLockRequest(payload);
+    }).then((dispose) => {
+      if (disposed) dispose();
+      else unlistenTrayLock = dispose;
+    }).catch((e) => console.error("Could not listen for tray lock:", e));
+    // Native teardown is separate from an in-flight app lock request.
+    void listen<LockAcknowledgement>("app://session-locked", ({ payload }) => {
+      if (!disposed) applyNativeSessionLock(payload);
+    }).then((dispose) => {
+      if (disposed) dispose();
+      else unlistenLock = dispose;
+    }).catch((e) => console.error("Could not listen for session lock:", e));
     return () => {
+      disposed = true;
       unlisten?.();
       unlistenLock?.();
+      unlistenTrayLock?.();
     };
   }, []);
 
   /* ── Bootstrap ─────────────────────────────────────────── */
   useEffect(() => {
     let cancelled = false;
+    const live = takeUiLease();
     // Rewrites the fragment in place (no document reload), so bootstrap must
     // still run — returning here left `phase` stuck on "loading" forever.
     const redirect = HASH_REDIRECTS[window.location.hash];
@@ -208,8 +236,8 @@ export default function App() {
 
     Promise.race([shellIpc.appBootstrap(), timeout])
       .then((b) => {
-        if (cancelled) return;
-        console.log("[BOOT] Bootstrap result:", JSON.stringify(b));
+        if (cancelled || !live()) return;
+        console.log("[BOOT] Bootstrap phase:", b.kind);
         if (b.kind === "first_launch") {
           setSession(LOCKED_SESSION);
           setPhase("first-launch");
@@ -224,24 +252,27 @@ export default function App() {
           const parsed = BootstrapUnlockedSchema.safeParse(b);
           if (!parsed.success) {
             console.error("[BOOT] Bootstrap validation failed:", parsed.error.format());
-            setSession(LOCKED_SESSION);
-            setPhase("locked");
+            setPhase("lock-failed");
             return;
           }
           const v = parsed.data;
-          setSession({ user: { id: v.user_id, name: v.user, role: v.role }, locked: false, pinRole: v.pin_role ?? "real" });
-          setPhase("unlocked");
+          acceptSession({
+            user: { id: v.user_id, name: v.user, role: v.role },
+            locked: false,
+            pinRole: v.pin_role ?? null,
+            generation: v.generation,
+          });
         }
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || !live()) return;
         console.error("[BOOT] Bootstrap error:", err);
         setBootstrapError(err instanceof Error ? err.message : String(err));
         setSession(LOCKED_SESSION);
         setPhase("locked");
       });
     return () => { cancelled = true; };
-  }, [setPhase, setSession]);
+  }, [acceptSession, setPhase, setSession]);
 
   /* ── Hash routing ──────────────────────────────────────── */
   const prevHash = useRef(window.location.hash);
@@ -264,6 +295,7 @@ export default function App() {
         return;
       }
       prevHash.current = window.location.hash;
+      if (useSecurity.getState().phase === "unlocked") clearIdleCheckpoint();
       setHashState(window.location.hash);
     };
     window.addEventListener("hashchange", onHash);
@@ -292,12 +324,7 @@ export default function App() {
     let idleTimer: ReturnType<typeof setTimeout>;
     const resetIdle = () => {
       clearTimeout(idleTimer);
-      idleTimer = setTimeout(async () => {
-        try { await lock(); } catch { /* backend already dropped the session (idle expiry, e.g. after sleep) */ } finally {
-          setSession(LOCKED_SESSION);
-          setPhase("locked");
-        }
-      }, FIFTEEN_MINUTES);
+      idleTimer = setTimeout(requestAppLock, FIFTEEN_MINUTES);
     };
     const onActivity = () => {
       const now = Date.now();
@@ -325,30 +352,33 @@ export default function App() {
       window.removeEventListener("scroll", onActivity);
       window.removeEventListener("wheel", onActivity);
     };
-  }, [phase, setPhase, setSession]);
+  }, [phase]);
 
   /* ── Locked however it happened (button, idle, tray, backend session gone):
         no shop data stays in the query cache or the window title. ── */
   useEffect(() => {
     if (phase === "unlocked") return;
+    setShowNavGuard(false);
+    setPendingNav(null);
+    pendingQuit.current = false;
     queryClient.clear();
     document.title = "PaintKiDukaan";
   }, [phase]);
 
   /* ── Lock action ───────────────────────────────────────── */
-  async function lockNow() {
-    try { await lock(); } catch { /* backend already dropped the session (idle expiry, e.g. after sleep) */ } finally {
-      setSession(LOCKED_SESSION);
-      setPhase("locked");
-    }
-  }
-
   async function logoutForSwitch() {
+    clearIdleCheckpoint();
+    setPhase("locking");
+    const live = takeUiLease();
     try {
-      setLoginUsers(await securityLogoutForSwitch());
-    } finally {
-      setSession(LOCKED_SESSION);
-      setPhase("locked");
+      const users = await securityLogoutForSwitch();
+      if (live()) {
+        setSession(LOCKED_SESSION);
+        setLoginUsers(users);
+        setPhase("locked");
+      }
+    } catch {
+      if (live()) setPhase("lock-failed");
     }
   }
 
@@ -379,35 +409,36 @@ export default function App() {
      Cancel only. A failed save keeps the user on the page. */
   const guardActions = showNavGuard ? getNavGuardActions() : null;
 
-  function proceedGuard() {
-    const nav = pendingNav;
-    const shouldQuit = pendingQuit;
+  function resetGuard() {
     setShowNavGuard(false);
     setPendingNav(null);
-    setPendingQuit(false);
-    if (shouldQuit) void getCurrentWindow().close();
-    else if (nav) executeNav(nav);
+    pendingQuit.current = false;
   }
 
-  async function handleGuardSave() {
+  async function handleGuardAction(action?: () => Promise<void>) {
+    if (guardBusy.current) return;
+    guardBusy.current = true;
+    const live = takeUiLease();
     try {
-      await guardActions?.saveDraft?.();
+      if (action) {
+        await action();
+        if (!live()) return;
+        if (pendingQuit.current && isAnyFormDirty()) {
+          toast.error("Some changes are still unsaved. The app was not closed.");
+          return;
+        }
+      } else if (!pendingQuit.current) {
+        resetAllFormsDirty();
+      }
+      const shouldQuit = pendingQuit.current;
+      resetGuard();
+      if (shouldQuit) await cmdQuitApp();
+      else if (pendingNav) executeNav(pendingNav);
     } catch (e) {
-      toast.error(extractError(e));
-      return;
+      if (live()) toast.error(extractError(e));
+    } finally {
+      guardBusy.current = false;
     }
-    proceedGuard();
-  }
-
-  async function handleGuardDiscard() {
-    try {
-      if (guardActions) await guardActions.discard();
-      else resetAllFormsDirty();
-    } catch (e) {
-      toast.error(extractError(e));
-      return;
-    }
-    proceedGuard();
   }
 
   const doWipe = useCallback(async () => {
@@ -422,10 +453,13 @@ export default function App() {
   }, [setSession, setPhase, setKeystoreErrorReason]);
 
   /* ── Security phases (before unlock) ────────────────────── */
+  if (phase === "locking" || phase === "lock-failed") {
+    return <AppLockStatus pending={phase === "locking"} />;
+  }
   if (phase !== "loading" && phase !== "unlocked") {
     return (
       <>
-        <Toaster />
+        {(phase === "first-launch" || phase === "keystore-error") && <Toaster />}
         {phase === "first-launch" && <FirstLaunch />}
         {phase === "locked" && <LockScreen />}
         {phase === "restore-recovery" && <RestoreFromRecovery />}
@@ -454,7 +488,7 @@ export default function App() {
       user={user}
       bootstrapError={bootstrapError}
       onNavigate={navigate}
-      onLock={lockNow}
+      onLock={requestAppLock}
       onLogout={logoutForSwitch}
       updater={updater}
     >
@@ -751,13 +785,9 @@ export default function App() {
 
       <UnsavedChangesModal
         open={showNavGuard}
-        onSaveDraft={guardActions?.saveDraft ? () => void handleGuardSave() : undefined}
-        onDiscard={() => void handleGuardDiscard()}
-        onCancel={() => {
-          setShowNavGuard(false);
-          setPendingNav(null);
-          setPendingQuit(false);
-        }}
+        onSaveDraft={guardActions?.saveDraft ? () => void handleGuardAction(guardActions.saveDraft) : undefined}
+        onDiscard={() => void handleGuardAction(guardActions?.discard)}
+        onCancel={() => { if (!guardBusy.current) resetGuard(); }}
       />
     </AppShell>
   );

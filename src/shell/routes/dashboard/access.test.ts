@@ -6,7 +6,6 @@ import {
   roleCanReadAlerts,
   roleCanReadBusiness,
   roleCanReadInventoryAnalytics,
-  roleCanReadInventoryTurnover,
   roleCanReadDayClose,
 } from "./access";
 import { roleCanAccessShellTarget, roleCanOpenHref } from "../../access";
@@ -40,7 +39,6 @@ describe("dashboard role access", () => {
     expect(dashboardTabsForRole("owner")).toEqual(["business", "inventory"]);
     expect(roleCanReadBusiness("owner")).toBe(true);
     expect(roleCanReadInventoryAnalytics("owner")).toBe(true);
-    expect(roleCanReadInventoryTurnover("owner")).toBe(true);
     expect(roleCanReadDayClose("owner")).toBe(true);
     expect(roleCanReadAlerts("owner")).toBe(true);
     expect(quickActionIdsForRole("owner")).toEqual(["new-sale", "new-return", "new-inward", "day-close"]);
@@ -49,8 +47,7 @@ describe("dashboard role access", () => {
   it("matches the backend ACL for cashier", () => {
     expect(dashboardTabsForRole("cashier")).toEqual(["business", "inventory"]);
     expect(roleCanReadBusiness("cashier")).toBe(true);
-    expect(roleCanReadInventoryAnalytics("cashier")).toBe(true);
-    expect(roleCanReadInventoryTurnover("cashier")).toBe(false);
+    expect(roleCanReadInventoryAnalytics("cashier")).toBe(false);
     expect(roleCanReadDayClose("cashier")).toBe(false);
     expect(roleCanReadAlerts("cashier")).toBe(true);
     expect(quickActionIdsForRole("cashier")).toEqual(["new-sale", "new-return", "new-inward"]);
@@ -60,7 +57,6 @@ describe("dashboard role access", () => {
     expect(dashboardTabsForRole("stocker")).toEqual(["inventory"]);
     expect(roleCanReadBusiness("stocker")).toBe(false);
     expect(roleCanReadInventoryAnalytics("stocker")).toBe(false);
-    expect(roleCanReadInventoryTurnover("stocker")).toBe(false);
     expect(roleCanReadDayClose("stocker")).toBe(false);
     expect(roleCanReadAlerts("stocker")).toBe(false);
     expect(quickActionIdsForRole("stocker")).toEqual(["items", "barcodes"]);

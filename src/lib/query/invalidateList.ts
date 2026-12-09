@@ -22,6 +22,12 @@ export function invalidateSaleDetails(qc: QueryClient): Promise<void> {
   return qc.invalidateQueries({ queryKey: ["sale"] });
 }
 
+export const HELD_BILLS_QUERY_KEY = ["held-bills"] as const;
+
+export function invalidateHeldBills(qc: QueryClient): Promise<void> {
+  return qc.invalidateQueries({ queryKey: HELD_BILLS_QUERY_KEY });
+}
+
 /** Everything that shows a customer's balance: detail and ledger pages, the
  *  list and its totals, and bills' paid status (account credit settles the
  *  oldest bills). Call after a payment or an edit to a customer. */
@@ -32,6 +38,7 @@ export function invalidateCustomerViews(qc: QueryClient): Promise<unknown> {
     qc.invalidateQueries({ queryKey: ["customer"] }),
     qc.invalidateQueries({ queryKey: ["customer-outstanding"] }),
     qc.invalidateQueries({ queryKey: ["customer-ledger"] }),
+    qc.invalidateQueries({ queryKey: ["customer-search"] }),
     invalidateList(qc, "cmd_list_customers_paged"),
     invalidateListMetrics(qc, "cmd_customer_metrics"),
     invalidateDashboard(qc),
@@ -64,6 +71,17 @@ export function invalidateFormulaViews(qc: QueryClient): Promise<unknown> {
   ]);
 }
 
+/** Every cached view derived from sale/purchase units (qty precision, labels,
+ *  pickers, item lists, sale pages). Call after a unit or an item is saved. */
+export function invalidateUnitViews(qc: QueryClient): Promise<unknown> {
+  return Promise.all([
+    qc.invalidateQueries({ queryKey: ["sale-units"] }),
+    qc.invalidateQueries({ queryKey: ["purchase-units"] }),
+    invalidateStockViews(qc),
+    invalidateSaleDetails(qc),
+  ]);
+}
+
 /** The alert bell and the dashboard alert list. */
 export function invalidateAlerts(qc: QueryClient): Promise<void> {
   return qc.invalidateQueries({ queryKey: ALERTS_QUERY_KEY });
@@ -81,5 +99,16 @@ export function invalidateStockViews(qc: QueryClient): Promise<unknown> {
     invalidateDashboard(qc),
     qc.invalidateQueries({ queryKey: ["item"] }),
     qc.invalidateQueries({ queryKey: ["item-ledger"] }),
+    qc.invalidateQueries({ queryKey: ["label-picker"] }),
   ]);
+}
+
+/** Dropdown sources (brands, categories, locations, customer types, sale
+ *  units). Call after one is added, renamed or archived. */
+export function invalidateCatalogLookups(qc: QueryClient): Promise<unknown> {
+  return Promise.all(
+    ["brands", "categories", "locations", "sub-locations", "customer-types", "sale-units"].map((k) =>
+      qc.invalidateQueries({ queryKey: [k] }),
+    ),
+  );
 }

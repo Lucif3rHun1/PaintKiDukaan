@@ -52,14 +52,20 @@ export type Bootstrap =
   | { kind: "loading" }
   | { kind: "first_launch" }
   | { kind: "locked" }
-  | { kind: "unlocked"; user: string; user_id: number; role: Role }
+  | { kind: "unlocked"; user: string; user_id: number; role: Role; pin_role?: PinRole; generation?: string }
   | { kind: "keystore_error"; reason: string }
   | { kind: "error"; message: string };
 
-export interface UnlockResult {
+export interface AuthSessionResponse {
   user: { id: number; name: string; role: Role } | null;
   locked: boolean;
+  pin_role: PinRole | null;
+  generation: string;
+}
+
+export interface UnlockResult extends AuthSessionResponse {
   pin_role: PinRole;
+  resume_from_generation?: string;
   /**
    * Legacy compatibility flag, retained for wire compatibility.
    * Always false under the current interim policy: automatic deletion is
@@ -450,7 +456,7 @@ export interface TestRestoreResult {
 
 export interface MasterHealth {
   checked_at: string;
-  overall: "ok" | "warn" | "error" | string;
+  overall: "ok" | "warn" | "fail" | "error" | string;
   app: {
     version: string;
     webview2: string;
@@ -476,9 +482,9 @@ export interface MasterHealth {
     connected_devices: number;
   };
   ops: {
-    day_close_age_hours: number;
-    low_stock_count: number;
-    pending_sales: number;
+    day_close_age_hours: number | null;
+    low_stock_count: number | null;
+    pending_sales: number | null;
   };
 }
 

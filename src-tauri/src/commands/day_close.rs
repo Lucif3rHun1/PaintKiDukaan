@@ -1,9 +1,8 @@
 //! Day-close commands (end-of-day cash reconciliation).
 //!
-//! One shop drawer (Q18): every close is a shop-level row per (day,
-//! location_id) with `user_id IS NULL`. Per-cashier rows are history from
-//! older builds; both kinds stay unique via partial unique indexes (see
-//! `schema_final.sql` §I1 and `db/mod.rs` M-INLINE-027).
+//! One shop drawer (Q18): every close is a shop-level row tagged with the
+//! active location and `user_id IS NULL`. Per-cashier rows are from older
+//! builds. Any unreopened row closes the shop day, regardless of location.
 //!
 //! The `closing_cash_paise` formula is:
 //!
@@ -21,13 +20,12 @@
 //! once | Cancel close". The backend returns a `BackupGate` decision the frontend
 //! renders; the actual save accepts `backup_decision` but no longer stores it.
 
-use chrono::Utc;
+use chrono::{Local, NaiveDate, NaiveTime, Utc};
 use rusqlite::params;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::auth::AppState;
-use crate::commands::sales::date_to_ms;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -116,6 +114,8 @@ pub enum DayCloseError {
     BadBackupDecision(String),
     #[error("day close already exists for user on {date} — owner override required")]
     AlreadyClosed { date: String },
+    #[error("date must be a valid YYYY-MM-DD")]
+    BadDate,
     #[error("cannot close {date}: the day is in the future")]
     FutureDate { date: String },
     #[error("a reason is required to reopen a day")]
@@ -138,11 +138,17 @@ impl From<DayCloseError> for AppError {
             DayCloseError::AlreadyClosed { date } => {
                 AppError::Conflict(format!("Day {date} already closed"))
             }
+            DayCloseError::BadDate => AppError::Validation(error.to_string()),
             DayCloseError::FutureDate { date } => {
                 AppError::Validation(format!("Cannot close {date} — the day is in the future"))
             }
             DayCloseError::MissingReason => {
                 AppError::Validation("Give a reason for reopening the day".into())
+            }
+            // A shop with no active location cannot close a day. The raw
+            // "Query returned no rows" must never reach the operator.
+            DayCloseError::Db(rusqlite::Error::QueryReturnedNoRows) => {
+                AppError::Validation("No active location".into())
             }
             DayCloseError::Db(error) => AppError::Db(error),
             DayCloseError::Other(error) => AppError::Internal(error.to_string()),
@@ -169,13 +175,64 @@ pub fn variance(actual: i64, closing: i64) -> i64 {
 /// Resolve the day to close, defaulting to today. A mistyped forward date
 /// writes a phantom close that permanently blocks that day's real close and
 /// poisons the carry-forward, so reject it here rather than at either caller.
-fn resolve_day(date: Option<String>) -> Result<String, DayCloseError> {
-    let day = date.unwrap_or_else(today);
+fn resolve_day(date: Option<&str>) -> Result<String, DayCloseError> {
+    let today = today();
+    let day = date.unwrap_or(&today);
+    parse_day(day)?;
     // 'YYYY-MM-DD' sorts lexicographically, so a plain string compare is right.
-    if day.as_str() > today().as_str() {
-        return Err(DayCloseError::FutureDate { date: day });
+    if day > today.as_str() {
+        return Err(DayCloseError::FutureDate { date: day.into() });
     }
-    Ok(day)
+    Ok(day.into())
+}
+
+fn parse_day(day: &str) -> Result<NaiveDate, DayCloseError> {
+    NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .ok()
+        .filter(|parsed| day.len() == 10 && parsed.format("%Y-%m-%d").to_string() == day)
+        .ok_or(DayCloseError::BadDate)
+}
+
+/// Every request-level check that needs no database: the money fields, the
+/// backup decision and the day to close. Shared by the pre-flight check and
+/// the save so both refuse exactly the same requests with the same errors.
+fn validate_request(req: &NewDayClose) -> Result<String, DayCloseError> {
+    if req.opening_cash < 0 {
+        return Err(DayCloseError::BadOpening);
+    }
+    if req.cash_in < 0 || req.cash_out < 0 {
+        return Err(DayCloseError::BadDelta);
+    }
+    if req.counted_cash < 0 {
+        return Err(DayCloseError::BadCounted);
+    }
+    if !matches!(req.backup_decision.as_str(), "back_up" | "skip" | "fresh") {
+        return Err(DayCloseError::BadBackupDecision(
+            req.backup_decision.clone(),
+        ));
+    }
+    resolve_day(req.date.as_deref())
+}
+
+fn closed_exists(c: &rusqlite::Connection, day: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM day_close WHERE day = ?1 AND reopened_at IS NULL)",
+        [day],
+        |r| r.get(0),
+    )
+}
+
+/// Check the event day, not the source bill day, inside the posting transaction.
+pub(crate) fn ensure_posting_day_open(c: &rusqlite::Connection, day: &str) -> AppResult<()> {
+    parse_day(day)?;
+    if closed_exists(c, day).map_err(|_| {
+        AppError::Internal("Could not check whether the posting day is closed".into())
+    })? {
+        return Err(AppError::Conflict(format!(
+            "Day {day} is closed. An owner must reopen it with a reason before posting."
+        )));
+    }
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -186,74 +243,90 @@ fn resolve_day(date: Option<String>) -> Result<String, DayCloseError> {
 /// table. One drawer (Q18): the shop close counts the owner's and every
 /// cashier's takings. Only cash, card and upi modes have day-close columns.
 pub fn cash_sales_all_users_for(db: &Db, date: &str) -> Result<CashSalesSummary, DayCloseError> {
-    db.with_conn(|c| -> Result<CashSalesSummary, DayCloseError> {
-        let mut stmt = c.prepare(
-            "SELECT sp.mode, sp.amount_paise
-             FROM sale_payments sp
-             JOIN sales s ON s.id = sp.sale_id
-             WHERE s.date = ?1
-               AND s.status = 'final'",
-        )?;
-        let rows = stmt.query_map(params![date], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?;
-        let mut cash: i64 = 0;
-        let mut card: i64 = 0;
-        let mut upi: i64 = 0;
-        let mut other: i64 = 0;
-        for row in rows {
-            let (mode, amount) = row?;
-            match mode.as_str() {
-                "cash" => cash = cash.saturating_add(amount),
-                "card" => card = card.saturating_add(amount),
-                "upi" => upi = upi.saturating_add(amount),
-                _ => other = other.saturating_add(amount),
-            }
+    db.with_conn(|c| cash_sales_in(c, date))
+}
+
+fn cash_sales_in(c: &rusqlite::Connection, date: &str) -> Result<CashSalesSummary, DayCloseError> {
+    let day = parse_day(date)?;
+    let mut stmt = c.prepare(
+        "SELECT sp.mode, sp.amount_paise
+         FROM sale_payments sp
+         JOIN sales s ON s.id = sp.sale_id
+         WHERE s.date = ?1
+           AND s.status = 'final'",
+    )?;
+    let rows = stmt.query_map(params![date], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    let mut cash: i64 = 0;
+    let mut card: i64 = 0;
+    let mut upi: i64 = 0;
+    let mut other: i64 = 0;
+    for row in rows {
+        let (mode, amount) = row?;
+        match mode.as_str() {
+            "cash" => cash = cash.saturating_add(amount),
+            "card" => card = card.saturating_add(amount),
+            "upi" => upi = upi.saturating_add(amount),
+            _ => other = other.saturating_add(amount),
         }
-        // Khata settlements are physical cash into the same drawer and write no
-        // sale_payments row of their own, so without this every day a credit
-        // customer pays arrears reports a phantom surplus. `created_at` is the
-        // payment date's local midnight (customer_ledger.rs), hence the ms
-        // window rather than a date-string compare.
-        let day_start = date_to_ms(date);
-        let credit_settlements: i64 = c.query_row(
-            "SELECT COALESCE(SUM(amount_paise), 0)
-             FROM customer_payments
-             WHERE mode = 'cash'
-               AND created_at >= ?1
-               AND created_at < ?2",
-            params![day_start, day_start + 86_400_000],
-            |r| r.get(0),
-        )?;
-        let cash_from_sales = cash;
-        let cash = cash.saturating_add(credit_settlements);
-        // B6: cash handed back over the counter leaves the same drawer. Without
-        // this every day with a cash return reports a false cashier shortage.
-        let cash_refunds: i64 = c.query_row(
-            "SELECT COALESCE(SUM(srp.amount_paise), 0)
-             FROM sale_return_payments srp
-             JOIN sale_returns sr ON sr.id = srp.sale_return_id
-             WHERE sr.date = ?1
-               AND srp.mode = 'cash'",
-            params![date],
-            |r| r.get(0),
-        )?;
-        let cash = cash.saturating_sub(cash_refunds);
-        let total = cash
-            .saturating_add(card)
-            .saturating_add(upi)
-            .saturating_add(other);
-        Ok(CashSalesSummary {
-            date: date.into(),
-            cash_sales_paise: cash,
-            cash_from_sales_paise: cash_from_sales,
-            khata_cash_paise: credit_settlements,
-            cash_refunds_paise: cash_refunds,
-            card_sales_paise: card,
-            upi_sales_paise: upi,
-            non_cash_sales_paise: total.saturating_sub(cash),
-            total_sales_paise: total,
-        })
+    }
+    // Khata settlements are physical cash into the same drawer and write no
+    // sale_payments row of their own, so without this every day a credit
+    // customer pays arrears reports a phantom surplus. `created_at` is
+    // within the payment date's local day (customer_ledger.rs).
+    // Bound candidates in UTC, then compare local dates. Even a skipped or
+    // repeated local midnight cannot assign a payment to the wrong close.
+    const DAY_MS: i64 = 86_400_000;
+    let utc_midnight = day.and_time(NaiveTime::MIN).and_utc().timestamp_millis();
+    let mut stmt = c.prepare(
+        "SELECT created_at, amount_paise
+         FROM customer_payments
+         WHERE mode = 'cash'
+           AND created_at >= ?1
+           AND created_at < ?2",
+    )?;
+    let rows = stmt.query_map(
+        params![utc_midnight - DAY_MS, utc_midnight + 2 * DAY_MS],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    let mut credit_settlements = 0i64;
+    for row in rows {
+        let (timestamp, amount) = row?;
+        if chrono::DateTime::from_timestamp_millis(timestamp)
+            .is_some_and(|ts| ts.with_timezone(&Local).date_naive() == day)
+        {
+            credit_settlements = credit_settlements.saturating_add(amount);
+        }
+    }
+    let cash_from_sales = cash;
+    let cash = cash.saturating_add(credit_settlements);
+    // B6: cash handed back over the counter leaves the same drawer. Without
+    // this every day with a cash return reports a false cashier shortage.
+    let cash_refunds: i64 = c.query_row(
+        "SELECT COALESCE(SUM(srp.amount_paise), 0)
+         FROM sale_return_payments srp
+         JOIN sale_returns sr ON sr.id = srp.sale_return_id
+         WHERE sr.date = ?1
+           AND srp.mode = 'cash'",
+        params![date],
+        |r| r.get(0),
+    )?;
+    let cash = cash.saturating_sub(cash_refunds);
+    let total = cash
+        .saturating_add(card)
+        .saturating_add(upi)
+        .saturating_add(other);
+    Ok(CashSalesSummary {
+        date: date.into(),
+        cash_sales_paise: cash,
+        cash_from_sales_paise: cash_from_sales,
+        khata_cash_paise: credit_settlements,
+        cash_refunds_paise: cash_refunds,
+        card_sales_paise: card,
+        upi_sales_paise: upi,
+        non_cash_sales_paise: total.saturating_sub(cash),
+        total_sales_paise: total,
     })
 }
 
@@ -415,19 +488,7 @@ pub fn admin_reopen(
 /// uniqueness on `(day, location_id)` via the partial unique index
 /// `day_close_shop_uniq`.
 pub fn trigger_day_close_shop(db: &Db, req: NewDayClose) -> Result<i64, DayCloseError> {
-    if req.opening_cash < 0 {
-        return Err(DayCloseError::BadOpening);
-    }
-    if req.cash_in < 0 || req.cash_out < 0 {
-        return Err(DayCloseError::BadDelta);
-    }
-    if req.counted_cash < 0 {
-        return Err(DayCloseError::BadCounted);
-    }
-    if !matches!(req.backup_decision.as_str(), "back_up" | "skip" | "fresh") {
-        return Err(DayCloseError::BadBackupDecision(req.backup_decision));
-    }
-    let day = resolve_day(req.date)?;
+    let day = validate_request(&req)?;
     // B7: one shop, one drawer. The old code seeded off the lowest-id active
     // cashier and filtered sales to that user, so the owner's (or a second
     // cashier's) cash sat in the drawer but never in `cash_sales_paise` — and
@@ -437,26 +498,16 @@ pub fn trigger_day_close_shop(db: &Db, req: NewDayClose) -> Result<i64, DayClose
     // Taken literally: ₹0 is a real opening. The carry-forward is only the
     // form's prefill (`last_opening_shop`), never substituted here.
     let opening = req.opening_cash;
-    let summary = cash_sales_all_users_for(db, &day)?;
-    let closing = closing_cash(opening, summary.cash_sales_paise, req.cash_in, req.cash_out);
-    let var = variance(req.counted_cash, closing);
-    let location_id = default_location(db)?;
-    let now = now_ms();
-
     let id = db.with_conn_immediate(|c| -> Result<i64, DayCloseError> {
-        let existing: Option<i64> = c
-            .query_row(
-                // Any close row for this day blocks a shop close, whatever its
-                // user_id — a day closed under cashier mode is still closed.
-                "SELECT id FROM day_close
-                 WHERE day = ?1 AND location_id = ?2 AND reopened_at IS NULL",
-                params![day, location_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if existing.is_some() {
+        if closed_exists(c, &day)? {
             return Err(DayCloseError::AlreadyClosed { date: day });
         }
+        let location_id = active_location(c)?;
+        // Snapshot and close together: a posting either precedes this snapshot or sees the close.
+        let summary = cash_sales_in(c, &day)?;
+        let closing = closing_cash(opening, summary.cash_sales_paise, req.cash_in, req.cash_out);
+        let var = variance(req.counted_cash, closing);
+        let now = now_ms();
         let id: i64 = c.query_row(
             "INSERT INTO day_close
                 (day, location_id, user_id, opening_cash_paise, cash_sales_paise, card_sales_paise,
@@ -488,6 +539,22 @@ pub fn trigger_day_close_shop(db: &Db, req: NewDayClose) -> Result<i64, DayClose
     Ok(id)
 }
 
+/// Reject invalid requests and existing closes before sealing a backup.
+fn precheck_day_close(db: &Db, req: &NewDayClose) -> Result<String, DayCloseError> {
+    let day = validate_request(req)?;
+    let closed = db.with_conn(|c| -> Result<bool, DayCloseError> {
+        let closed = closed_exists(c, &day)?;
+        if !closed {
+            active_location(c)?;
+        }
+        Ok(closed)
+    })?;
+    if closed {
+        return Err(DayCloseError::AlreadyClosed { date: day });
+    }
+    Ok(day)
+}
+
 fn today() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
@@ -495,14 +562,16 @@ fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
-fn default_location(db: &Db) -> Result<i64, DayCloseError> {
-    db.with_conn(|c| -> Result<i64, DayCloseError> {
-        Ok(c.query_row(
-            "SELECT id FROM locations WHERE is_active = 1 ORDER BY id LIMIT 1",
-            [],
-            |r| r.get(0),
-        )?)
-    })
+/// The shop's active location. A shop with no active location cannot close
+/// a day: the raw "Query returned no rows" must never reach the operator
+/// (the `From<DayCloseError>` mapping turns it into a plain reason).
+fn active_location(c: &rusqlite::Connection) -> Result<i64, DayCloseError> {
+    c.query_row(
+        "SELECT id FROM locations WHERE is_active = 1 ORDER BY id LIMIT 1",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(DayCloseError::from)
 }
 
 // -----------------------------------------------------------------------------
@@ -555,6 +624,19 @@ pub async fn cmd_trigger_day_close(
     req: NewDayClose,
 ) -> AppResult<i64> {
     ipc_auth::authorize_err("cmd_trigger_day_close", state.inner())?;
+    close_shop_day(state.inner(), req).await
+}
+
+async fn close_shop_day(state: &AppState, mut req: NewDayClose) -> AppResult<i64> {
+    // Keep the checked date if a request without a date crosses midnight during backup.
+    req.date = Some({
+        let guard = state
+            .db
+            .lock()
+            .map_err(|_| AppError::Internal("lock poisoned".into()))?;
+        let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+        precheck_day_close(db, &req)?
+    });
 
     // The pre-close backup seals a portable PKB2 archive via the shared
     // creation core — same owner-session witness gate as manual/scheduled
@@ -563,6 +645,8 @@ pub async fn cmd_trigger_day_close(
     // the close refuses with a stable credential-needed error. `skip` and
     // `fresh` stay explicit operator decisions and are preserved as-is.
     if req.backup_decision == "back_up" {
+        #[cfg(test)]
+        BACKUP_BRANCH_ENTRIES.with(|entries| entries.set(entries.get() + 1));
         let phrase = req
             .backup_passphrase
             .clone()
@@ -591,7 +675,7 @@ pub async fn cmd_trigger_day_close(
         };
         let phrase = zeroize::Zeroizing::new(phrase);
         let cache = phrase.clone();
-        crate::commands::backup::create_using_authorized_owner(state.inner(), phrase, witness)
+        crate::commands::backup::create_using_authorized_owner(state, phrase, witness)
             .await
             .map_err(AppError::Internal)?;
         // Same RAM cache rule as manual backup: own field, recovery untouched.
@@ -749,6 +833,11 @@ pub fn cmd_admin_reopen_day(
     Ok(admin_reopen(db, id, user.id, &reason)?)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static BACKUP_BRANCH_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // -----------------------------------------------------------------------------
 // Unit tests.
 // -----------------------------------------------------------------------------
@@ -756,7 +845,8 @@ pub fn cmd_admin_reopen_day(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::sales::{self, CartLine, NewSale, PaymentSplit};
+    use crate::commands::auth::User;
+    use crate::commands::sales::{self, date_to_ms, CartLine, NewSale, PaymentSplit};
 
     fn seed_basic(db: &Db) -> i64 {
         db.with_conn(|c| -> anyhow::Result<()> {
@@ -1185,6 +1275,77 @@ mod tests {
             trigger_day_close_shop(&db, req()),
             Err(DayCloseError::FutureDate { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn already_closed_day_is_refused_before_the_backup_seals() {
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        let _ = seed_basic(&db);
+        db.with_conn(|c| -> anyhow::Result<()> {
+            c.execute(
+                "INSERT INTO day_close (day, location_id, user_id, opening_cash_paise, cash_sales_paise,
+                   card_sales_paise, upi_sales_paise, expenses_paise, closing_cash_paise,
+                   actual_cash_paise, variance_paise, note, created_at, updated_at, reopened_at)
+                 VALUES ('2026-06-19', 1, NULL, 0, 0, 0, 0, 0, 500, 500, 0, 'closed', 0, 0, NULL)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let state = AppState::default();
+        *state.db.lock().unwrap() = Some(db);
+        *state.session.lock().unwrap() = Some(User {
+            id: 1,
+            name: "Owner".into(),
+            role: "owner".into(),
+            is_active: true,
+        });
+
+        let entries_before = BACKUP_BRANCH_ENTRIES.with(std::cell::Cell::get);
+        let err = close_shop_day(
+            &state,
+            NewDayClose {
+                date: Some("2026-06-19".into()),
+                opening_cash: 0,
+                cash_in: 0,
+                cash_out: 0,
+                counted_cash: 0,
+                notes: None,
+                backup_decision: "back_up".into(),
+                backup_passphrase: Some("twelve-chars-minimum".into()),
+            },
+        )
+        .await
+        .expect_err("an already closed day must be refused");
+        match err {
+            AppError::Conflict(msg) => assert!(msg.contains("already closed"), "{msg}"),
+            other => panic!("expected the already-closed conflict, got {other:?}"),
+        }
+        assert_eq!(
+            BACKUP_BRANCH_ENTRIES.with(std::cell::Cell::get),
+            entries_before,
+            "an already closed day must not enter the backup branch"
+        );
+    }
+
+    /// A shop with no active location must not leak SQLite's raw
+    /// "Query returned no rows" to the operator.
+    #[test]
+    fn no_active_location_maps_to_a_plain_reason() {
+        let db = crate::db::Db::open_in_memory().expect("mem db");
+        let err = db
+            .with_conn(active_location)
+            .expect_err("no active location");
+        assert!(matches!(
+            &err,
+            DayCloseError::Db(rusqlite::Error::QueryReturnedNoRows)
+        ));
+        let app_err: AppError = err.into();
+        match app_err {
+            AppError::Validation(msg) => assert_eq!(msg, "No active location"),
+            other => panic!("expected a validation error, got {other:?}"),
+        }
     }
 
     /// B8: the history list searches note/day, filters one exact day, skips

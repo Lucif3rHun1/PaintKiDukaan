@@ -23,8 +23,7 @@ import { createSalesReturn } from "../../domain/ipc";
 import type { FormulaSearchHit } from "../../domain/types";
 import { getSale, saveDraft } from "../api";
 import { useAutosave, useDirtyForm, setNavGuardActions } from "../hooks";
-import type { ItemSearchHit, PaymentMode, PaymentSplit, Sale, SaleItem } from "../types";
-import { computeLineValue } from "../../lib/cartMath";
+import type { CreateSaleReturnLine, ItemSearchHit, PaymentMode, PaymentSplit, Sale, SaleItem } from "../types";
 import { formatYyyymmdd } from "../../lib/date";
 import { extractError } from "../../lib/extractError";
 import { toast } from "../../lib/feedback/toast";
@@ -39,21 +38,25 @@ import {
   invalidateStockViews,
 } from "../../lib/query/invalidateList";
 import { routes } from "../../lib/routes";
-import { useSecurity } from "../../lib/security/state";
+import { takeUiLease, useSecurity } from "../../lib/security/state";
+import { InterruptedWriteNotice } from "../../lib/security/appLock";
+import { useCommitIdleCheckpoint, useIdleCheckpoint, useIdleWrite, useRawMoney } from "../../lib/security/useIdleCheckpoint";
+import type { ReturnMoneyField } from "../../lib/security/idleCheckpoint";
 import { isModalOpen, useShortcut } from "../../lib/shortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
 import { getPref } from "../../lib/storage";
 import { InvoiceSearchInput } from "./InvoiceSearchInput";
-import { autoRefundSplits, netUnitRate, returnableQty, returnBlockReason } from "./refundable";
+import { autoRefundSplits, refundQuote, returnableQty, returnBlockReason, RETURN_QTY_EPSILON } from "./refundable";
 import { SplitPayment } from "./SplitPayment";
-import { clampQty, isDecimalUnit } from "./useSaleDraft";
+import { clampQty } from "./useSaleDraft";
+import { useUnitPrecision } from "../../lib/unitPrecision";
 
 const DRAFT_KEY = "return";
 /** Returns remember their own refund mode, apart from the sale's payment mode. */
 const PREF_KEY = "return:lastPaymentMode";
 
-/** One bill line's return: `price` is the refund per unit, in paise. */
-type Line = { sale_item_id: number; qty: number; price: number };
+/** An omitted price follows the exact refund cap as quantity changes. */
+type Line = { sale_item_id: number; qty: number; price?: number };
 
 /** Older drafts carry `sale_id` on each line instead of at the top. */
 interface ReturnDraftData {
@@ -72,7 +75,7 @@ function focusFirst(selector: string): boolean {
 }
 
 function upsertLine(prev: Line[], item: SaleItem, patch: Partial<Line>): Line[] {
-  const current = prev.find((l) => l.sale_item_id === item.id) ?? { sale_item_id: item.id, qty: 0, price: netUnitRate(item) };
+  const current = prev.find((l) => l.sale_item_id === item.id) ?? { sale_item_id: item.id, qty: 0 };
   return [...prev.filter((l) => l.sale_item_id !== item.id), { ...current, ...patch }];
 }
 
@@ -81,21 +84,26 @@ function withUnit(qty: number, unit: string) {
 }
 
 export default function ReturnPage() {
+  const resume = useIdleCheckpoint("return", DRAFT_KEY);
+  const memory = resume?.fields;
+  const write = useIdleWrite(memory?.interruptedWrite);
+  const raw = useRawMoney<ReturnMoneyField>(memory?.raw);
   const queryClient = useQueryClient();
+  const precisionOf = useUnitPrecision();
   const canOwner = useSecurity((s) => s.session.user?.role === "owner");
   const [entry] = useState(() => {
     const p = new URLSearchParams(window.location.hash.split("?")[1] ?? "");
     return { preLink: Number(p.get("preLink")) || null, restore: p.get("restore") === "1" };
   });
-  const [saleId, setSaleId] = useState<number | null>(entry.preLink);
-  const [lines, setLines] = useState<Line[]>([]);
+  const [saleId, setSaleId] = useState<number | null>(memory ? memory.saleId : entry.preLink);
+  const [lines, setLines] = useState<Line[]>(memory?.lines ?? []);
   // null: the tenders follow the return total; set once the cashier edits them.
-  const [editedSplits, setEditedSplits] = useState<PaymentSplit[] | null>(null);
+  const [editedSplits, setEditedSplits] = useState<PaymentSplit[] | null>(memory?.editedSplits ?? null);
   const [refundMode] = useState(() => {
     const mode = getPref<PaymentMode>(PREF_KEY, "cash");
     return mode === "balance" ? "cash" : mode;
   });
-  const [reason, setReason] = useState("");
+  const [reason, setReason] = useState(memory?.reason ?? "");
   const [ownerPin, setOwnerPin] = useState("");
   const [saveError, setSaveError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -128,29 +136,38 @@ export default function ReturnPage() {
   });
   const sale = saleId != null && saleQuery.data?.status === "final" ? saleQuery.data : null;
 
-  const rows = (sale?.items ?? []).map((item) => {
-    const avail = returnableQty(item);
-    const maxRate = netUnitRate(item);
+  const rows = sale ? sale.items.map((item: SaleItem) => {
+    const avail = returnableQty(item, precisionOf(item.unit_type));
     const line = lines.find((l) => l.sale_item_id === item.id);
-    return { item, avail, maxRate, qty: Math.min(line?.qty ?? 0, avail), price: Math.min(line?.price ?? maxRate, maxRate) };
-  });
+    const qty = Math.min(line?.qty ?? 0, avail);
+    return { item, avail, qty, quote: refundQuote(item, qty, sale.bill_discount, line?.price) };
+  }) : [];
   const picked = rows.filter((r) => r.qty > 0);
-  const total = picked.reduce((sum, r) => sum + computeLineValue(r.qty, r.price, 0), 0);
+  const total = picked.reduce((sum, r) => sum + (r.quote?.amount ?? 0), 0);
+  const unavailable = picked.some((r) => !r.quote) || !Number.isSafeInteger(total);
   const units = Math.round(picked.reduce((sum, r) => sum + r.qty, 0) * 1000) / 1000;
-  const allReturned = rows.length > 0 && rows.every((r) => r.avail === 0) && rows.some((r) => r.item.returned_qty > 0);
-  const splits = editedSplits ?? (sale ? autoRefundSplits(total, sale, refundMode) : []);
+  const allReturned = rows.every(({ item }) => item.kind === "formula" || item.qty - item.returned_qty <= RETURN_QTY_EPSILON)
+    && rows.some(({ item }) => item.returned_qty > 0);
+  const splits = !sale || unavailable || total === 0 ? [] : editedSplits ?? autoRefundSplits(total, sale, refundMode);
   const assigned = splits.reduce((sum, s) => sum + s.amount, 0);
-  const blockReason = sale
-    ? returnBlockReason({ total, splits, paid: sale.paid_amount, billTotal: sale.total, pinMissing: !canOwner && ownerPin.trim() === "" })
-    : "Pick a bill";
+  const changedCaps = memory != null && sale != null && lines.some((line) => {
+    const row = rows.find(({ item }) => item.id === line.sale_item_id);
+    return line.qty > (row?.avail ?? 0) + RETURN_QTY_EPSILON
+      || (line.qty > 0 && line.price != null && row?.quote != null && line.price > row.quote.maxRate);
+  });
+  const blockReason = write.blocked ? "Check the return records first"
+    : !sale ? "Pick a bill"
+    : changedCaps ? "Review the changed return limits"
+    : unavailable ? "Refund amount unavailable. Ask the owner to review this return."
+    : returnBlockReason({ hasQty: picked.length > 0, total, splits, paid: sale.paid_amount, billTotal: sale.total, pinMissing: !canOwner && ownerPin.trim() === "" });
 
   const draftData = useMemo(
     () => (saleId == null ? null : { sale_id: saleId, lines: lines.filter((l) => l.qty > 0), paymentSplits: editedSplits, reason }),
     [saleId, lines, editedSplits, reason],
   );
-  const { draft, status: draftStatus, resetDraft } = useAutosave(DRAFT_KEY, draftData);
+  const { draft, status: draftStatus, resetDraft } = useAutosave(DRAFT_KEY, write.blocked ? null : draftData, memory != null);
 
-  const restored = useRef(false);
+  const restored = useRef(memory != null);
   useEffect(() => {
     if (!entry.restore || restored.current || !draft) return;
     restored.current = true;
@@ -175,7 +192,17 @@ export default function ReturnPage() {
     [],
   );
 
-  const dirty = lines.some((l) => l.qty > 0) || reason.trim() !== "";
+  const dirty = saleId != null || lines.length > 0 || editedSplits !== null || reason !== "" || raw.pending || ownerPin !== "";
+  const canSaveDraft = !write.blocked && draftData != null && !raw.pending;
+  useCommitIdleCheckpoint("return", DRAFT_KEY, resume, () => {
+    const interruptedWrite = write.active.current || write.blocked;
+    if (!(saleId != null || lines.length > 0 || editedSplits !== null || reason !== "" || interruptedWrite || Object.keys(raw.current.current).length)) return null;
+    return {
+      saleId, reason, interruptedWrite, raw: raw.current.current,
+      lines: lines.map(({ sale_item_id, qty, price }) => ({ sale_item_id, qty, price })),
+      editedSplits: editedSplits?.map(({ mode, amount }) => ({ mode, amount })) ?? null,
+    };
+  });
   useEffect(() => {
     if (dirty) markDirty();
     else resetDirty();
@@ -208,18 +235,19 @@ export default function ReturnPage() {
 
   // Save/discard cores shared by the page exit dialog and the app-wide nav guard.
   async function persistReturnDraft() {
+    const live = takeUiLease();
     await saveDraft(DRAFT_KEY, JSON.stringify(draftData));
-    resetDirty();
+    if (live()) resetDirty();
   }
 
   async function discardReturnDraft() {
     resetDirty();
-    await resetDraft();
+    if (!write.blocked) await resetDraft();
   }
 
   // ponytail: no dep array — the guard always needs the latest lines closure.
   useEffect(() => {
-    setNavGuardActions({ saveDraft: persistReturnDraft, discard: discardReturnDraft });
+    setNavGuardActions({ saveDraft: canSaveDraft ? persistReturnDraft : undefined, discard: discardReturnDraft });
     return () => setNavGuardActions(null);
   });
 
@@ -228,19 +256,21 @@ export default function ReturnPage() {
   }
 
   function pickBill(s: Sale) {
+    raw.clear();
     setSaleId(s.id);
     setLines([]);
     setEditedSplits(null);
   }
 
   function changeBill() {
+    raw.clear();
     setConfirmChange(false);
     setSaleId(null);
     setLines([]);
     setEditedSplits(null);
     setReason("");
     setSaveError(null);
-    void resetDraft();
+    if (!write.blocked) void resetDraft();
   }
 
   // A scan only ever adds 1 to a row; it never saves.
@@ -255,7 +285,7 @@ export default function ReturnPage() {
     setLines((prev) => {
       const qtyOf = (item: SaleItem) => prev.find((l) => l.sale_item_id === item.id)?.qty ?? 0;
       const row = matches.find((r) => qtyOf(r.item) < r.avail);
-      return row ? upsertLine(prev, row.item, { qty: Math.min(row.avail, clampQty(row.item.unit_type, qtyOf(row.item) + 1)) }) : prev;
+      return row ? upsertLine(prev, row.item, { qty: Math.min(row.avail, clampQty(row.item.unit_type, qtyOf(row.item) + 1, precisionOf)) }) : prev;
     });
   }
 
@@ -264,16 +294,29 @@ export default function ReturnPage() {
     // A rejected amount was never written through: saving it would write the
     // previous amount instead of the one on screen.
     if (hasRejectedMoneyEdit(pageRef.current)) return;
+    const payloadLines: CreateSaleReturnLine[] = [];
+    for (const r of picked) {
+      if (!r.quote) return;
+      payloadLines.push({
+        sale_item_id: r.item.id,
+        qty: r.qty,
+        refund_paise: r.quote.rate,
+        ...(r.quote.exact ? { refund_line_paise: r.quote.amount } : {}),
+      });
+    }
+    const operation = write.begin();
+    if (!operation) return;
     setBusy(true);
     setSaveError(null);
     try {
       const id = await createSalesReturn({
         sale_id: sale.id,
-        lines: picked.map((r) => ({ sale_item_id: r.item.id, qty: r.qty, refund_paise: r.price })),
+        lines: payloadLines,
         payment_modes: splits.filter((s) => s.amount > 0),
         reason: reason.trim() || undefined,
         owner_pin: ownerPin,
       });
+      if (!operation.live()) return;
       resetDirty();
       void resetDraft();
       void invalidateStockViews(queryClient);
@@ -286,15 +329,17 @@ export default function ReturnPage() {
       setHash(routes.saleReturn(id));
     } catch (e) {
       // Everything stays as it was, so the cashier can fix the cause and save again.
-      setSaveError(extractError(e));
+      if (operation.live()) setSaveError(extractError(e));
     } finally {
-      setBusy(false);
+      operation.finish();
+      if (operation.live()) setBusy(false);
     }
   }
   submitRef.current = submit;
 
   /** F9 / Ctrl+S: commit the amount still being typed, then save it. */
   function saveFromShortcut() {
+    if (write.blocked || write.active.current) return;
     commitPendingMoneyEdit(pageRef.current);
     setSavePending(true);
   }
@@ -402,6 +447,9 @@ export default function ReturnPage() {
               {allReturned ? (
                 <EmptyState
                   title="Everything on this bill has already been returned"
+                  description={rows.some((r) => r.item.refund_cap_unknown)
+                    ? "A prior refund amount is unavailable and needs owner review."
+                    : undefined}
                   primary={
                     <Button type="button" variant="secondary" onClick={() => setHash(routes.sale(sale.id))}>
                       Open bill
@@ -420,13 +468,13 @@ export default function ReturnPage() {
                     <table className="w-full text-sm">
                       <thead className="border-b border-border text-left text-xs text-muted-foreground">
                         <tr>
-                          <th className="py-2 font-medium">Item</th>
-                          <th className="py-2 pl-3 text-right font-medium">Sold</th>
-                          <th className="py-2 pl-3 text-right font-medium">Ret'd</th>
-                          <th className="py-2 pl-3 text-right font-medium">Avail</th>
-                          <th className="py-2 pl-3 font-medium">Return</th>
-                          <th className="py-2 pl-3 font-medium">Rate</th>
-                          <th className="py-2 pl-3 text-right font-medium">Refund</th>
+                          <th className="py-2 pr-3 font-medium">Item</th>
+                          <th className="py-2 pr-3 pl-3 text-right whitespace-nowrap font-medium">Sold</th>
+                          <th className="py-2 pr-3 pl-3 text-right whitespace-nowrap font-medium">Ret'd</th>
+                          <th className="py-2 pr-3 pl-3 text-right whitespace-nowrap font-medium">Avail</th>
+                          <th className="py-2 pr-3 pl-3 font-medium">Return</th>
+                          <th className="py-2 pr-3 pl-3 font-medium">Rate / unit</th>
+                          <th className="py-2 pr-3 pl-3 text-right whitespace-nowrap font-medium">Refund</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -435,43 +483,55 @@ export default function ReturnPage() {
                             key={r.item.id}
                             className={cn("border-b border-border align-middle", r.qty === 0 ? "text-muted-foreground" : "text-foreground")}
                           >
-                            <td className="py-2">
+                            <td className="py-2 pr-3">
                               <div className="font-medium">{r.item.display_name}</div>
                               {r.item.shade_note ? <div className="text-xs text-muted-foreground">shade {r.item.shade_note}</div> : null}
+                              {r.item.refund_cap_unknown ? (
+                                <div className="text-xs text-muted-foreground">Prior refund amount unavailable. Owner review needed; restock only.</div>
+                              ) : null}
                             </td>
-                            <td className="py-2 pl-3 text-right tabular-nums">{withUnit(r.item.qty, r.item.unit_type)}</td>
-                            <td className="py-2 pl-3 text-right tabular-nums">{r.item.returned_qty || "—"}</td>
-                            <td className="py-2 pl-3 text-right tabular-nums">{r.avail}</td>
+                            <td className="py-2 pr-3 pl-3 text-right whitespace-nowrap tabular-nums">{withUnit(r.item.qty, r.item.unit_type)}</td>
+                            <td className="py-2 pr-3 pl-3 text-right whitespace-nowrap tabular-nums">{r.item.returned_qty || "—"}</td>
+                            <td className="py-2 pr-3 pl-3 text-right whitespace-nowrap tabular-nums">{r.avail}</td>
                             {r.item.kind === "formula" ? (
-                              <td colSpan={3} className="py-2 pl-3 text-xs" title="A tinted (formula) line can't go back to stock">
+                              <td colSpan={3} className="py-2 pr-3 pl-3 text-xs" title="A tinted (formula) line can't go back to stock">
                                 not returnable (formula)
                               </td>
                             ) : (
                               <>
-                                <td className="py-2 pl-3">
+                                <td className="py-2 pr-3 pl-3">
                                   <QtyInput
                                     value={r.qty}
                                     min={0}
                                     max={r.avail}
-                                    step={isDecimalUnit(r.item.unit_type) ? 0.001 : 1}
+                                    precision={precisionOf(r.item.unit_type)}
                                     disabled={r.avail === 0}
                                     ariaLabel={`Return qty for ${r.item.display_name}`}
                                     onChange={(v) =>
-                                      setLine(r.item, { qty: v <= 0 ? 0 : Math.min(r.avail, clampQty(r.item.unit_type, v)) })
+                                      setLine(r.item, { qty: v <= 0 ? 0 : Math.min(r.avail, clampQty(r.item.unit_type, v, precisionOf)) })
                                     }
                                   />
                                 </td>
-                                <td className="py-2 pl-3">
-                                  <MoneyInput
-                                    className="w-28"
-                                    value={r.price}
-                                    min={0}
-                                    disabled={!canOwner || r.avail === 0}
-                                    onChange={(v) => setLine(r.item, { price: Math.min(r.maxRate, Math.max(0, v)) })}
-                                  />
+                                <td className="py-2 pr-3 pl-3">
+                                  {r.quote && !r.item.refund_cap_unknown ? (
+                                    <label>
+                                      <span className="sr-only">Refund rate for {r.item.display_name}</span>
+                                      <MoneyInput
+                                        raw={raw.slot(`rate:${r.item.id}`)}
+                                        className="w-28"
+                                        value={r.quote.rate}
+                                        min={0}
+                                        disabled={!canOwner || r.qty === 0}
+                                        onChange={(v) => {
+                                          if (r.quote && v !== r.quote.rate) setLine(r.item, { price: Math.min(v, r.quote.maxRate) });
+                                        }}
+                                      />
+                                    </label>
+                                  ) : <span aria-label="Refund rate unavailable">—</span>}
                                 </td>
-                                <td className="py-2 pl-3 text-right">
-                                  <MoneyStatic paise={computeLineValue(r.qty, r.price, 0)} />
+                                <td className="py-2 pr-3 pl-3 text-right whitespace-nowrap">
+                                  {r.quote ? <MoneyStatic paise={r.quote.amount} /> : "Unavailable"}
+                                  {r.quote?.exact === false ? <div className="text-xs text-muted-foreground">Legacy rate</div> : null}
                                 </td>
                               </>
                             )}
@@ -491,21 +551,24 @@ export default function ReturnPage() {
             <Card as="section" depth="raised" className="space-y-3 bg-surface-raised p-4 text-sm">
               <div className="grid grid-cols-[1fr_8rem] items-center gap-3">
                 <h2 className="text-base font-semibold text-foreground">Refund</h2>
-                <MoneyStatic paise={total} className="text-base font-semibold" />
+                {unavailable ? <span>Unavailable</span> : <MoneyStatic paise={total} className="text-base font-semibold" />}
               </div>
-              <SplitPayment
-                total={total}
-                splits={splits}
-                onChange={setEditedSplits}
-                balanceTenderAvailable={sale.customer_id != null}
-                prefKey={PREF_KEY}
-              />
+              {!unavailable && (total > 0 || picked.length === 0) ? (
+                <SplitPayment
+                  total={total}
+                  splits={splits}
+                  onChange={setEditedSplits}
+                  balanceTenderAvailable={sale.customer_id != null}
+                  prefKey={PREF_KEY}
+                  moneySlot={(mode) => raw.slot(`tender:${mode}`)}
+                />
+              ) : !unavailable && picked.length > 0 ? <p className="text-sm text-muted-foreground">Restock only. No refund payment needed.</p> : null}
               <p className="text-xs text-muted-foreground">
                 Paid back at most {formatRupeesFromPaise(sale.paid_amount)} (paid on this bill) · refund at most{" "}
                 {formatRupeesFromPaise(sale.total)} (bill total)
                 {sale.customer_id != null ? ` · Dues adjusts ${sale.customer_name}'s balance` : null}
               </p>
-              {total > 0 && assigned === total ? (
+              {!unavailable && total > 0 && assigned === total ? (
                 <p className="flex items-center gap-1 text-xs text-success">
                   <Check className="size-3.5" aria-hidden="true" />
                   Tenders match
@@ -547,6 +610,21 @@ export default function ReturnPage() {
 
       {!allReturned ? (
         <div className="surface-translucent sticky bottom-0 z-10 space-y-2 border-t border-border px-4 py-3">
+          {write.blocked && <InterruptedWriteNotice />}
+          {changedCaps && (
+            <Alert variant="warning" title="Return limits changed">
+              Review the bill before saving.{" "}
+              <Button type="button" variant="ghost" onClick={() => {
+                setLines(picked.map(({ item, qty, quote }) => {
+                  const old = lines.find((line) => line.sale_item_id === item.id);
+                  const price = old?.price != null && quote ? Math.min(old.price, quote.maxRate) : old?.price;
+                  return { sale_item_id: item.id, qty, price };
+                }));
+                setEditedSplits(null);
+                raw.clear();
+              }}>Apply current limits</Button>
+            </Alert>
+          )}
           {saveError ? (
             <Alert variant="destructive" title="Return not saved" onDismiss={() => setSaveError(null)}>
               {saveError}
@@ -558,12 +636,12 @@ export default function ReturnPage() {
             </span>
             <span className="flex items-center gap-1.5">
               <span className="text-muted-foreground">Return</span>
-              <MoneyStatic paise={total} className="font-semibold" />
+              {unavailable ? <span>Unavailable</span> : <MoneyStatic paise={total} className="font-semibold" />}
             </span>
             <span className="flex items-center gap-1.5">
               <span className="text-muted-foreground">Refund</span>
               <MoneyStatic paise={assigned} className="font-semibold" />
-              {total > 0 && assigned === total ? <Check className="size-4 text-success" aria-label="Tenders match" /> : null}
+              {!unavailable && total > 0 && assigned === total ? <Check className="size-4 text-success" aria-label="Tenders match" /> : null}
             </span>
             <span className="ml-auto flex flex-wrap items-center gap-3">
               {blockReason ? <span className="text-xs text-muted-foreground">{blockReason}</span> : null}
@@ -594,13 +672,15 @@ export default function ReturnPage() {
       />
       <UnsavedChangesModal
         open={showExitModal}
-        onSaveDraft={() => {
+        onSaveDraft={canSaveDraft ? () => {
           setShowExitModal(false);
-          void persistReturnDraft().then(leave, (e: unknown) => toast.error(extractError(e)));
-        }}
+          const live = takeUiLease();
+          void persistReturnDraft().then(() => { if (live()) leave(); }, (e: unknown) => { if (live()) toast.error(extractError(e)); });
+        } : undefined}
         onDiscard={() => {
           setShowExitModal(false);
-          void discardReturnDraft().then(leave);
+          const live = takeUiLease();
+          void discardReturnDraft().then(() => { if (live()) leave(); });
         }}
         onCancel={() => setShowExitModal(false)}
       />

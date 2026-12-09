@@ -4,6 +4,7 @@
 // (0 for a new formula) while the field still showed the typed amount.
 // Tab-then-save was always correct — only the shortcut path was stale.
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
@@ -40,14 +41,19 @@ const SAVED_FORMULA = {
 const STORED_FORMULA = { ...SAVED_FORMULA, retail_price_paise: 0 };
 
 function renderForm() {
-  return render(<FormulaForm onSaved={vi.fn()} onCancel={vi.fn()} />);
+  return render(<FormulaForm onSaved={vi.fn()} onCancel={vi.fn()} />, { wrapper: QueryWrapper });
 }
 
 /** The edit dialog: Shade ID is read-only, so only the price can be wrong. */
 function renderEditForm() {
   return render(
-    <FormulaForm initial={STORED_FORMULA} onSaved={vi.fn()} onCancel={vi.fn()} />,
+    <FormulaForm initial={STORED_FORMULA} onSaved={vi.fn()} onCancel={vi.fn()} />, { wrapper: QueryWrapper },
   );
+}
+
+function QueryWrapper({ children }: { children: React.ReactNode }) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
 }
 
 function createCall(): [string, Record<string, unknown>] | undefined {
