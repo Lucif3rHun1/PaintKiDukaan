@@ -109,12 +109,18 @@ export function variationQuantity(v: SaleVariation): SaleQuantity {
 
 export const rateLabel = (rate: number, unit: string) => `₹${rateInput(rate)} / ${unit}`;
 
+export function snapshotSellLabel({ basis_unit_label, measure_unit_label }: SaleLineSnapshot) {
+  if (!basis_unit_label || !measure_unit_label) return undefined;
+  const prefix = `${basis_unit_label} / `;
+  return measure_unit_label.startsWith(prefix) ? measure_unit_label.slice(prefix.length) || undefined : undefined;
+}
+
 export function snapshotQuantity(line: SaleLineSnapshot & { qty: number; unit_type: string }) {
-  const piece = line.measure_unit_label?.split(" / ")[1];
   if (line.measure != null && line.piece_qty != null && line.basis_qty != null && line.basis_unit_code) {
+    const piece = snapshotSellLabel(line);
     return {
       qty: formatQtyNumber(line.piece_qty),
-      unit: !piece || piece === "Piece" ? "pc" : piece,
+      unit: piece === "Piece" ? "pc" : piece ?? "piece",
       basis: `${formatQtyNumber(line.basis_qty)} ${line.basis_unit_code}`,
     };
   }
@@ -124,7 +130,7 @@ export function snapshotQuantity(line: SaleLineSnapshot & { qty: number; unit_ty
 export function snapshotRate(line: SaleLineSnapshot) {
   if (line.rate_milli_paise == null) return null;
   const unit = line.rate_basis === "per_piece"
-    ? (line.measure_unit_label?.split(" / ")[1] ?? line.entered_unit_code ?? "pc")
+    ? (snapshotSellLabel(line) ?? (line.measure != null ? "piece" : line.entered_unit_code ?? "pc"))
     : (line.basis_unit_code ?? line.entered_unit_code ?? "");
   return { rupees: rateInput(line.rate_milli_paise), unit };
 }

@@ -28,6 +28,7 @@
 //! Without either, stock is an
 //! unknown-cost adjustment. Default location is the first active default, then
 //! first active location. Header required; quote embedded commas and quotes.
+//! Imports over the request limits fail before any row is written.
 
 use std::collections::HashMap;
 
@@ -64,56 +65,92 @@ fn validation(message: impl Into<String>) -> AppError {
     AppError::Validation(message.into())
 }
 
+// Keep these limits in sync with the frontend spreadsheet parser.
+const MAX_CSV_BYTES: usize = 10 * 1024 * 1024;
+const MAX_CSV_RECORDS: usize = 10_000;
+const MAX_CSV_COLUMNS: usize = 64;
+const MAX_CSV_CELL_UNITS: usize = 32_767;
+const MAX_CSV_TOTAL_UNITS: usize = 8 * 1024 * 1024;
+
+type CsvFields = Result<Vec<String>, &'static str>;
+
+fn count_csv_units(s: &str, cell: &mut usize, total: &mut usize) -> AppResult<()> {
+    let units = s.encode_utf16().count();
+    *cell = cell
+        .checked_add(units)
+        .filter(|&n| n <= MAX_CSV_CELL_UNITS)
+        .ok_or_else(|| validation("CSV cell exceeds 32,767 UTF-16 code units"))?;
+    *total = total
+        .checked_add(units)
+        .filter(|&n| n <= MAX_CSV_TOTAL_UNITS)
+        .ok_or_else(|| validation("CSV cells exceed 8 Mi UTF-16 code units in total"))?;
+    Ok(())
+}
+
 // shortcut: one physical line per record; upgrade when multiline cells are required.
-fn parse_csv_line(mut line: &str) -> AppResult<Vec<String>> {
+fn parse_csv_line(mut line: &str, total: &mut usize) -> AppResult<CsvFields> {
     let mut fields = Vec::new();
+    // Keep counting after syntax errors so malformed rows cannot bypass limits.
+    let mut row_error = None;
     loop {
-        line = line.trim_start();
-        let field;
-        if let Some(mut rest) = line.strip_prefix('"') {
+        if fields.len() == MAX_CSV_COLUMNS {
+            return Err(validation("CSV record exceeds 64 columns"));
+        }
+        let mut units = 0;
+        let unpadded = line.trim_start();
+        let field = if let Some(mut rest) = unpadded.strip_prefix('"') {
+            count_csv_units(&line[..line.len() - unpadded.len()], &mut units, total)?;
             let mut value = String::new();
             loop {
-                let (text, tail) = rest
-                    .split_once('"')
-                    .ok_or_else(|| validation("Unclosed CSV quote"))?;
+                let Some((text, tail)) = rest.split_once('"') else {
+                    count_csv_units(rest, &mut units, total)?;
+                    row_error.get_or_insert("Unclosed CSV quote");
+                    line = "";
+                    break;
+                };
+                count_csv_units(text, &mut units, total)?;
                 value.push_str(text);
                 if let Some(escaped) = tail.strip_prefix('"') {
+                    count_csv_units("\"", &mut units, total)?;
                     value.push('"');
                     rest = escaped;
                 } else {
-                    line = tail.trim_start();
+                    let end = tail.find(',').unwrap_or(tail.len());
+                    let suffix = &tail[..end];
+                    count_csv_units(suffix, &mut units, total)?;
+                    if !suffix.trim().is_empty() {
+                        row_error.get_or_insert("Expected a comma after a quoted CSV field");
+                    }
+                    line = &tail[end..];
                     break;
                 }
             }
-            field = value.trim().to_owned();
+            value.trim().to_owned()
         } else {
             let end = line.find(',').unwrap_or(line.len());
-            let value = line[..end].trim();
+            let value = &line[..end];
+            count_csv_units(value, &mut units, total)?;
             if value.contains('"') {
-                return Err(validation("Unexpected CSV quote"));
+                row_error.get_or_insert("Unexpected CSV quote");
             }
-            field = value.to_owned();
             line = &line[end..];
-        }
+            value.trim().to_owned()
+        };
         if field.contains('\0') {
-            return Err(validation("CSV fields cannot contain NUL"));
+            row_error.get_or_insert("CSV fields cannot contain NUL");
         }
         fields.push(field);
-        if line.is_empty() {
-            return Ok(fields);
+        if let Some(rest) = line.strip_prefix(',') {
+            line = rest;
+        } else {
+            return Ok(row_error.map_or(Ok(fields), Err));
         }
-        line = line
-            .strip_prefix(',')
-            .ok_or_else(|| validation("Expected a comma after a quoted CSV field"))?;
     }
 }
 
-fn header_map(line: &str) -> AppResult<HashMap<&'static str, usize>> {
+fn header_map(headers: &[String]) -> AppResult<HashMap<&'static str, usize>> {
     let mut map = HashMap::new();
-    for (i, header) in parse_csv_line(line.trim_start_matches('\u{feff}'))?
-        .iter()
-        .enumerate()
-    {
+    for (i, header) in headers.iter().enumerate() {
         let normalized = header
             .split('(')
             .next()
@@ -163,6 +200,44 @@ fn header_map(line: &str) -> AppResult<HashMap<&'static str, usize>> {
         return Err(validation("CSV must include name or group_id"));
     }
     Ok(map)
+}
+
+struct ParsedImport {
+    headers: HashMap<&'static str, usize>,
+    rows: Vec<(usize, CsvFields)>,
+}
+
+fn parse_import(csv: &str) -> AppResult<ParsedImport> {
+    if csv.len() > MAX_CSV_BYTES {
+        return Err(validation("CSV exceeds 10 MiB"));
+    }
+    let mut lines = csv.lines().enumerate();
+    let (_, header) = lines
+        .next()
+        .ok_or_else(|| validation("CSV has no headers"))?;
+    let mut total = 0;
+    let header =
+        parse_csv_line(header.trim_start_matches('\u{feff}'), &mut total)?.map_err(validation)?;
+    let headers = header_map(&header)?;
+    let mut rows = Vec::new();
+    for (count, (index, line)) in lines
+        .filter(|(_, line)| !line.trim().is_empty())
+        .enumerate()
+    {
+        if count >= MAX_CSV_RECORDS {
+            return Err(validation("CSV exceeds 10,000 data records"));
+        }
+        let fields = parse_csv_line(line, &mut total)?;
+        if matches!(&fields, Ok(cells) if cells.len() == headers.len() && cells.iter().all(|s| s.is_empty()))
+        {
+            continue;
+        }
+        rows.push((index + 1, fields));
+    }
+    if rows.is_empty() {
+        return Err(validation("CSV has headers but no data rows"));
+    }
+    Ok(ParsedImport { headers, rows })
 }
 
 /// Parse a decimal rupee amount exactly; reject excess precision instead of
@@ -241,34 +316,26 @@ pub fn cmd_import_items_csv(
 ) -> AppResult<ImportResult> {
     let user = require_auth("cmd_import_items_csv", state.inner())?;
     require_role(&user, &[Role::Owner])?;
-    write(&state, |c| import_rows(c, &user, &csv_data)).map_err(|e| match e {
+    let parsed = parse_import(&csv_data)?;
+    drop(csv_data);
+    write(&state, |c| import_rows(c, &user, parsed)).map_err(|e| match e {
         AppError::Conflict(_) => AppError::Internal("Import database operation failed".into()),
         other => other,
     })
 }
 
-fn import_rows(c: &Connection, user: &User, csv: &str) -> AppResult<ImportResult> {
-    let mut lines = csv.lines().enumerate();
-    let (_, header) = lines
-        .next()
-        .ok_or_else(|| validation("CSV has no headers"))?;
-    let map = header_map(header)?;
+fn import_rows(c: &Connection, user: &User, parsed: ParsedImport) -> AppResult<ImportResult> {
+    let ParsedImport { headers, rows } = parsed;
     let mut result = ImportResult {
-        total_rows: 0,
+        total_rows: rows.len(),
         created: 0,
         skipped: 0,
         errors: Vec::new(),
     };
-    for (index, line) in lines.filter(|(_, line)| !line.trim().is_empty()) {
-        let fields = parse_csv_line(line);
-        if matches!(&fields, Ok(cells) if cells.len() == map.len() && cells.iter().all(|s| s.is_empty()))
-        {
-            continue;
-        }
-        result.total_rows += 1;
+    for (row, fields) in rows {
         c.execute_batch("SAVEPOINT import_row")?;
-        let imported = fields.and_then(|cells| {
-            if cells.len() != map.len() {
+        let imported = fields.map_err(validation).and_then(|cells| {
+            if cells.len() != headers.len() {
                 return Err(validation("CSV row does not match the number of columns"));
             }
             import_row(
@@ -276,7 +343,7 @@ fn import_rows(c: &Connection, user: &User, csv: &str) -> AppResult<ImportResult
                 user,
                 &Row {
                     cells: &cells,
-                    map: &map,
+                    map: &headers,
                 },
             )
         });
@@ -297,15 +364,9 @@ fn import_rows(c: &Connection, user: &User, csv: &str) -> AppResult<ImportResult
                     other => return Err(other),
                 };
                 result.skipped += 1;
-                result.errors.push(ImportRowError {
-                    row: index + 1,
-                    message,
-                });
+                result.errors.push(ImportRowError { row, message });
             }
         }
-    }
-    if result.total_rows == 0 {
-        return Err(validation("CSV has headers but no data rows"));
     }
     Ok(result)
 }
@@ -859,7 +920,129 @@ mod tests {
     }
 
     fn import(db: &Db, csv: &str) -> ImportResult {
-        db.with_tx(|c| import_rows(c, &owner(), csv)).unwrap()
+        let parsed = parse_import(csv).unwrap();
+        db.with_tx(|c| import_rows(c, &owner(), parsed)).unwrap()
+    }
+
+    #[test]
+    fn csv_byte_and_record_limits_accept_exact_boundaries() {
+        let mut csv = "name\nBrush\n".to_owned();
+        csv.push_str(&" ".repeat(MAX_CSV_BYTES - csv.len()));
+        assert_eq!(parse_import(&csv).unwrap().rows.len(), 1);
+        csv.push(' ');
+        assert!(
+            matches!(parse_import(&csv), Err(AppError::Validation(message)) if message == "CSV exceeds 10 MiB")
+        );
+
+        let mut csv = "name,label_line1\nBrush,\n\n".to_owned();
+        csv.push_str(&",\n".repeat(MAX_CSV_RECORDS - 2));
+        csv.push_str("\"unclosed\n");
+        let parsed = parse_import(&csv).unwrap();
+        assert_eq!(parsed.rows.len(), 2);
+        assert_eq!(
+            parsed.rows[1],
+            (MAX_CSV_RECORDS + 2, Err("Unclosed CSV quote"))
+        );
+        csv.push_str(",\n");
+        assert!(
+            matches!(parse_import(&csv), Err(AppError::Validation(message)) if message == "CSV exceeds 10,000 data records")
+        );
+    }
+
+    #[test]
+    fn csv_counts_columns_and_decoded_utf16_before_trimming() {
+        let mut total = 0;
+        let columns = ",".repeat(MAX_CSV_COLUMNS - 1);
+        assert_eq!(
+            parse_csv_line(&columns, &mut total).unwrap().unwrap().len(),
+            MAX_CSV_COLUMNS
+        );
+        assert!(
+            matches!(parse_import(&format!("name,{}\nBrush", columns)), Err(AppError::Validation(message)) if message == "CSV record exceeds 64 columns")
+        );
+        assert!(
+            matches!(parse_import(&format!("name\nBrush\nbad\"quote,{}", columns)), Err(AppError::Validation(message)) if message == "CSV record exceeds 64 columns")
+        );
+
+        let cell = "😀".repeat((MAX_CSV_CELL_UNITS - 1) / 2);
+        let mut csv = format!("name,label_line1\nBrush,\"{cell}\"\"\"");
+        let parsed = parse_import(&csv).unwrap();
+        assert_eq!(
+            parsed.rows[0].1.as_ref().unwrap()[1].encode_utf16().count(),
+            MAX_CSV_CELL_UNITS
+        );
+        csv.push(' ');
+        assert!(
+            matches!(parse_import(&csv), Err(AppError::Validation(message)) if message == "CSV cell exceeds 32,767 UTF-16 code units")
+        );
+        assert!(matches!(
+            parse_import(&format!("name,label_line1\nBrush,\n\"{cell}😀\nRoller,")),
+            Err(AppError::Validation(message)) if message == "CSV cell exceeds 32,767 UTF-16 code units"
+        ));
+    }
+
+    #[test]
+    fn csv_total_cell_budget_includes_header_and_invalid_rows() {
+        let mut csv = "name\n".to_owned();
+        let remaining = MAX_CSV_TOTAL_UNITS - "name".len();
+        let row = "x".repeat(MAX_CSV_CELL_UNITS - 1) + "\"\n";
+        csv.push_str(&row.repeat(remaining / MAX_CSV_CELL_UNITS));
+        csv.push_str(&"x".repeat(remaining % MAX_CSV_CELL_UNITS));
+        assert!(parse_import(&csv).is_ok());
+        csv.push('x');
+        assert!(
+            matches!(parse_import(&csv), Err(AppError::Validation(message)) if message == "CSV cells exceed 8 Mi UTF-16 code units in total")
+        );
+    }
+
+    #[test]
+    fn csv_quote_bom_crlf_and_multiline_errors_keep_physical_row_numbers() {
+        let parsed = parse_import(
+            "\u{feff}name,label_line1\r\n\"Brush, \"\"wide\"\"\",Label\r\n\r\n\"Bad\r\nquote\",Label\r\nRoller,Tag\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.rows[0],
+            (2, Ok(vec!["Brush, \"wide\"".into(), "Label".into()]))
+        );
+        assert_eq!(parsed.rows[1], (4, Err("Unclosed CSV quote")));
+        assert_eq!(parsed.rows[2], (5, Err("Unexpected CSV quote")));
+        assert_eq!(parsed.rows[3], (6, Ok(vec!["Roller".into(), "Tag".into()])));
+    }
+
+    #[test]
+    fn over_limit_ipc_rejects_valid_prefix_before_any_write() {
+        let app = tauri::test::mock_app();
+        let state = AppState::default();
+        *state.db.lock().unwrap() = Some(fixture());
+        *state.session.lock().unwrap() = Some(super::super::auth::User {
+            id: 1,
+            name: "Owner".into(),
+            role: "owner".into(),
+            is_active: true,
+        });
+        app.manage(state);
+        let total_changes = || {
+            app.state::<AppState>()
+                .db
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .with_raw(|c| {
+                    c.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))
+                        .unwrap()
+                })
+        };
+        let before = total_changes();
+        let csv = format!(
+            "name,label_line1\nBrush,\n{}",
+            ",\n".repeat(MAX_CSV_RECORDS)
+        );
+        assert!(
+            matches!(cmd_import_items_csv(app.state(), csv), Err(AppError::Validation(message)) if message == "CSV exceeds 10,000 data records")
+        );
+        assert_eq!(total_changes(), before, "even rolled-back writes count");
     }
 
     #[test]
@@ -1102,10 +1285,7 @@ Wide Brush,pc,1.1234,,,,,",
             "name,,stock",
         ] {
             let csv = format!("{header}\nTest,1");
-            assert!(matches!(
-                db.with_tx(|c| import_rows(c, &owner(), &csv)),
-                Err(AppError::Validation(_))
-            ));
+            assert!(matches!(parse_import(&csv), Err(AppError::Validation(_))));
         }
     }
 }

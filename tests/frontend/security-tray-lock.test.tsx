@@ -32,6 +32,8 @@ beforeEach(() => {
   lockIpc.mockReset().mockResolvedValue(ack);
   __tauriInvokeMock.mockImplementation(async (command) => {
     switch (command) {
+      case "get_lockout_status": return { locked_until: null, server_now: Date.now() };
+      case "cmd_usb_gate_status": return { state: "unsupported", revision: "unsupported", fault: null, incident_review_required: false, pending: [] };
       case "app_bootstrap": return { kind: "unlocked", user_id: 7, user: "Cashier", role: "cashier", generation, pin_role: "real" };
       case "lock": return lockIpc();
       case "plugin:app|version": return "0.5.2";

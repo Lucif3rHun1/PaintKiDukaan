@@ -24,6 +24,7 @@ import { extractError } from "../../../lib/extractError";
 import { useShortcut } from "../../../lib/shortcuts";
 import { toast } from "../../../lib/feedback/toast";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
+import { UsbTrustPanel } from "./UsbTrustPanel";
 import { loadNumber, loadString, saveSetting } from "./components/SettingsFields";
 import type {
   DiscoveredPrinter,
@@ -264,9 +265,13 @@ async function loadScannerConfig(): Promise<ScannerConfig> {
 export function ScannerSettings() {
   // gcTime 0: a remount reads the saved values again instead of a cached copy.
   const config = useQuery({ queryKey: ["settings", "scanner"], queryFn: loadScannerConfig, gcTime: 0 });
-  if (config.error) return <LoadError error={config.error} title="Couldn't load scanner settings" onRetry={() => void config.refetch()} />;
-  if (!config.data) return <Skeleton variant="card" className="h-60" />;
-  return <ScannerForm initial={config.data} />;
+  return (
+    <div className="space-y-6">
+      <UsbTrustPanel />
+      {config.error ? <LoadError error={config.error} title="Couldn't load scanner settings" onRetry={() => void config.refetch()} />
+        : config.data ? <ScannerForm initial={config.data} /> : <Skeleton variant="card" className="h-60" />}
+    </div>
+  );
 }
 
 function ScannerForm({ initial }: { initial: ScannerConfig }) {

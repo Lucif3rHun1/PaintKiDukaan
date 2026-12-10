@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-use crate::crypto::kdf::{self, derive_pin_kek, random_salt, KdfParams};
+use crate::crypto::kdf::KdfParams;
 use crate::db::keywrap::{self, PinRole};
 use crate::error::AppError;
 
@@ -34,8 +34,53 @@ pub fn try_unlock(
     // Resolving read: a migrated-only install opens its keywrap through the
     // read-only fallback without touching the original.
     let conn = crate::commands::auth::open_keystore_for_db_read(db_path)?;
-    let rows = keywrap::read_all(&conn)?;
+    let matched = classify_pin(&conn, pin)?;
+    let role = matched.row.role;
+    let db_path_for_role = match role {
+        PinRole::Real => real_db_path,
+        PinRole::Decoy => decoy_db_path,
+        PinRole::Duress => {
+            spawn_duress_wipe(real_db_path, db_path, wipe_enabled, wipe_timeout_minutes);
+            decoy_db_path
+        }
+    };
 
+    // Upgrade only on the normal successful unlock path.
+    let stored = serde_json::from_slice(&matched.row.pin_params).unwrap_or(KdfParams::PIN);
+    let target = KdfParams::PIN;
+    if (stored.m_cost_kib != target.m_cost_kib || stored.t_cost != target.t_cost)
+        && upgrade_pin_wrap(db_path, &matched.row, &matched.dek, pin).is_ok()
+    {
+        log::info!("pin_entry: KDF params migrated to 64MiB/t=3 for {role:?}");
+    }
+
+    Ok(UnlockResult {
+        role,
+        dek: matched.dek,
+        db_path: db_path_for_role.to_path_buf(),
+        wipe_triggered: false,
+    })
+}
+
+pub(crate) struct ClassifiedPin {
+    row: keywrap::KeywrapRow,
+    pub dek: Zeroizing<[u8; 32]>,
+    ambiguous: bool,
+}
+
+impl ClassifiedPin {
+    pub(crate) fn is_real_owner(&self) -> bool {
+        self.row.role == PinRole::Real && !self.ambiguous
+    }
+}
+
+/// Compare every PIN mode against the same read-only snapshot. No upgrade,
+/// duress actions, logs, or lockout changes happen here.
+pub(crate) fn classify_pin(
+    conn: &rusqlite::Connection,
+    pin: &str,
+) -> Result<ClassifiedPin, AppError> {
+    let rows = keywrap::read_all(conn)?;
     if rows.is_empty() {
         return Err(AppError::NoKeywrap);
     }
@@ -44,80 +89,26 @@ pub fn try_unlock(
     // row matched. Returning early on first match creates a timing oracle: an
     // attacker measuring round-trip latency can distinguish real PIN (1 derivation)
     // from decoy (2) from wrong/duress (3) and defeat PDE deniability.
-    let mut matched: Option<UnlockResult> = None;
+    let mut matched: Option<ClassifiedPin> = None;
     let mut last_err: Option<AppError> = None;
     let mut wrong_pin = false;
 
-    for row in &rows {
-        match keywrap::unwrap_with_pin(row, pin) {
+    for row in rows {
+        match keywrap::unwrap_with_pin(&row, pin) {
             Ok(dek) => {
-                if matched.is_none() {
-                    let (target_db, wipe) = match row.role {
-                        PinRole::Real => (real_db_path.to_path_buf(), false),
-                        PinRole::Decoy => (decoy_db_path.to_path_buf(), false),
-                        PinRole::Duress => {
-                            spawn_duress_wipe(
-                                real_db_path,
-                                db_path,
-                                wipe_enabled,
-                                wipe_timeout_minutes,
-                            );
-                            // `wipe` is false: the duress deletion is disabled
-                            // by the interim fail-closed policy, so no
-                            // background secure-delete is scheduled and the
-                            // flag must not claim otherwise.
-                            (decoy_db_path.to_path_buf(), false)
-                        }
-                    };
-                    matched = Some(UnlockResult {
-                        role: row.role,
+                if let Some(first) = matched.as_mut() {
+                    first.ambiguous = true;
+                } else {
+                    matched = Some(ClassifiedPin {
+                        row,
                         dek,
-                        db_path: target_db,
-                        wipe_triggered: wipe,
+                        ambiguous: false,
                     });
                 }
             }
             Err(AppError::WrongPin) => wrong_pin = true,
             Err(e) => {
                 last_err = Some(e);
-            }
-        }
-    }
-
-    // Silently converge the matched row on the current target params whenever
-    // they differ. This self-heals existing installs set up with 256 MiB params
-    // without requiring a PIN-change flow — a `<` comparison could never fire
-    // for those, which is the only case the migration exists for.
-    if let Some(ref result) = matched {
-        if let Some(row) = rows.iter().find(|r| r.role == result.role) {
-            let stored: KdfParams =
-                serde_json::from_slice(&row.pin_params).unwrap_or(KdfParams::PIN);
-            let target = KdfParams::PIN;
-            if stored.m_cost_kib != target.m_cost_kib || stored.t_cost != target.t_cost {
-                let new_salt = random_salt();
-                if let Ok(mut new_kek) = derive_pin_kek(pin, &new_salt, &target) {
-                    let verifier = keywrap::pin_verifier_for_kek(&new_kek).to_vec();
-                    let wrap_result = crate::crypto::wrap::wrap_dek(&result.dek, &new_kek);
-                    kdf::zeroize_key(&mut new_kek);
-                    if let Ok(wrapped) = wrap_result {
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs() as i64;
-                        let mut updated = row.clone();
-                        updated.pin_salt = new_salt.to_vec();
-                        updated.pin_params = serde_json::to_vec(&target).unwrap_or_default();
-                        updated.pin_wrapped_dek = wrapped;
-                        updated.pin_verifier = verifier;
-                        updated.updated_at = ts;
-                        if keywrap::update(&conn, &updated).is_ok() {
-                            log::info!(
-                                "pin_entry: KDF params migrated to 64MiB/t=3 for {:?}",
-                                result.role
-                            );
-                        }
-                    }
-                }
             }
         }
     }
@@ -134,6 +125,42 @@ pub fn try_unlock(
             last_err.unwrap_or(AppError::WrongPin)
         }
     })
+}
+
+fn upgrade_pin_wrap(
+    path: &Path,
+    previous: &keywrap::KeywrapRow,
+    dek: &[u8; 32],
+    pin: &str,
+) -> Result<(), AppError> {
+    let mut upgraded = previous.clone();
+    keywrap::rewrap_pin(&mut upgraded, dek, pin)?;
+    let conn = crate::commands::auth::open_keystore_for_db_write(path)?;
+    let update = (|| {
+        let mut current = keywrap::read_by_role(&conn, previous.role)?;
+        if current.id != previous.id
+            || current.pin_salt != previous.pin_salt
+            || current.pin_params != previous.pin_params
+            || current.pin_wrapped_dek != previous.pin_wrapped_dek
+            || current.pin_verifier != previous.pin_verifier
+        {
+            return Err(AppError::Conflict(
+                "keystore changed before PIN upgrade".into(),
+            ));
+        }
+        current.pin_salt = upgraded.pin_salt;
+        current.pin_params = upgraded.pin_params;
+        current.pin_wrapped_dek = upgraded.pin_wrapped_dek;
+        current.pin_verifier = upgraded.pin_verifier;
+        current.updated_at = upgraded.updated_at;
+        keywrap::update(&conn, &current)?;
+        Ok(())
+    })();
+    if let Err(err) = update {
+        conn.discard();
+        return Err(err);
+    }
+    conn.close()
 }
 
 /// Duress-triggered destructive wipe — DISABLED by the interim fail-closed
@@ -326,6 +353,61 @@ mod tests {
         let err = try_unlock(&db_path, "999999", &real_db, &decoy_db, true, 1)
             .expect_err("wrong pin should fail");
         assert!(matches!(err, AppError::WrongPin));
+    }
+
+    #[test]
+    fn matched_legacy_pin_upgrade_persists_without_overwriting_other_material() {
+        use crate::commands::auth::{
+            read_keywrap_from_keystore, read_lockout_from_keystore, write_keywrap_to_keystore,
+            write_lockout_to_keystore,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ks = setup_pde_keystore(dir.path(), "111111", "222222", "333333").unwrap();
+        let db_path = ks.with_extension("db");
+        let mut row = read_keywrap_from_keystore(&db_path).unwrap();
+        let dek = keywrap::unwrap_with_pin(&row, "111111").unwrap();
+        let legacy = KdfParams {
+            m_cost_kib: 8 * 1024,
+            t_cost: 2,
+            p_cost: 1,
+        };
+        let kek = Zeroizing::new(derive_pin_kek("111111", &row.pin_salt, &legacy).unwrap());
+        row.pin_params = serde_json::to_vec(&legacy).unwrap();
+        row.pin_wrapped_dek = wrap_dek(&dek, &kek).unwrap();
+        row.pin_verifier = pin_verifier_for_kek(&kek).to_vec();
+        row.rec_wrapped_dek = vec![17; 32];
+        write_keywrap_to_keystore(&db_path, &row).unwrap();
+        let mut lockout = crate::commands::auth::default_lockout_row();
+        lockout.failed_attempts = 2;
+        write_lockout_to_keystore(&db_path, &lockout).unwrap();
+        let before = std::fs::read(&ks).unwrap();
+        let wrong = try_unlock(&db_path, "999999", &db_path, &db_path, false, 0);
+        assert!(matches!(wrong, Err(AppError::WrongPin)));
+        assert_eq!(std::fs::read(&ks).unwrap(), before);
+        let result = try_unlock(&db_path, "111111", &db_path, &db_path, false, 0).unwrap();
+        assert_eq!(*result.dek, *dek);
+        let upgraded = read_keywrap_from_keystore(&db_path).unwrap();
+        assert_eq!(
+            upgraded.pin_params,
+            serde_json::to_vec(&KdfParams::PIN).unwrap()
+        );
+        assert_eq!(
+            *keywrap::unwrap_with_pin(&upgraded, "111111").unwrap(),
+            *dek
+        );
+        assert_eq!(upgraded.rec_wrapped_dek, row.rec_wrapped_dek);
+        assert_eq!(
+            read_lockout_from_keystore(&db_path)
+                .unwrap()
+                .failed_attempts,
+            2
+        );
+        let before = std::fs::read(&ks).unwrap();
+        assert!(matches!(
+            upgrade_pin_wrap(&db_path, &row, &dek, "111111"),
+            Err(AppError::Conflict(_))
+        ));
+        assert_eq!(std::fs::read(&ks).unwrap(), before);
     }
 
     /// Regression (interim fail-closed policy): the duress path must not

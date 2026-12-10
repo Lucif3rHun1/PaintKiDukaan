@@ -87,6 +87,7 @@ export function OutstandingReport() {
         <DownloadMenu
           className="ml-auto"
           headers={["Name", "Type", "Phone", "Outstanding (₹)"]}
+          numericCsvColumns={["Outstanding (₹)"]}
           rows={[
             ...customers.filter(match).map((c) => [c.name, "Customer", c.phone ?? "", c.outstanding / 100]),
             ...vendors.filter(match).map((v) => [v.name, "Vendor", v.phone ?? "", v.outstanding / 100]),

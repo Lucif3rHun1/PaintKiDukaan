@@ -66,6 +66,22 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Public,
     },
     CommandAcl {
+        name: "get_lockout_status",
+        min_role: Role::Public,
+    },
+    CommandAcl {
+        name: "cmd_usb_gate_status",
+        min_role: Role::Public,
+    },
+    CommandAcl {
+        name: "cmd_usb_trust_list",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
+        name: "cmd_usb_trust_revoke",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
         name: "first_launch_setup",
         min_role: Role::Public,
     },
@@ -1026,6 +1042,7 @@ pub fn authorize(cmd_name: &str, state: &AppState) -> Result<(), AppError> {
         return Ok(());
     }
 
+    let usb_ticket = state.usb_admission()?;
     // Idle timeout follows the same teardown as an explicit lock.
     let generation = state.session_generation();
     if is_session_expired(state) {
@@ -1055,7 +1072,7 @@ pub fn authorize(cmd_name: &str, state: &AppState) -> Result<(), AppError> {
                 AppError::Internal(format!("unknown role in session: {}", user.role))
             })?;
             if role >= entry.min_role {
-                Ok(())
+                state.check_usb_admission(usb_ticket)
             } else {
                 log::warn!(
                     "ACL denied '{cmd_name}': user role {:?} < required {:?}",
@@ -1087,8 +1104,31 @@ pub fn authorize(cmd_name: &str, state: &AppState) -> Result<(), AppError> {
 pub fn authorize_err(cmd_name: &str, state: &AppState) -> Result<(), AppError> {
     authorize(cmd_name, state).map_err(|e| match e {
         AppError::Unauthorized(_) => e,
+        _ if e.is_usb_gate() => e,
         _ => AppError::Unauthorized(format!("command '{cmd_name}' denied")),
     })
+}
+
+/// Fence protected IPC before invoking handlers, including legacy handlers
+/// that do not call `authorize` or that map its errors to strings.
+pub(crate) fn gate_invokes<R: tauri::Runtime>(
+    handler: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        let cmd = invoke.message.command();
+        let Some(entry) = COMMAND_ACL.iter().find(|entry| entry.name == cmd) else {
+            return false;
+        };
+        // Unlock performs its own gate, and Lock can only remove privilege.
+        if !matches!(cmd, "unlock" | "lock") && entry.min_role != Role::Public {
+            let state = invoke.message.webview_ref().state::<AppState>();
+            if let Err(error) = state.usb_admission() {
+                invoke.resolver.reject(error);
+                return true;
+            }
+        }
+        handler(invoke)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,6 +1178,7 @@ mod tests {
             session: Mutex::new(session),
             session_generation: Default::default(),
             continuity: Default::default(),
+            usb_gate: None,
             last_activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             db_path: Mutex::new(None),
             failed_attempts: Mutex::new(0),
@@ -1165,6 +1206,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn usb_gate_denies_protected_ipc_before_payload_decoding_and_hides_session() {
+        let mut state = make_state(Some("owner"));
+        state.usb_gate = Some(std::sync::Arc::new(
+            crate::security::usb_gate::UsbGate::for_test(),
+        ));
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(gate_invokes(tauri::generate_handler![
+                crate::commands::auth::create_user,
+                crate::commands::auth::current_session,
+                crate::commands::auth::get_lockout_status,
+            ]))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |cmd: &str| {
+            tauri::test::get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: if cfg!(windows) {
+                        "http://tauri.localhost"
+                    } else {
+                        "tauri://localhost"
+                    }
+                    .parse()
+                    .unwrap(),
+                    body: tauri::ipc::InvokeBody::Json(serde_json::json!({})),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.into(),
+                },
+            )
+        };
+        assert_eq!(invoke("create_user").unwrap_err()["code"], "usb_checking");
+        let session = invoke("current_session")
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(session["locked"], true);
+        assert!(session["user"].is_null() && session["pin_role"].is_null());
+        assert_eq!(
+            invoke("get_lockout_status").unwrap_err()["code"],
+            "internal"
+        );
+    }
     // -- Public commands (no session required) -----------------------------
 
     #[test]
@@ -1177,6 +1268,7 @@ mod tests {
             "first_launch_setup",
             "restore_from_recovery",
             "current_session",
+            "get_lockout_status",
         ];
         for name in &public_cmds {
             assert!(authorize(name, &state).is_ok(), "'{name}' should be public");

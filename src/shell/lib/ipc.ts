@@ -220,8 +220,10 @@ export const ipc = {
   listBackupTargets: () => invoke<BackupTarget[]>("list_targets"),
   backupNow: (passphrase: string, ownerPin: string) =>
     invoke<BackupMetadata>("backup_now", { passphrase, owner_pin: ownerPin }),
-  restore: (path: string, passphrase: string) =>
-    invoke<void>("restore", { path, passphrase }),
+  restore: async (path: string, passphrase: string, ownerPin: string) => {
+    if (!ownerPin?.trim()) throw new Error("Current owner PIN is required.");
+    return invoke<void>("restore", { path, passphrase, owner_pin: ownerPin });
+  },
   testRestore: (path: string, passphrase: string) =>
     invoke<TestRestoreResult>("test_restore", { path, passphrase }),
   backupStatus: () => invoke<BackupStatus>("backup_status"),

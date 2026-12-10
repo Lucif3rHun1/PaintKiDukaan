@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   FileUp,
@@ -206,6 +206,8 @@ export function SpreadsheetImportDialog({
   importApi,
 }: SpreadsheetImportDialogProps) {
   const fileRef = useRef<HTMLInputElement>(null);
+  const pickerRef = useRef<HTMLButtonElement>(null);
+  const activeRead = useRef<AbortController | null>(null);
 
   const [phase, setPhase] = useState<Phase>("select");
   const [headers, setHeaders] = useState<string[]>([]);
@@ -221,10 +223,22 @@ export function SpreadsheetImportDialog({
   const contentRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (open && phase !== "select") contentRef.current?.focus();
+    if (open) (phase === "select" ? pickerRef.current : contentRef.current)?.focus();
   }, [open, phase]);
 
+  const cancelRead = useCallback(() => {
+    const read = activeRead.current;
+    activeRead.current = null;
+    read?.abort();
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) setPhase((current) => current === "reading" ? "select" : current);
+    return cancelRead;
+  }, [open, cancelRead]);
+
   const reset = useCallback(() => {
+    cancelRead();
     setPhase("select");
     setHeaders([]);
     setRows([]);
@@ -235,7 +249,7 @@ export function SpreadsheetImportDialog({
     setError(null);
     setTemplateOpen(false);
     if (fileRef.current) fileRef.current.value = "";
-  }, []);
+  }, [cancelRead]);
 
   const handleClose = useCallback(() => {
     reset();
@@ -246,16 +260,17 @@ export function SpreadsheetImportDialog({
 
   const handleFile = useCallback(
     async (file?: File) => {
-      if (!file) return;
+      if (!file || !open) return;
+      cancelRead();
+      const read = new AbortController();
+      activeRead.current = read;
       setPhase("reading");
       setError(null);
       try {
-        const parsed = await parseSpreadsheet(file);
-        const csvLines = /\.(csv|txt)$/i.test(file.name)
-          ? (await file.text()).split("\n").flatMap((line, index) => line.trim() ? [index + 1] : []).slice(1)
-          : null;
+        const parsed = await parseSpreadsheet(file, read.signal);
+        if (activeRead.current !== read) return;
         const populated = parsed.rows.flatMap((row, index) =>
-          row.some((cell) => cell.trim()) ? [{ row, line: csvLines?.[index] ?? index + 2 }] : []);
+          row.some((cell) => cell.trim()) ? [{ row, line: parsed.sourceLines[index] }] : []);
         setHeaders(parsed.headers);
         setRows(populated.map(({ row }) => row));
         setSourceLines(populated.map(({ line }) => line));
@@ -264,11 +279,14 @@ export function SpreadsheetImportDialog({
         setPhase("preview");
         setError(null);
       } catch (err) {
+        if (activeRead.current !== read) return;
         setError(extractError(err));
         setPhase("select");
+      } finally {
+        if (activeRead.current === read) activeRead.current = null;
       }
     },
-    [],
+    [cancelRead, open],
   );
 
   /* ── row / cell editing helpers ────────────────────────────── */
@@ -382,7 +400,7 @@ export function SpreadsheetImportDialog({
     <InlineDialog
       open={open}
       onClose={handleClose}
-      dismissible={phase !== "importing" && phase !== "reading"}
+      dismissible={phase !== "importing"}
       title={title}
       description={description}
       className="w-[calc(100%_-_2rem)] max-w-4xl"
@@ -399,6 +417,7 @@ export function SpreadsheetImportDialog({
             <div className="space-y-4">
               <button
                 type="button"
+                ref={pickerRef}
                 data-autofocus
                 onClick={() => fileRef.current?.click()}
                 onDragOver={(e) => e.preventDefault()}
@@ -745,9 +764,12 @@ export function SpreadsheetImportDialog({
 
           {/* ── IMPORTING phase ────────────────────────────── */}
           {(phase === "importing" || phase === "reading") && (
-            <div role="status" className="space-y-3 py-8">
-              <p className="text-sm text-muted-foreground">{phase === "reading" ? "Reading spreadsheet…" : "Importing variations…"}</p>
+            <div className="space-y-3 py-8">
+              <p role="status" className="text-sm text-muted-foreground">{phase === "reading" ? "Reading spreadsheet…" : "Importing variations…"}</p>
               <Skeleton className="h-8 w-full" />
+              {phase === "reading" && (
+                <Button variant="secondary" size="sm" onClick={reset}>Choose different file</Button>
+              )}
             </div>
           )}
 

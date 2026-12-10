@@ -1,13 +1,17 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { createElement } from "react";
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 const ipcMocks = vi.hoisted(() => ({
   backupNow: vi.fn(),
-  restore: vi.fn(),
   testRestore: vi.fn(),
-  verifyOwnerPin: vi.fn(),
   restoreIntoFirstLaunch: vi.fn(),
 }));
-vi.mock("../../src/shell/lib/ipc", () => ({ ipc: ipcMocks }));
+vi.mock("../../src/shell/lib/ipc", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/shell/lib/ipc")>();
+  return { ...actual, ipc: { ...actual.ipc, ...ipcMocks } };
+});
 
 import {
   RECOVERY_PASSPHRASE_MIN_LENGTH,
@@ -24,6 +28,7 @@ import {
   backupNow,
 } from "../../src/shell/backup/api";
 import { useSecurity } from "../../src/lib/security/state";
+import { RestoreDialog } from "../../src/shell/backup/RestoreDialog";
 import type { BackupMetadata } from "../../src/shell/lib/ipc";
 
 function deferred<T>() {
@@ -100,16 +105,55 @@ describe("Lane U: backup API contracts", () => {
     expect(hasRamPassphrase()).toBe(false);
   });
 
-  it("existing restore verifies the owner PIN before restoring", async () => {
-    ipcMocks.verifyOwnerPin.mockResolvedValue(undefined);
-    ipcMocks.restore.mockResolvedValue(undefined);
+  it("sends the PIN in a single existing restore call with no separate verification", async () => {
+    __tauriInvokeMock.mockResolvedValue(undefined);
     await restoreExisting({
       envelopePath: "  /b/shop.pkb2  ",
       passphrase: "long-enough-secret-1",
       ownerPin: "123456",
     });
-    expect(ipcMocks.verifyOwnerPin).toHaveBeenCalledWith("123456");
-    expect(ipcMocks.restore).toHaveBeenCalledWith("/b/shop.pkb2", "long-enough-secret-1");
+    expect(__tauriInvokeMock).toHaveBeenCalledExactlyOnceWith(
+      "restore",
+      { path: "/b/shop.pkb2", passphrase: "long-enough-secret-1", owner_pin: "123456", _cid: expect.any(String) },
+      undefined,
+    );
+  });
+
+  it("does not invoke restore without an owner PIN", async () => {
+    await expect(restoreExisting({
+      envelopePath: "/b/shop.pkb2",
+      passphrase: "long-enough-secret-1",
+      ownerPin: "",
+    })).rejects.toThrow("Current owner PIN is required.");
+    expect(__tauriInvokeMock).not.toHaveBeenCalled();
+  });
+
+  it("shows a wrong PIN from restore without closing or reporting success", async () => {
+    const user = userEvent.setup();
+    const onDone = vi.fn();
+    const onClose = vi.fn();
+    const message = "incorrect owner PIN";
+    ipcMocks.testRestore.mockResolvedValueOnce({ ok: true, db_quick_check: "ok", message: "" });
+    __tauriInvokeMock.mockImplementation(async (command) => {
+      if (command === "restore") throw message;
+      if (command !== "log_frontend") throw new Error(`Unexpected IPC: ${command}`);
+    });
+    render(createElement(RestoreDialog, { open: true, onClose, onDone }));
+
+    await user.type(screen.getByPlaceholderText("/abs/path/to/backup.pkb2"), "/b/shop.pkb2");
+    await user.type(screen.getByLabelText("Recovery password"), "long-enough-secret-1");
+    await user.type(screen.getByLabelText("Current owner PIN"), "000000");
+    await user.click(screen.getByRole("button", { name: "Test recover" }));
+    await screen.findByText("Backup verified");
+    await user.click(screen.getByRole("button", { name: /Recover…/ }));
+    await user.click(screen.getByRole("button", { name: "Apply recovery" }));
+
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(onDone).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(__tauriInvokeMock.mock.calls.map(([command]) => command)).toEqual(["restore", "log_frontend"]);
+    expect(__tauriInvokeMock.mock.calls[1][1].message).not.toContain("owner_pin");
+    expect(__tauriInvokeMock.mock.calls[1][1].message).not.toContain("long-enough-secret-1");
   });
 
   it("fresh restore carries the NEW owner PIN, never the owner-verified path", async () => {
@@ -120,7 +164,7 @@ describe("Lane U: backup API contracts", () => {
       newPin: "654321",
     });
     expect(ipcMocks.restoreIntoFirstLaunch).toHaveBeenCalledWith("/b/shop.pkb2", "long-enough-secret-1", "654321");
-    expect(ipcMocks.verifyOwnerPin).not.toHaveBeenCalled();
+    expect(__tauriInvokeMock).not.toHaveBeenCalled();
   });
 
   it("detects missing-credential failures for the type-phrase-or-Skip offer", () => {
@@ -157,8 +201,7 @@ describe("Lane U: backup API contracts", () => {
         ownerPin: "123456",
       }),
     ).rejects.toThrow(/v1/i);
-    expect(ipcMocks.verifyOwnerPin).not.toHaveBeenCalled();
-    expect(ipcMocks.restore).not.toHaveBeenCalled();
+    expect(__tauriInvokeMock).not.toHaveBeenCalled();
   });
 
   it("restoreFresh refuses v1 without any IPC call", async () => {

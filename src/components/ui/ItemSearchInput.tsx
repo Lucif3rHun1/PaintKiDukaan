@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -169,6 +169,7 @@ export function ItemSearchInput({
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchAttempt, setSearchAttempt] = useState(0);
   const [groupId, setGroupId] = useState<number | null>(null);
+  const restoreSearchFocus = useRef(false);
   const group = useQuery({
     queryKey: groupDetailKey(groupId ?? 0),
     queryFn: () => getGroup(groupId!),
@@ -186,6 +187,11 @@ export function ItemSearchInput({
   const [quickSuggestions, setQuickSuggestions] = useState<ItemSearchHit[]>([]);
   const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    if (groupId !== null || !restoreSearchFocus.current) return;
+    restoreSearchFocus.current = false;
+    inputRef.current?.focus({ preventScroll: true });
+  }, [groupId]);
   const listboxRef = useRef<HTMLDivElement>(null);
   const quickNameRef = useRef<HTMLInputElement>(null);
   const quickSearchSkipRef = useRef(false);
@@ -820,7 +826,10 @@ export function ItemSearchInput({
       )}
       {groupData && !oneDefault && (
         <VariationPickerDialog
-          isOpen onClose={() => setGroupId(null)} mode="sale" groupName={groupData.name}
+          isOpen onClose={() => {
+            restoreSearchFocus.current = true;
+            setGroupId(null);
+          }} mode="sale" groupName={groupData.name}
           sharedPriceLabel={groupData.retail_rate_milli == null || !variations.some((v) => v.rate_source === "group")
             ? undefined : rateLabel(groupData.retail_rate_milli, basisCode)}
           onSelect={(id) => {

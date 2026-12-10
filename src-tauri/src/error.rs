@@ -62,6 +62,18 @@ pub enum AppError {
     #[error("PIN must be exactly 6 digits")]
     InvalidPinFormat,
 
+    #[error("USB devices are being checked")]
+    UsbChecking,
+
+    #[error("Owner approval is required for USB devices")]
+    UsbApprovalRequired,
+
+    #[error("USB devices changed; review the current list")]
+    UsbSnapshotStale,
+
+    #[error("USB monitoring or trust data is unavailable")]
+    UsbUnavailable,
+
     #[error("locked out until unix {until}")]
     LockedOut { until: u64 },
 
@@ -114,6 +126,10 @@ impl AppError {
             AppError::NoDb => "no_db",
             AppError::NotUnlocked => "not_unlocked",
             AppError::InvalidPinFormat => "invalid_pin_format",
+            AppError::UsbChecking => "usb_checking",
+            AppError::UsbApprovalRequired => "usb_approval_required",
+            AppError::UsbSnapshotStale => "usb_snapshot_stale",
+            AppError::UsbUnavailable => "usb_unavailable",
             AppError::LockedOut { .. } => "locked_out",
             AppError::Wiped => "wiped",
             AppError::PathTraversal(_) => "path_traversal",
@@ -121,6 +137,16 @@ impl AppError {
             AppError::Io(_) => "io",
             AppError::CleanupFailed(_) => "cleanup_failed",
         }
+    }
+
+    pub(crate) fn is_usb_gate(&self) -> bool {
+        matches!(
+            self,
+            Self::UsbChecking
+                | Self::UsbApprovalRequired
+                | Self::UsbSnapshotStale
+                | Self::UsbUnavailable
+        )
     }
 
     /// Human-facing message safe to show in a toast. Hides internals
@@ -133,6 +159,10 @@ impl AppError {
             AppError::WrongRecoveryPassphrase => "Incorrect recovery passphrase".into(),
             AppError::TooManyAttempts => "Too many failed attempts. Please wait.".into(),
             AppError::InvalidPinFormat => "PIN must be exactly 6 digits".into(),
+            AppError::UsbChecking
+            | AppError::UsbApprovalRequired
+            | AppError::UsbSnapshotStale
+            | AppError::UsbUnavailable => self.to_string(),
             AppError::NoDb => "Database not set up yet".into(),
             AppError::NotUnlocked => "Please unlock the database first".into(),
             AppError::Wiped => "Data was wiped. Restore from recovery passphrase.".into(),
@@ -184,7 +214,9 @@ impl Serialize for AppError {
         st.serialize_field("user_message", &self.user_message())?;
         match self {
             AppError::LockedOut { until } => st.serialize_field("locked_until", until)?,
-            AppError::ConflictWith { existing_id, .. } => st.serialize_field("existing_id", existing_id)?,
+            AppError::ConflictWith { existing_id, .. } => {
+                st.serialize_field("existing_id", existing_id)?
+            }
             _ => {}
         }
         st.end()
@@ -238,7 +270,6 @@ impl From<AppError> for String {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,8 +295,14 @@ mod tests {
         let app_err = AppError::from(sqlite_err);
         // safe_message (Display) should contain the actual error, not generic text
         let msg = app_err.safe_message();
-        assert!(msg.contains("database error"), "safe_message should show Display impl: {msg}");
-        assert!(msg.contains("some sqlite error"), "safe_message should contain actual detail: {msg}");
+        assert!(
+            msg.contains("database error"),
+            "safe_message should show Display impl: {msg}"
+        );
+        assert!(
+            msg.contains("some sqlite error"),
+            "safe_message should contain actual detail: {msg}"
+        );
         assert_eq!(app_err.user_message(), "Something went wrong.");
     }
 
@@ -326,7 +363,10 @@ mod tests {
 
     #[test]
     fn code_returns_correct_strings() {
-        assert_eq!(AppError::Db(rusqlite::Error::QueryReturnedNoRows).code(), "db");
+        assert_eq!(
+            AppError::Db(rusqlite::Error::QueryReturnedNoRows).code(),
+            "db"
+        );
         assert_eq!(AppError::NotFound("x".into()).code(), "not_found");
         assert_eq!(AppError::Conflict("x".into()).code(), "conflict");
         assert_eq!(AppError::WrongPin.code(), "wrong_pin");
@@ -338,7 +378,9 @@ mod tests {
 
     #[test]
     fn locked_out_message_includes_until_in_serialized_form() {
-        let err = AppError::LockedOut { until: 99999999999999 };
+        let err = AppError::LockedOut {
+            until: 99999999999999,
+        };
         let json = serde_json::to_value(&err).unwrap();
         assert_eq!(json["code"], "locked_out");
         assert!(json["locked_until"].is_number());
@@ -369,7 +411,10 @@ mod tests {
             AppError::Wiped.user_message(),
             "Data was wiped. Restore from recovery passphrase."
         );
-        assert_eq!(AppError::NotFound("item-42".into()).user_message(), "Not found");
+        assert_eq!(
+            AppError::NotFound("item-42".into()).user_message(),
+            "Not found"
+        );
     }
 
     #[test]
@@ -383,11 +428,26 @@ mod tests {
         );
         let db_err: AppError = sqlite_err.into();
         assert_eq!(db_err.user_message(), "Something went wrong.");
-        assert_eq!(AppError::Internal("trace id 0xdead".into()).user_message(), "Something went wrong.");
-        assert_eq!(AppError::Crypto("argon2 fail".into()).user_message(), "Something went wrong.");
-        assert_eq!(AppError::Forbidden("admin only".into()).user_message(), "Something went wrong.");
-        assert_eq!(AppError::PathTraversal("../etc".into()).user_message(), "Something went wrong.");
-        assert_eq!(AppError::LogInjection("\\nINJECTED".into()).user_message(), "Something went wrong.");
+        assert_eq!(
+            AppError::Internal("trace id 0xdead".into()).user_message(),
+            "Something went wrong."
+        );
+        assert_eq!(
+            AppError::Crypto("argon2 fail".into()).user_message(),
+            "Something went wrong."
+        );
+        assert_eq!(
+            AppError::Forbidden("admin only".into()).user_message(),
+            "Something went wrong."
+        );
+        assert_eq!(
+            AppError::PathTraversal("../etc".into()).user_message(),
+            "Something went wrong."
+        );
+        assert_eq!(
+            AppError::LogInjection("\\nINJECTED".into()).user_message(),
+            "Something went wrong."
+        );
         let io_err = std::io::Error::other("disk full at /dev/sda1");
         assert_eq!(AppError::Io(io_err).user_message(), "Something went wrong.");
     }

@@ -308,6 +308,7 @@ export function ItemList({ role }: Props) {
             {canEdit ? (
               <DownloadMenu
                 headers={exportHeaders}
+                numericCsvColumns={["Units/Pack", "Retail (₹)", "Cost (₹)", "Promo (₹)", "Min Stock (sell units)", "On hand (stock units)"]}
                 rows={[]}
                 loadRows={loadExportRows}
                 onError={(e) => toast.error(extractError(e))}

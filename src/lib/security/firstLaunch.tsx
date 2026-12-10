@@ -15,7 +15,7 @@ import {
   Warehouse,
   Shield,
 } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
 import { extractError } from "../../lib/extractError";
 
@@ -31,7 +31,9 @@ import {
 import { FirstLaunchRestore } from "./firstLaunchRestore";
 import { fieldError } from "../validation";
 import { PdeSetupWizard } from "./pdeSetup";
-import { sessionFromAuth, takeUiLease, type Session, useSecurity } from "./state";
+import { isLockedIdentityResponse, sessionFromAuth, takeUiLease, type Session, useSecurity } from "./state";
+import { usbAdmissionOpen, type UsbGate } from "./usb";
+import { UsbGateBlocker } from "./usbGateView";
 import { firstLaunchSetup } from "./ipc";
 import { Alert, Button } from "../../components/ui";
 
@@ -110,7 +112,7 @@ function StepIndicator({ current }: { current: number }) {
   );
 }
 
-export function FirstLaunch() {
+export function FirstLaunch({ usbGate }: { usbGate?: UsbGate }) {
   const [step, setStep] = useState<Step>("path");
   const [showRestore, setShowRestore] = useState(false);
   const [backendError, setBackendError] = useState<string | null>(null);
@@ -123,6 +125,7 @@ export function FirstLaunch() {
     formState: { errors, isSubmitting },
     handleSubmit,
     trigger,
+    reset,
   } = useForm<FirstLaunchInput>({
     resolver: zodResolver(firstLaunchSchema),
     mode: "onChange",
@@ -181,6 +184,11 @@ export function FirstLaunch() {
         gstin: input.gstin || null,
       });
       if (!live()) return;
+      if (isLockedIdentityResponse(response)) {
+        reset();
+        useSecurity.getState().setLocked();
+        return;
+      }
       const session = sessionFromAuth(response);
       if (!session.user || session.locked || !session.generation) {
         throw new Error("Could not verify the new session. Quit and reopen the app.");
@@ -195,6 +203,18 @@ export function FirstLaunch() {
   const finalizeSetup = useCallback(() => {
     if (sessionData) useSecurity.getState().acceptSession(sessionData);
   }, [sessionData]);
+
+  // Emergency protection is a privileged step, unlike the public setup form.
+  useEffect(() => {
+    if (step === "pde" && usbGate?.status?.state === "approval_required") {
+      reset();
+      useSecurity.getState().setLocked();
+    }
+  }, [step, usbGate?.status?.state, reset]);
+
+  if (step === "pde" && usbGate && !usbAdmissionOpen(usbGate.status)) {
+    return <UsbGateBlocker gate={usbGate} />;
+  }
 
   if (showRestore) {
     return (

@@ -6,6 +6,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Draft } from "../../src/domain/types";
 
 vi.mock("../../src/pos/api", () => ({
   backupGateCheck: vi.fn(),
@@ -26,6 +27,7 @@ import {
   triggerDayClose,
   listDayClosePaged,
   getDraft,
+  saveDraft,
 } from "../../src/pos/api";
 
 const staleBackup = {
@@ -80,6 +82,14 @@ beforeEach(() => {
   } as never);
   vi.mocked(listDayClosePaged).mockResolvedValue({ rows: [], total: 0 } as never);
   vi.mocked(getDraft).mockResolvedValue(null);
+  vi.mocked(saveDraft).mockImplementation(async (formType, dataJson): Promise<Draft> => ({
+    id: 1,
+    user_id: 1,
+    form_type: formType,
+    data_json: dataJson,
+    created_at: 1_579_046_400_000,
+    updated_at: 1_579_046_400_000,
+  }));
   vi.mocked(lastOpeningFor).mockResolvedValue(10000);
   vi.mocked(triggerDayClose).mockResolvedValue(7);
 });

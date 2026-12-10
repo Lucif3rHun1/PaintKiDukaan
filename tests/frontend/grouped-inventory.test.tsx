@@ -13,6 +13,7 @@ import { applyNativeSessionLock } from "../../src/lib/security/appLock";
 import { useSecurity, type Role } from "../../src/lib/security/state";
 import { parseSpreadsheet } from "../../src/lib/spreadsheet";
 import { parseHash } from "../../src/shell/routing";
+import { installSpreadsheetWorkerShim } from "./spreadsheetWorkerShim";
 
 const units = [
   { id: 1, code: "pc", label: "Piece", dimension_class: "count", base_code: "pc", factor_to_base: 1 },
@@ -431,6 +432,8 @@ describe("grouped inventory", () => {
   });
 
   it.each(["CSV", "XLSX"] as const)("exports stock quantity and basis unit independently of the sell unit (%s)", async (format) => {
+    useSecurity.getState().acceptSession({ user: { id: 1, name: "Owner", role: "owner" }, locked: false, pinRole: "real", generation: "101" });
+    installSpreadsheetWorkerShim();
     const blobs: Blob[] = [];
     const NativeUrl = URL;
     vi.stubGlobal("URL", class extends NativeUrl {
@@ -455,6 +458,7 @@ describe("grouped inventory", () => {
   });
 
   it("lets an owner import grouped rows and reports a partial failure with the original source line", async () => {
+    installSpreadsheetWorkerShim();
     mount(<ItemList role="owner" />, routes.itemVariations);
     await userEvent.click(screen.getByRole("button", { name: "More" }));
     await userEvent.click(await screen.findByRole("menuitem", { name: "Import" }));

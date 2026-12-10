@@ -16,6 +16,7 @@ import {
   validateItemImportRow,
 } from "../../src/components/SpreadsheetImportDialog";
 import { importItemsCsv } from "../../src/domain/items/api";
+import { installSpreadsheetWorkerShim } from "./spreadsheetWorkerShim";
 
 describe("canonicalHeader", () => {
   it("maps an annotated column def and a bare file header to the same token", () => {
@@ -67,13 +68,33 @@ describe("toCsvText", () => {
 });
 
 describe("sanitizeCsvCell", () => {
-  it("neutralizes a formula-leading cell but leaves plain numbers numeric", () => {
-    expect(sanitizeCsvCell("=cmd|'/c calc.exe'!A1")).toBe("'=cmd|'/c calc.exe'!A1");
-    expect(sanitizeCsvCell("@SUM(A1:A2)")).toBe("'@SUM(A1:A2)");
-    expect(sanitizeCsvCell("-2+3+cmd|'/c calc'!A0")).toBe("'-2+3+cmd|'/c calc'!A0");
-    expect(sanitizeCsvCell("-1,250.50")).toBe("-1,250.50");
-    expect(sanitizeCsvCell("+1200")).toBe("+1200");
-    expect(sanitizeCsvCell("Asian Paints Apex")).toBe("Asian Paints Apex");
+  it.each([
+    ["=1+1", "'=1+1"],
+    ["+1+1", "'+1+1"],
+    ["-2+3", "'-2+3"],
+    ["@SUM(1,2)", "'@SUM(1,2)"],
+    ["\tordinary", "'\tordinary"],
+    ["\r=1+1", "' =1+1"],
+    ["\n=1+1", "' =1+1"],
+    ["  =1+1", "'  =1+1"],
+    ["\u00a0\u2003=1+1", "'\u00a0\u2003=1+1"],
+    ["\u0085＠SUM(1,2)", "'\u0085＠SUM(1,2)"],
+    ["＝1+1", "'＝1+1"],
+    ["＋0001", "'＋0001"],
+    ["－1.25", "'－1.25"],
+    ["+0001", "'+0001"],
+    ["-1,250.50", "'-1,250.50"],
+    ["Asian Paints Apex", "Asian Paints Apex"],
+  ])("protects export text %j without replacing its characters", (value, expected) => {
+    expect(sanitizeCsvCell(value)).toBe(expected);
+  });
+
+  it("exempts exact decimal text only in a declared numeric column", () => {
+    expect(sanitizeCsvCell("-1,250.50", true)).toBe("-1,250.50");
+    expect(sanitizeCsvCell("-0.00001", true)).toBe("-0.00001");
+    expect(sanitizeCsvCell("+1200", true)).toBe("+1200");
+    expect(sanitizeCsvCell("-1+2", true)).toBe("'-1+2");
+    expect(sanitizeCsvCell("－1.25", true)).toBe("'－1.25");
   });
 });
 
@@ -123,6 +144,7 @@ describe("variation spreadsheet preview", () => {
   });
 
   it("submits the raw rates and maps a partial import error back to its original CSV line", async () => {
+    installSpreadsheetWorkerShim();
     __tauriInvokeMock.mockResolvedValueOnce({
       created: 1,
       skipped: 1,

@@ -246,6 +246,7 @@ export function CustomerDetailPage({ id, role }: Props) {
               <DownloadMenu
                 label="Export"
                 headers={["Date", "Type", "Ref", "Particulars", "Mode", "Billed", "Received", "Balance"]}
+                numericCsvColumns={["Billed", "Received", "Balance"]}
                 rows={ledger ? ledgerExportRows(ledger) : []}
                 filename={`ledger-${customer.phone}-${period.from || "start"}-${period.to || "today"}`}
                 title={`Ledger · ${name}`}

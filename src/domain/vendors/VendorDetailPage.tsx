@@ -215,6 +215,7 @@ export function VendorDetailPage({ id, role }: Props) {
               <DownloadMenu
                 label="Export"
                 headers={["Date", "Type", "Ref", "Particulars", "Mode", "Billed", "Paid", "Payable"]}
+                numericCsvColumns={["Billed", "Paid", "Payable"]}
                 rows={ledger ? ledgerExportRows(ledger) : []}
                 filename={`vendor-ledger-${id}-${period.from || "start"}-${period.to || "today"}`}
                 title={`Ledger · ${name}`}

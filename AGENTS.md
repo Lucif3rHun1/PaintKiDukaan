@@ -215,7 +215,7 @@ Notes:
 
 - GitHub Actions release workflow (`.github/workflows/release.yml`); no Makefile or Docker
 - Pure Tauri desktop bundling via `pnpm tauri:build`
-- CSP is null (not configured)
+- The WebView CSP is configured in [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) (`app.security.csp`).
 
 ## Key Files
 
@@ -247,6 +247,7 @@ never exist in the working tree — `minisign.key` is gitignored.
 - **Add new domain entity**: Create `src/domain/{name}/`, add types, add Rust commands in `src-tauri/src/commands/{name}.rs`
 - **Add new POS feature**: Create sub-tab in `src/pos/{name}/`, add to `PosLayout.tsx` tab list
 - **Add security phase**: Update `AppPhase` type in `state.ts`, add phase check in `App.tsx`, create component in `lib/security/`
+- **Change PIN, backup/restore, USB admission, diagnostics, imports, or exports**: Check the [security invariants and validation gaps](docs/SECURITY_HARDENING.md) before changing a guard or limit.
 
 ## Testing Strategy — Print, Label, Scanner
 
@@ -307,22 +308,9 @@ See also: `docs/SELF_UPDATE.md` for the updater pipeline, minisign key generatio
 
 ## Data wipe on uninstall
 
-The shop data can be erased together with the app. Two halves have to stay in sync:
+[`NSIS_HOOK_PREUNINSTALL`](src-tauri/installer/hooks.nsh) clears Tauri's stock recursive-delete checkbox state before branching. Only recognized standalone uninstalls with consent may call the bounded helper for the current user's Roaming and Local app-ID roots. All upgrade paths must preserve data. Keep the marker probe and backend in sync, keep uninstall helpers named `un.*`, and report failures without `Abort`.
 
-| Half | Where | What it does |
-| ---- | ----- | ------------ |
-| App | `src-tauri/src/commands/updater.rs` (`cmd_request_data_wipe`, owner-only via `ipc_auth`) | Writes `pkb-wipe-on-uninstall.marker` into the app data dir when the user opts in |
-| Installer | `src-tauri/installer/hooks.nsh` (`NSIS_HOOK_PREUNINSTALL`) | Reads the marker and `RMDir /r` the app data dir |
-
-Rules:
-
-- The marker filename (`WIPE_MARKER_FILENAME` in Rust, `${FileExists}` in the NSH) must match.
-- The wipe only runs in the **standalone uninstaller**: the hook compares `$EXEPATH` against
-  `uninstall.exe`, so an upgrade (which runs the old uninstaller from the installer) keeps the data.
-- Tauri already inserts `CheckIfAppIsRunning` in both the install and the uninstall section. A hook
-  must never `Abort`: the installer runs the old uninstaller and treats a non-zero exit as a failed
-  upgrade, so an abort turns every silent install into a failed one (exit code 2).
-- Functions used from the uninstall section must be named `un.*`.
+See [Uninstall eraser](docs/SECURITY_HARDENING.md#uninstall-eraser) for consent, scope, and failure behavior.
 
 ## Roadmap
 

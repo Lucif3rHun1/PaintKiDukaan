@@ -153,6 +153,7 @@ async fn tick<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let state = app.state::<crate::commands::auth::AppState>();
     let state = state.inner();
 
+    let generation = state.session_generation();
     if crate::security::ipc_auth::authorize("backup_now", state).is_err() {
         // No active owner session (or idle-expired): paused, not failed.
         if !WARNED_NO_PASSPHRASE.swap(true, Ordering::Relaxed) {
@@ -202,7 +203,7 @@ async fn tick<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         Decision::Run => WARNED_NO_PASSPHRASE.store(false, Ordering::Relaxed),
     }
 
-    match create_using_authorized_owner(state, phrase, witness).await {
+    match create_using_authorized_owner(state, phrase, witness, generation).await {
         Ok(metadata) => {
             log::info!("[backup] scheduled backup written to {}", metadata.envelope_path);
             if let Some(dir) = std::path::Path::new(&metadata.envelope_path).parent() {

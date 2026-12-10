@@ -49,8 +49,9 @@ pub use lockout::validate_owner_pin;
 // re-export them here to keep `commands::auth::app_bootstrap` invokable
 // from `lib.rs`'s `invoke_handler!`.
 #[cfg(windows)]
-pub(crate) use commands::lock_app;
+pub(crate) use commands::lock_for_usb;
 pub(crate) use commands::lock_if_idle;
+pub(crate) use commands::teardown_session;
 pub use commands::{
     __cmd__app_bootstrap, __cmd__change_pin, __cmd__create_user, __cmd__delete_user,
     __cmd__list_users, __cmd__lock, __cmd__login_user, __cmd__logout_for_switch,
@@ -66,10 +67,22 @@ pub use commands::{
 #[doc(hidden)]
 pub use continuity::Continuity;
 pub(crate) use lockout::is_session_expired;
+pub use lockout::{
+    __cmd__get_lockout_status, __tauri_command_name_get_lockout_status, get_lockout_status,
+    LockoutStatus,
+};
 pub use types::LockNotice;
 
 // `current_session` is defined in `session.rs` (it wraps `build_session`).
+pub(crate) use session::refresh_usb_trust;
+pub use session::{
+    __cmd__cmd_usb_gate_status, __cmd__cmd_usb_trust_list, __cmd__cmd_usb_trust_revoke,
+    __tauri_command_name_cmd_usb_gate_status, __tauri_command_name_cmd_usb_trust_list,
+    __tauri_command_name_cmd_usb_trust_revoke, cmd_usb_gate_status, cmd_usb_trust_list,
+    cmd_usb_trust_revoke, UsbApproval,
+};
 pub use session::{__cmd__current_session, __tauri_command_name_current_session, current_session};
 
 // --- Public free functions used by middleware / cross-slice callers ---
 pub use session::{current_user, verify_owner_pin};
+pub(crate) use session::{real_owner_id, verify_owner_keywrap};

@@ -2,7 +2,7 @@
  * Session logger — captures all frontend console output and unhandled errors,
  * routes them to the Rust backend logger so everything ends up in session.log.
  *
- * Cleared on each app start (the backend deletes the old log in lib.rs::run).
+ * The backend preserves encrypted log history across app starts and rotates it by size.
  *
  * All forwarded messages now include a correlation ID for cross-boundary tracing.
  *

@@ -21,10 +21,10 @@ use crate::error::AppError;
 
 /// Flush to disk every N appends.
 const FLUSH_INTERVAL: usize = 10;
-/// Maximum entries in the ring buffer before forced flush.
+/// Hard limit on entries retained in the ring buffer.
 const MAX_RING_BUFFER: usize = 1000;
 /// Maximum rotation backups to keep.
-const MAX_ROTATIONS: usize = 3;
+pub(super) const MAX_ROTATIONS: usize = 3;
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -84,6 +84,12 @@ impl SecureLog {
     /// 3. Encrypts the canonical JSON with AES-256-GCM (random nonce)
     /// 4. Stages in ring buffer; flushes to disk every [`FLUSH_INTERVAL`] appends
     pub fn append(&mut self, level: &str, message: &str) -> Result<(), AppError> {
+        // Retry storage before encrypting a new record. If it is still
+        // unavailable, reject the new record rather than grow the backlog.
+        if self.ring_buffer.len() >= MAX_RING_BUFFER {
+            self.flush()?;
+        }
+
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -126,10 +132,7 @@ impl SecureLog {
         self.prev_hash = entry_hash;
         self.append_count += 1;
 
-        // Enforce ring buffer cap.
-        if self.ring_buffer.len() > MAX_RING_BUFFER
-            || self.append_count % FLUSH_INTERVAL == 0
-        {
+        if self.append_count % FLUSH_INTERVAL == 0 {
             self.flush()?;
         }
 
@@ -143,7 +146,8 @@ impl SecureLog {
     pub fn verify_chain(&self) -> Result<bool, AppError> {
         let file = match fs::File::open(&self.file_path) {
             Ok(f) => f,
-            Err(_) => return Ok(true), // No file = trivially valid.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(io_err(e)),
         };
         let reader = BufReader::new(file);
 
@@ -164,8 +168,8 @@ impl SecureLog {
 
             // Decrypt to get canonical JSON.
             let nonce_bytes = match base64_decode(&entry.n) {
-                Ok(b) => b,
-                Err(_) => return Ok(false),
+                Ok(b) if b.len() == 12 => b,
+                _ => return Ok(false),
             };
             let ciphertext = match base64_decode(&entry.c) {
                 Ok(b) => b,
@@ -263,6 +267,15 @@ impl SecureLog {
         Ok(())
     }
 
+    pub(super) fn rotate_if_needed(&mut self, limit: u64) -> Result<(), AppError> {
+        match fs::metadata(&self.file_path) {
+            Ok(metadata) if metadata.len() >= limit => self.rotate(),
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io_err(e)),
+        }
+    }
+
     /// Securely scrub the log: flush, secure-delete file, zero key and state.
     pub fn scrub(&mut self) -> Result<(), AppError> {
         // Flush remaining entries so we secure-delete the full file.
@@ -303,7 +316,7 @@ impl SecureLog {
         let cipher = Aes256Gcm::new_from_slice(&self.key)
             .map_err(|e| AppError::Internal(format!("aes key init: {e}")))?;
 
-        let mut out: Vec<String> = Vec::new();
+        let mut out = VecDeque::new();
         for line_result in reader.lines() {
             let line = line_result.map_err(io_err)?;
             if line.trim().is_empty() {
@@ -314,8 +327,8 @@ impl SecureLog {
                 Err(_) => continue,
             };
             let nonce_bytes = match base64_decode(&entry.n) {
-                Ok(b) => b,
-                Err(_) => continue,
+                Ok(b) if b.len() == 12 => b,
+                _ => continue,
             };
             let ciphertext = match base64_decode(&entry.c) {
                 Ok(b) => b,
@@ -327,22 +340,24 @@ impl SecureLog {
                 Ok(p) => p,
                 Err(_) => continue,
             };
+            if limit == Some(0) {
+                continue;
+            }
+            if limit == Some(out.len()) {
+                out.pop_front();
+            }
             // The canonical JSON is {"ts":..,"level":"..","msg":".."}.
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&plaintext) {
                 let ts = value.get("ts").and_then(|t| t.as_u64()).unwrap_or(0);
                 let level = value.get("level").and_then(|l| l.as_str()).unwrap_or("");
                 let msg = value.get("msg").and_then(|m| m.as_str()).unwrap_or("");
-                out.push(format!("[{}] [{level}] {msg}", format_millis(ts)));
+                out.push_back(format!("[{}] [{level}] {msg}", format_millis(ts)));
             } else {
-                out.push(String::from_utf8_lossy(&plaintext).into_owned());
+                out.push_back(String::from_utf8_lossy(&plaintext).into_owned());
             }
         }
 
-        if let Some(max) = limit {
-            let start = out.len().saturating_sub(max);
-            out = out.split_off(start);
-        }
-        Ok(out)
+        Ok(out.into())
     }
 
     // ─── Internal helpers ───────────────────────────────────────────────────
@@ -410,7 +425,7 @@ fn sanitize_field(s: &str) -> String {
         .collect()
 }
 
-fn rotation_path(base: &std::path::Path, n: usize) -> PathBuf {
+pub(super) fn rotation_path(base: &std::path::Path, n: usize) -> PathBuf {
     let mut name = base.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{n}"));
     base.parent()
@@ -500,15 +515,25 @@ mod tests {
         let path = dir.path().join("test.log");
         let mut log = SecureLog::new(&path, test_key()).unwrap();
 
-        for i in 0..10 {
+        for i in 0..250 {
             log.append("INFO", &format!("line {i}")).unwrap();
         }
         log.flush().unwrap();
 
-        let entries = log.read_entries(Some(3)).unwrap();
-        assert_eq!(entries.len(), 3);
-        assert!(entries[2].contains("line 9"));
-        assert!(!entries[0].contains("line 6"));
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "not an encrypted entry").unwrap();
+        let all = log.read_entries(None).unwrap();
+        assert_eq!(all.len(), 250);
+        let tail = log.read_entries(Some(3)).unwrap();
+        assert_eq!(tail, &all[247..]);
+        assert!(tail[0].ends_with("line 247"));
+        assert!(tail[2].ends_with("line 249"));
+        assert!(log.read_entries(Some(0)).unwrap().is_empty());
+        assert_eq!(log.read_entries(Some(usize::MAX)).unwrap(), all);
+
+        file.write_all(b"\xff\n").unwrap();
+        assert!(log.read_entries(Some(0)).is_err());
+        assert!(log.read_entries(Some(3)).is_err());
     }
 
     #[test]
@@ -545,10 +570,7 @@ mod tests {
         // decryption, so the chain cannot verify.
         let content = fs::read_to_string(&path).unwrap();
         let marker = "\"n\":\"";
-        let start = content
-            .find(marker)
-            .expect("nonce field present")
-            + marker.len();
+        let start = content.find(marker).expect("nonce field present") + marker.len();
         let original = content.as_bytes()[start];
         let replacement = if original == b'A' { b'B' } else { b'A' };
         let mut bytes = content.as_bytes().to_vec();
@@ -611,6 +633,38 @@ mod tests {
             !content.contains("super secret message"),
             "plaintext should not appear in encrypted log"
         );
+    }
+
+    #[test]
+    fn failed_open_bounds_queue_and_recovers_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("logs");
+        fs::create_dir(&parent).unwrap();
+        let mut log = SecureLog::new(parent.join("test.log"), test_key()).unwrap();
+        fs::remove_dir(&parent).unwrap();
+        fs::write(&parent, b"not a directory").unwrap();
+
+        for i in 0..MAX_RING_BUFFER + FLUSH_INTERVAL {
+            let result = log.append("INFO", &format!("buffered entry {i}"));
+            if i >= MAX_RING_BUFFER || (i + 1) % FLUSH_INTERVAL == 0 {
+                assert!(result.is_err());
+            }
+        }
+        assert_eq!(log.ring_buffer.len(), MAX_RING_BUFFER);
+        assert_eq!(log.append_count, MAX_RING_BUFFER);
+
+        fs::remove_file(&parent).unwrap();
+        fs::create_dir(&parent).unwrap();
+        log.append("INFO", "recovered entry").unwrap();
+        assert_eq!(log.ring_buffer.len(), 1);
+        log.flush().unwrap();
+        assert!(log.verify_chain().unwrap());
+        let entries = log.read_entries(None).unwrap();
+        assert_eq!(entries.len(), MAX_RING_BUFFER + 1);
+        assert!(entries[0].ends_with("buffered entry 0"));
+        assert!(entries[MAX_RING_BUFFER - 1]
+            .ends_with(&format!("buffered entry {}", MAX_RING_BUFFER - 1)));
+        assert!(entries[MAX_RING_BUFFER].ends_with("recovered entry"));
     }
 
     #[test]

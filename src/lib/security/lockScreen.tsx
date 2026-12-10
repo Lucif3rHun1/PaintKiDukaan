@@ -1,7 +1,7 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import logo from "../../assets/logo-128.png";
 import { AlertCircle, KeyRound, Timer } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
 
 import { isAppError } from "../../domain/types";
@@ -10,25 +10,29 @@ import type { AuthSessionResponse } from "../../lib/types";
 import { type UnlockInput, unlockSchema } from "./pin";
 import { takeUiLease, useSecurity } from "./state";
 import { clearIdleCheckpoint, isStaffResumeAvailable } from "./idleCheckpoint";
-import { loginUser, unlock } from "./ipc";
+import { getLockoutStatus, loginUser, unlock } from "./ipc";
 import { Alert, Button } from "../../components/ui";
+import { isUsbGateError, usbAdmissionOpen, type UsbGate } from "./usb";
+import { UsbApprovalReview, UsbGateBlocker } from "./usbGateView";
 
 const pinClass = "h-14 w-full rounded-md border border-input bg-surface-sunken px-4 text-center text-2xl font-semibold tracking-[0.5em] text-foreground outline-none transition-[color,background-color,border-color,box-shadow] duration-fast ease-standard placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
 
-function formatTimeRemaining(untilSeconds: number): string {
-  const now = Math.floor(Date.now() / 1000);
-  const diff = untilSeconds - now;
-  if (diff <= 0) return "You can try now.";
-  const minutes = Math.floor(diff / 60);
-  const seconds = diff % 60;
+type Lockout = { kind: "checking" | "error" | "ready" } | { kind: "locked"; deadline: number };
+
+function formatTimeRemaining(totalSeconds: number): string {
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
   if (minutes > 0) return `${minutes}m ${seconds}s remaining`;
   return `${seconds}s remaining`;
 }
 
-export function LockScreen() {
+export function LockScreen({ usbGate }: { usbGate?: UsbGate }) {
   const [backendError, setBackendError] = useState<string | null>(null);
   const [failedAttempts, setFailedAttempts] = useState(0);
-  const [lockedUntil, setLockedUntil] = useState<number | null>(null);
+  const [lockout, setLockout] = useState<Lockout>({ kind: "checking" });
+  const lockoutRef = useRef(lockout);
+  const statusRead = useRef<symbol | null>(null);
+  const [clock, setClock] = useState(Date.now);
   const [isWiped, setIsWiped] = useState(false);
   const setPhase = useSecurity((state) => state.setPhase);
   const loginUsers = useSecurity((state) => state.loginUsers);
@@ -36,6 +40,10 @@ export function LockScreen() {
   const [staffAvailable, setStaffAvailable] = useState(isStaffResumeAvailable);
   const [resumeStaff, setResumeStaff] = useState(staffAvailable);
   const [staffPin, setStaffPin] = useState("");
+  const [remembered, setRemembered] = useState<ReadonlySet<string>>(new Set());
+  const submitting = useRef(false);
+  const usbStatus = usbGate?.status;
+  const approval = usbStatus?.state === "approval_required" ? usbStatus : null;
 
   const {
     register,
@@ -43,6 +51,8 @@ export function LockScreen() {
     formState: { errors, isSubmitting },
     handleSubmit,
     reset,
+    resetField,
+    setFocus,
   } = useForm<UnlockInput>({
     resolver: zodResolver(unlockSchema),
     mode: "onChange",
@@ -50,26 +60,77 @@ export function LockScreen() {
   });
 
   const pin = useWatch({ control, name: "pin" });
-  const canSubmit = unlockSchema.safeParse({ pin }).success && !lockedUntil
+  const usbAllowsPin = !usbGate || usbAdmissionOpen(usbStatus) || approval !== null;
+  const pinReady = lockout.kind === "ready";
+  const canSubmit = usbAllowsPin && pinReady && unlockSchema.safeParse({ pin }).success
     && (!resumeStaff || unlockSchema.safeParse({ pin: staffPin }).success);
   const selectedUser = loginUsers.find((user) => user.id === selectedUserId) ?? loginUsers[0] ?? null;
 
-  const timeDisplay = useMemo(() => {
-    if (!lockedUntil) return null;
-    return formatTimeRemaining(lockedUntil);
-  }, [lockedUntil]);
+  const refreshLockout = useCallback(async () => {
+    if (statusRead.current) return;
+    const request = Symbol();
+    statusRead.current = request;
+    const live = takeUiLease();
+    const update = (next: Lockout) => {
+      lockoutRef.current = next;
+      setLockout(next);
+    };
+    update({ kind: "checking" });
+    try {
+      const { locked_until, server_now } = await getLockoutStatus();
+      if (statusRead.current !== request || !live()) return;
+      if (locked_until !== null && locked_until > server_now) {
+        const now = Date.now();
+        setClock(now);
+        update({ kind: "locked", deadline: now + (locked_until - server_now) });
+      } else {
+        update({ kind: "ready" });
+      }
+    } catch {
+      if (statusRead.current === request && live()) update({ kind: "error" });
+    } finally {
+      if (statusRead.current === request) statusRead.current = null;
+    }
+  }, []);
 
   useEffect(() => {
-    if (!lockedUntil) return;
-    const interval = setInterval(() => {
-      const now = Math.floor(Date.now() / 1000);
-      if (now >= lockedUntil) {
-        setLockedUntil(null);
-        clearInterval(interval);
+    const onForeground = () => {
+      if (document.visibilityState !== "hidden" && !submitting.current) void refreshLockout();
+    };
+    void refreshLockout();
+    window.addEventListener("focus", onForeground);
+    document.addEventListener("visibilitychange", onForeground);
+    return () => {
+      statusRead.current = null;
+      window.removeEventListener("focus", onForeground);
+      document.removeEventListener("visibilitychange", onForeground);
+    };
+  }, [refreshLockout]);
+
+  const deadline = lockout.kind === "locked" ? lockout.deadline : null;
+  useEffect(() => {
+    if (deadline === null) return;
+    // The estimated deadline only triggers a fresh read. It never enables a PIN attempt on its own.
+    const interval = window.setInterval(() => {
+      const now = Date.now();
+      if (now >= deadline) {
+        window.clearInterval(interval);
+        void refreshLockout();
+      } else {
+        setClock(now);
       }
     }, 1000);
-    return () => clearInterval(interval);
-  }, [lockedUntil]);
+    return () => window.clearInterval(interval);
+  }, [deadline, refreshLockout]);
+
+  useLayoutEffect(() => {
+    if (!pinReady) {
+      resetField("pin");
+      setStaffPin("");
+    } else if (usbAllowsPin && document.activeElement === document.body) {
+      setFocus("pin");
+    }
+  }, [lockout.kind, pinReady, resetField, setFocus, usbAllowsPin]);
 
   useEffect(() => {
     if (selectedUserId === null && loginUsers.length > 0) {
@@ -77,21 +138,55 @@ export function LockScreen() {
     }
   }, [loginUsers, selectedUserId]);
 
+  useLayoutEffect(() => {
+    resetField("pin");
+    setStaffPin("");
+    setRemembered(new Set());
+  }, [usbStatus, resetField]);
+
   async function onSubmit(input: UnlockInput) {
-    if (!canSubmit) return;
+    if (!canSubmit || lockoutRef.current.kind !== "ready" || submitting.current
+        || (usbGate && usbGate.current() !== usbStatus)) return;
     const live = takeUiLease();
+    const staffCredential = resumeStaff ? staffPin : undefined;
+    submitting.current = true;
     setBackendError(null);
+    resetField("pin");
+    setStaffPin("");
     try {
       let response: AuthSessionResponse;
       let proof: string | undefined;
-      if (!staffAvailable && selectedUser && selectedUser.role !== "owner") {
+      if (!approval && !staffAvailable && selectedUser && selectedUser.role !== "owner") {
         response = await loginUser(selectedUser.name, input.pin);
       } else {
-        const reply = await unlock(resumeStaff ? { pin: input.pin, staff_pin: staffPin } : input);
+        const reply = await unlock({
+          pin: input.pin,
+          ...(staffCredential === undefined ? {} : { staff_pin: staffCredential }),
+          ...(approval && {
+            usb_approval: {
+              revision: approval.revision,
+              devices: approval.pending.map(({ attachment_id, remember_scope }) => ({
+                attachment_id, remember: remember_scope !== null && remembered.has(attachment_id),
+              })),
+            },
+          }),
+        });
         response = reply;
         proof = reply.resume_from_generation;
       }
       if (!live()) return;
+      if (usbGate && (approval || usbGate.current() !== usbStatus)) {
+        const newest = await usbGate.refresh();
+        if (!live()) return;
+        if (!usbAdmissionOpen(newest) || usbGate.current() !== newest) {
+          setBackendError("USB access changed during sign-in. Check the connections and enter your PIN again.");
+          return;
+        }
+      }
+      if (approval && resumeStaff && response.user?.role !== "cashier" && response.user?.role !== "stocker") {
+        setBackendError("Could not verify the staff session. Quit and reopen the app.");
+        return;
+      }
       if (!useSecurity.getState().acceptUnlock(response, proof)) {
         const retryStaff = response.user != null && response.user.role !== "owner";
         reset();
@@ -102,11 +197,15 @@ export function LockScreen() {
         return;
       }
       setFailedAttempts(0);
-      setLockedUntil(null);
     } catch (error) {
       if (!live()) return;
       reset();
       setStaffPin("");
+      if (usbGate && isUsbGateError(error)) {
+        setBackendError("USB access changed. Review the current status and enter your PIN again.");
+        void usbGate.refresh();
+        return;
+      }
       if (isAppError(error) && error.code === "wiped") {
         clearIdleCheckpoint();
         setIsWiped(true);
@@ -115,19 +214,29 @@ export function LockScreen() {
       }
 
       if (isAppError(error) && error.code === "locked_out") {
-        const lockedUntil = (error as unknown as Record<string, unknown>).locked_until;
-        if (typeof lockedUntil === "number") {
-          setLockedUntil(Math.floor(lockedUntil / 1000));
-          setBackendError(null);
-          return;
-        }
+        setFailedAttempts(0);
+        void refreshLockout();
+        return;
       }
 
       if (isAppError(error) && error.code === "wrong_pin") {
         setFailedAttempts((current) => current + 1);
       }
       setBackendError(extractError(error));
+    } finally {
+      submitting.current = false;
     }
+  }
+
+  function enterRecovery() {
+    if (submitting.current) return;
+    reset();
+    setStaffPin("");
+    setPhase("restore-recovery");
+  }
+
+  if (usbGate && !approval && !usbAdmissionOpen(usbStatus)) {
+    return <UsbGateBlocker gate={usbGate} onRecover={isSubmitting ? undefined : enterRecovery} />;
   }
 
   // Wiped state — must use recovery
@@ -175,7 +284,15 @@ export function LockScreen() {
           </div>
 
           {/* Welcome */}
-          <div>
+          {approval ? (
+            <UsbApprovalReview status={approval} remembered={remembered} disabled={isSubmitting || !pinReady}
+              onRemember={(id, checked) => setRemembered((previous) => {
+                const next = new Set(previous);
+                if (checked) next.add(id);
+                else next.delete(id);
+                return next;
+              })} />
+          ) : <div>
             {resumeStaff ? (
               <>
                 <h2 className="text-2xl font-semibold tracking-tight text-foreground">Resume staff session</h2>
@@ -196,7 +313,7 @@ export function LockScreen() {
                 <p className="mt-1.5 text-sm text-muted-foreground">Enter your PIN to continue</p>
               </>
             )}
-          </div>
+          </div>}
 
           {/* Error */}
           {backendError ? (
@@ -209,17 +326,26 @@ export function LockScreen() {
           ) : null}
 
           {/* Lockout */}
-          {lockedUntil ? (
-            <div className="flex items-start gap-3 rounded-xl border border-warning/30 bg-warning/10 p-4" role="alert">
+          {lockout.kind === "checking" ? (
+            <p role="status" className="text-sm text-muted-foreground">Checking PIN lockout…</p>
+          ) : lockout.kind === "error" ? (
+            <Alert variant="destructive" title="Could not check PIN lockout">
+              PIN entry stays paused until the app verifies the lockout status.
+              <div className="mt-2">
+                <Button type="button" variant="secondary" onClick={() => void refreshLockout()}>Retry PIN status</Button>
+              </div>
+            </Alert>
+          ) : deadline !== null ? (
+            <div className="flex items-start gap-3 rounded-xl border border-warning/30 bg-warning/10 p-4">
               <Timer className="mt-0.5 h-5 w-5 shrink-0 text-warning" aria-hidden="true" />
               <div>
-                <p className="text-sm font-semibold text-warning">Too many wrong attempts</p>
-                <p className="mt-0.5 text-sm text-warning/80">{timeDisplay}</p>
+                <p role="alert" className="text-sm font-semibold text-warning">Too many wrong attempts</p>
+                <p className="mt-0.5 text-sm text-warning/80">{formatTimeRemaining(Math.max(0, Math.ceil((deadline - clock) / 1000)))}</p>
               </div>
             </div>
           ) : null}
 
-          {!staffAvailable && loginUsers.length > 1 ? (
+          {!approval && !staffAvailable && loginUsers.length > 1 ? (
             <fieldset>
               <legend className="mb-2 text-sm font-medium text-foreground">Account</legend>
               <div className="grid gap-2 sm:grid-cols-2">
@@ -247,13 +373,13 @@ export function LockScreen() {
           {/* PIN input */}
           <div>
             <label className="mb-2 block text-sm font-medium text-foreground" htmlFor="pin">
-              {resumeStaff ? "Shop PIN" : selectedUser && !staffAvailable ? `${selectedUser.name} PIN` : "Owner PIN"}
+              {approval ? "Owner PIN" : resumeStaff ? "Shop PIN" : selectedUser && !staffAvailable ? `${selectedUser.name} PIN` : "Owner PIN"}
             </label>
             <div className="relative">
               <input
                 id="pin"
                 className={pinClass}
-                 aria-label={resumeStaff ? "Shop PIN" : "Six digit PIN"}
+                 aria-label={approval ? "Owner PIN" : resumeStaff ? "Shop PIN" : "Six digit PIN"}
                  aria-invalid={Boolean(errors.pin)}
                  autoFocus
                  autoComplete="off"
@@ -261,7 +387,7 @@ export function LockScreen() {
                 maxLength={6}
                 placeholder="••••••"
                 type="password"
-                disabled={!!lockedUntil || isSubmitting}
+                disabled={!pinReady || isSubmitting}
                 {...register("pin")}
               />
               <KeyRound className="pointer-events-none absolute left-5 top-1/2 h-5 w-5 -translate-y-1/2 text-muted-foreground/60" aria-hidden="true" />
@@ -285,7 +411,7 @@ export function LockScreen() {
                 autoComplete="off"
                 maxLength={6}
                 placeholder="••••••"
-                disabled={!!lockedUntil || isSubmitting}
+                disabled={!pinReady || isSubmitting}
                 value={staffPin}
                 onChange={(event) => setStaffPin(event.target.value)}
               />
@@ -294,7 +420,7 @@ export function LockScreen() {
 
           {/* Attempt counter */}
           <div className="min-h-12 text-sm text-muted-foreground">
-            {failedAttempts > 0 && !lockedUntil ? (
+            {failedAttempts > 0 && pinReady ? (
               <p role="alert" className="rounded-lg bg-muted/50 px-4 py-3">
                 Failed attempts: <span className="font-semibold text-foreground">{failedAttempts}</span>/5
                 {failedAttempts >= 3 && (
@@ -315,7 +441,9 @@ export function LockScreen() {
             loading={isSubmitting}
             disabled={!canSubmit}
           >
-            {lockedUntil ? "Please wait..." : "Unlock"}
+            {deadline !== null ? "Please wait..." : approval
+              ? approval.pending.length === 0 ? "Acknowledge and unlock" : "Approve for PaintKiDukaan"
+              : "Unlock"}
           </Button>
 
           {staffAvailable && (
@@ -335,7 +463,7 @@ export function LockScreen() {
             size="md"
             type="button"
             disabled={isSubmitting}
-            onClick={() => setPhase("restore-recovery")}
+            onClick={enterRecovery}
           >
             Forgot PIN? Use recovery password
           </Button>

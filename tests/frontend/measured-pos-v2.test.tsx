@@ -8,7 +8,8 @@ import ReturnPage from "../../src/pos/sales/ReturnPage";
 import { StockReport } from "../../src/pos/salesReport/StockReport";
 import { cartLineGross } from "../../src/pos/sales/cartMath";
 import { refundQuote } from "../../src/pos/sales/refundable";
-import { buildReceiptData } from "../../src/pos/sales/printReceipt";
+import { buildReceiptData, buildReturnReceiptData } from "../../src/pos/sales/printReceipt";
+import type { SaleReturn } from "../../src/domain/types";
 import type { SaleCartLine, SaleTotals, SaleWireLine, SnapshotSaleItem } from "../../src/pos/sales/rates";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
@@ -139,6 +140,41 @@ it("groups variations with one shared rate and refuses positive stock below one 
   expect(within(dialog).getByRole("button", { name: "9 mm" })).toHaveFocus();
 });
 
+it("shows the measured stock basis and available pieces in the selected cart line", async () => {
+  const fallback = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "get_item_group") return {
+      id: item.group_id, name: "Plywood", retail_rate_milli: item.catalogue_rate_milli,
+      variations: [{ ...item, current_qty: 64, measure: 32 }],
+    };
+    const reply = await fallback(command, args);
+    return command === "cmd_resolve_sale_line_rate" ? { ...reply as object, measure: 32 } : reply;
+  });
+  counter();
+  const dialog = await pickGroup();
+  const variant = within(dialog).getByRole("button", { name: "18 mm" });
+  expect(variant).toHaveAccessibleDescription(/2 pc \(64 sqft\)/);
+  fireEvent.click(variant);
+  const row = await screen.findByRole("row", { name: /frontier · plywood/i });
+  const stock = within(row).getByRole("cell", { name: /64 sqft.*2 pc/ });
+  expect(stock).toHaveTextContent("64 sqft");
+  expect(stock).toHaveTextContent("2 pc");
+  expect(stock).not.toHaveTextContent("64 pc");
+  fireEvent.change(within(row).getByLabelText("Quantity unit for line 1"), { target: { value: "sqft" } });
+  expect(stock).toHaveTextContent(/64 sqft.*2 pc/);
+});
+
+it("returns focus to the product search on Escape without adding a variation", async () => {
+  counter();
+  const dialog = await pickGroup();
+  const active = within(dialog).getByRole("button", { name: "18 mm" });
+  expect(active).toHaveFocus();
+  fireEvent.keyDown(active, { key: "Escape" });
+  expect(dialog).not.toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "Scan or search products" })).toHaveFocus();
+  expect(screen.getByText("Cart is empty")).toBeInTheDocument();
+});
+
 it("scan-and-Enter reads the exact full variation and the next scan adds one sheet in basis entry", async () => {
   counter();
   const search = screen.getByRole("combobox", { name: "Scan or search products" });
@@ -263,7 +299,8 @@ it("submits a return in the chosen basis unit with the cumulative stored refund 
 it("keeps the stored measured receipt amounts and separates refunds, net, and due", () => {
   const sold = {
     display_name: "Plywood", qty: 96, unit_type: "sqft", price: 9999, line_discount: 10,
-    piece_qty: 3, basis_qty: 96, basis_unit_code: "sqft", measure: 32, measure_unit_label: "Square foot / Piece",
+    piece_qty: 3, basis_qty: 96, basis_unit_code: "sqft", basis_unit_label: "Square foot",
+    measure: 32, measure_unit_label: "Square foot / Piece",
     rate_milli_paise: 100_499, rate_basis: "per_piece", gross_paise: 301, net_paise: 271,
   } as SnapshotSaleItem;
   const sale = { items: [sold], subtotal: 291, bill_discount: 20, total: 271, refund_total_paise: 90, net_total_paise: 181, effective_paid: 90 } as SaleTotals;
@@ -274,9 +311,28 @@ it("keeps the stored measured receipt amounts and separates refunds, net, and du
   expect(buildReceiptData({ ...sale, items: [{ ...sold, price: 999_999 }] }, settings)).toEqual(receipt);
 });
 
+it("preserves the entire measured sell label on sale and return receipts", () => {
+  const quantity = {
+    qty: 6, unit_type: "m", piece_qty: 3, basis_qty: 6, basis_unit_code: "m",
+    basis_unit_label: "Metre / stock", measure: 2, measure_unit_label: "Metre / stock / 2 m / bundle",
+  };
+  const sale = { items: [{
+    ...quantity, display_name: "Tape", rate_milli_paise: 100_000, rate_basis: "per_piece", net_paise: 300,
+  }], total: 300 } as SaleTotals;
+  const ret = { lines: [{ ...quantity, item_name: "Tape", refund_paise: 50, refund_line_paise: 300 }],
+    refund_total: 300, payment_modes: [] } as SaleReturn;
+  const settings = { shopName: "Shop", receiptPrinter: null, receiptPaperSize: null, receiptHeader: null, receiptFooter: null, receiptTerms: null };
+  expect(buildReceiptData(sale, settings).items[0]).toMatchObject({
+    qty: "3", unit: "2 m / bundle (6 m)", unit_price: "Rs.1.00/2 m / bundle", line_total: "Rs.3.00",
+  });
+  expect(buildReturnReceiptData(ret, settings).items[0]).toMatchObject({
+    qty: "3", unit: "2 m / bundle (6 m)", line_total: "Rs.3.00",
+  });
+});
+
 it("drills into the stock group and shows unknown retail value, not zero", async () => {
   view(<StockReport />);
-  fireEvent.click(await screen.findByRole("button", { name: "View variations for Plywood" }));
+  fireEvent.click(await screen.findByRole("button", { name: "View variations for Plywood (sqft)" }));
   const dialog = screen.getByRole("dialog", { name: "Plywood" });
   expect(within(dialog).getByRole("link", { name: /18 mm.*unknown price/i })).toHaveTextContent("320 sqft");
 });

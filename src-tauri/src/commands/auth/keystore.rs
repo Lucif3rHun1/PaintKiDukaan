@@ -222,7 +222,7 @@ pub(crate) fn ensure_canonical_keystore(db_path: &Path) -> Result<PathBuf, AppEr
     #[cfg(test)]
     failpoint(FailStage::BeforePublish)?;
 
-    publish_no_clobber(&canonical, &encrypted)?;
+    publish_no_clobber(&canonical, &encrypted, || Ok(()))?;
     Ok(canonical)
 }
 
@@ -231,7 +231,11 @@ pub(crate) fn ensure_canonical_keystore(db_path: &Path) -> Result<PathBuf, AppEr
 /// so the temp file is committed with no-clobber semantics and a concurrent
 /// winner (or any other pre-existing file) is preserved with a fail-closed
 /// Conflict. The migrated original is never touched here.
-fn publish_no_clobber(canonical: &Path, bytes: &[u8]) -> Result<(), AppError> {
+fn publish_no_clobber(
+    canonical: &Path,
+    bytes: &[u8],
+    before_publish: impl FnOnce() -> Result<(), AppError>,
+) -> Result<(), AppError> {
     use std::io::Write as _;
     if canonical.exists() {
         return Err(AppError::Conflict(
@@ -255,6 +259,7 @@ fn publish_no_clobber(canonical: &Path, bytes: &[u8]) -> Result<(), AppError> {
     tmp.as_file().sync_all()?;
     #[cfg(test)]
     failpoint(FailStage::AfterTempWrite)?;
+    before_publish()?;
     match tmp.persist_noclobber(canonical) {
         Ok(_) => {}
         Err(e) => {
@@ -278,9 +283,10 @@ fn publish_no_clobber(canonical: &Path, bytes: &[u8]) -> Result<(), AppError> {
 }
 
 /// Atomically replace a KNOWN canonical file: the on-disk bytes must still
-/// hash to `expected_hash` (captured from the exact bytes opened). Any drift —
-/// concurrent writer, external edit — fails closed with Conflict and preserves
-/// whatever is on disk. Uses same-dir temp + fsync + rename-over + dir fsync
+/// hash to `expected_hash` (captured from the exact bytes opened). Serialize
+/// compare and publish among this process's keystore writers. An external
+/// writer can still race after the comparison. Uses same-dir temp + fsync +
+/// rename-over + dir fsync
 /// (Unix); the old file stays complete until the rename commits. Controller
 /// power-loss atomicity cannot be guaranteed. Windows: `persist` rename-over
 /// semantics are platform-dependent and UNVERIFIED here — a replace failure
@@ -289,19 +295,9 @@ fn publish_replace_known(
     canonical: &Path,
     expected_hash: &[u8],
     bytes: &[u8],
+    before_publish: impl FnOnce() -> Result<(), AppError>,
 ) -> Result<(), AppError> {
     use std::io::Write as _;
-    let current = read_bounded(canonical, SEALED_MAX).map_err(|_| {
-        AppError::Conflict(
-            "keystore changed under this connection; nothing was changed — recover manually".into(),
-        )
-    })?;
-    if sha2::Sha256::digest(&current).to_vec() != expected_hash {
-        return Err(AppError::Conflict(
-            "keystore changed under this connection; nothing was changed — recover manually".into(),
-        ));
-    }
-    drop(current);
     let parent = canonical
         .parent()
         .ok_or_else(|| AppError::Internal("keystore path has no parent".into()))?;
@@ -317,6 +313,21 @@ fn publish_replace_known(
     tmp.write_all(bytes)?;
     tmp.flush()?;
     tmp.as_file().sync_all()?;
+
+    static PUBLISH: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+    let _publish = PUBLISH.lock();
+    let conflict = || {
+        AppError::Conflict(
+            "keystore changed under this connection; nothing was changed — recover manually".into(),
+        )
+    };
+    let current = read_bounded(canonical, SEALED_MAX).map_err(|_| conflict())?;
+    if sha2::Sha256::digest(&current).to_vec() != expected_hash {
+        return Err(conflict());
+    }
+    drop(current);
+
+    before_publish()?;
     match tmp.persist(canonical) {
         Ok(_) => {}
         Err(e) => {
@@ -494,7 +505,7 @@ fn quick_check(conn: &Connection) -> Result<(), AppError> {
 /// Absent-at-open targets publish no-clobber; known targets replace only
 /// when the on-disk bytes still match the hash captured at open time.
 ///
-/// On [`Drop`]: best-effort seal, never panics, never logs secrets.
+/// Dropping a staging connection discards it. Only `close` publishes.
 pub(crate) struct KeystoreConn {
     conn: Option<Connection>,
     original_path: PathBuf,
@@ -503,20 +514,19 @@ pub(crate) struct KeystoreConn {
     /// absent at open). Gates the close-time publish: no second-read races.
     expected_hash: Option<Vec<u8>>,
     /// Write-back permission. A connection opened on the read-only fallback
-    /// must NEVER seal back into it: `seal` is a no-op and `Drop` only closes
-    /// the in-memory connection.
+    /// must NEVER seal back into it: `seal` is a no-op.
     writable: bool,
 }
 
 impl KeystoreConn {
     /// Close the connection and re-encrypt the keystore to the original path.
-    /// Callers on write paths MUST call this instead of relying on Drop so
-    /// that encryption errors are propagated.
+    /// Callers on write paths must call this to publish.
     pub fn close(mut self) -> Result<(), AppError> {
-        self.seal_live()?;
-        // `seal_live` took the connection; suppress the Drop re-seal.
-        std::mem::forget(self);
-        Ok(())
+        self.seal_live(|| Ok(()))
+    }
+
+    pub(crate) fn discard(self) {
+        drop(self);
     }
 
     /// Serialize while the connection is alive, then close, encrypt, and
@@ -524,7 +534,10 @@ impl KeystoreConn {
     /// copied out and dropped BEFORE `conn.close()` (use-after-close
     /// otherwise). SQLite frees its buffer on close WITHOUT zeroizing —
     /// documented RAM residue (see module docs).
-    fn seal_live(&mut self) -> Result<(), AppError> {
+    fn seal_live(
+        &mut self,
+        before_publish: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
         let Some(conn) = self.conn.as_mut() else {
             return Ok(());
         };
@@ -549,16 +562,22 @@ impl KeystoreConn {
         }
         let encrypted = dpapi_keystore::encrypt_keystore(&plain, &self.db_id)?;
         drop(plain);
-        self.publish(&encrypted)
+        self.publish(&encrypted, before_publish)
     }
 
-    fn publish(&self, encrypted: &[u8]) -> Result<(), AppError> {
+    fn publish(
+        &self,
+        encrypted: &[u8],
+        before_publish: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
         match &self.expected_hash {
             None => {
                 // Opened absent: only publish when still absent (no-clobber).
-                publish_no_clobber(&self.original_path, encrypted)
+                publish_no_clobber(&self.original_path, encrypted, before_publish)
             }
-            Some(hash) => publish_replace_known(&self.original_path, hash, encrypted),
+            Some(hash) => {
+                publish_replace_known(&self.original_path, hash, encrypted, before_publish)
+            }
         }
     }
 }
@@ -574,26 +593,11 @@ impl std::ops::Deref for KeystoreConn {
     }
 }
 
-impl Drop for KeystoreConn {
-    fn drop(&mut self) {
-        if self.seal_live().is_err() {
-            // Best-effort only; write paths use close() to propagate.
-            // No secret/metadata logging: stable string, no paths.
-            log::error!("keystore re-encryption failed on drop");
-        }
-        // Close the in-memory connection if seal was skipped (read-only) or
-        // failed partway: release SQLite resources without panicking.
-        if let Some(conn) = self.conn.take() {
-            let _ = conn.close();
-        }
-    }
-}
-
 /// Open (or create) the keystore and ensure the keywrap table exists.
 ///
 /// Reads the encrypted keystore blob (bounded), decrypts it into a zeroized
 /// heap buffer, validates the inner SQLite magic + caps, and deserializes it
-/// into an in-memory SQLite connection. On close/drop the image is
+/// into an in-memory SQLite connection. On explicit close the image is
 /// re-serialized, re-encrypted and atomically published — no plaintext file at
 /// any step.
 ///
@@ -618,7 +622,9 @@ pub(crate) fn open_keystore_read_only(path: &Path) -> Result<KeystoreConn, AppEr
 }
 
 fn open_keystore_inner(path: &Path, writable: bool) -> Result<KeystoreConn, AppError> {
-    sweep_stale_keystore_temps();
+    if writable {
+        sweep_stale_keystore_temps();
+    }
     let db_id = path.to_string_lossy().to_string();
 
     if !path.exists() {
@@ -674,8 +680,9 @@ fn open_keystore_inner(path: &Path, writable: bool) -> Result<KeystoreConn, AppE
 /// migrated fallback. Writes must use [`open_keystore_for_db_write`].
 pub(crate) fn open_keystore_for_db_read(db_path: &Path) -> Result<KeystoreConn, AppError> {
     match resolve_keystore_path(db_path)? {
-        KeystoreResolution::Canonical(p) => open_keystore(&p),
-        KeystoreResolution::FallbackReadOnly(p) => open_keystore_read_only(&p),
+        KeystoreResolution::Canonical(p) | KeystoreResolution::FallbackReadOnly(p) => {
+            open_keystore_read_only(&p)
+        }
     }
 }
 
@@ -683,8 +690,80 @@ pub(crate) fn open_keystore_for_db_read(db_path: &Path) -> Result<KeystoreConn, 
 /// migrated-only install is copied over first (original preserved), so reads
 /// and writes can never fork into two keystores.
 pub(crate) fn open_keystore_for_db_write(db_path: &Path) -> Result<KeystoreConn, AppError> {
-    let canonical = ensure_canonical_keystore(db_path)?;
+    let canonical = match resolve_keystore_path(db_path)? {
+        KeystoreResolution::Canonical(path) => path,
+        KeystoreResolution::FallbackReadOnly(_) => ensure_canonical_keystore(db_path)?,
+    };
     open_keystore(&canonical)
+}
+
+/// Open the authority for an existing installation. A missing sidecar is
+/// not a valid empty USB policy.
+pub(crate) fn open_usb_store(db_path: &Path) -> Result<KeystoreConn, AppError> {
+    let resolved = resolve_keystore_path(db_path)?;
+    let conn = match resolved {
+        KeystoreResolution::Canonical(path) | KeystoreResolution::FallbackReadOnly(path) => {
+            open_keystore_read_only(&path)?
+        }
+    };
+    if conn.expected_hash.is_none() {
+        return Err(AppError::NoKeywrap);
+    }
+    keywrap::read_by_role(&conn, keywrap::PinRole::Real)?;
+    Ok(conn)
+}
+
+pub(crate) fn verify_usb_store_current(
+    db_path: &Path,
+    conn: &KeystoreConn,
+) -> Result<(), AppError> {
+    let KeystoreResolution::Canonical(path) = resolve_keystore_path(db_path)? else {
+        return Err(AppError::UsbUnavailable);
+    };
+    let current = sha2::Sha256::digest(read_bounded(&path, SEALED_MAX)?);
+    if conn.original_path == path && conn.expected_hash.as_deref() == Some(&current[..]) {
+        Ok(())
+    } else {
+        Err(AppError::UsbSnapshotStale)
+    }
+}
+
+/// Seal the exact opened image after the caller authorizes against it.
+/// A migrated-only installation publishes a no-clobber canonical copy and
+/// retains the original envelope.
+pub(crate) fn commit_usb_store(
+    db_path: &Path,
+    mut conn: KeystoreConn,
+    entries: Vec<keywrap::UsbEnrollment>,
+    before_seal: impl Fn() -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let conflict = || AppError::Conflict("USB trust store changed".into());
+    let current = resolve_keystore_path(db_path)?;
+    match current {
+        KeystoreResolution::Canonical(path) if path == conn.original_path => {}
+        KeystoreResolution::FallbackReadOnly(path) if path == conn.original_path => {
+            let hash = conn.expected_hash.take().ok_or_else(conflict)?;
+            if sha2::Sha256::digest(read_bounded(&path, SEALED_MAX)?).to_vec() != hash {
+                return Err(conflict());
+            }
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS _provenance (
+                   id INTEGER PRIMARY KEY CHECK (id = 1), migrated_sha256 BLOB NOT NULL
+                 );",
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO _provenance (id, migrated_sha256) VALUES (1, ?1)",
+                [hash],
+            )?;
+            conn.original_path = keystore_path(db_path);
+            conn.db_id = conn.original_path.to_string_lossy().into_owned();
+        }
+        _ => return Err(conflict()),
+    }
+    keywrap::write_usb_trust(&conn, entries)?;
+    before_seal()?;
+    conn.writable = true;
+    conn.seal_live(before_seal)
 }
 
 /// Read the singleton keywrap row from the keystore.
@@ -767,6 +846,83 @@ pub fn decrypt_keystore_blob(dek: &[u8; 32], ciphertext: &[u8]) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_trust_is_optional_bounded_and_only_committed_explicitly() {
+        use keywrap::{read_usb_trust, write_usb_trust, UsbEnrollment, UsbTrustScope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let ks = keystore_path(&db);
+        let conn = open_keystore_for_db_write(&db).unwrap();
+        keywrap::upsert(&conn, &dummy_row()).unwrap();
+        conn.close().unwrap();
+        assert!(read_usb_trust(&open_keystore_for_db_read(&db).unwrap())
+            .unwrap()
+            .is_empty());
+
+        let original = std::fs::read(&ks).unwrap();
+        let conn = open_keystore_for_db_write(&db).unwrap();
+        let entry = UsbEnrollment {
+            enrollment_id: uuid::Uuid::new_v4(),
+            scope: UsbTrustScope::Device,
+            fingerprint: "a".repeat(64),
+        };
+        assert!(write_usb_trust(&conn, vec![entry.clone(), entry.clone()]).is_err());
+        assert!(write_usb_trust(&conn, vec![entry.clone(); 257]).is_err());
+        write_usb_trust(&conn, vec![entry.clone()]).unwrap();
+        drop(conn);
+        assert_eq!(std::fs::read(&ks).unwrap(), original);
+        let publish_checks = std::cell::Cell::new(0);
+        let err = commit_usb_store(
+            &db,
+            open_usb_store(&db).unwrap(),
+            vec![entry.clone()],
+            || {
+                publish_checks.set(publish_checks.get() + 1);
+                if publish_checks.get() == 1 {
+                    Ok(())
+                } else {
+                    Err(AppError::UsbSnapshotStale)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::UsbSnapshotStale));
+        assert_eq!(publish_checks.get(), 2);
+        assert_eq!(std::fs::read(&ks).unwrap(), original);
+        let conn = open_keystore_for_db_write(&db).unwrap();
+        write_usb_trust(&conn, vec![entry.clone()]).unwrap();
+        conn.close().unwrap();
+        let conn = open_keystore_for_db_read(&db).unwrap();
+        assert_eq!(read_usb_trust(&conn).unwrap(), vec![entry]);
+    }
+
+    #[test]
+    fn malformed_usb_trust_is_not_empty_and_not_reset_by_a_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let ks = keystore_path(&db);
+        for invalid in [
+            "{}".into(),
+            r#"{"version":2,"enrollments":[]}"#.into(),
+            r#"{"version":1,"enrollments":[],"typo":0}"#.into(),
+            " ".repeat(65537),
+        ] {
+            let conn = open_keystore_for_db_write(&db).unwrap();
+            keywrap::upsert(&conn, &dummy_row()).unwrap();
+            conn.pragma_update(None, "ignore_check_constraints", true)
+                .unwrap();
+            conn.execute("INSERT OR REPLACE INTO usb_trust VALUES (1, ?1)", [invalid])
+                .unwrap();
+            conn.close().unwrap();
+            let before = std::fs::read(&ks).unwrap();
+            assert!(open_keystore_for_db_read(&db)
+                .and_then(|conn| keywrap::read_usb_trust(&conn))
+                .is_err());
+            assert_eq!(std::fs::read(&ks).unwrap(), before);
+        }
+    }
 
     fn test_db(dir: &std::path::Path, name: &str) -> PathBuf {
         dir.join(name)
@@ -1089,7 +1245,8 @@ mod tests {
         let canonical = keystore_path(&db);
         std::fs::write(&canonical, b"winner-bytes").unwrap();
 
-        let err = publish_no_clobber(&canonical, b"loser-bytes").expect_err("must refuse");
+        let err =
+            publish_no_clobber(&canonical, b"loser-bytes", || Ok(())).expect_err("must refuse");
         assert!(
             matches!(err, AppError::Conflict(_)),
             "expected Conflict, got {err:?}"
@@ -1377,6 +1534,44 @@ mod tests {
             "expected Conflict, got {err:?}"
         );
         assert_eq!(std::fs::read(&ks).unwrap(), winner);
+    }
+
+    #[test]
+    fn simultaneous_keystore_closes_cannot_both_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let ks = keystore_path(&test_db(dir.path(), "shop.db"));
+        let init = open_keystore(&ks).unwrap();
+        keywrap::upsert(&init, &dummy_row()).unwrap();
+        init.close().unwrap();
+
+        let a = open_keystore(&ks).unwrap();
+        let b = open_keystore(&ks).unwrap();
+        let mut row = dummy_row();
+        row.pin_salt = vec![32; 32];
+        keywrap::upsert(&a, &row).unwrap();
+        row.pin_salt = vec![64; 32];
+        keywrap::upsert(&b, &row).unwrap();
+
+        let barrier = std::sync::Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let barrier = &barrier;
+            let first = scope.spawn(move || {
+                barrier.wait();
+                a.close()
+            });
+            let second = scope.spawn(move || {
+                barrier.wait();
+                b.close()
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let winner = match (first, second) {
+            (Ok(()), Err(AppError::Conflict(_))) => 32,
+            (Err(AppError::Conflict(_)), Ok(())) => 64,
+            result => panic!("expected one winner and one stale conflict, got {result:?}"),
+        };
+        let current = keywrap::read(&open_keystore_read_only(&ks).unwrap()).unwrap();
+        assert_eq!(current.pin_salt, vec![winner; 32]);
     }
 
     /// General atomic replace: mutate + close publishes bytes that reopen

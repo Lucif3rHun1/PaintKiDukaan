@@ -164,6 +164,9 @@ fn resize_startup_window(main: &tauri::WebviewWindow) -> tauri::Result<()> {
 }
 
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    security::uninstall_data::run_if_requested();
+
     // audit(F1): `--pkb-start-minimized` — autostart path on Windows. The
     // process starts, lands in the tray, never shows the window. Frontend
     // remains in its previous phase (typically Locked); the user clicks the
@@ -199,41 +202,6 @@ pub fn run() {
         }
     }
 
-    // ── Session log setup ────────────────────────────────────────────
-    // Compute the app data directory using `dirs` (available before Tauri builder).
-    // On macOS: ~/Library/Application Support/in.paintkiduakan.master/
-    // On Linux: ~/.local/share/in.paintkiduakan.master/
-    // On Windows: %APPDATA%/in.paintkiduakan.master/
-    let mut log_dir = match dirs::data_local_dir() {
-        Some(base) => base.join(crate::obs!("in.paintkiduakan.master")),
-        None => std::env::temp_dir().join(crate::obs!("in.paintkiduakan.master")),
-    };
-    if std::fs::create_dir_all(&log_dir).is_err() {
-        log_dir = std::env::temp_dir().join(crate::obs!("in.paintkiduakan.master"));
-        let _ = std::fs::create_dir_all(&log_dir);
-    }
-
-    // Run migration before opening the log so the new name is used from first write.
-    if let Some(app_data) = dirs::data_local_dir()
-        .map(|d| d.join(crate::obs!("in.paintkiduakan.master")))
-    {
-        security::app_paths::migrate_legacy_names(&app_data, &log_dir);
-    }
-
-    let log_name = security::app_paths::log_name().to_string();
-    let log_file = log_dir.join(&log_name);
-
-    // The legacy plaintext log (and its rotations) is replaced by the
-    // encrypted log below. Scrub what is already on disk so no plaintext
-    // survives the upgrade.
-    let _ = security::anti_forensic::secure_delete(&log_file);
-    for i in 1..=3 {
-        let _ = security::anti_forensic::secure_delete(&log_dir.join(format!("{log_name}.{i}")));
-    }
-
-    // The app log is encrypted at rest; its key is wrapped with DPAPI.
-    security::enc_log::install(&log_dir);
-
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             // Ponytail: NSIS installer forwards --graceful-quit to a running instance.
@@ -261,7 +229,10 @@ pub fn run() {
                 .pubkey(env!("TAURI_UPDATER_PUBKEY"))
                 .build(),
         )
-        .manage(commands::auth::AppState::default())
+        .manage(commands::auth::AppState {
+            usb_gate: Some(std::sync::Arc::new(security::usb_gate::UsbGate::new())),
+            ..commands::auth::AppState::default()
+        })
         .setup(move |app| {
             // NSIS hooks launch us with --graceful-quit. If a primary instance was running,
             // single_instance already forwarded argv to it and exited this process during
@@ -269,6 +240,22 @@ pub fn run() {
             if std::env::args().any(|a| a == "--graceful-quit") {
                 std::process::exit(0);
             }
+
+            // Only the primary instance may migrate or open persisted logs.
+            let mut log_dir = security::app_paths::app_data_dir();
+            if std::fs::create_dir_all(&log_dir).is_err() {
+                log_dir = std::env::temp_dir().join(crate::obs!("in.paintkiduakan.master"));
+                let _ = std::fs::create_dir_all(&log_dir);
+            }
+            if let Some(app_data) =
+                dirs::data_local_dir().map(|d| d.join(crate::obs!("in.paintkiduakan.master")))
+            {
+                // Run migration before opening the log so the new name is used from first write.
+                security::app_paths::migrate_legacy_names(&app_data, &log_dir);
+            }
+            // The app log is encrypted at rest; its key is wrapped with DPAPI.
+            security::enc_log::install(&log_dir);
+
             log::info!("=== PKB session started ===");
             if let Ok(app_data) = app.path().app_data_dir() {
                 let db_n = security::app_paths::db_name();
@@ -335,8 +322,38 @@ pub fn run() {
                 log::warn!("Prevent-sleep failed (non-fatal): {}", e);
             }
 
-            // The Windows session locking must lock the app with it.
-            hardening::session_lock::spawn(app.handle().clone());
+            #[cfg(target_os = "windows")]
+            {
+                use security::usb_watch::{self, UsbWatchEvent};
+                let handle = app.handle().clone();
+                let gate = handle
+                    .state::<commands::auth::AppState>()
+                    .usb_gate.clone().ok_or(AppError::UsbUnavailable)?;
+                // Reconcile and load durable trust before the first scan.
+                // Otherwise a remembered device at boot looks like an incident.
+                if commands::auth::app_bootstrap(handle.clone(), handle.state()).is_err() {
+                    log::warn!("USB gate: startup trust unavailable");
+                }
+                let observer_handle = handle.clone();
+                if let Some(monitor) = usb_watch::spawn(gate.clone(), move |event| {
+                    if matches!(event, UsbWatchEvent::Lock(_)) {
+                        let state = observer_handle.state::<commands::auth::AppState>();
+                        match commands::auth::lock_for_usb(&state) {
+                            Ok(Some(notice)) => {
+                                let _ = observer_handle.emit("app://session-locked", notice);
+                            }
+                            Ok(None) => {}
+                            Err(_) => log::warn!("USB gate: session teardown failed"),
+                        }
+                    }
+                    let _ = observer_handle.emit("app://usb-gate-changed", ());
+                }) {
+                    hardening::session_lock::spawn(monitor.session_events());
+                    app.manage(std::sync::Mutex::new(Some(monitor)));
+                } else {
+                    gate.fail_monitor(security::usb_gate::UsbGateFault::Monitor);
+                }
+            }
 
             let handle = app.handle();
             let app_state = handle.state::<commands::auth::AppState>();
@@ -382,10 +399,6 @@ pub fn run() {
                                     }
                                 }
 
-                                match security::usb_watch::register_usb_watch(_hwnd_isize as usize) {
-                                    Ok(_) => log::info!("security: USB watch started"),
-                                    Err(e) => log::warn!("security: USB watch failed: {e}"),
-                                }
                             }
                         }
                     }
@@ -451,7 +464,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(security::ipc_auth::gate_invokes(tauri::generate_handler![
             log_frontend,
             // Auth & security (Slice A)
             commands::auth::app_bootstrap,
@@ -460,6 +473,10 @@ pub fn run() {
             commands::auth::change_pin,
             commands::auth::touch_activity,
             commands::auth::current_session,
+            commands::auth::get_lockout_status,
+            commands::auth::cmd_usb_gate_status,
+            commands::auth::cmd_usb_trust_list,
+            commands::auth::cmd_usb_trust_revoke,
             commands::auth::create_user,
             commands::auth::list_users,
             commands::auth::delete_user,
@@ -713,7 +730,7 @@ pub fn run() {
             commands::updater::cmd_request_data_wipe,
             // Session logs (Slice D)
             session::cmd_read_session_logs,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| {
             eprintln!("error while building PaintKiDukaan: {e}");
@@ -721,6 +738,14 @@ pub fn run() {
         });
 
     app.run(|_app_handle, _event| {
+        #[cfg(target_os = "windows")]
+        if matches!(_event, tauri::RunEvent::Exit) {
+            if let Some(monitor) = _app_handle.try_state::<
+                std::sync::Mutex<Option<security::usb_watch::UsbMonitor>>,
+            >() {
+                let _ = monitor.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
         // audit(F5): CloseRequested is now handled by the window-specific
         // handler registered in `setup` (main.on_window_event). It emits
         // `app://graceful-quit-requested` so the frontend can persist dirty
@@ -804,6 +829,7 @@ pub fn graceful_shutdown<R: tauri::Runtime>(_app_handle: &tauri::AppHandle<R>) -
     cancel_pending_quit();
     scan::request_shutdown();
     std::thread::sleep(std::time::Duration::from_millis(300));
+    log::logger().flush();
     std::process::exit(0);
 }
 

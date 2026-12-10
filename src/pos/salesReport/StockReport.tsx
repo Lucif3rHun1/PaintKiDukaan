@@ -86,6 +86,7 @@ export function StockReport() {
         <DownloadMenu
           className="ml-auto"
           headers={["Name", "SKU", "Location", "Qty", "Unit", "Reorder Level", "Status"]}
+          numericCsvColumns={["Qty", "Reorder Level"]}
           rows={rows.map((r) => [r.name, r.sku_code, r.location_name, r.qty, r.unit, r.reorder_level, statusText(r)])}
           filename={`inventory-report-${todayLocalYyyymmdd()}`}
           title="Inventory Report"

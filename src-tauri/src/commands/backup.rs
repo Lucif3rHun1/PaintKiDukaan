@@ -6,12 +6,12 @@
 
 use std::path::PathBuf;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use base64::Engine as _;
 use chrono::Utc;
 use tauri::State;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::backup::{
     list_backup_targets, scheduler, BackupError, BackupMetadata, BackupTarget, TestRestoreResult,
@@ -24,13 +24,11 @@ use crate::backup_v2::{
     BackupOpPermit, CodecError, Counts, Dek, Pkb2Meta, RecoveryWrap, APP_ID, KDF_M_KIB, KDF_P,
     KDF_T, MAX_DB_LEN,
 };
-use crate::commands::auth::{
-    verify_owner_pin as auth_verify_owner_pin, AppState,
-};
+use crate::commands::auth::{real_owner_id, verify_owner_keywrap, AppState, Continuity};
 use crate::crypto::kdf::{self, KdfParams};
 use crate::crypto::wrap::wrap_dek;
 use crate::db::keywrap::{self, KeywrapRow, PinRole};
-use crate::db::SCHEMA_ID_CURRENT;
+use crate::db::{FileIdentity, SCHEMA_ID_CURRENT};
 use crate::security::ipc_auth;
 
 const PKB1_MAGIC: &[u8; 4] = b"PKB1";
@@ -155,24 +153,6 @@ pub fn read_backup_settings(state: &AppState) -> BackupSettings {
     cfg
 }
 
-/// Persist a successful backup timestamp to both the in-memory cache and the
-/// `settings` row that the day-close backup gate reads.
-pub fn record_backup(state: &AppState, created_at_unix_ms: i64) {
-    if let Ok(mut g) = state.last_backup_unix_ms.lock() {
-        *g = Some(created_at_unix_ms);
-    }
-    if let Ok(guard) = state.db.lock() {
-        if let Some(db) = guard.as_ref() {
-            let _ = db.with_conn(|c| {
-                c.execute(
-                    "UPDATE settings SET last_backup_unix_ms = ?1 WHERE id = 1",
-                    [created_at_unix_ms],
-                )
-            });
-        }
-    }
-}
-
 impl From<BackupError> for String {
     fn from(e: BackupError) -> Self {
         format!("backup failed: {e}")
@@ -202,45 +182,59 @@ pub(crate) struct OwnerWitness {
 /// Authorize `backup_now` and bind the live owner session. Runs BEFORE any
 /// file access, snapshot cost or KDF. The staff role is known (owner-only
 /// ACL), so any non-owner session refuses here.
-fn authorize_owner_session(state: &AppState) -> Result<OwnerWitness, String> {
-    ipc_auth::authorize_err("backup_now", state)
-        .map_err(|e| format!("backup failed: {e}"))?;
+fn authorize_owner_session(
+    state: &AppState,
+    command: &str,
+    what: &str,
+) -> Result<OwnerWitness, String> {
+    ipc_auth::authorize_err(command, state)
+        .map_err(|e| format!("{what} failed: {e}"))?;
     let session = state
         .session
         .lock()
-        .map_err(|e| format!("lock poisoned: {e}"))?;
+        .map_err(|_| format!("{what} failed: owner verification failed"))?;
     match session.as_ref() {
         Some(u) if u.is_active && u.role == "owner" => Ok(OwnerWitness {
             user_id: u.id,
         }),
-        _ => Err("backup failed: owner session required".into()),
+        _ => Err(format!("{what} failed: owner session required")),
     }
 }
 
 /// Re-check the session still belongs to the same owner after any expensive
 /// step (epoch recheck): a lock, logout or role change in between refuses the
 /// write instead of sealing under a stale witness.
-fn recheck_witness(state: &AppState, witness: &OwnerWitness) -> Result<(), String> {
-    let session = state
-        .session
-        .lock()
-        .map_err(|e| format!("lock poisoned: {e}"))?;
-    match session.as_ref() {
-        Some(u) if u.is_active && u.role == "owner" && u.id == witness.user_id => Ok(()),
-        _ => Err("backup failed: owner session changed".into()),
+fn recheck_witness(
+    state: &AppState,
+    continuity: &Continuity,
+    generation: u64,
+    witness: &OwnerWitness,
+    what: &str,
+) -> Result<(), String> {
+    state.usb_admission().map_err(|e| format!("{what} failed: {e}"))?;
+    if state.session_generation() != generation {
+        return Err(format!("{what} failed: owner session changed"));
+    }
+    match real_owner_id(state, continuity, generation) {
+        Ok(id) if id == witness.user_id => Ok(()),
+        Ok(_) => Err(format!("{what} failed: owner session changed")),
+        Err(_) => Err(format!("{what} failed: owner verification failed")),
     }
 }
 
 /// Owner-credential failures map to stable strings: no raw SQL, no keystore
 /// internals, no lockout timestamps cross the IPC boundary.
-fn owner_err(e: crate::AppError) -> String {
-    match e {
-        crate::AppError::WrongPin => "backup failed: incorrect owner PIN".into(),
-        crate::AppError::LockedOut { .. } => {
-            "backup failed: too many wrong PINs — locked out, try again later".into()
-        }
-        crate::AppError::InvalidPinFormat => "backup failed: invalid owner PIN format".into(),
-        _ => "backup failed: owner verification failed".into(),
+fn owner_err(what: &str, e: crate::AppError) -> String {
+    let reason = match e {
+        crate::AppError::WrongPin => "incorrect owner PIN",
+        crate::AppError::LockedOut { .. } => "too many wrong PINs — locked out, try again later",
+        crate::AppError::InvalidPinFormat => "invalid owner PIN format",
+        _ => "owner verification failed",
+    };
+    if what.is_empty() {
+        reason.into()
+    } else {
+        format!("{what} failed: {reason}")
     }
 }
 
@@ -382,6 +376,7 @@ struct BackupPlan {
     dek: Zeroizing<[u8; 32]>,
     meta: Pkb2Meta,
     dest_dir: PathBuf,
+    file: FileIdentity,
 }
 
 /// Snapshot state under short locks, then release BEFORE any untrusted-cost
@@ -389,7 +384,6 @@ struct BackupPlan {
 /// legacy name), DEK copy from the unlocked `Db`, META from the live rows.
 /// No `state.db` guard is held on return.
 fn plan_backup(state: &AppState, witness: &OwnerWitness) -> Result<BackupPlan, String> {
-    recheck_witness(state, witness)?;
     let db_path = state
         .db_path
         .lock()
@@ -400,7 +394,7 @@ fn plan_backup(state: &AppState, witness: &OwnerWitness) -> Result<BackupPlan, S
         return Err("backup failed: no live database to back up".into());
     }
     // Short scoped reads: DEK copy + shop/owner identity. Guards drop here.
-    let (dek, shop_name, owner_label) = {
+    let (dek, shop_name, owner_label, file) = {
         let guard = state
             .db
             .lock()
@@ -409,6 +403,9 @@ fn plan_backup(state: &AppState, witness: &OwnerWitness) -> Result<BackupPlan, S
             .as_ref()
             .ok_or_else(|| "backup failed: database not unlocked".to_string())?;
         let dek: Zeroizing<[u8; 32]> = Zeroizing::new(*db.dek());
+        let file = db
+            .file_identity()
+            .ok_or("backup failed: database identity unavailable")?;
         let (shop_name, owners): (String, Vec<(i64, String)>) = db
             .with_conn(|c| -> Result<(String, Vec<(i64, String)>), rusqlite::Error> {
                 let shop: String =
@@ -424,14 +421,14 @@ fn plan_backup(state: &AppState, witness: &OwnerWitness) -> Result<BackupPlan, S
             .map_err(|_| "backup failed: database unreadable")?;
         // Exactly one active owner must own the archive: ambiguous or missing
         // owner identity refuses instead of binding META to the wrong name.
-        if owners.len() != 1 {
+        if owners.len() != 1 || owners[0].0 != witness.user_id {
             return Err("backup failed: owner identity ambiguous".into());
         }
         let (_, owner_name) = &owners[0];
         if owner_name.trim().is_empty() {
             return Err("backup failed: owner identity ambiguous".into());
         }
-        (dek, shop_name, owner_name.clone())
+        (dek, shop_name, owner_name.clone(), file)
     };
     // Keystore row: separate file, no db-mutex interplay. The ORIGINAL
     // recovery wrap travels in META (fresh-portable), never caller DEK material.
@@ -463,6 +460,7 @@ fn plan_backup(state: &AppState, witness: &OwnerWitness) -> Result<BackupPlan, S
         dek,
         meta,
         dest_dir,
+        file,
     })
 }
 
@@ -471,8 +469,8 @@ fn plan_backup(state: &AppState, witness: &OwnerWitness) -> Result<BackupPlan, S
 /// for the whole operation. Stable strings only — no paths, SQL or KDF text.
 fn run_backup_blocking(
     plan: BackupPlan,
-    phrase: Zeroizing<String>,
-    _permit: BackupOpPermit,
+    phrase: &str,
+    permit: &BackupOpPermit,
 ) -> Result<BackupMetadata, String> {
     let result = (|| -> Result<BackupMetadata, String> {
         std::fs::create_dir_all(&plan.dest_dir).map_err(|_| "backup failed: target unwritable")?;
@@ -579,7 +577,7 @@ fn run_backup_blocking(
                 let _ = dst.set_permissions(std::fs::Permissions::from_mode(0o600));
             }
             let dek = Dek::new(*plan.dek);
-            let r = seal_archive(&_permit, src, staged_len, &dek, &plan.meta, &phrase, dst)
+            let r = seal_archive(permit, src, staged_len, &dek, &plan.meta, phrase, dst)
                 .map_err(codec_err)?;
             // The seal handle is closed by now, so this reopen cannot hit a
             // sharing violation. It needs write access: on Windows
@@ -658,41 +656,92 @@ pub(crate) async fn create_using_authorized_owner(
     state: &AppState,
     phrase: Zeroizing<String>,
     witness: OwnerWitness,
+    generation: u64,
 ) -> Result<BackupMetadata, String> {
     check_backup_phrase(&phrase)?;
     // Acquire BEFORE verify-adjacent cost and all untrusted-cost work: one
     // conflict error, no queue. Held across reauth/verify/commit.
     let permit = acquire_operation().map_err(codec_err)?;
-    let plan = plan_backup(state, &witness)?;
-    // pass owned values into blocking; no state guard crosses the await.
-    let meta = tokio::task::spawn_blocking(move || run_backup_blocking(plan, phrase, permit))
-        .await
-        .map_err(|_| "backup failed: interrupted")??;
-    record_backup(state, meta.created_at_unix_ms);
-    // Cache the typed BACKUP phrase in RAM (own field — the recovery field is
-    // never overwritten with this different artifact) so scheduled jobs can
-    // seal without a fresh human phrase until Lock/restart.
+    let plan = {
+        let continuity = state
+            .auth_before_replacement()
+            .map_err(|e| owner_err("backup", e))?;
+        recheck_witness(state, &continuity, generation, &witness, "backup")?;
+        plan_backup(state, &witness)?
+    };
+    finish_backup(state, plan, phrase, permit, witness, generation).await
+}
+
+async fn finish_backup(
+    state: &AppState,
+    plan: BackupPlan,
+    phrase: Zeroizing<String>,
+    permit: BackupOpPermit,
+    witness: OwnerWitness,
+    generation: u64,
+) -> Result<BackupMetadata, String> {
+    let file = plan.file;
+    let (result, phrase, _permit) = tokio::task::spawn_blocking(move || {
+        let result = run_backup_blocking(plan, &phrase, &permit);
+        (result, phrase, permit)
+    })
+    .await
+    .map_err(|_| "backup failed: interrupted")?;
+    let meta = result?;
+    record_backup(state, &witness, generation, file, meta.created_at_unix_ms, phrase)?;
     Ok(meta)
 }
 
-/// Counter-aware owner-PIN check as its own command (PLAN §4.1): the
-/// existing-install restore dialog calls this first, then `restore`. Shares
-/// the session lockout budget with unlock — a wrong PIN counts here, not
-/// after IO. Owner ACL: only an owner session may even attempt the check.
+fn record_backup(
+    state: &AppState,
+    witness: &OwnerWitness,
+    generation: u64,
+    file: FileIdentity,
+    created_at_unix_ms: i64,
+    phrase: Zeroizing<String>,
+) -> Result<(), String> {
+    let stale = || "backup saved, but owner session changed".to_string();
+    let status_error = || "backup saved, but backup status could not be recorded".to_string();
+    let continuity = state.auth_before_replacement().map_err(|_| stale())?;
+    recheck_witness(state, &continuity, generation, witness, "backup").map_err(|_| stale())?;
+    let guard = state.db.lock().map_err(|_| stale())?;
+    let db = guard
+        .as_ref()
+        .filter(|db| db.file_identity() == Some(file))
+        .ok_or_else(stale)?;
+    let mut last_backup = state.last_backup_unix_ms.lock().map_err(|_| status_error())?;
+    let mut portable = state.last_backup_portable.lock().map_err(|_| status_error())?;
+    let mut cache = state.backup_passphrase.lock().map_err(|_| status_error())?;
+    let changed = db
+        .with_conn::<_, _, rusqlite::Error>(|c| {
+            c.execute(
+                "UPDATE settings SET last_backup_unix_ms = ?1 WHERE id = 1",
+                [created_at_unix_ms],
+            )
+        })
+        .map_err(|_| status_error())?;
+    if changed != 1 {
+        return Err(status_error());
+    }
+    *last_backup = Some(created_at_unix_ms);
+    *portable = Some(true);
+    *cache = Some(phrase);
+    Ok(())
+}
+
+/// Counter-aware check only. This command does not grant a restore capability.
 #[tauri::command(rename_all = "snake_case")]
 pub fn verify_owner_pin(state: State<'_, AppState>, pin: String) -> Result<(), String> {
+    let pin = Zeroizing::new(pin);
+    let generation = state.session_generation();
     if let Err(e) = ipc_auth::authorize_err("verify_owner_pin", state.inner()) {
         return Err(e.to_string());
     }
-    let pin = Zeroizing::new(pin);
-    auth_verify_owner_pin(state.inner(), &pin).map_err(|e| match e {
-        crate::AppError::WrongPin => "incorrect owner PIN".into(),
-        crate::AppError::LockedOut { .. } => {
-            "too many wrong PINs — locked out, try again later".into()
-        }
-        crate::AppError::InvalidPinFormat => "invalid owner PIN format".into(),
-        _ => "owner verification failed".into(),
-    })
+    let mut continuity = state.auth_before_replacement().map_err(|e| owner_err("", e))?;
+    real_owner_id(&state, &continuity, generation).map_err(|e| owner_err("", e))?;
+    verify_owner_keywrap(&state, &pin, &mut continuity)
+        .map(|_| ())
+        .map_err(|e| owner_err("", e))
 }
 
 /// Map codec failures to stable restore strings: no raw SQL, no I/O
@@ -1206,31 +1255,31 @@ pub async fn backup_now(
     passphrase: Option<String>,
     owner_pin: String,
 ) -> Result<BackupMetadata, String> {
-    let witness = authorize_owner_session(state.inner())?;
-    // Counter-aware owner check BEFORE file access/snapshot/KDF cost: a wrong
-    // PIN increments the shared lockout budget here, not after IO.
-    let mut pin = Zeroizing::new(owner_pin);
-    auth_verify_owner_pin(state.inner(), &pin).map_err(owner_err)?;
-    pin.zeroize();
-    let phrase = match passphrase.filter(|p| !p.is_empty()) {
-        Some(p) => Zeroizing::new(p),
-        None => return Err("backup failed: backup phrase required".into()),
+    let pin = Zeroizing::new(owner_pin);
+    let phrase = passphrase.map(Zeroizing::new);
+    let generation = state.session_generation();
+    let witness = authorize_owner_session(state.inner(), "backup_now", "backup")?;
+    let permit = acquire_operation().map_err(codec_err)?;
+    let (plan, phrase, retention) = {
+        let mut continuity = state
+            .auth_before_replacement()
+            .map_err(|e| owner_err("backup", e))?;
+        recheck_witness(&state, &continuity, generation, &witness, "backup")?;
+        verify_owner_keywrap(&state, &pin, &mut continuity).map_err(|e| owner_err("backup", e))?;
+        drop(pin);
+        let phrase = phrase
+            .filter(|p| !p.is_empty())
+            .ok_or("backup failed: backup phrase required")?;
+        check_backup_phrase(&phrase)?;
+        recheck_witness(&state, &continuity, generation, &witness, "backup")?;
+        let retention = read_backup_settings(&state).retention_count;
+        (plan_backup(&state, &witness)?, phrase, retention)
     };
-    let cache = phrase.clone();
-    let metadata = create_using_authorized_owner(state.inner(), phrase, witness).await?;
-    // Cache the typed BACKUP phrase for scheduled jobs (own RAM field only —
-    // the recovery field keeps its different artifact).
-    if let Ok(mut g) = state.inner().backup_passphrase.lock() {
-        *g = Some(cache);
-    }
-    if let Ok(mut g) = state.inner().last_backup_portable.lock() {
-        *g = Some(true);
-    }
+    let metadata = finish_backup(&state, plan, phrase, permit, witness, generation).await?;
     // Same retention sweep the scheduler runs, so manual backups can't grow
     // the folder without bound either. v1 archives are never pruned.
-    let cfg = read_backup_settings(state.inner());
     if let Some(dir) = std::path::Path::new(&metadata.envelope_path).parent() {
-        if let Err(e) = scheduler::prune_pkb2(dir, cfg.retention_count.max(1) as usize) {
+        if let Err(e) = scheduler::prune_pkb2(dir, retention.max(1) as usize) {
             log::warn!("[backup] retention sweep failed: {e}");
         }
     }
@@ -1263,12 +1312,10 @@ struct ExistingRestorePlan {
 /// No `state.db` guard is held on return.
 fn plan_existing_restore(
     state: &AppState,
-    witness: &OwnerWitness,
     archive: PathBuf,
     phrase: Zeroizing<String>,
 ) -> Result<ExistingRestorePlan, String> {
     const WHAT: &str = "restore";
-    recheck_witness(state, witness)?;
     let raw_dest = state
         .db_path
         .lock()
@@ -1515,39 +1562,42 @@ fn run_existing_restore_blocking(
 
 /// Restore the live database from a `.pkb2` envelope (existing install).
 ///
-/// OWNER ACL + active owner session bound BEFORE any file access, KDF or
-/// snapshot cost (the dialog additionally calls `verify_owner_pin` first, so
-/// a wrong PIN counts against the shared lockout budget there too). Single
-/// permit across the whole operation; SQLCipher/KDF/stream/journal work runs
-/// in `spawn_blocking` with no awaited db mutex. D3: local PIN, DEK, keywrap
-/// and audit key are preserved; non-owner accounts are disabled, rows kept.
-/// V1 envelopes refuse with the legacy label (D4) before any PIN/IPC cost.
+/// Requires the current owner PIN within this operation, not a prior IPC
+/// check. Read-only envelope preflight precedes the PIN gate so v1 still
+/// refuses before KDF. Local PIN, DEK and keywrap are preserved (D3).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn restore<R: tauri::Runtime>(
     state: State<'_, AppState>,
-    _app: tauri::AppHandle<R>,
+    app: tauri::AppHandle<R>,
     path: String,
     passphrase: Option<String>,
+    owner_pin: String,
 ) -> Result<(), String> {
+    let pin = Zeroizing::new(owner_pin);
+    let phrase = passphrase.map(Zeroizing::new);
     let source_generation = state.session_generation();
-    let witness = authorize_owner_session(state.inner())?;
+    let witness = authorize_owner_session(state.inner(), "restore", "restore")?;
+    let usb_ticket = state.usb_admission().map_err(|e| format!("restore failed: {e}"))?;
     let canonical = canonicalize_and_validate_path(&path)
         .map_err(|e| format!("restore failed: {e}"))?;
     validate_envelope_magic(&canonical, "restore")?;
-    let phrase = match passphrase.filter(|p| !p.is_empty()) {
-        Some(p) => Zeroizing::new(p),
-        None => return Err("restore failed: passphrase required".into()),
-    };
+    let phrase = phrase
+        .filter(|p| !p.is_empty())
+        .ok_or("restore failed: passphrase required")?;
     check_restore_phrase(&phrase, "restore")?;
     // Acquire BEFORE any KDF or snapshot cost: one conflict error, no queue.
     // Held across reauth/verify/commit inside the blocking worker.
     let permit = acquire_operation().map_err(restore_codec_err)?;
     let (plan, reservation) = {
-        let mut continuity = state.auth_before_replacement().map_err(owner_err)?;
-        if state.session_generation() != source_generation {
-            return Err("restore failed: owner session changed".into());
-        }
-        let plan = plan_existing_restore(state.inner(), &witness, canonical, phrase)?;
+        let mut continuity = state
+            .auth_before_replacement()
+            .map_err(|e| owner_err("restore", e))?;
+        recheck_witness(&state, &continuity, source_generation, &witness, "restore")?;
+        verify_owner_keywrap(&state, &pin, &mut continuity).map_err(|e| owner_err("restore", e))?;
+        drop(pin);
+        state.check_usb_admission(usb_ticket).map_err(|e| format!("restore failed: {e}"))?;
+        recheck_witness(&state, &continuity, source_generation, &witness, "restore")?;
+        let plan = plan_existing_restore(state.inner(), canonical, phrase)?;
         (plan, continuity.reserve_replacement())
     };
     let local_dek = plan.local_dek.clone();
@@ -1560,18 +1610,55 @@ pub async fn restore<R: tauri::Runtime>(
     })
     .await
     .map_err(|_| "restore failed: interrupted".to_string())?;
-    let _continuity = state.auth_transition();
+    let mut continuity = state.auth_transition();
+    let same_usb = state.check_usb_admission(usb_ticket).is_ok();
+    if let Some(gate) = state.usb_gate.as_ref() {
+        gate.invalidate_ephemeral();
+    }
+    let usb_ticket = crate::commands::auth::refresh_usb_trust(&state, Some(&dest_db))
+        .and_then(|()| state.usb_admission());
+    let notify_locked = || {
+        let _ = app.emit("app://session-locked", crate::commands::auth::LockNotice {
+            source_generation: source_generation.to_string(),
+        });
+        let _ = app.emit("app://usb-gate-changed", ());
+    };
     if state.session_generation() != source_generation {
         // A lock during restore already dropped the session. Never republish a
         // live connection or its old DEK behind that locked session.
         return result;
     }
+    if !same_usb || usb_ticket.is_err()
+        || recheck_witness(&state, &continuity, source_generation, &witness, "restore").is_err()
+    {
+        let mut db = state.db.lock().map_err(|_| "restore failed: storage error")?;
+        let mut session = state.session.lock().map_err(|_| "restore failed: storage error")?;
+        crate::commands::auth::teardown_session(&state, &mut continuity, &mut db, &mut session)
+            .map_err(|_| "restore failed: storage error")?;
+        drop(session);
+        drop(db);
+        drop(continuity);
+        notify_locked();
+        return result;
+    }
+    let usb_ticket = usb_ticket.map_err(|e| e.to_string())?;
     // Reopen the live Db under the preserved local DEK on every path, so a
     // failed restore never leaves the app wedged behind `None`.
     match crate::db::Db::open_existing(&dest_db, &local_dek) {
         Ok(db) => {
             if let Ok(mut g) = state.inner().db.lock() {
-                *g = Some(db);
+                if state.check_usb_admission(usb_ticket).is_ok() {
+                    *g = Some(db);
+                } else {
+                    let mut session = state.session.lock().map_err(|_| "restore failed: storage error")?;
+                    crate::commands::auth::teardown_session(&state, &mut continuity, &mut g, &mut session)
+                        .map_err(|_| "restore failed: storage error")?;
+                    drop(session);
+                    drop(g);
+                    drop(continuity);
+                    notify_locked();
+                    return result;
+                }
             }
         }
         Err(_) => {
@@ -1580,6 +1667,7 @@ pub async fn restore<R: tauri::Runtime>(
             }
         }
     }
+    drop(reservation);
     result
 }
 
@@ -1777,6 +1865,7 @@ pub async fn restore_into_first_launch<R: tauri::Runtime>(
     passphrase: Option<String>,
     new_pin: Option<String>,
 ) -> Result<(), String> {
+    let usb_epoch = state.usb_gate.as_ref().map(|gate| gate.native_epoch());
     if let Err(e) = ipc_auth::authorize_err("restore_into_first_launch", state.inner()) {
         return Err(e.to_string());
     }
@@ -1812,6 +1901,16 @@ pub async fn restore_into_first_launch<R: tauri::Runtime>(
         is_active: true,
     };
     let mut continuity = state.auth_transition();
+    if let Some(gate) = state.usb_gate.as_ref() {
+        gate.invalidate_ephemeral();
+    }
+    *state.db_path.lock().map_err(|_| "restore failed: storage error")? = Some(dest_db.clone());
+    let usb_ticket = match crate::commands::auth::refresh_usb_trust(&state, Some(&dest_db))
+        .and_then(|()| state.usb_admission())
+    {
+        Ok(ticket) if state.usb_gate.as_ref().map(|gate| gate.native_epoch()) == usb_epoch => ticket,
+        _ => return Ok(()),
+    };
     let mut live_db = state
         .db
         .lock()
@@ -1820,14 +1919,14 @@ pub async fn restore_into_first_launch<R: tauri::Runtime>(
         .session
         .lock()
         .map_err(|_| "restore failed: storage error".to_string())?;
-    let mut db_path = state
-        .db_path
-        .lock()
-        .map_err(|_| "restore failed: storage error".to_string())?;
-    *db_path = Some(dest_db);
     *live_db = Some(db);
     state.replace_session(&mut session, Some(user));
     continuity.authenticated(PinRole::Real);
+    if state.check_usb_admission(usb_ticket).is_err() {
+        crate::commands::auth::teardown_session(&state, &mut continuity, &mut live_db, &mut session)
+            .map_err(|_| "restore failed: storage error")?;
+        return Ok(());
+    }
     state
         .last_activity
         .store(crate::commands::auth::now_unix(), std::sync::atomic::Ordering::SeqCst);
@@ -1841,7 +1940,7 @@ fn plan_fresh_restore<R: tauri::Runtime>(
     passphrase: Option<String>,
     new_pin: Option<String>,
 ) -> Result<(FreshRestorePlan, BackupOpPermit, std::sync::Arc<()>), String> {
-    let mut continuity = state.auth_before_replacement().map_err(owner_err)?;
+    let mut continuity = state.auth_before_replacement().map_err(|e| owner_err("backup", e))?;
     // Bootstrap window: no live database, no keystore, no session, no Db.
     // Anything present means this is not a fresh install — refuse.
     let in_session = state
@@ -2554,6 +2653,7 @@ mod poc_tests {
             state.inner(),
             zeroize::Zeroizing::new(TYPED_PHRASE.to_string()),
             super::OwnerWitness { user_id: 1 },
+            state.session_generation(),
         )
         .await
         .unwrap_err();
@@ -2639,6 +2739,210 @@ mod restore_tests {
             .expect("staff fixture");
     }
 
+    fn seed_usb_trust(path: &std::path::Path) {
+        let conn = crate::commands::auth::open_keystore_for_db_write(path).unwrap();
+        super::keywrap::write_usb_trust(&conn, vec![super::keywrap::UsbEnrollment {
+            enrollment_id: uuid::Uuid::new_v4(),
+            scope: super::keywrap::UsbTrustScope::Device,
+            fingerprint: "3".repeat(64),
+        }]).unwrap();
+        conn.close().unwrap();
+    }
+
+    fn usb_trust(path: &std::path::Path) -> Vec<super::keywrap::UsbEnrollment> {
+        let conn = crate::commands::auth::open_keystore_for_db_read(path).unwrap();
+        super::keywrap::read_usb_trust(&conn).unwrap()
+    }
+
+    #[test]
+    fn restore_ipc_requires_owner_pin() {
+        let app = tauri::test::mock_builder()
+            .manage(super::AppState::default())
+            .invoke_handler(tauri::generate_handler![super::restore])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let err = tauri::test::get_ipc_response(&webview, tauri::webview::InvokeRequest {
+            cmd: "restore".into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: if cfg!(windows) { "http://tauri.localhost" } else { "tauri://localhost" }.parse().unwrap(),
+            body: tauri::ipc::InvokeBody::Json(serde_json::json!({"path":"archive.pkb2","passphrase":TYPED_PHRASE})),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.into(),
+        }).unwrap_err();
+        assert!(err.to_string().contains("missing required key owner_pin"), "{err}");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn restore_and_credential_changes_share_the_persisted_pin_limit() {
+        let _kdf = codec_spy();
+        let _home = FakeHome::set();
+        let (app, _dir, path) = fixture_app();
+        let state = app.state::<super::AppState>();
+        let envelope = super::backup_now(state.clone(), Some(TYPED_PHRASE.into()), OWNER_PIN.into())
+            .await.unwrap().envelope_path;
+        let archive_kdf_calls = test_kdf::count();
+        let original_archive = std::fs::read(&envelope).unwrap();
+        let original_db = std::fs::read(&path).unwrap();
+        state.settings.lock().unwrap().insert("failed_attempts_lockout".into(), 3.into());
+        let original = crate::commands::auth::read_keywrap_from_keystore(&path).unwrap();
+        let ks = crate::commands::auth::keystore_path(&path);
+        let clean_keystore = std::fs::read(&ks).unwrap();
+        assert_eq!(crate::commands::auth::read_lockout_from_keystore(&path).unwrap().deception_mode, 0);
+        super::verify_owner_pin(state.clone(), OWNER_PIN.into()).unwrap();
+        let restore_with = |pin: &str| super::restore(
+            state.clone(), app.handle().clone(), envelope.clone(), Some(TYPED_PHRASE.into()), pin.into(),
+        );
+        assert_eq!(restore_with("oops").await.unwrap_err(), "restore failed: invalid owner PIN format");
+        assert_eq!(std::fs::read(&ks).unwrap(), clean_keystore);
+        assert_eq!(restore_with("000000").await.unwrap_err(), "restore failed: incorrect owner PIN");
+        assert!(owned_leftovers(&path).is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), original_db);
+        assert_eq!(crate::commands::auth::read_lockout_from_keystore(&path).unwrap().failed_attempts, 1);
+        assert!(matches!(
+            crate::commands::auth::change_pin(state.clone(), "000000".into(), "654321".into()),
+            Err(crate::AppError::WrongPin)
+        ));
+        assert_eq!(crate::commands::auth::read_lockout_from_keystore(&path).unwrap().failed_attempts, 2);
+        assert!(matches!(
+            crate::commands::recovery::set_recovery_passphrase(state.clone(), "000000".into(), "different recovery phrase".into()),
+            Err(crate::AppError::LockedOut { .. })
+        ));
+        let lockout = crate::commands::auth::read_lockout_from_keystore(&path).unwrap();
+        assert_eq!(lockout.failed_attempts, 3);
+        assert!(lockout.locked_until.is_some());
+        assert!(state.db.lock().unwrap().is_none() && state.session.lock().unwrap().is_none());
+        let row = crate::commands::auth::read_keywrap_from_keystore(&path).unwrap();
+        assert_eq!((row.pin_wrapped_dek, row.rec_wrapped_dek), (original.pin_wrapped_dek, original.rec_wrapped_dek));
+        assert_eq!(std::fs::read(&envelope).unwrap(), original_archive);
+        assert!(owned_leftovers(&path).is_empty());
+        assert_eq!(test_kdf::count(), archive_kdf_calls);
+        test_kdf::set(None);
+    }
+
+    #[test]
+    fn real_owner_can_rotate_both_keywrap_credentials_without_changing_dek() {
+        let _home = FakeHome::set();
+        let (app, _dir, path) = fixture_app();
+        let state = app.state::<super::AppState>();
+        let new_pin = "654321";
+        let phrase = "different recovery phrase";
+        crate::commands::auth::change_pin(state.clone(), OWNER_PIN.into(), new_pin.into()).unwrap();
+        crate::commands::recovery::set_recovery_passphrase(state.clone(), new_pin.into(), phrase.into()).unwrap();
+        let wrap = crate::commands::auth::read_keywrap_from_keystore(&path).unwrap();
+        let owner_dek = crate::db::keywrap::unwrap_with_pin(&wrap, new_pin).unwrap();
+        let recovery_dek = crate::db::keywrap::unwrap_with_recovery(&wrap, phrase).unwrap();
+        assert_eq!(*owner_dek, *recovery_dek);
+        assert_eq!(&*owner_dek, state.db.lock().unwrap().as_ref().unwrap().dek());
+        assert!(matches!(crate::db::keywrap::unwrap_with_pin(&wrap, OWNER_PIN), Err(crate::AppError::WrongPin)));
+        assert!(matches!(crate::db::keywrap::unwrap_with_recovery(&wrap, RECOVERY_SECRET), Err(crate::AppError::WrongRecoveryPassphrase)));
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn decoy_owner_cannot_touch_real_store_admin_credentials() {
+        let _kdf = codec_spy();
+        let _home = FakeHome::set();
+        let (app, _dir, path) = fixture_app();
+        let state = app.state::<super::AppState>();
+        let archive = path.with_extension("pkb2");
+        std::fs::write(&archive, b"PKB2-test").unwrap();
+        let ks = crate::commands::auth::keystore_path(&path);
+        let before = std::fs::read(&ks).unwrap();
+        {
+            let mut continuity = state.auth_transition();
+            let decoy = crate::db::Db::create_new(&path.with_file_name("test-decoy.db"), &[0x62; 32]).unwrap();
+            *state.db.lock().unwrap() = Some(decoy);
+            continuity.authenticated(super::PinRole::Decoy);
+        }
+        assert!(matches!(
+            crate::commands::auth::change_pin(state.clone(), OWNER_PIN.into(), "654321".into()),
+            Err(crate::AppError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            crate::commands::recovery::set_recovery_passphrase(state.clone(), OWNER_PIN.into(), "different recovery phrase".into()),
+            Err(crate::AppError::Unauthorized(_))
+        ));
+        assert_eq!(
+            super::backup_now(state.clone(), Some(TYPED_PHRASE.into()), OWNER_PIN.into()).await.unwrap_err(),
+            "backup failed: owner verification failed"
+        );
+        assert_eq!(
+            super::restore(state.clone(), app.handle().clone(), archive.to_string_lossy().into_owned(),
+                Some(TYPED_PHRASE.into()), OWNER_PIN.into()).await.unwrap_err(),
+            "restore failed: owner verification failed"
+        );
+        assert_eq!(std::fs::read(&ks).unwrap(), before);
+        assert_eq!(*state.failed_attempts.lock().unwrap(), 0);
+        assert!(state.backup_passphrase.lock().unwrap().is_none());
+        assert!(owned_leftovers(&path).is_empty());
+        test_kdf::set(None);
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn stale_backup_origin_cannot_start_or_publish_after_same_owner_relock() {
+        let _codec = test_kdf::lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let state = super::AppState::default();
+        let file = {
+            let db = crate::db::Db::create_new(&path, &[0x74; 32]).unwrap();
+            db.with_raw(|c| c.execute("INSERT INTO settings (id,created_at,updated_at) VALUES (1,0,0)", [])).unwrap();
+            let file = db.file_identity().unwrap();
+            *state.db.lock().unwrap() = Some(db);
+            file
+        };
+        plant_owner_session(&state);
+        let witness = super::OwnerWitness { user_id: 1 };
+        let generation = state.session_generation();
+        // Simulate Lock + same-owner unlock against the same SQLite file.
+        {
+            let mut continuity = state.auth_transition();
+            let mut session = state.session.lock().unwrap();
+            let owner = session.clone();
+            state.replace_session(&mut session, None);
+            state.replace_session(&mut session, owner);
+            continuity.authenticated(super::PinRole::Real);
+        }
+        let phrase = || zeroize::Zeroizing::new(TYPED_PHRASE.to_string());
+        assert_eq!(
+            super::create_using_authorized_owner(&state, phrase(), witness.clone(), generation).await.unwrap_err(),
+            "backup failed: owner session changed",
+        );
+        {
+            let guard = state.auth_transition();
+            assert_eq!(
+                super::recheck_witness(&state, &guard, generation, &witness, "restore").unwrap_err(),
+                "restore failed: owner session changed",
+            );
+        }
+        assert_eq!(
+            super::record_backup(&state, &witness, generation, file, 1000, phrase()).unwrap_err(),
+            "backup saved, but owner session changed",
+        );
+        assert!(state.backup_passphrase.lock().unwrap().is_none());
+        assert!(state.last_backup_portable.lock().unwrap().is_none());
+        assert!(state.last_backup_unix_ms.lock().unwrap().is_none());
+        assert!(super::read_backup_settings(&state).last_backup_unix_ms.is_none());
+        super::record_backup(&state, &witness, state.session_generation(), file, 2000, phrase()).unwrap();
+        assert_eq!(super::read_backup_settings(&state).last_backup_unix_ms, Some(2000));
+        {
+            let _continuity = state.auth_transition();
+            let path = dir.path().join("replacement.db");
+            let db = crate::db::Db::create_new(&path, &[0x74; 32]).unwrap();
+            *state.db.lock().unwrap() = Some(db);
+        }
+        assert_eq!(
+            super::record_backup(&state, &witness, state.session_generation(), file, 3000, phrase()).unwrap_err(),
+            "backup saved, but owner session changed",
+        );
+        assert_eq!(*state.last_backup_unix_ms.lock().unwrap(), Some(2000));
+        assert!(super::read_backup_settings(&state).last_backup_unix_ms.is_none());
+    }
+
     /// Existing-install roundtrip with the REAL stack (SQLCipher + Argon2):
     /// the envelope opens, the staged copy verifies, the local wrap stays
     /// byte-identical, the local PIN still unlocks, and non-owner rows survive
@@ -2649,10 +2953,11 @@ mod restore_tests {
         let _kdf = codec_spy();
         let _home = FakeHome::set();
         let (app, _dir, db_path) = fixture_app();
+        seed_usb_trust(&db_path);
         let state = app.state::<super::AppState>();
         plant_owner_session(&state);
         crate::commands::auth::lock(state.clone(), state.session_generation().to_string()).unwrap();
-        let before_restore = crate::commands::auth::unlock(state.clone(), OWNER_PIN.into(), None)
+        let before_restore = crate::commands::auth::unlock(state.clone(), OWNER_PIN.into(), None, None)
             .expect("owner PIN opens the original DB");
         add_staffer(&state, "Cashier", "cashier", "111111");
         assert!(user_active(state.inner(), "Cashier"));
@@ -2676,6 +2981,9 @@ mod restore_tests {
         .await
         .expect("backup creates")
         .envelope_path;
+        let store = crate::commands::auth::open_keystore_for_db_write(&db_path).unwrap();
+        super::keywrap::write_usb_trust(&store, vec![]).unwrap();
+        store.close().unwrap();
 
         // Diverge live after the backup: restore must bring back the backup.
         state.inner().db.lock().unwrap().as_ref().unwrap()
@@ -2692,9 +3000,11 @@ mod restore_tests {
             app.handle().clone(),
             envelope,
             Some(TYPED_PHRASE.into()),
+            OWNER_PIN.into(),
         )
         .await
         .expect("existing restore succeeds");
+        assert!(usb_trust(&db_path).is_empty(), "restore must not resurrect revoked trust");
 
         // Backup content back, staff row preserved but disabled, counts kept.
         assert_eq!(shop_name(state.inner()), "Audit Shop");
@@ -2727,7 +3037,7 @@ mod restore_tests {
         crate::commands::auth::lock(state.clone(), before_restore.generation)
             .unwrap()
             .expect("existing restore preserves the active session's lock wire");
-        let after_restore = crate::commands::auth::unlock(state.clone(), OWNER_PIN.into(), None)
+        let after_restore = crate::commands::auth::unlock(state.clone(), OWNER_PIN.into(), None, None)
             .expect("unchanged local PIN opens the restored DB");
         assert!(after_restore.resume_from_generation.is_none());
         test_kdf::set(None);
@@ -2741,7 +3051,8 @@ mod restore_tests {
     async fn fresh_restore_roundtrip_new_pin_and_source_recovery() {
         let _kdf = codec_spy();
         let _home = FakeHome::set();
-        let (src_app, _sdir, _sdb) = fixture_app();
+        let (src_app, _sdir, src_db) = fixture_app();
+        seed_usb_trust(&src_db);
         let src = src_app.state::<super::AppState>();
         plant_owner_session(&src);
         add_staffer(&src, "Stocker", "stocker", "222222");
@@ -2774,6 +3085,7 @@ mod restore_tests {
         // The keystore seal is path-bound: read it through the canonical
         // destination the command published (temp parents hide symlinks).
         let fresh_canon = std::fs::canonicalize(&fresh_db).unwrap();
+        assert!(usb_trust(&fresh_canon).is_empty(), "fresh restore must not import source trust");
         let row = crate::commands::auth::read_keywrap_from_keystore(&fresh_canon).unwrap();
         assert!(crate::db::keywrap::unwrap_with_pin(&row, "789789").is_ok(), "new PIN opens fresh copy");
         assert!(
@@ -2791,6 +3103,69 @@ mod restore_tests {
         assert_eq!(session.role, "owner");
         assert!(session.is_active);
         test_kdf::set(None);
+    }
+
+    #[cfg(not(windows))]
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn fresh_restore_with_usb_approval_pending_commits_and_stays_locked() {
+        use crate::commands::recovery::{
+            first_launch_setup_at_path,
+            usb_test_support::{app_with_usb_gate, assert_locked_then_approve, attach_unknown_usb},
+        };
+
+        let _kdf = codec_spy();
+        let _home = FakeHome::set();
+        let root = tempfile::tempdir().unwrap();
+        let src_db = root.path().join("source.db");
+        let (src_app, _src_gate) = app_with_usb_gate();
+        let src = src_app.state::<super::AppState>();
+        let setup = first_launch_setup_at_path(
+            &src,
+            &src_db,
+            OWNER_PIN.into(),
+            RECOVERY_SECRET.into(),
+            "Audit Shop".into(),
+            "".into(),
+            "".into(),
+            None,
+        )
+        .unwrap();
+        assert!(!setup.locked);
+        seed_usb_trust(&src_db);
+        let archive = super::backup_now(src, Some(TYPED_PHRASE.into()), OWNER_PIN.into())
+            .await
+            .unwrap()
+            .envelope_path;
+
+        let fresh_path = root.path().join("fresh.db");
+        let (app, gate) = app_with_usb_gate();
+        let state = app.state::<super::AppState>();
+        *state.db_path.lock().unwrap() = Some(fresh_path.clone());
+        attach_unknown_usb(&state, &gate);
+        let pin = "789789";
+        let restored = super::restore_into_first_launch(
+            state.clone(),
+            app.handle().clone(),
+            archive,
+            Some(TYPED_PHRASE.into()),
+            Some(pin.into()),
+        )
+        .await;
+        test_kdf::set(None);
+        restored.unwrap();
+
+        let path = std::fs::canonicalize(&fresh_path).unwrap();
+        let row = crate::commands::auth::read_keywrap_from_keystore(&path).unwrap();
+        let dek = super::keywrap::unwrap_with_pin(&row, pin).unwrap();
+        assert_eq!(
+            *dek,
+            *super::keywrap::unwrap_with_recovery(&row, RECOVERY_SECRET).unwrap()
+        );
+        assert!(usb_trust(&path).is_empty());
+        assert!(owned_leftovers(&path).is_empty());
+        assert_locked_then_approve(state.clone(), &gate, pin);
+        assert_eq!(shop_name(&state), "Audit Shop");
     }
 
     /// Wrong owner PIN increments the shared gate; the right one passes.
@@ -2840,6 +3215,7 @@ mod restore_tests {
             app.handle().clone(),
             corrupt.to_string_lossy().into_owned(),
             Some(TYPED_PHRASE.into()),
+            OWNER_PIN.into(),
         )
         .await
         .unwrap_err();
@@ -2853,6 +3229,7 @@ mod restore_tests {
             app.handle().clone(),
             torn.to_string_lossy().into_owned(),
             Some(TYPED_PHRASE.into()),
+            OWNER_PIN.into(),
         )
         .await
         .unwrap_err();
@@ -2864,6 +3241,7 @@ mod restore_tests {
             app.handle().clone(),
             envelope,
             Some("wrong-passphrase-here-1".into()),
+            OWNER_PIN.into(),
         )
         .await
         .unwrap_err();
@@ -2910,6 +3288,7 @@ mod restore_tests {
                 app.handle().clone(),
                 envelope.clone(),
                 Some(TYPED_PHRASE.into()),
+                OWNER_PIN.into(),
             )
             .await
             .unwrap_err();

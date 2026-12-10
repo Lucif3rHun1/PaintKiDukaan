@@ -1,316 +1,754 @@
-//! USB device insertion detection.
-//!
-//! On Windows, registers for `WM_DEVICECHANGE` notifications and parses
-//! `DBT_DEVICEARRIVAL` / `DBT_DEVICEREMOVECOMPLETE` events to extract
-//! device information (drive letter, label, serial, vendor/product ID).
-//!
-//! On non-Windows, all functions return safe defaults or unsupported.
+//! Windows USB interface observation. Native callbacks only close admission and
+//! queue bounded, private observations; the supervisor notifies app integration.
+//! Observation requires the app to run; it does not prevent USB use in Windows.
+//! Periodic inventory catches persistent drift, not silent transient devices.
 
-#![cfg_attr(target_os = "windows", allow(dead_code, non_snake_case))]
+use std::sync::Arc;
 
-use serde::Serialize;
+use super::usb_gate::UsbGate;
+use crate::hardening::session_lock::SessionLockEvent;
 
-use crate::error::AppError;
-
-// ─── Types ──────────────────────────────────────────────────────────────────
-
-/// Information about a USB device that was inserted.
-#[derive(Clone, Debug, Serialize)]
-pub struct UsbDeviceInfo {
-    /// Drive letter (e.g., 'E').
-    pub drive_letter: char,
-    /// Volume label.
-    pub label: String,
-    /// Volume serial number (hex).
-    pub serial_number: String,
-    /// USB vendor ID (if available).
-    pub vendor_id: Option<String>,
-    /// USB product ID (if available).
-    pub product_id: Option<String>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LockReason {
+    UsbArrival,
+    SessionLock,
+    SessionDisconnect,
+    SessionLogoff,
+    Suspend,
+    Monitor,
 }
 
-// ─── Constants ──────────────────────────────────────────────────────────────
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UsbWatchEvent {
+    Lock(LockReason),
+    StatusChanged,
+}
 
-/// DBT_DEVICEARRIVAL
-#[cfg(target_os = "windows")]
-const DBT_DEVICEARRIVAL: u32 = 0x8000;
-/// DBT_DEVICEREMOVECOMPLETE
-#[cfg(target_os = "windows")]
-const DBT_DEVICEREMOVECOMPLETE: u32 = 0x8004;
-/// DBT_DEVTYP_VOLUME
-#[cfg(target_os = "windows")]
-const DBT_DEVTYP_VOLUME: u32 = 0x00000002;
-/// DBTF_MEDIA
-#[cfg(target_os = "windows")]
-const DBTF_MEDIA: u32 = 0x0001;
-
-// ─── Public API ─────────────────────────────────────────────────────────────
-
-/// Register for USB device notifications on the given window handle.
-///
-/// Returns a notification handle that should be passed to
-/// `UnregisterDeviceNotification` on cleanup.
-///
-/// On non-Windows, returns `Err(AppError::Internal("unsupported"))`.
-pub fn register_usb_watch(_hwnd: usize) -> Result<usize, AppError> {
+pub struct UsbMonitor {
     #[cfg(target_os = "windows")]
-    {
-        windows_register_usb_watch(_hwnd)
+    input: Arc<native::Input>,
+}
+
+impl UsbMonitor {
+    pub fn session_event(&self, event: SessionLockEvent) {
+        #[cfg(target_os = "windows")]
+        self.input.session_event(event);
+        #[cfg(not(target_os = "windows"))]
+        let _ = event;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = _hwnd;
-        Err(AppError::Internal(
-            "USB watch not available on this platform".into(),
-        ))
+
+    /// The Windows session receiver must not extend the USB monitor lifetime.
+    pub fn session_events(&self) -> impl Fn(SessionLockEvent) + Send + Sync + 'static {
+        #[cfg(target_os = "windows")]
+        let input = Arc::downgrade(&self.input);
+        move |event| {
+            #[cfg(target_os = "windows")]
+            if let Some(input) = input.upgrade() {
+                input.session_event(event);
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = event;
+        }
     }
 }
 
-/// Parse a `WM_DEVICECHANGE` message to extract USB device info.
-///
-/// - `wparam`: message subtype (DBT_DEVICEARRIVAL, etc.)
-/// - `lparam`: pointer to `DEV_BROADCAST_HDR`
-///
-/// Returns `Some(UsbDeviceInfo)` on device arrival, `None` on removal or
-/// non-volume events.
-///
-/// On non-Windows, always returns `None`.
-pub fn parse_usb_event(_wparam: usize, _lparam: usize) -> Option<UsbDeviceInfo> {
+#[cfg(target_os = "windows")]
+impl Drop for UsbMonitor {
+    fn drop(&mut self) {
+        self.input.stop();
+    }
+}
+
+pub fn spawn(
+    gate: Arc<UsbGate>,
+    observer: impl Fn(UsbWatchEvent) + Send + Sync + 'static,
+) -> Option<UsbMonitor> {
     #[cfg(target_os = "windows")]
     {
-        windows_parse_usb_event(_wparam, _lparam)
+        native::spawn(gate, observer)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (_wparam, _lparam);
+        let _ = (gate, observer);
         None
     }
 }
 
-// ─── Windows implementation ────────────────────────────────────────────────
-
 #[cfg(target_os = "windows")]
-mod win {
+mod native {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::c_void;
+    use std::mem::{offset_of, size_of, size_of_val};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+    use std::time::{Duration, Instant};
 
-    #[link(name = "user32")]
-    extern "system" {
-        pub fn RegisterDeviceNotificationW(
-            hRecipient: *mut c_void,
-            NotificationFilter: *mut c_void,
-            Flags: u32,
-        ) -> *mut c_void;
-        pub fn UnregisterDeviceNotification(hNotification: *mut c_void) -> i32;
-    }
+    use sha2::{Digest, Sha256};
+    use windows::core::{HRESULT, PCWSTR};
+    use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+    use windows::Win32::Devices::Usb::GUID_DEVINTERFACE_USB_DEVICE;
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS};
+    use windows::Win32::System::Registry::REG_DWORD;
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        pub fn GetVolumeInformationW(
-            lpRootPathName: *const u16,
-            lpVolumeNameBuffer: *mut u16,
-            nVolumeNameSize: u32,
-            lpVolumeSerialNumber: *mut u32,
-            lpMaximumComponentLength: *mut u32,
-            lpFileSystemFlags: *mut u32,
-            lpFileSystemNameBuffer: *mut u16,
-            nFileSystemNameSize: u32,
-        ) -> i32;
-    }
-
-    pub const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0x00000000;
-
-    #[repr(C)]
-    pub struct DEV_BROADCAST_HDR {
-        pub dbch_size: u32,
-        pub dbch_devicetype: u32,
-        pub dbch_reserved: u32,
-    }
-
-    #[repr(C)]
-    pub struct DEV_BROADCAST_VOLUME {
-        pub dbcv_size: u32,
-        pub dbcv_devicetype: u32,
-        pub dbcv_reserved: u32,
-        pub dbcv_unitmask: u32,
-        pub dbcv_flags: u16,
-    }
-
-    #[repr(C)]
-    pub struct DEV_BROADCAST_DEVICEINTERFACE {
-        pub dbcc_size: u32,
-        pub dbcc_devicetype: u32,
-        pub dbcc_reserved: u32,
-        pub dbcc_classguid: [u32; 4],
-        pub dbcc_name: [u16; 1], // variable-length
-    }
-
-    // GUID_DEVINTERFACE_VOLUME
-    pub const GUID_DEVINTERFACE_VOLUME: [u32; 4] = [
-        0x53F5630D,
-        0x000011D0_B6B_Fu32.to_be() as u32, // We'll just use the raw GUID
-        0xA0C91EFB,
-        0x8B00A0C9,
-    ];
-}
-
-#[cfg(target_os = "windows")]
-fn windows_register_usb_watch(hwnd: usize) -> Result<usize, AppError> {
-    // Build DEV_BROADCAST_DEVICEINTERFACE filter for volume notifications.
-    let mut filter = win::DEV_BROADCAST_DEVICEINTERFACE {
-        dbcc_size: std::mem::size_of::<win::DEV_BROADCAST_DEVICEINTERFACE>() as u32,
-        dbcc_devicetype: 0x00000005, // DBT_DEVTYP_DEVICEINTERFACE
-        dbcc_reserved: 0,
-        dbcc_classguid: [
-            0x53F5630D, // Data1
-            0x000011D0, // Data2 | Data3
-            0x0000B6BF, // Data3 << 16 | reserved
-            0x11D094F2, // Data4
-        ],
-        dbcc_name: [0u16; 1],
-    };
-
-    // Correct GUID for GUID_DEVINTERFACE_VOLUME:
-    // {53F5630D-B6BF-11D0-94F2-00A0C91EFB8B}
-    // Stored as [Data1, Data2|Data3<<16, Data4[0..4], Data4[4..8]] in little-endian u32s.
-    filter.dbcc_classguid = [
-        0x53F5630D, // Data1
-        0x11D0B6BF, // Data2 | Data3<<16  (B6BF=Data2 low, 11D0=Data3)
-        0xA000F294, // Data4 bytes 0-3: 94 F2 00 A0 → u32 LE
-        0x8BFB1EC9, // Data4 bytes 4-7: C9 1E FB 8B → u32 LE
-    ];
-
-    let handle = unsafe {
-        win::RegisterDeviceNotificationW(
-            hwnd as *mut std::ffi::c_void,
-            &mut filter as *mut _ as *mut std::ffi::c_void,
-            win::DEVICE_NOTIFY_WINDOW_HANDLE,
-        )
-    };
-
-    if handle.is_null() {
-        return Err(AppError::Internal(
-            "RegisterDeviceNotificationW failed".into(),
-        ));
-    }
-
-    Ok(handle as usize)
-}
-
-#[cfg(target_os = "windows")]
-fn windows_parse_usb_event(wparam: usize, lparam: usize) -> Option<UsbDeviceInfo> {
-    let msg = wparam as u32;
-    if msg != DBT_DEVICEARRIVAL {
-        return None;
-    }
-
-    if lparam == 0 {
-        return None;
-    }
-
-    let hdr = unsafe { &*(lparam as *const win::DEV_BROADCAST_HDR) };
-    if hdr.dbch_devicetype != DBT_DEVTYP_VOLUME {
-        return None;
-    }
-
-    let volume = unsafe { &*(lparam as *const win::DEV_BROADCAST_VOLUME) };
-    if volume.dbcv_flags & (DBTF_MEDIA as u16) == 0 {
-        // Not a media change (e.g., drive letter added).
-    }
-
-    // Find the first set bit in unitmask (drive letter A=0, B=1, etc.).
-    let unitmask = volume.dbcv_unitmask;
-    if unitmask == 0 {
-        return None;
-    }
-    let drive_index = unitmask.trailing_zeros();
-    let drive_letter = (b'A' + drive_index as u8) as char;
-
-    // Get volume information.
-    let root_path = format!("{}:\\", drive_letter);
-    let wide_root: Vec<u16> = root_path.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut vol_name = [0u16; 256];
-    let mut serial: u32 = 0;
-
-    unsafe {
-        win::GetVolumeInformationW(
-            wide_root.as_ptr(),
-            vol_name.as_mut_ptr(),
-            vol_name.len() as u32,
-            &mut serial,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-        );
-    }
-
-    let label = String::from_utf16_lossy(&vol_name)
-        .trim_matches('\0')
-        .to_string();
-    let serial_number = format!("{:08X}", serial);
-
-    Some(UsbDeviceInfo {
-        drive_letter,
-        label,
-        serial_number,
-        vendor_id: None,
-        product_id: None,
-    })
-}
-
-// ─── Tests ──────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
     use super::*;
+    use crate::security::usb_gate::{
+        Fingerprint, Inventory, Observation, SeenDevice, UsbGateFault, MAX_DEVICES, MAX_INTERFACES,
+    };
 
-    #[test]
-    fn register_usb_watch_returns_error_on_non_windows() {
-        #[cfg(not(target_os = "windows"))]
-        {
-            let result = register_usb_watch(0);
-            assert!(result.is_err());
+    const POLL: Duration = Duration::from_millis(25);
+    const DEADLINE: Duration = Duration::from_secs(5);
+    const SWEEP: Duration = Duration::from_secs(5);
+    const RETRY_DELAY: Duration = Duration::from_millis(75);
+    const MAX_EVENTS: usize = 128;
+    const MAX_LINK: usize = 1024;
+    const MAX_USB_PARENT_DEPTH: usize = 8;
+
+    #[derive(Clone, Copy)]
+    enum Event {
+        Usb(Observation),
+        Session(SessionLockEvent),
+        InventoryDrift,
+    }
+
+    pub(super) struct Input {
+        gate: Arc<UsbGate>,
+        events: SyncSender<(u64, Event)>,
+        stopped: AtomicBool,
+    }
+
+    impl Input {
+        fn begin(&self) -> Option<u64> {
+            if self.stopped.load(SeqCst) {
+                return None;
+            }
+            self.gate.interrupt()
+        }
+
+        fn complete(&self, epoch: u64, event: Event) {
+            if self.events.try_send((epoch, event)).is_err() {
+                self.gate.close_terminal();
+            }
+        }
+
+        pub(super) fn session_event(&self, event: SessionLockEvent) {
+            if let Some(epoch) = self.begin() {
+                self.complete(epoch, Event::Session(event));
+            }
+        }
+
+        pub(super) fn stop(&self) {
+            self.stopped.store(true, SeqCst);
+            self.gate.close_terminal();
         }
     }
 
-    #[test]
-    fn parse_valid_arrival_returns_info_on_windows() {
-        // On non-Windows, parse_usb_event always returns None.
-        #[cfg(not(target_os = "windows"))]
+    pub(super) fn spawn(
+        gate: Arc<UsbGate>,
+        observer: impl Fn(UsbWatchEvent) + Send + Sync + 'static,
+    ) -> Option<UsbMonitor> {
+        let (events, rx) = mpsc::sync_channel(MAX_EVENTS);
+        let input = Arc::new(Input {
+            gate,
+            events,
+            stopped: AtomicBool::new(false),
+        });
+        let running = input.clone();
+        let observer = Arc::new(observer);
+        let report = observer.clone();
+        if std::thread::Builder::new()
+            .name("usb-gate".into())
+            .spawn(move || {
+                let result = supervise(&running, rx, report.as_ref());
+                if let Err(fault) = result {
+                    if !running.stopped.load(SeqCst) {
+                        running.gate.fail_monitor(fault);
+                        report(UsbWatchEvent::Lock(LockReason::Monitor));
+                        report(UsbWatchEvent::StatusChanged);
+                    }
+                }
+            })
+            .is_err()
         {
-            // DBT_DEVICEARRIVAL = 0x8000
-            let result = parse_usb_event(0x8000, 0);
-            assert!(result.is_none());
+            input.gate.fail_monitor(UsbGateFault::Monitor);
+            observer(UsbWatchEvent::Lock(LockReason::Monitor));
+            observer(UsbWatchEvent::StatusChanged);
+            return None;
+        }
+        Some(UsbMonitor { input })
+    }
+
+    struct Work {
+        seen: u64,
+        published: u64,
+        buffered: BTreeMap<u64, Event>,
+        observations: Vec<Observation>,
+        session_ready: bool,
+        suspended: bool,
+        continuity_lost: bool,
+    }
+
+    impl Work {
+        fn record(
+            &mut self,
+            epoch: u64,
+            event: Event,
+            observer: &impl Fn(UsbWatchEvent),
+        ) -> Result<(), UsbGateFault> {
+            if self.buffered.len() >= MAX_EVENTS
+                || epoch <= self.seen
+                || self.buffered.insert(epoch, event).is_some()
+            {
+                return Err(UsbGateFault::Monitor);
+            }
+            while let Some(event) = self.buffered.remove(&(self.seen + 1)) {
+                self.seen += 1;
+                let reason = match event {
+                    Event::Usb(observation) => {
+                        if self.observations.len() >= MAX_EVENTS {
+                            return Err(UsbGateFault::Monitor);
+                        }
+                        self.observations.push(observation);
+                        None
+                    }
+                    Event::Session(SessionLockEvent::Ready) => {
+                        self.session_ready = true;
+                        None
+                    }
+                    Event::Session(SessionLockEvent::Unavailable) => {
+                        return Err(UsbGateFault::Monitor);
+                    }
+                    Event::Session(SessionLockEvent::Lock) => Some(LockReason::SessionLock),
+                    Event::Session(SessionLockEvent::Disconnect) => {
+                        Some(LockReason::SessionDisconnect)
+                    }
+                    Event::Session(SessionLockEvent::Logoff) => Some(LockReason::SessionLogoff),
+                    Event::Session(SessionLockEvent::Suspend) => {
+                        self.suspended = true;
+                        self.continuity_lost = true;
+                        Some(LockReason::Suspend)
+                    }
+                    Event::Session(SessionLockEvent::Resume) => {
+                        self.suspended = false;
+                        self.continuity_lost = true;
+                        None
+                    }
+                    Event::InventoryDrift => {
+                        self.continuity_lost = true;
+                        None
+                    }
+                };
+                if let Some(reason) = reason {
+                    observer(UsbWatchEvent::Lock(reason));
+                }
+            }
+            Ok(())
         }
     }
 
-    #[test]
-    fn parse_removal_returns_none() {
-        // DBT_DEVICEREMOVECOMPLETE = 0x8004
-        let result = parse_usb_event(0x8004, 0);
-        assert!(result.is_none());
-    }
+    fn supervise(
+        input: &Arc<Input>,
+        events: Receiver<(u64, Event)>,
+        observer: &impl Fn(UsbWatchEvent),
+    ) -> Result<(), UsbGateFault> {
+        let (scan, requests) = mpsc::sync_channel(1);
+        let (done, results) = mpsc::sync_channel(1);
+        let (registered, ack) = mpsc::sync_channel(1);
+        let callback = input.clone();
+        std::thread::Builder::new()
+            .name("usb-inventory".into())
+            .spawn(move || {
+                // The bounded worker owns the registration, all scans, and cleanup.
+                let registration = Registration::new(callback);
+                if registered
+                    .send(registration.as_ref().map(|_| ()).map_err(|e| *e))
+                    .is_err()
+                {
+                    return;
+                }
+                if let Ok(_registration) = registration {
+                    while requests.recv().is_ok() {
+                        if done.send(inventory()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|_| UsbGateFault::Monitor)?;
 
-    #[test]
-    fn on_non_windows_returns_unsupported() {
-        #[cfg(not(target_os = "windows"))]
-        {
-            assert!(parse_usb_event(0, 0).is_none());
-            assert!(register_usb_watch(0).is_err());
-        }
-    }
-
-    #[test]
-    fn usb_device_info_serializes() {
-        let info = UsbDeviceInfo {
-            drive_letter: 'E',
-            label: "USB Drive".into(),
-            serial_number: "ABCD1234".into(),
-            vendor_id: Some("1234".into()),
-            product_id: Some("5678".into()),
+        let mut work = Work {
+            seen: 1,
+            published: 0,
+            buffered: BTreeMap::new(),
+            observations: Vec::new(),
+            session_ready: false,
+            suspended: false,
+            continuity_lost: false,
         };
-        let json = serde_json::to_string(&info).unwrap();
-        assert!(json.contains("USB Drive"));
-        assert!(json.contains("ABCD1234"));
+        let mut registered = false;
+        let mut running = None;
+        let mut deadline = Some(Instant::now() + DEADLINE);
+        let mut retry_after = None;
+        let mut last_epoch = 1;
+        let mut next_sweep = Instant::now() + SWEEP;
+        loop {
+            if input.stopped.load(SeqCst) {
+                return Ok(());
+            }
+            if input.gate.is_terminal() {
+                return Err(UsbGateFault::Monitor);
+            }
+            let now = Instant::now();
+            if !registered {
+                match ack.try_recv() {
+                    Ok(result) => {
+                        result?;
+                        registered = true;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => return Err(UsbGateFault::Monitor),
+                }
+            }
+            let latest = input.gate.native_epoch();
+            if latest != last_epoch {
+                last_epoch = latest;
+                observer(UsbWatchEvent::StatusChanged);
+            }
+            let can_scan = registered && work.session_ready && input.gate.trust_loaded();
+            let waiting = !registered
+                || !work.session_ready
+                || work.seen != latest
+                || running.is_some()
+                || (can_scan && work.published != latest && !work.suspended);
+            if waiting {
+                if now >= *deadline.get_or_insert(now + DEADLINE) {
+                    input.gate.close_terminal();
+                    return Err(UsbGateFault::Monitor);
+                }
+            } else {
+                deadline = None;
+            }
+
+            if let Some((epoch, sweep)) = running {
+                match results.try_recv() {
+                    Ok(result) => {
+                        running = None;
+                        if sweep {
+                            deadline = None;
+                        }
+                        if epoch == latest && epoch == work.seen && sweep {
+                            match result
+                                .and_then(|inventory| input.gate.sweep_changed(epoch, &inventory))
+                            {
+                                Ok(Some(true)) => {
+                                    if let Some(changed) = input.begin() {
+                                        input.complete(changed, Event::InventoryDrift);
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(_) if input.gate.native_epoch() != epoch => {}
+                                Err(fault) => {
+                                    input.gate.close_terminal();
+                                    return Err(fault);
+                                }
+                            }
+                            next_sweep = now + SWEEP;
+                        } else if epoch == latest && epoch == work.seen {
+                            let outcome = result.and_then(|inventory| {
+                                input.gate.reconcile(
+                                    epoch,
+                                    inventory,
+                                    &work.observations,
+                                    work.continuity_lost,
+                                )
+                            });
+                            match outcome {
+                                Ok(Some(incident)) => {
+                                    work.published = epoch;
+                                    work.observations.clear();
+                                    work.continuity_lost = false;
+                                    retry_after = None;
+                                    next_sweep = now + SWEEP;
+                                    if incident {
+                                        observer(UsbWatchEvent::Lock(LockReason::UsbArrival));
+                                        input.gate.finish_incident_notification(epoch);
+                                    }
+                                    observer(UsbWatchEvent::StatusChanged);
+                                }
+                                Ok(None) => {}
+                                Err(_) if input.gate.native_epoch() != epoch => {}
+                                Err(UsbGateFault::Monitor) if retry_after.is_none() => {
+                                    // Let a concurrent PnP notification reach the callback.
+                                    retry_after = Some(now + RETRY_DELAY);
+                                }
+                                Err(fault) => return Err(fault),
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => return Err(UsbGateFault::Monitor),
+                }
+            }
+            if can_scan
+                && !work.suspended
+                && running.is_none()
+                && work.seen == latest
+                && retry_after.is_none_or(|retry| now >= retry)
+                && (work.published != latest || now >= next_sweep)
+            {
+                scan.try_send(()).map_err(|_| UsbGateFault::Monitor)?;
+                running = Some((latest, work.published == latest));
+                deadline.get_or_insert(now + DEADLINE);
+            }
+            match events.recv_timeout(POLL) {
+                Ok((epoch, event)) => work.record(epoch, event, observer)?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(UsbGateFault::Monitor),
+            }
+        }
+    }
+
+    struct Registration {
+        handle: HCMNOTIFICATION,
+        // Windows borrows the Arc wrapper itself, so its address must survive Registration moves.
+        #[allow(clippy::redundant_allocation)]
+        context: Option<Box<Arc<Input>>>,
+    }
+
+    impl Registration {
+        fn new(input: Arc<Input>) -> Result<Self, UsbGateFault> {
+            // Box allocation stays at a fixed address, including during registration.
+            let context = Box::new(input);
+            let mut filter = CM_NOTIFY_FILTER {
+                cbSize: size_of::<CM_NOTIFY_FILTER>() as u32,
+                FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
+                ..Default::default()
+            };
+            filter.u.DeviceInterface.ClassGuid = GUID_DEVINTERFACE_USB_DEVICE;
+            let mut handle = HCMNOTIFICATION::default();
+            let rc = unsafe {
+                CM_Register_Notification(
+                    &filter,
+                    Some((&*context as *const Arc<Input>).cast()),
+                    Some(notify),
+                    &mut handle,
+                )
+            };
+            if rc != CR_SUCCESS {
+                return Err(UsbGateFault::Monitor);
+            }
+            Ok(Self {
+                handle,
+                context: Some(context),
+            })
+        }
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            // The Windows call waits for in-flight callbacks. Never call it from one.
+            if unsafe { CM_Unregister_Notification(self.handle) } != CR_SUCCESS {
+                // Windows may still call us: leaking these few references avoids UAF.
+                if let Some(context) = self.context.take() {
+                    std::mem::forget(context);
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn notify(
+        _: HCMNOTIFICATION,
+        context: *const c_void,
+        action: CM_NOTIFY_ACTION,
+        data: *const CM_NOTIFY_EVENT_DATA,
+        bytes: u32,
+    ) -> u32 {
+        let observation: fn(Fingerprint) -> Observation = match action {
+            CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL => Observation::Arrival,
+            CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL => Observation::Removal,
+            _ => return 0,
+        };
+        let Some(input) = context.cast::<Arc<Input>>().as_ref() else {
+            return 0;
+        };
+        let Some(epoch) = input.begin() else {
+            return 0;
+        };
+        // Read only the bounded, borrowed interface prefix and link; enqueue a digest.
+        if let Some(link) = event_link(data, bytes as usize) {
+            input.complete(epoch, Event::Usb(observation(link)));
+        } else {
+            input.gate.close_terminal();
+        }
+        0
+    }
+
+    unsafe fn event_link(data: *const CM_NOTIFY_EVENT_DATA, bytes: usize) -> Option<Fingerprint> {
+        const UNION: usize = offset_of!(CM_NOTIFY_EVENT_DATA, u);
+        const LINK: usize = UNION + offset_of!(CM_NOTIFY_EVENT_DATA_0_2, SymbolicLink);
+        if data.is_null()
+            || !(LINK + 2..=LINK + MAX_LINK * 2).contains(&bytes)
+            || (bytes - LINK) % 2 != 0
+        {
+            return None;
+        }
+        let raw = data.cast::<u8>();
+        if raw.cast::<CM_NOTIFY_FILTER_TYPE>().read_unaligned()
+            != CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE
+            || raw
+                .add(UNION)
+                .cast::<windows::core::GUID>()
+                .read_unaligned()
+                != GUID_DEVINTERFACE_USB_DEVICE
+        {
+            return None;
+        }
+        let link = raw.add(LINK).cast::<u16>();
+        if !link.is_aligned() {
+            return None;
+        }
+        digest(
+            b"interface",
+            std::slice::from_raw_parts(link, (bytes - LINK) / 2),
+        )
+    }
+
+    struct DeviceSet(HDEVINFO);
+
+    impl Drop for DeviceSet {
+        fn drop(&mut self) {
+            let _ = unsafe { SetupDiDestroyDeviceInfoList(self.0) };
+        }
+    }
+
+    fn inventory() -> Result<Inventory, UsbGateFault> {
+        let set = DeviceSet(unsafe {
+            SetupDiGetClassDevsW(
+                Some(&GUID_DEVINTERFACE_USB_DEVICE),
+                PCWSTR::null(),
+                None,
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            )
+            .map_err(|_| UsbGateFault::Monitor)?
+        });
+        let mut inventory = Inventory::new();
+        let mut nodes = BTreeMap::new();
+        for index in 0..=MAX_INTERFACES {
+            let mut interface = SP_DEVICE_INTERFACE_DATA {
+                cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                ..Default::default()
+            };
+            match unsafe {
+                SetupDiEnumDeviceInterfaces(
+                    set.0,
+                    None,
+                    &GUID_DEVINTERFACE_USB_DEVICE,
+                    index as u32,
+                    &mut interface,
+                )
+            } {
+                Err(error) if error.code() == HRESULT::from_win32(ERROR_NO_MORE_ITEMS.0) => {
+                    return Ok(inventory);
+                }
+                Err(_) => return Err(UsbGateFault::Monitor),
+                Ok(()) if index == MAX_INTERFACES => return Err(UsbGateFault::InventoryLimit),
+                Ok(()) => {}
+            }
+            let (devinst, link) = interface_detail(&set, &interface)?;
+            let (physical, instance, durable) = physical_identity(devinst)?;
+            if nodes
+                .insert(instance, physical)
+                .is_some_and(|prior| prior != physical)
+            {
+                return Err(UsbGateFault::Monitor);
+            }
+            let entry = inventory.entry(instance).or_insert_with(|| SeenDevice {
+                durable,
+                links: BTreeSet::new(),
+            });
+            if entry.durable != durable || !entry.links.insert(link) {
+                return Err(UsbGateFault::Monitor);
+            }
+            if inventory.len() > MAX_DEVICES {
+                return Err(UsbGateFault::InventoryLimit);
+            }
+        }
+        Err(UsbGateFault::InventoryLimit)
+    }
+
+    fn interface_detail(
+        set: &DeviceSet,
+        interface: &SP_DEVICE_INTERFACE_DATA,
+    ) -> Result<(u32, Fingerprint), UsbGateFault> {
+        const HEADER: usize = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+        // DWORD-aligned stack storage with space for the SDK header and bounded path.
+        let mut data = [0u32; 1 + MAX_LINK / 2];
+        data[0] = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        let mut node = SP_DEVINFO_DATA {
+            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        let mut required = 0;
+        unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                set.0,
+                interface,
+                Some(data.as_mut_ptr().cast()),
+                size_of_val(&data) as u32,
+                Some(&mut required),
+                Some(&mut node),
+            )
+        }
+        .map_err(|error| {
+            if error.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) {
+                UsbGateFault::InventoryLimit
+            } else {
+                UsbGateFault::Monitor
+            }
+        })?;
+        let bytes = required as usize;
+        if !(HEADER + 2..=size_of_val(&data)).contains(&bytes) || (bytes - HEADER) % 2 != 0 {
+            return Err(UsbGateFault::Monitor);
+        }
+        let link = unsafe {
+            std::slice::from_raw_parts(
+                data.as_ptr().cast::<u8>().add(HEADER).cast::<u16>(),
+                (bytes - HEADER) / 2,
+            )
+        };
+        Ok((
+            node.DevInst,
+            digest(b"interface", link).ok_or(UsbGateFault::Monitor)?,
+        ))
+    }
+
+    fn physical_identity(
+        mut devinst: u32,
+    ) -> Result<(u32, Fingerprint, Option<Fingerprint>), UsbGateFault> {
+        for _ in 0..MAX_USB_PARENT_DEPTH {
+            let mut id = [0u16; MAX_DEVICE_ID_LEN as usize];
+            let status = unsafe { CM_Get_Device_IDW(devinst, &mut id, 0) };
+            if status == CR_BUFFER_SMALL {
+                return Err(UsbGateFault::InventoryLimit);
+            }
+            if status != CR_SUCCESS {
+                return Err(UsbGateFault::Monitor);
+            }
+            let end = id
+                .iter()
+                .position(|&unit| unit == 0)
+                .ok_or(UsbGateFault::Monitor)?;
+            for unit in &mut id[..end] {
+                *unit = ascii_upper(*unit).ok_or(UsbGateFault::Monitor)?;
+            }
+            let mut segments = id[..end].split(|&unit| unit == u16::from(b'\\'));
+            let (Some(bus), Some(hardware), Some(instance), None) = (
+                segments.next(),
+                segments.next(),
+                segments.next(),
+                segments.next(),
+            ) else {
+                return Err(UsbGateFault::Monitor);
+            };
+            if !equals_ascii(bus, b"USB") || hardware.is_empty() || instance.is_empty() {
+                return Err(UsbGateFault::Monitor);
+            }
+            if hardware
+                .windows(4)
+                .any(|piece| equals_ascii(piece, b"&MI_"))
+            {
+                let mut parent = 0;
+                if unsafe { CM_Get_Parent(&mut parent, devinst, 0) } != CR_SUCCESS
+                    || parent == devinst
+                {
+                    return Err(UsbGateFault::Monitor);
+                }
+                devinst = parent;
+                continue;
+            }
+            let key = digest(b"instance", &id).ok_or(UsbGateFault::Monitor)?;
+            let durable = if unique_instance(devinst)? {
+                Some(digest(b"device", &id).ok_or(UsbGateFault::Monitor)?)
+            } else {
+                // No proof of stable topology: permit connection approval only.
+                None
+            };
+            return Ok((devinst, key, durable));
+        }
+        Err(UsbGateFault::Monitor)
+    }
+
+    fn unique_instance(devinst: u32) -> Result<bool, UsbGateFault> {
+        let mut capabilities = 0u32;
+        let mut kind = 0;
+        let mut bytes = size_of::<u32>() as u32;
+        let status = unsafe {
+            CM_Get_DevNode_Registry_PropertyW(
+                devinst,
+                CM_DRP_CAPABILITIES,
+                Some(&mut kind),
+                Some((&mut capabilities as *mut u32).cast()),
+                &mut bytes,
+                0,
+            )
+        };
+        match status {
+            CR_SUCCESS if kind == REG_DWORD.0 && bytes == size_of::<u32>() as u32 => {
+                Ok(capabilities & CM_DEVCAP_UNIQUEID.0 != 0)
+            }
+            CR_NO_SUCH_VALUE => Ok(false),
+            _ => Err(UsbGateFault::Monitor),
+        }
+    }
+
+    fn equals_ascii(wide: &[u16], ascii: &[u8]) -> bool {
+        wide.len() == ascii.len()
+            && wide
+                .iter()
+                .copied()
+                .eq(ascii.iter().copied().map(u16::from))
+    }
+
+    fn ascii_upper(unit: u16) -> Option<u16> {
+        let byte = u8::try_from(unit).ok()?;
+        byte.is_ascii_graphic()
+            .then(|| u16::from(byte.to_ascii_uppercase()))
+    }
+
+    fn digest(domain: &[u8], value: &[u16]) -> Option<Fingerprint> {
+        let end = value.iter().position(|&unit| unit == 0)?;
+        if end == 0 {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"PaintKiDukaan USB v1\0");
+        hash.update(domain);
+        hash.update([0]);
+        for &unit in &value[..end] {
+            hash.update(ascii_upper(unit)?.to_le_bytes());
+        }
+        Some(hash.finalize().into())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        #[ignore = "read-only Windows Configuration Manager/SetupAPI smoke"]
+        fn windows_registration_inventory_smoke() {
+            let (events, _rx) = mpsc::sync_channel(MAX_EVENTS);
+            let input = Arc::new(Input {
+                gate: Arc::new(UsbGate::new()),
+                events,
+                stopped: AtomicBool::new(false),
+            });
+            let registration =
+                Registration::new(input.clone()).expect("USB notification registration");
+            inventory().expect("present USB interface inventory");
+            input.stop();
+            assert!(input.begin().is_none());
+            drop(registration);
+            assert_eq!(Arc::strong_count(&input), 1, "callback context leaked");
+        }
     }
 }

@@ -82,7 +82,7 @@ describe("InwardDetailPage", () => {
     expect(itemLink.getAttribute("href")).toBe("#/items/1");
     expect(within(row).getByText("RED-1")).toBeTruthy();
     expect(screen.getByText("Finalized")).toBeInTheDocument();
-    expect(within(row).getByText("3 pc")).toBeTruthy();
+    expect(within(row).getByRole("cell", { name: "3 pc" })).toBeInTheDocument();
     expect(within(row).getByText("₹180.00 / piece")).toBeTruthy();
     expect(within(row).getByText("₹540.00")).toBeTruthy();
     expect(screen.getByText("AP/991")).toBeTruthy();
@@ -110,13 +110,66 @@ describe("InwardDetailPage", () => {
 
   it("shows the entered unit and the stored stock-basis quantity", async () => {
     api.getPurchase.mockResolvedValue(
-      purchase({ items: [{ ...purchase().items[0], entered_qty: 2, basis_unit_id: 2, basis_unit_code: "sqft", basis_qty: 64 }] }),
+      purchase({ items: [{
+        ...purchase().items[0], entered_qty: 2, basis_unit_id: 2, basis_unit_code: "sqft", basis_qty: 64, piece_qty: 2,
+        measure: 32, measure_unit_label: "Square foot / Piece",
+      }] }),
     );
     renderPage("owner");
 
     const row = (await screen.findByRole("link", { name: "Red Paint 4L" })).closest("tr") as HTMLElement;
     expect(within(row).getByText("2 pc")).toBeTruthy();
     expect(within(row).getByText("64 sqft in stock")).toBeTruthy();
+  });
+
+  it.each(["owner", "stocker"] as const)("shows frozen sheet count alongside matching entered and stock sqft for %s", async (role) => {
+    api.getPurchase.mockResolvedValue(purchase({ items: [{
+      ...purchase().items[0],
+      item_name: "Plywood 8 × 4", unit: "sqft", qty: 64, entered_qty: 64, entered_unit_id: 2,
+      entered_unit_code: "sqft", entered_unit_label: "Square foot", basis_qty: 64, basis_unit_id: 2,
+      basis_unit_code: "sqft", basis_unit_label: "Square foot", piece_qty: 2,
+      measure: 32, measure_unit_label: "Square foot / Piece",
+    }] }));
+    renderPage(role);
+
+    const row = await screen.findByRole("row", { name: /Plywood/ });
+    expect(within(row).getByRole("cell", { name: "64 sqft 2 pc" })).toBeInTheDocument();
+    if (role === "owner") {
+      expect(within(row).getByText("₹180.00 / piece")).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Economics" })).toBeInTheDocument();
+    } else {
+      expect(screen.queryByRole("columnheader", { name: /Cost rate|Amount/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Economics" })).not.toBeInTheDocument();
+      expect(within(row).queryByText(/₹/)).not.toBeInTheDocument();
+      expect(vendors.vendorOutstanding).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    { basisLabel: "Metre", measureLabel: "Metre / 2 m / bundle", enteredBundle: false, quantity: "4 m 2 2 m / bundle" },
+    { basisLabel: "Metre / stock", measureLabel: "Metre / stock / 2 m / bundle", enteredBundle: false, quantity: "4 m 2 2 m / bundle" },
+    { basisLabel: "Metre", measureLabel: "Metre / 2 m / bundle", enteredBundle: true, quantity: null },
+    { basisLabel: "Metre", measureLabel: "Unknown / 2 m / bundle", enteredBundle: false, quantity: "4 m 2 sell units" },
+  ])("uses the complete saved bundle label only when the basis prefix matches ($measureLabel, entered=$enteredBundle)", async ({ basisLabel, measureLabel, enteredBundle, quantity }) => {
+    api.getPurchase.mockResolvedValue(purchase({ items: [{
+      ...purchase().items[0],
+      item_name: "Bundled trim", unit: "m", qty: 4, basis_qty: 4, basis_unit_id: 2,
+      basis_unit_code: "m", basis_unit_label: basisLabel, piece_qty: 2,
+      measure: 2, measure_unit_label: measureLabel,
+      entered_qty: enteredBundle ? 2 : 4, entered_unit_id: enteredBundle ? 3 : 2,
+      entered_unit_code: enteredBundle ? "bundle_2m" : "m", entered_unit_label: enteredBundle ? "2 m / bundle" : basisLabel,
+    }] }));
+    renderPage("stocker");
+
+    const row = await screen.findByRole("row", { name: /Bundled trim/i });
+    if (quantity) {
+      expect(within(row).getByRole("cell", { name: quantity })).toBeInTheDocument();
+    } else {
+      expect(within(row).getByText("2 bundle_2m")).toBeInTheDocument();
+      expect(within(row).getByText("4 m in stock")).toBeInTheDocument();
+      expect(within(row).queryByText("2 2 m / bundle")).not.toBeInTheDocument();
+      expect(within(row).queryByText("2 2 m")).not.toBeInTheDocument();
+    }
   });
 
   it("says a missing inward doesn't exist", async () => {

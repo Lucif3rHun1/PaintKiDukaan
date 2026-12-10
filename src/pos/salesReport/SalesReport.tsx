@@ -235,6 +235,7 @@ export function SalesReport() {
         <DownloadMenu
           className="ml-auto"
           headers={["Date", "Bills", "Cash (₹)", "UPI (₹)", "Card (₹)", "Other (₹)", "Credit (₹)", "Discount (₹)", "Net total (₹)"]}
+          numericCsvColumns={["Bills", "Cash (₹)", "UPI (₹)", "Card (₹)", "Other (₹)", "Credit (₹)", "Discount (₹)", "Net total (₹)"]}
           rows={[...lines, ...(lines.length ? [totals] : [])].map((l) => [
             l.date || "Total",
             l.bills,
@@ -361,7 +362,7 @@ export function SalesReport() {
         error={breakdown.isError ? breakdown.error : undefined}
         onRetry={() => void breakdown.refetch()}
         groups={(salesGroups?.by_group ?? []).map((g) => ({
-          id: g.group_id ?? g.group, name: g.group, qty: g.total_qty, unit: g.unit, value: g.total_value,
+          id: g.group_id, name: g.group, qty: g.total_qty, unit: g.unit, value: g.total_value,
           variants: g.variations.map((v) => ({ id: v.item_id, name: v.name, qty: v.total_qty, unit: g.unit ?? "", value: v.total_value })),
         }))}
       />

@@ -72,24 +72,10 @@ fn log_dir() -> PathBuf {
     crate::security::app_paths::app_data_dir()
 }
 
-fn log_path() -> PathBuf {
-    log_dir().join(crate::security::app_paths::log_name())
-}
-
 /// Rotate the encrypted log when it exceeds 10 MB. Keeps up to 3 generations
 /// (`session.log.1` through `session.log.3`), dropping the oldest.
 pub fn rotate_log() -> std::io::Result<()> {
-    let path = log_path();
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(_) => return Ok(()),
-    };
-    if meta.len() < MAX_LOG_SIZE_BYTES {
-        return Ok(());
-    }
-    let mut log = crate::security::enc_log::open(&log_dir())
-        .map_err(|e| std::io::Error::other(format!("encrypted log open: {e:?}")))?;
-    log.rotate()
+    crate::security::enc_log::rotate_if_needed(MAX_LOG_SIZE_BYTES)
         .map_err(|e| std::io::Error::other(format!("encrypted log rotate: {e:?}")))
 }
 
@@ -255,7 +241,9 @@ mod tests {
         );
         assert_eq!(ipc.level, "ERROR");
         assert_eq!(ipc.timestamp, "2026-09-24 18:31:58");
-        assert!(ipc.message.starts_with("[cid:mufvcddn-8sx5uf-00db] [IPC:ERR] cmd=cmd_stock_health_summary"));
+        assert!(ipc
+            .message
+            .starts_with("[cid:mufvcddn-8sx5uf-00db] [IPC:ERR] cmd=cmd_stock_health_summary"));
 
         let db = parse_log_line(
             "[2026-09-24][18:31:58][paintkiduakan_lib::db][WARN] [DB] ROLLBACK cid=0b97 tables=47",
@@ -264,7 +252,14 @@ mod tests {
         assert_eq!(db.message, "[DB] ROLLBACK cid=0b97 tables=47");
 
         let old = parse_log_line("2025-01-15T10:30:45Z [info] started");
-        assert_eq!((old.timestamp.as_str(), old.level.as_str(), old.message.as_str()), ("2025-01-15T10:30:45Z", "INFO", "started"));
+        assert_eq!(
+            (
+                old.timestamp.as_str(),
+                old.level.as_str(),
+                old.message.as_str()
+            ),
+            ("2025-01-15T10:30:45Z", "INFO", "started")
+        );
 
         assert_eq!(parse_log_line("no level [here]").level, "INFO");
     }

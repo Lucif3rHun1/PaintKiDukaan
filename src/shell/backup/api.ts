@@ -139,18 +139,15 @@ export async function backupNow(passphrase: string, ownerPin: string): Promise<B
 }
 
 /**
- * Existing-install restore: counter-aware owner-PIN check first, then the
- * current `restore` command. The local owner PIN and keywrap stay as they
- * are (D3); non-owner accounts are disabled by the backend, rows preserved.
- * V1 is refused at this boundary (D4) — before any PIN check or IPC call,
- * so no legacy file is ever consumed or mutated.
+ * Existing-install restore verifies the owner PIN within the backend command.
+ * The local owner PIN and keywrap stay as they are (D3); non-owner accounts
+ * are disabled by the backend, rows preserved. V1 is refused before IPC (D4).
  */
 export async function restoreExisting(req: ExistingRestoreRequest): Promise<void> {
   if (isLegacyV1Envelope(req.envelopePath)) {
     return Promise.reject(new Error(LEGACY_V1_REFUSAL));
   }
-  await ipc.verifyOwnerPin(req.ownerPin);
-  await ipc.restore(req.envelopePath.trim(), req.passphrase);
+  await ipc.restore(req.envelopePath.trim(), req.passphrase, req.ownerPin);
 }
 
 /**

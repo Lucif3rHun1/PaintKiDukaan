@@ -3,7 +3,7 @@ import { type LockAcknowledgement, logoutForSwitch as securityLogoutForSwitch, t
 import { toast } from "./lib/feedback/toast";
 import { Button, EmptyState, PageHeader, SkeletonRow, Toaster } from "./components/ui";
 import logo from "./assets/logo-64.png";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { emit, listen } from "@tauri-apps/api/event";
 import { z } from "zod";
 
@@ -13,6 +13,8 @@ import { clearIdleCheckpoint } from "./lib/security/idleCheckpoint";
 import { FirstLaunch } from "./lib/security/firstLaunch";
 import { KeystoreError, wipeErrorMessage } from "./lib/security/keystoreError";
 import { LockScreen } from "./lib/security/lockScreen";
+import { UsbGateContext, usbAdmissionOpen, useUsbGateMonitor } from "./lib/security/usb";
+import { UsbGateBlocker } from "./lib/security/usbGateView";
 import { RestoreFromRecovery } from "./lib/security/restoreFromRecovery";
 import { isSessionGeneration, LOCKED_SESSION, takeUiLease, useSecurity } from "./lib/security/state";
 import { RoleGuard } from "./lib/security/roleGuard";
@@ -175,7 +177,13 @@ export default function App() {
   const setSession = useSecurity((s) => s.setSession);
   const acceptSession = useSecurity((s) => s.acceptSession);
   const setLoginUsers = useSecurity((s) => s.setLoginUsers);
-  const updater = useUpdater(phase === "unlocked");
+  const usbGate = useUsbGateMonitor();
+  const usbOpen = usbAdmissionOpen(usbGate.status);
+  const refreshUsbGate = usbGate.refresh;
+  const currentUsbStatus = usbGate.current;
+  const presentedSession = useRef<typeof session | null>(null);
+  const previousPhase = useRef(phase);
+  const updater = useUpdater(phase === "unlocked" && usbOpen);
   const lastTouchAt = useRef(0);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [keystoreErrorReason, setKeystoreErrorReason] = useState<string | null>(null);
@@ -185,6 +193,20 @@ export default function App() {
   const [pendingNav, setPendingNav] = useState<string | null>(null);
   const pendingQuit = useRef(false);
   const guardBusy = useRef(false);
+
+  useLayoutEffect(() => {
+    if (phase !== "unlocked") presentedSession.current = null;
+    else if (usbOpen) presentedSession.current = session;
+  }, [phase, session, usbOpen]);
+
+  useLayoutEffect(() => {
+    const previous = previousPhase.current;
+    previousPhase.current = phase;
+    if (phase === "locked" && (previous === "first-launch" || previous === "restore-recovery")
+        && currentUsbStatus()?.state !== "unsupported") {
+      void refreshUsbGate();
+    }
+  }, [phase, currentUsbStatus, refreshUsbGate]);
 
   useEffect(() => {
     let disposed = false;
@@ -246,6 +268,7 @@ export default function App() {
     Promise.race([shellIpc.appBootstrap(), timeout])
       .then((b) => {
         if (cancelled || !live()) return;
+        void refreshUsbGate();
         console.log("[BOOT] Bootstrap phase:", b.kind);
         if (b.kind === "first_launch") {
           setSession(LOCKED_SESSION);
@@ -275,13 +298,14 @@ export default function App() {
       })
       .catch((err) => {
         if (cancelled || !live()) return;
+        void refreshUsbGate();
         console.error("[BOOT] Bootstrap error:", err);
         setBootstrapError(err instanceof Error ? err.message : String(err));
         setSession(LOCKED_SESSION);
         setPhase("locked");
       });
     return () => { cancelled = true; };
-  }, [acceptSession, setPhase, setSession]);
+  }, [acceptSession, refreshUsbGate, setPhase, setSession]);
 
   /* ── Hash routing ──────────────────────────────────────── */
   const prevHash = useRef(window.location.hash);
@@ -329,7 +353,7 @@ export default function App() {
   // (3 for activity, 3 for idle-lock) on every phase change. Each mousemove
   // fired 6 callbacks. Consolidated to 3 callbacks per event.
   useEffect(() => {
-    if (phase !== "unlocked") return;
+    if (phase !== "unlocked" || !usbOpen) return;
     let idleTimer: ReturnType<typeof setTimeout>;
     const resetIdle = () => {
       clearTimeout(idleTimer);
@@ -361,7 +385,7 @@ export default function App() {
       window.removeEventListener("scroll", onActivity);
       window.removeEventListener("wheel", onActivity);
     };
-  }, [phase]);
+  }, [phase, usbOpen]);
 
   /* ── Locked however it happened (button, idle, tray, backend session gone):
         no shop data stays in the query cache or the window title. ── */
@@ -373,6 +397,14 @@ export default function App() {
     queryClient.clear();
     document.title = "PaintKiDukaan";
   }, [phase]);
+
+  useEffect(() => {
+    if (phase !== "unlocked" || usbOpen) return;
+    document.title = "PaintKiDukaan";
+    const suppressShellShortcuts = (event: KeyboardEvent) => event.stopPropagation();
+    document.addEventListener("keydown", suppressShellShortcuts);
+    return () => document.removeEventListener("keydown", suppressShellShortcuts);
+  }, [phase, usbOpen]);
 
   /* ── Lock action ───────────────────────────────────────── */
   async function logoutForSwitch() {
@@ -466,12 +498,12 @@ export default function App() {
     return <AppLockStatus pending={phase === "locking"} />;
   }
   if (phase !== "loading" && phase !== "unlocked") {
+    if (phase === "locked") return <LockScreen usbGate={usbGate} />;
     return (
       <>
         {(phase === "first-launch" || phase === "keystore-error") && <Toaster />}
-        {phase === "first-launch" && <FirstLaunch />}
-        {phase === "locked" && <LockScreen />}
-        {phase === "restore-recovery" && <RestoreFromRecovery />}
+        {phase === "first-launch" && <FirstLaunch usbGate={usbGate} />}
+        {phase === "restore-recovery" && <RestoreFromRecovery usbBlocked={!usbOpen} />}
         {phase === "keystore-error" && (
           <KeystoreError
             reason={keystoreErrorReason}
@@ -485,12 +517,18 @@ export default function App() {
       </>
     );
   }
+  if (!usbOpen && (phase === "loading" || presentedSession.current !== session)) {
+    return <UsbGateBlocker gate={usbGate} />;
+  }
 
   /* ── Unlocked: full app shell ──────────────────────────── */
   const user = session.user;
   const role = user?.role ?? "stocker";
 
   return (
+    <UsbGateContext.Provider value={usbGate}>
+    {!usbOpen && <UsbGateBlocker gate={usbGate} />}
+    <div className={usbOpen ? "contents" : undefined} hidden={!usbOpen} inert={!usbOpen}>
     <AppShell
       route={route}
       hash={hash}
@@ -807,5 +845,7 @@ export default function App() {
         onCancel={() => { if (!guardBusy.current) resetGuard(); }}
       />
     </AppShell>
+    </div>
+    </UsbGateContext.Provider>
   );
 }

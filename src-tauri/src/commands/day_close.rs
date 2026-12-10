@@ -630,20 +630,28 @@ pub async fn cmd_trigger_day_close(
     state: tauri::State<'_, AppState>,
     req: NewDayClose,
 ) -> AppResult<i64> {
+    let generation = state.session_generation();
     ipc_auth::authorize_err("cmd_trigger_day_close", state.inner())?;
-    close_shop_day(state.inner(), req).await
+    close_shop_day(state.inner(), req, generation).await
 }
 
-async fn close_shop_day(state: &AppState, mut req: NewDayClose) -> AppResult<i64> {
+async fn close_shop_day(state: &AppState, mut req: NewDayClose, generation: u64) -> AppResult<i64> {
     // Keep the checked date if a request without a date crosses midnight during backup.
-    req.date = Some({
+    let (date, source_file) = {
         let guard = state
             .db
             .lock()
             .map_err(|_| AppError::Internal("lock poisoned".into()))?;
         let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-        precheck_day_close(db, &req)?
-    });
+        let date = precheck_day_close(db, &req)?;
+        let file = if req.backup_decision == "back_up" {
+            db.file_identity()
+        } else {
+            None
+        };
+        (date, file)
+    };
+    req.date = Some(date);
 
     // The pre-close backup seals a portable PKB2 archive via the shared
     // creation core — same owner-session witness gate as manual/scheduled
@@ -681,21 +689,28 @@ async fn close_shop_day(state: &AppState, mut req: NewDayClose) -> AppResult<i64
             }
         };
         let phrase = zeroize::Zeroizing::new(phrase);
-        let cache = phrase.clone();
-        crate::commands::backup::create_using_authorized_owner(state, phrase, witness)
+        crate::commands::backup::create_using_authorized_owner(state, phrase, witness, generation)
             .await
             .map_err(AppError::Internal)?;
-        // Same RAM cache rule as manual backup: own field, recovery untouched.
-        if let Ok(mut g) = state.backup_passphrase.lock() {
-            *g = Some(cache);
-        }
     }
 
+    let _continuity = if req.backup_decision == "back_up" {
+        let guard = state.auth_before_replacement()?;
+        crate::commands::auth::real_owner_id(state, &guard, generation)?;
+        Some(guard)
+    } else {
+        None
+    };
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    if req.backup_decision == "back_up"
+        && (source_file.is_none() || db.file_identity() != source_file)
+    {
+        return Err(AppError::Unauthorized("owner session changed during backup".into()));
+    }
     Ok(trigger_day_close_shop(db, req)?)
 }
 
@@ -1333,6 +1348,7 @@ mod tests {
                 backup_decision: "back_up".into(),
                 backup_passphrase: Some("twelve-chars-minimum".into()),
             },
+            state.session_generation(),
         )
         .await
         .expect_err("an already closed day must be refused");

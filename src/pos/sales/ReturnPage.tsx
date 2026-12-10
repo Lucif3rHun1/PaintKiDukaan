@@ -52,7 +52,7 @@ import { SplitPayment } from "./SplitPayment";
 import { clampQty, quantityPrecisionError, usePosUnitPrecision } from "./useSaleDraft";
 import { unitRegistryQuery } from "../../domain/units/api";
 import { quantityForms, wholeQuantityError } from "./cartMath";
-import { saleNetTotal, snapshotQuantity, type SaleQuantity, type SnapshotSaleItem } from "./rates";
+import { saleNetTotal, snapshotQuantity, snapshotSellLabel, type SaleQuantity, type SnapshotSaleItem } from "./rates";
 
 const DRAFT_KEY = "return";
 /** Returns remember their own refund mode, apart from the sale's payment mode. */
@@ -138,8 +138,9 @@ export default function ReturnPage() {
 
   const rows = sale ? sale.items.map((item: SnapshotSaleItem) => {
     const line = lines.find((l) => l.sale_item_id === item.id);
-    const piece = item.measure != null ? unitsQuery.data?.find((u) =>
-      u.label === item.measure_unit_label?.split(" / ")[1] && u.dimension_class === "count" && u.is_sellable) : undefined;
+    const pieceLabel = item.measure != null ? snapshotSellLabel(item) : undefined;
+    const piece = pieceLabel ? unitsQuery.data?.find((u) =>
+      u.label === pieceLabel && u.dimension_class === "count" && u.is_sellable) : undefined;
     const shape: SaleQuantity = { ...item, sell_unit_code: piece?.code ?? "pc", whole_units_only: item.measure != null };
     const unit = line?.entered_unit_id === item.basis_unit_id && line?.entered_unit_id != null
       ? item.basis_unit_code ?? item.unit_type

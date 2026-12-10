@@ -1,0 +1,67 @@
+# Security hardening and validation
+
+Use this guide to distinguish app protections from Windows policy and to choose checks before shipping. It describes current source and reported lab observations, not a release sign-off. The [security audit](security-audit/README.md) records earlier snapshots; use the source links below for current behavior.
+
+## Storage and session continuity
+
+- **At rest:** The [shop database](../src-tauri/src/db/mod.rs) uses SQLCipher. The [keywrap](../src-tauri/src/db/keywrap.rs) wraps the data key under PIN and recovery credentials. The sidecar is sealed with [current-user DPAPI on Windows](../src-tauri/src/security/dpapi_keystore.rs), not a plaintext SQLite file at rest. [Portable `.pkb2` backups](../src-tauri/src/backup_v2/mod.rs) are separately encrypted under the recovery passphrase so they can be restored elsewhere. Protect the passphrase and backup copies separately.
+- **Restore and credentials:** Existing-install [restore](../src-tauri/src/commands/backup.rs) verifies the current owner PIN in the backend `restore` command. A prior UI check is not authority. It uses the shared persisted PIN-failure counter and rechecks the initiating session generation. `change_pin` and `set_recovery_passphrase` require the live real-owner identity and current keywrap proof, not just an owner role label. See [auth verification](../src-tauri/src/commands/auth/session.rs), [PIN changes](../src-tauri/src/commands/auth/commands.rs), and [recovery changes](../src-tauri/src/commands/recovery.rs).
+- **Backup completion:** A completed archive may still exist after lock or store replacement. `record_backup` checks both the originating owner/session generation and the live database identity before publishing the cached phrase or the current-store last-backup timestamp.
+- **Threat boundary:** App lock and at-rest encryption reduce exposure. They do not make the app untraceable or forensic-tool-proof, stop a local administrator or kernel, or protect unlocked process memory. Lock is not proof that every plaintext copy in RAM has disappeared.
+
+## Unknown USB: app lock, not device blocking
+
+- **Approval:** When the gate is open, normal real, decoy, and duress unlock behavior remains. Pending review requires private, unambiguous real-owner PIN proof for the exact current snapshot. If handing back to staff, the backend verifies the exact staff candidate before committing approval and publishes only the staff session. A changed snapshot requires new review. See [`authorize_usb_unlock`](../src-tauri/src/commands/auth/session.rs) and [PIN classification](../src-tauri/src/security/pin_entry.rs).
+- **Trust and incidents:** Optional remembered trust is shared across app identities in the sealed keystore, not the shop DB or portable backups. Devices without a reliable serial identity get connection-only approval. Durable identities are spoofable, not hardware attestation. A native unknown-device incident stays latched for review even after unplug; the RAM latch does not survive process restart. [Windows monitoring](../src-tauri/src/security/usb_watch.rs) uses bounded event queues, one inventory worker, and a five-second reconciliation sweep and deadline. It cannot detect a transient that emits no event and is gone between scans. See the [gate state](../src-tauri/src/security/usb_gate.rs).
+- **Dispatch:** The [backend dispatch fence](../src-tauri/src/security/ipc_auth.rs) guards privileged commands; unlock applies its own gate and lock only removes privilege. Already-admitted work may finish safely. An invalidated operation cannot republish a stale session. This does not veto Windows enumeration, driver use, or device I/O outside the app.
+- **Startup with USB closed:** Public [first-launch setup and PIN recovery](../src-tauri/src/commands/recovery.rs), [fresh archive restore](../src-tauri/src/commands/backup.rs), and [keystore guidance](../src/lib/security/keystoreError.tsx) remain reachable. Setup can establish the first owner PIN without an existing one. After writing verified new credentials to the sealed store, the backend can leave the app locked without publishing a live DB handle, session, or credential cache. The [UI](../src/App.tsx) enters locked review rather than showing a setup or recovery error. PIN recovery still needs a readable local recovery wrap; a passphrase alone cannot recreate a missing or corrupt wrap. Fresh archive restore refuses to overwrite an existing DB. There is no reset workaround.
+
+## Logs, imports, and plaintext output
+
+- **Diagnostics:** Only the primary instance migrates or opens the [encrypted log chains](../src-tauri/src/security/enc_log.rs) at startup. Unverifiable history is preserved; the writer fails closed rather than overwriting it. [IPC rejection diagnostics](../src/lib/security/tauri.ts) log command, correlation ID, and normalized code, not payloads or raw failure details. The native app logger has no plaintext record mirror. [Pending writes](../src-tauri/src/security/secure_log.rs) are capped at 1,000 records, and limited tail reads retain only the requested tail. Scanning and synchronous I/O can still block. Do not put customer data or credentials in messages.
+- **Imports:** The [CSV/XLS/XLSX Worker](../src/lib/spreadsheet.ts) accepts at most 10 MiB source data. [XLSX ZIP checks](../src/lib/spreadsheetZip.ts) bound expansion to 32 MiB and 256 parts. The [parser](../src/lib/spreadsheetParser.ts) limits the grid to 10,000 data rows plus the header, 64 columns, and 250,000 cells. It limits text to 8 Mi UTF-16 code units total and 32,767 per cell. The 15-second watchdog and cancellation terminate the Worker; there is no main-thread fallback. These limits are not a hard heap guarantee. Native file reads may finish after abort. Split oversized files; if the WebView cannot start the Worker, update it. The [Rust CSV importer](../src-tauri/src/commands/import.rs) checks byte, record, column, and text limits again before writing.
+- **Exports and printing:** CSV, XLSX, PDF, and printed receipts are intentional plaintext outputs. The initiating session's guard follows async preparation through the [actual synchronous download click](../src/lib/download.ts); a new login cannot authorize an old export. See the [export menu](../src/components/ui/DownloadMenu.tsx) and [receipt paths](../src/pos/sales/printOrDownload.ts). Lock cannot retract a transfer or spool job the OS already accepted. Independent Security accepted the [CSV export literal handling](../src/lib/spreadsheet.ts). It checks leading whitespace and NFKC for detection only, then prefixes formula-like text with an apostrophe without exporting the normalized text. Explicit numeric-header allowlists preserve exact signed decimals as numeric text. Imports, templates, and XLSX output are unchanged. Formula execution behavior in external Excel is unverified.
+
+## Uninstall eraser
+
+Standalone uninstall can remove only `%APPDATA%\in.paintkiduakan.master` and `%LOCALAPPDATA%\in.paintkiduakan.master` for the current Windows user. The default backup folder, `%LOCALAPPDATA%\paintkiduakan\backups`, and exports outside the app roots are excluded. Stored opt-in uses an owner-authorized marker. The `--checked` flag denotes Windows-user consent, not proof of NSIS origin or a fresh app PIN. The [NSIS hook](../src-tauri/installer/hooks.nsh) clears the stock data-delete checkbox state before any branch. Update and reinstall paths must preserve data.
+
+The [eraser](../src-tauri/src/security/uninstall_data.rs) selects and traverses roots with `NtCreateFile` relative to held handles. It checks both trees before deletion, never follows a leaf junction, and marks the original handles for deletion without a path fallback. The combined preflight accounts for up to 16,384 entries and 8 MiB of metadata, with a depth limit of 64. Its 30-second budget is checked between OS calls; it cannot cancel a blocked kernel call. A preflight refusal leaves both trees untouched. A disposition failure can leave partial or delete-pending cleanup. File removal is not guaranteed forensic secure erase.
+
+Independent Security accepted the source. The Windows snapshot passed its MSVC check and native temporary-tree eraser fixtures, including the outside-canary case. The Windows Configuration Manager smoke check has no result because the connection dropped. Packaged uninstall remains unverified; no actual app-root erasure was performed.
+
+## Windows device policy — plan only
+
+The Windows Server 2022 VM is not the shop workstation. No TPM was found, Secure Boot was unsupported, and BitLocker status is unknown because its query APIs were absent. Defender was on; no enforced application or device GPO was proved. No OS policy change is authorized or recorded here.
+
+1. Inventory the actual workstation's edition, exact device classes and instances, and every interface of composite keyboards, scanners, and printers. Identify which requirement is about driver installation and which is about storage access.
+2. Before any pilot, obtain approval for the exact scope. Verify break-glass console access and rollback on a disposable system. Keep Defender and OS logging enabled; preserve traces. Do not apply blanket USB, HID, or keyboard blocks.
+3. Baseline in audit where supported. Then pilot narrowly scoped [device-installation GPO](https://learn.microsoft.com/en-us/windows/client-management/client-tools/manage-device-installation-with-group-policy) or removable-storage controls. Measure permitted and denied behavior, reconnects, scanner input, printing, and login before approving enforcement.
+
+[Defender for Endpoint Device Control](https://learn.microsoft.com/en-us/defender-endpoint/device-control-overview#prerequisites-for-device-control) is client-only on Windows and is unsupported on Server 2022. [App Control for Business (WDAC)](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/feature-availability) controls code execution, not USB access. Audit logs potential blocks; enforcement applies them. [CiTool](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/operations/citool-commands) is not inbox on Server 2022. AppLocker is not an equivalent security boundary. [BitLocker](https://learn.microsoft.com/en-us/windows/security/operating-system-security/data-protection/bitlocker/countermeasures) protects covered volumes at rest, including when powered off or hibernated, not unlocked RAM. [Kernel DMA Protection](https://learn.microsoft.com/en-us/windows/security/hardware-security/kernel-dma-protection-for-thunderbolt) concerns compatible external PCIe, including USB4 PCIe tunneling, not ordinary USB.
+
+## Release authenticity
+
+The examined older 0.5.2 EXE had no Authenticode signature. Its source identity and the current CI signing anchor remain unverified. A static public key is not proof of runtime trust. Historical signing rotation is unrecorded; no private-key read or leak was established.
+
+The locked updater plugin version is 2.14.1 ([`Cargo.lock`](../Cargo.lock)). It verifies an artifact signature and checks the version when the signature contains one. The current [Tauri config](../src-tauri/tauri.conf.json) does not require signed versions, so valid legacy signatures without version binding are still accepted. Validate release version binding and Authenticode certificate provenance together with the [CI release pipeline](../.github/workflows/release.yml) before claiming authenticity. No updater configuration change was made in this pass.
+
+## Validation before release
+
+Focused frontend tests passed, as did backend setup and fresh restore tests with USB gating enabled. Integrated local and Windows gates are still pending. From the repo root on an authorized test checkout, use the existing runners:
+
+```sh
+node scripts/pre-push.cjs --list
+pnpm typecheck
+pnpm lint
+pnpm check:sql
+pnpm exec vitest run tests/frontend/spreadsheet-limits.test.ts tests/frontend/spreadsheet-dialog-cancellation.test.tsx tests/frontend/download-menu-session-lease.test.tsx tests/frontend/usb-gate.test.tsx
+pnpm test
+pnpm build
+```
+
+Use [`gates.json`](../gates.json) and the [Windows CI job](../.github/workflows/ci.yml) for backend check, Clippy, and test commands. Do not run blanket `pnpm pre-push` on an ordinary macOS account: its ignored destructive suite can touch credentials, and changing `HOME` does not isolate Keychain. Use disposable profiles and synthetic fixtures.
+
+On disposable Windows, use the `windows-ship-target` build environment and its dummy `TAURI_UPDATER_PUBKEY`. From `src-tauri`, run `cargo test --features test-kdf-cost --lib uninstall_data -- --test-threads=1` for temp-tree eraser fixtures. This does not validate the packaged uninstaller.
+
+Session 0 native API tests do not prove interactive behavior. Verify actual Windows GUI and physical USB, keyboard, scanner, and printer behavior, plus packaged standalone/upgrade paths with disposable data. Check cross-user DPAPI with separately verified standard-user launches: the previous launch failed with a parameter-invalid error, and generated accounts and profiles were cleaned up. Isolation was not proved. Measure UI delay, peak memory, and cancellation on limit-sized imports and log-I/O failure paths; bounded inputs are not measurements. The final verifier records the exact runs and artifacts.

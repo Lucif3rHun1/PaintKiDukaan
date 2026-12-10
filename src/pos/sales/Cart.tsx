@@ -10,11 +10,12 @@ import {
   StockStatusBadge,
 } from "../../components/ui";
 import { toTitleCase } from "../../lib/format/titleCase";
+import { formatQty } from "../../lib/format/qty";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { convertedRate } from "./cartMath";
 import { usePosUnitPrecision, type SaleKind } from "./useSaleDraft";
 import { stepForPrecision } from "../../lib/unitPrecision";
-import { rateLabel, type RateBasis, type SaleCartLine, type SaleLineRate, type SalePreviewLine } from "./rates";
+import { rateLabel, wholePiecesAvailable, type RateBasis, type SaleCartLine, type SaleLineRate, type SalePreviewLine } from "./rates";
 import type { SaleUnit } from "../../domain/types";
 import type { MoneyInputProps } from "../../components/ui/MoneyInput";
 import type { SaleMoneyField } from "../../lib/security/idleCheckpoint";
@@ -122,7 +123,15 @@ export function Cart({
                 </td>
                 <td className="whitespace-nowrap py-1.5 pr-2">
                   {l.current_qty_at_add != null ? (
-                    <StockStatusBadge qty={l.current_qty_at_add} reorderLevel={l.min_stock_at_add} />
+                    <>
+                      <StockStatusBadge qty={l.current_qty_at_add} reorderLevel={l.min_stock_at_add}
+                        unit={l.measure != null ? l.basis_unit_code : undefined} />
+                      {measured && l.whole_units_only && l.measure! > 0 && l.current_qty_at_add > 0 && (
+                        <div className="text-xs text-muted-foreground">
+                          {formatQty(wholePiecesAvailable(l.current_qty_at_add, l.measure!), l.sell_unit_code!)}
+                        </div>
+                      )}
+                    </>
                   ) : (
                     <span className="text-muted-foreground">–</span>
                   )}

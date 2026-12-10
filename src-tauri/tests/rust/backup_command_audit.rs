@@ -335,6 +335,7 @@ async fn restore_refuses_instead_of_failing_at_the_swap() {
         app.handle().clone(),
         env.to_string_lossy().into_owned(),
         Some(PASS.into()),
+        OWNER_PIN.into(),
     )
     .await
     .expect_err("restore must refuse");
@@ -369,6 +370,7 @@ async fn restore_refuses_instead_of_installing_an_unkeyed_file() {
         app.handle().clone(),
         env.to_string_lossy().into_owned(),
         Some(PASS.into()),
+        OWNER_PIN.into(),
     )
     .await
     .expect_err("restore must refuse");
@@ -428,6 +430,7 @@ async fn restore_refuses_a_keyed_envelope_with_a_stable_public_error() {
         app.handle().clone(),
         env.to_string_lossy().into_owned(),
         Some(PASS.into()),
+        OWNER_PIN.into(),
     )
     .await
     .expect_err("restore must refuse");
@@ -463,6 +466,7 @@ async fn restore_with_wrong_passphrase_is_refused_and_keeps_live() {
         app.handle().clone(),
         env.to_string_lossy().into_owned(),
         Some(WRONG.into()),
+        OWNER_PIN.into(),
     )
     .await
     .expect_err("wrong passphrase");

@@ -161,7 +161,6 @@ impl Drop for BoundedSettingsGuard<'_> {
     }
 }
 
-#[derive(Debug)]
 pub struct AppState {
     pub db: Mutex<Option<db::Db>>,
     pub session: Mutex<Option<User>>,
@@ -169,6 +168,8 @@ pub struct AppState {
     pub session_generation: AtomicU64,
     #[doc(hidden)]
     pub continuity: parking_lot::Mutex<Continuity>,
+    #[doc(hidden)]
+    pub usb_gate: Option<Arc<crate::security::usb_gate::UsbGate>>,
     pub last_activity: Arc<std::sync::atomic::AtomicU64>,
     pub db_path: Mutex<Option<PathBuf>>,
     pub failed_attempts: Mutex<u32>,
@@ -200,7 +201,45 @@ pub struct AppState {
     pub updater: Arc<UpdateCoordinator>,
 }
 
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState").finish_non_exhaustive()
+    }
+}
+
 impl AppState {
+    pub(crate) fn locked_session(&self) -> Session {
+        Session {
+            user: None,
+            locked: true,
+            generation: self.session_generation().to_string(),
+            pin_role: None,
+        }
+    }
+
+    pub(crate) fn usb_admission(&self) -> Result<Option<u64>, AppError> {
+        use crate::security::usb_gate::UsbGateState;
+        let Some(gate) = self.usb_gate.as_ref() else {
+            return Ok(None);
+        };
+        if let Some(ticket) = gate.admission() {
+            return Ok(Some(ticket));
+        }
+        Err(match gate.snapshot().state {
+            UsbGateState::Checking | UsbGateState::Ready => AppError::UsbChecking,
+            UsbGateState::ApprovalRequired => AppError::UsbApprovalRequired,
+            UsbGateState::Unavailable | UsbGateState::Unsupported => AppError::UsbUnavailable,
+        })
+    }
+
+    pub(crate) fn check_usb_admission(&self, ticket: Option<u64>) -> Result<(), AppError> {
+        match self.usb_admission() {
+            Ok(current) if current == ticket => Ok(()),
+            Ok(_) => Err(AppError::UsbSnapshotStale),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(crate) fn session_generation(&self) -> u64 {
         self.session_generation.load(Ordering::SeqCst)
     }
@@ -237,6 +276,7 @@ impl Default for AppState {
             session: Mutex::new(None),
             session_generation: AtomicU64::new(0),
             continuity: parking_lot::Mutex::default(),
+            usb_gate: None,
             last_activity: Arc::new(std::sync::atomic::AtomicU64::new(now_unix())),
             db_path: Mutex::new(None),
             failed_attempts: Mutex::new(0),

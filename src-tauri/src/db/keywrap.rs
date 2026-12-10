@@ -11,6 +11,8 @@
 //! - id=2 / role='decoy'  → decoy PIN wraps DEK_decoy
 //! - id=3 / role='duress' → duress PIN wraps DEK_decoy (same DEK as decoy)
 
+use std::collections::HashSet;
+
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -101,7 +103,107 @@ CREATE TABLE IF NOT EXISTS lockouts (
 CREATE TABLE IF NOT EXISTS lockout_escalation (
   user_id INTEGER PRIMARY KEY,
   lockout_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS usb_trust (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  policy_json TEXT NOT NULL CHECK (length(CAST(policy_json AS BLOB)) <= 65536)
 );";
+
+pub(crate) const MAX_USB_ENROLLMENTS: usize = 256;
+const MAX_USB_POLICY_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UsbTrustScope {
+    Device,
+    Port,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UsbEnrollment {
+    pub enrollment_id: uuid::Uuid,
+    pub scope: UsbTrustScope,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsbTrustPolicy {
+    version: u16,
+    enrollments: Vec<UsbEnrollment>,
+}
+
+fn invalid_usb_trust() -> crate::AppError {
+    crate::AppError::Crypto("USB trust store unreadable".into())
+}
+
+fn validate_usb_trust(entries: &[UsbEnrollment]) -> Result<(), crate::AppError> {
+    let mut ids = HashSet::new();
+    let mut fingerprints = HashSet::new();
+    if entries.len() > MAX_USB_ENROLLMENTS
+        || entries.iter().any(|entry| {
+            entry.enrollment_id.get_version_num() != 4
+                || entry.fingerprint.len() != 64
+                || !entry
+                    .fingerprint
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || !ids.insert(entry.enrollment_id)
+                || !fingerprints.insert(entry.fingerprint.as_str())
+        })
+    {
+        return Err(invalid_usb_trust());
+    }
+    Ok(())
+}
+
+/// Only an absent row in a valid sidecar means there are no remembered devices.
+pub(crate) fn read_usb_trust(conn: &Connection) -> Result<Vec<UsbEnrollment>, crate::AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, CASE WHEN typeof(policy_json) = 'text'
+           AND length(CAST(policy_json AS BLOB)) <= ?1 THEN policy_json END
+         FROM usb_trust LIMIT 2",
+    )?;
+    let mut rows = stmt.query([MAX_USB_POLICY_BYTES as i64])?;
+    let Some(row) = rows.next()? else {
+        return Ok(Vec::new());
+    };
+    let id: i64 = row.get(0)?;
+    let json: Option<String> = row.get(1)?;
+    if id != 1 || rows.next()?.is_some() {
+        return Err(invalid_usb_trust());
+    }
+    let json = json.ok_or_else(invalid_usb_trust)?;
+    let policy: UsbTrustPolicy = serde_json::from_str(&json).map_err(|_| invalid_usb_trust())?;
+    if policy.version != 1 {
+        return Err(invalid_usb_trust());
+    }
+    validate_usb_trust(&policy.enrollments)?;
+    Ok(policy.enrollments)
+}
+
+/// Caller must seal only a validated mutation of a successfully decoded policy.
+pub(crate) fn write_usb_trust(
+    conn: &Connection,
+    entries: Vec<UsbEnrollment>,
+) -> Result<(), crate::AppError> {
+    validate_usb_trust(&entries)?;
+    let json = serde_json::to_string(&UsbTrustPolicy {
+        version: 1,
+        enrollments: entries,
+    })
+    .map_err(|_| invalid_usb_trust())?;
+    if json.len() > MAX_USB_POLICY_BYTES {
+        return Err(invalid_usb_trust());
+    }
+    conn.execute(
+        "INSERT INTO usb_trust (id, policy_json) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE SET policy_json = excluded.policy_json",
+        [json],
+    )?;
+    Ok(())
+}
 
 /// Migrate an existing single-row keywrap table (pre-PDE) to the new schema
 /// with `role` and `pin_verifier` columns. Idempotent: no-op if already migrated.

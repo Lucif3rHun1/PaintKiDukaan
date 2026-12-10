@@ -7,8 +7,9 @@ use zeroize::Zeroizing;
 
 use crate::commands::auth::{
     clear_lockout_keystore, default_lockout_row, now_unix, read_keywrap_from_keystore,
-    read_lockout_from_keystore, validate_owner_pin, write_keywrap_to_keystore,
-    write_lockout_to_keystore, AppState, Session, User,
+    read_lockout_from_keystore, real_owner_id, refresh_usb_trust, teardown_session,
+    validate_owner_pin, verify_owner_keywrap,
+    write_keywrap_to_keystore, write_lockout_to_keystore, AppState, Session, User,
 };
 use crate::crypto::kdf::{self, random_dek, random_salt, KdfParams, KEK_LEN};
 use crate::crypto::wrap::wrap_dek;
@@ -176,6 +177,7 @@ fn record_recovery_failure(db_path: &Path) {
 // Mirrors the `first_launch_setup` IPC signature one-for-one; bundling the
 // fields into a struct would only move the same list one layer up.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn first_launch_setup_at_path(
     state: &AppState,
     db_path: &Path,
@@ -185,6 +187,21 @@ pub(crate) fn first_launch_setup_at_path(
     address: String,
     phone: String,
     gstin: Option<String>,
+) -> Result<Session, AppError> {
+    first_launch_setup_inner(state, db_path, pin, passphrase, shop_name, address, phone, gstin, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn first_launch_setup_inner(
+    state: &AppState,
+    db_path: &Path,
+    pin: String,
+    passphrase: String,
+    shop_name: String,
+    address: String,
+    phone: String,
+    gstin: Option<String>,
+    pde: Option<(Zeroizing<String>, Zeroizing<String>, String)>,
 ) -> Result<Session, AppError> {
     log::info!("[SETUP] first_launch_setup_at_path called");
     let mut continuity = state.auth_before_replacement()?;
@@ -229,12 +246,10 @@ pub(crate) fn first_launch_setup_at_path(
         )));
     }
     continuity.replace_database();
-    log::info!(
-        "[SETUP] pin len={}, passphrase len={}, shop={}",
-        pin.len(),
-        passphrase.len(),
-        shop_name
-    );
+    if let Some(gate) = state.usb_gate.as_ref() {
+        gate.invalidate_ephemeral();
+    }
+    let usb_ticket = state.usb_admission();
     log::info!("[SETUP] DB path: {:?}", db_path);
 
     // Strip one legacy quote layer (plus surrounding whitespace) so a
@@ -339,6 +354,17 @@ pub(crate) fn first_launch_setup_at_path(
     log::info!("[SETUP] Writing lockout row...");
     write_lockout_to_keystore(db_path, &default_lockout_row())?;
     log::info!("[SETUP] Lockout row written OK");
+    if let Some((decoy_pin, duress_pin, name)) = pde {
+        crate::security::pde::provision_decoy_db_impl(db_path, &decoy_pin, &duress_pin, &name)?;
+    }
+    *state.db_path.lock().map_err(|_| AppError::UsbUnavailable)? = Some(db_path.to_path_buf());
+    let usb_ticket = match refresh_usb_trust(state, Some(db_path))
+        .and(usb_ticket)
+        .and_then(|ticket| state.check_usb_admission(ticket).map(|()| ticket))
+    {
+        Ok(ticket) => ticket,
+        Err(_) => return Ok(state.locked_session()),
+    };
 
     // --- Set state -------------------------------------------------------
     log::info!("[SETUP] Setting app state...");
@@ -352,20 +378,22 @@ pub(crate) fn first_launch_setup_at_path(
         .map_err(|_| AppError::Internal("database lock poisoned".into()))?;
     let mut session = state.session.lock()
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
-    let mut path = state.db_path.lock()
-        .map_err(|_| AppError::Internal("database path lock poisoned".into()))?;
     let mut recovery = state.recovery_passphrase.lock()
         .map_err(|_| AppError::Internal("recovery passphrase lock poisoned".into()))?;
     crate::commands::settings::hydrate_session_settings(&db, state)?;
     arm_audit_log(db.dek(), db_path);
-    *path = Some(db_path.to_path_buf());
     *recovery = Some(Zeroizing::new(passphrase));
+    drop(recovery);
     state
         .last_activity
         .store(now_unix(), std::sync::atomic::Ordering::SeqCst);
     *db_guard = Some(db);
     state.replace_session(&mut session, Some(user.clone()));
     continuity.authenticated(PinRole::Real);
+    if state.check_usb_admission(usb_ticket).is_err() {
+        teardown_session(state, &mut continuity, &mut db_guard, &mut session)?;
+        return Ok(state.locked_session());
+    }
 
     Ok(Session {
         user: Some(user),
@@ -409,15 +437,9 @@ pub fn first_launch_setup<R: tauri::Runtime>(
     std::fs::create_dir_all(&app_dir)?;
     let db_path: PathBuf = app_dir.join(crate::security::app_paths::db_name());
 
-    let session =
-        first_launch_setup_at_path(&state, &db_path, pin, passphrase, shop_name, address, phone, gstin)?;
-
-    if let (Some(dp), Some(dup), Some(fs)) = (decoy_pin, duress_pin, fake_shop_name) {
-        log::info!("[SETUP] Provisioning decoy DB (PDE)...");
-        crate::security::pde::provision_decoy_db_impl(&db_path, &dp, &dup, &fs)?;
-    }
-
-    Ok(session)
+    let pde = decoy_pin.zip(duress_pin).zip(fake_shop_name)
+        .map(|((dp, dup), name)| (Zeroizing::new(dp), Zeroizing::new(dup), name));
+    first_launch_setup_inner(&state, &db_path, pin, passphrase, shop_name, address, phone, gstin, pde)
 }
 
 /// Change the recovery passphrase (owner-only).
@@ -427,30 +449,22 @@ pub fn set_recovery_passphrase(
     current_pin: String,
     new_passphrase: String,
 ) -> Result<(), AppError> {
+    let current_pin = Zeroizing::new(current_pin);
+    let new_passphrase = Zeroizing::new(new_passphrase);
+    let generation = state.session_generation();
     ipc_auth::authorize("set_recovery_passphrase", state.inner())?;
+    let mut continuity = state.auth_before_replacement()?;
+    real_owner_id(&state, &continuity, generation)?;
 
     // ponytail: frontend enforces 12 chars, backend must too
     if new_passphrase.len() < 12 {
         return Err(AppError::Validation("recovery passphrase must be at least 12 characters".into()));
     }
 
-    let db_path = state
-        .db_path
-        .lock()
-        .map_err(|e| AppError::Internal(format!("db_path mutex poisoned: {e}")))?
-        .clone()
-        .ok_or(AppError::NoDb)?;
-    let db = state.db.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?;
-    let db = db.as_ref().ok_or(AppError::NotUnlocked)?;
-    let dek = db.dek();
-
-    // Verify current PIN.
-    let mut row = read_keywrap_from_keystore(&db_path)?;
-    let _ = keywrap::unwrap_with_pin(&row, &current_pin)?;
-
-    // Rewrap recovery with new passphrase.
-    keywrap::rewrap_recovery(&mut row, dek, &new_passphrase)?;
-    write_keywrap_to_keystore(&db_path, &row)?;
+    let mut verified = verify_owner_keywrap(&state, &current_pin, &mut continuity)?;
+    drop(current_pin);
+    keywrap::rewrap_recovery(&mut verified.row, &verified.dek, &new_passphrase)?;
+    write_keywrap_to_keystore(&verified.db_path, &verified.row)?;
 
     // Update the in-memory passphrase so backup works immediately
     // without requiring an app restart.
@@ -458,7 +472,7 @@ pub fn set_recovery_passphrase(
         .recovery_passphrase
         .lock()
         .map_err(|e| AppError::Internal(format!("recovery-passphrase mutex poisoned: {e}")))? =
-        Some(Zeroizing::new(new_passphrase));
+        Some(new_passphrase);
 
     Ok(())
 }
@@ -469,9 +483,9 @@ pub fn set_recovery_passphrase(
 /// when the owner has lost their PIN and therefore cannot hold a session.
 /// Knowledge of the recovery passphrase is the credential.
 #[tauri::command(rename_all = "snake_case")]
-pub fn restore_from_recovery(
+pub fn restore_from_recovery<R: tauri::Runtime>(
     state: State<AppState>,
-    app: AppHandle,
+    app: AppHandle<R>,
     passphrase: String,
     new_pin: String,
 ) -> Result<Session, AppError> {
@@ -505,6 +519,10 @@ pub fn restore_from_recovery(
 
     // Rewrap with the new PIN.
     continuity.replace_database();
+    if let Some(gate) = state.usb_gate.as_ref() {
+        gate.invalidate_ephemeral();
+    }
+    let usb_ticket = state.usb_admission();
     keywrap::rewrap_pin(&mut row, &dek, &new_pin)?;
     write_keywrap_to_keystore(&db_path, &row)?;
 
@@ -538,16 +556,32 @@ pub fn restore_from_recovery(
     // deception flag. An owner who recovered after tripping deception mode was
     // otherwise still flagged, and previously that flag was a one-way door.
     clear_lockout_keystore(&db_path)?;
+    *path = Some(db_path.clone());
+    *attempts = 0;
+    drop(path);
+    drop(attempts);
+    let usb_ticket = match refresh_usb_trust(&state, Some(&db_path))
+        .and(usb_ticket)
+        .and_then(|ticket| state.check_usb_admission(ticket).map(|()| ticket))
+    {
+        Ok(ticket) => ticket,
+        Err(_) => {
+            teardown_session(&state, &mut continuity, &mut db_guard, &mut session)?;
+            return Ok(state.locked_session());
+        }
+    };
     crate::commands::settings::hydrate_session_settings(&db, state.inner())?;
     arm_audit_log(db.dek(), &db_path);
-    *path = Some(db_path);
-    *attempts = 0;
     state
         .last_activity
         .store(now_unix(), std::sync::atomic::Ordering::SeqCst);
     *db_guard = Some(db);
     state.replace_session(&mut session, Some(user.clone()));
     continuity.authenticated(PinRole::Real);
+    if state.check_usb_admission(usb_ticket).is_err() {
+        teardown_session(&state, &mut continuity, &mut db_guard, &mut session)?;
+        return Ok(state.locked_session());
+    }
 
     Ok(Session {
         user: Some(user),
@@ -601,6 +635,96 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    #[cfg(not(windows))]
+    #[test]
+    fn pin_recovery_with_usb_approval_pending_rotates_pin_and_stays_locked() {
+        use super::usb_test_support::{app_with_usb_gate, assert_locked_then_approve, attach_unknown_usb};
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shop.db");
+        let (app, gate) = app_with_usb_gate();
+        let state = app.state::<AppState>();
+        attach_unknown_usb(&state, &gate);
+        let old_pin = "123456";
+        let new_pin = "789789";
+        let phrase = "test recovery phrase";
+        let setup = first_launch_setup_at_path(
+            &state,
+            &path,
+            old_pin.into(),
+            phrase.into(),
+            "Test Shop".into(),
+            "".into(),
+            "".into(),
+            None,
+        )
+        .unwrap();
+        assert!(setup.locked);
+        let original = read_keywrap_from_keystore(&path).unwrap();
+        let original_dek = keywrap::unwrap_with_pin(&original, old_pin).unwrap();
+
+        let recovered = restore_from_recovery(
+            state.clone(),
+            app.handle().clone(),
+            phrase.into(),
+            new_pin.into(),
+        )
+        .unwrap();
+        assert!(recovered.locked && recovered.user.is_none() && recovered.pin_role.is_none());
+        let row = read_keywrap_from_keystore(&path).unwrap();
+        assert!(matches!(keywrap::unwrap_with_pin(&row, old_pin), Err(AppError::WrongPin)));
+        assert_eq!(*keywrap::unwrap_with_pin(&row, new_pin).unwrap(), *original_dek);
+        assert_eq!(row.rec_wrapped_dek, original.rec_wrapped_dek);
+        assert_locked_then_approve(state, &gate, new_pin);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn pin_recovery_preserves_missing_or_corrupt_keywrap_with_usb_enabled() {
+        use super::usb_test_support::app_with_usb_gate;
+        use crate::security::usb_gate::{UsbGateFault, UsbGateState};
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shop.db");
+        drop(Db::create_new(&path, &[7; 32]).unwrap());
+        let db_bytes = std::fs::read(&path).unwrap();
+        let store = crate::commands::auth::keystore_path(&path);
+        let (app, gate) = app_with_usb_gate();
+        let state = app.state::<AppState>();
+        *state.db_path.lock().unwrap() = Some(path.clone());
+
+        for corrupt in [None, Some(&b"invalid sealed keystore"[..])] {
+            if let Some(bytes) = corrupt {
+                std::fs::write(&store, bytes).unwrap();
+            }
+            assert!(matches!(refresh_usb_trust(&state, Some(&path)), Err(AppError::UsbUnavailable)));
+            assert_eq!(gate.snapshot().state, UsbGateState::Unavailable);
+            assert_eq!(gate.snapshot().fault, Some(UsbGateFault::Keystore));
+            let result = restore_from_recovery(
+                state.clone(),
+                app.handle().clone(),
+                "test recovery phrase".into(),
+                "789789".into(),
+            );
+            match corrupt {
+                None => {
+                    assert!(matches!(result, Err(AppError::NoKeywrap)));
+                    assert!(!store.exists());
+                }
+                Some(bytes) => {
+                    assert!(matches!(result, Err(AppError::Crypto(_))));
+                    assert_eq!(std::fs::read(&store).unwrap(), bytes);
+                }
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), db_bytes);
+            assert!(state.db.lock().unwrap().is_none());
+            assert!(state.session.lock().unwrap().is_none());
+            assert!(state.recovery_passphrase.lock().unwrap().is_none());
+        }
+    }
 
     fn unique_test_dir(label: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -1444,5 +1568,81 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+pub(crate) mod usb_test_support {
+    use crate::commands::auth::{self, AppState, UsbApproval};
+    use crate::security::usb_gate::{Inventory, Observation, SeenDevice, UsbGate, UsbGateState};
+    use crate::AppError;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use tauri::{Manager, State};
+
+    pub(crate) fn app_with_usb_gate() -> (tauri::App<tauri::test::MockRuntime>, Arc<UsbGate>) {
+        let gate = Arc::new(UsbGate::for_test());
+        let app = tauri::test::mock_app();
+        app.manage(AppState {
+            usb_gate: Some(gate.clone()),
+            ..AppState::default()
+        });
+        auth::refresh_usb_trust(&app.state(), None).unwrap();
+        assert_eq!(
+            gate.reconcile(gate.native_epoch(), Inventory::new(), &[], false)
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(gate.snapshot().state, UsbGateState::Ready);
+        (app, gate)
+    }
+
+    pub(crate) fn attach_unknown_usb(state: &AppState, gate: &UsbGate) {
+        let link = [1; 32];
+        let inventory = Inventory::from([(
+            link,
+            SeenDevice {
+                durable: None,
+                links: BTreeSet::from([link]),
+            },
+        )]);
+        let epoch = gate.interrupt().unwrap();
+        assert_eq!(
+            gate.reconcile(epoch, inventory, &[Observation::Arrival(link)], false)
+                .unwrap(),
+            Some(true)
+        );
+        // The native observer has nothing to tear down on a cold or locked install.
+        assert!(state.db.lock().unwrap().is_none());
+        assert!(state.session.lock().unwrap().is_none());
+        gate.finish_incident_notification(epoch);
+        assert_eq!(gate.snapshot().state, UsbGateState::ApprovalRequired);
+    }
+
+    pub(crate) fn assert_locked_then_approve(state: State<'_, AppState>, gate: &UsbGate, pin: &str) {
+        let session = auth::current_session(state.clone()).unwrap();
+        assert!(session.locked && session.user.is_none() && session.pin_role.is_none());
+        assert!(state.db.lock().unwrap().is_none());
+        assert!(state.session.lock().unwrap().is_none());
+        assert!(state.recovery_passphrase.lock().unwrap().is_none());
+        assert!(matches!(
+            auth::unlock(state.clone(), pin.into(), None, None),
+            Err(AppError::UsbApprovalRequired)
+        ));
+        let status = gate.snapshot();
+        assert_eq!(status.state, UsbGateState::ApprovalRequired);
+        let [device] = &status.pending[..] else {
+            panic!("expected one unknown USB attachment");
+        };
+        let approval: UsbApproval = serde_json::from_value(serde_json::json!({
+            "revision": status.revision,
+            "devices": [{"attachment_id": device.attachment_id, "remember": false}]
+        }))
+        .unwrap();
+        let unlocked = auth::unlock(state.clone(), pin.into(), None, Some(approval)).unwrap();
+        assert!(!unlocked.locked);
+        assert_eq!(unlocked.pin_role, crate::db::keywrap::PinRole::Real);
+        assert_eq!(unlocked.user.unwrap().role, "owner");
+        assert_eq!(gate.snapshot().state, UsbGateState::Ready);
     }
 }

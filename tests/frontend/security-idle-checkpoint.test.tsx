@@ -63,6 +63,8 @@ function wire({
   __tauriInvokeMock.mockImplementation(async (command, args) => {
     if (Object.hasOwn(responses, command)) return responses[command];
     switch (command) {
+      case "get_lockout_status": return { locked_until: null, server_now: Date.now() };
+      case "cmd_usb_gate_status": return { state: "unsupported", revision: "unsupported", fault: null, incident_review_required: false, pending: [] };
       case "app_bootstrap": return { kind: "unlocked", user_id: user.id, user: user.name, role: user.role, generation: source, pin_role: pinRole };
       case "lock": return { source_generation: source };
       case "unlock": return unlock();

@@ -50,7 +50,9 @@ pub mod string_obfusc;
 pub mod syscall;
 #[cfg(feature = "antitamper")]
 pub mod telemetry_suppress;
-#[cfg(feature = "antitamper")]
+#[cfg(target_os = "windows")]
+pub(crate) mod uninstall_data;
+pub mod usb_gate;
 pub mod usb_watch;
 
 #[cfg(feature = "antitamper")]
@@ -76,8 +78,6 @@ pub use secure_log::*;
 pub use self_integrity::*;
 #[cfg(feature = "antitamper")]
 pub use syscall::{clear_ssn_cache, resolve_ssn_with_fallback};
-#[cfg(feature = "antitamper")]
-pub use usb_watch::*;
 
 pub fn install<R: tauri::Runtime>(
     builder: tauri::Builder<R>,
@@ -312,9 +312,6 @@ fn run_security_init_inner(
     if let Err(e) = anti_dump::exclude_from_windows_error_reporting() {
         log::warn!("security: WER exclusion failed: {e}");
     }
-
-    // USB watch (requires window handle, deferred to when window is available)
-    log::info!("security: USB watch deferred (requires window handle)");
 
     // Secure desktop (created on-demand for PIN entry, not at startup)
     log::info!("security: secure desktop available on-demand");

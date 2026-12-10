@@ -4,7 +4,7 @@ use rusqlite::params;
 use serde::Serialize;
 use tauri::State;
 
-use crate::commands::auth::AppState;
+use crate::commands::auth::{real_owner_id, verify_owner_keywrap, AppState};
 use crate::crypto::kdf::{self, random_dek, random_salt, KdfParams};
 use crate::crypto::wrap::wrap_dek;
 use crate::db;
@@ -239,8 +239,11 @@ pub fn migrate_single_to_pde(db_path: &Path) -> Result<(), AppError> {
 /// Remove PDE keywrap rows (decoy + duress) and delete the decoy DB file.
 #[tauri::command]
 pub async fn disable_pde(state: State<'_, AppState>) -> Result<(), AppError> {
+    let generation = state.session_generation();
     ipc_auth::authorize("disable_pde", state.inner())?;
-    let db_path = state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?.clone().ok_or(AppError::NoDb)?;
+    let continuity = state.auth_before_replacement()?;
+    real_owner_id(&state, &continuity, generation)?;
+    let db_path = pde_path(&state)?;
     let conn = crate::commands::auth::open_keystore_for_db_write(db_path.as_path())?;
     keywrap::delete_by_role(&conn, PinRole::Decoy)?;
     keywrap::delete_by_role(&conn, PinRole::Duress)?;
@@ -275,18 +278,18 @@ pub struct PdeStatus {
 /// in the keystore sidecar.
 #[tauri::command(rename_all = "snake_case")]
 pub fn get_pde_status(state: State<'_, AppState>) -> Result<PdeStatus, AppError> {
+    let generation = state.session_generation();
+    let ticket = state.usb_admission()?;
     ipc_auth::authorize("get_pde_status", state.inner())?;
-    let db_path = state
-        .db_path
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or(AppError::NoDb)?;
+    let continuity = state.auth_before_replacement()?;
+    real_owner_id(&state, &continuity, generation)?;
+    let db_path = pde_path(&state)?;
     let conn = crate::commands::auth::open_keystore_for_db_read(db_path.as_path())?;
     let rows = keywrap::read_all(&conn)?;
 
     let has_decoy = rows.iter().any(|r| r.role == PinRole::Decoy);
     let has_duress = rows.iter().any(|r| r.role == PinRole::Duress);
+    state.check_usb_admission(ticket)?;
 
     Ok(PdeStatus {
         enabled: has_decoy && has_duress,
@@ -303,13 +306,11 @@ pub fn provision_decoy_db(
     duress_pin: String,
     fake_shop_name: String,
 ) -> Result<(), AppError> {
+    let generation = state.session_generation();
     ipc_auth::authorize("provision_decoy_db", state.inner())?;
-    let db_path = state
-        .db_path
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or(AppError::NoDb)?;
+    let continuity = state.auth_before_replacement()?;
+    real_owner_id(&state, &continuity, generation)?;
+    let db_path = pde_path(&state)?;
     provision_decoy_db_impl(&db_path, &decoy_pin, &duress_pin, &fake_shop_name)
 }
 
@@ -322,27 +323,7 @@ pub fn change_decoy_pin(
     current_real_pin: String,
     new_decoy_pin: String,
 ) -> Result<(), AppError> {
-    ipc_auth::authorize("change_decoy_pin", state.inner())?;
-    let db_path = state
-        .db_path
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or(AppError::NoDb)?;
-    let conn = crate::commands::auth::open_keystore_for_db_write(db_path.as_path())?;
-
-    let real_row = keywrap::read_by_role(&conn, PinRole::Real)?;
-    let _ = keywrap::unwrap_with_pin(&real_row, &current_real_pin)?;
-
-    let mut decoy_row = keywrap::read_by_role(&conn, PinRole::Decoy)?;
-    let dek_decoy = keywrap::unwrap_with_recovery(&decoy_row, "")?;
-
-    reject_pin_collision(&conn, &new_decoy_pin, PinRole::Decoy)?;
-    keywrap::rewrap_pin(&mut decoy_row, &dek_decoy, &new_decoy_pin)?;
-    keywrap::upsert(&conn, &decoy_row)?;
-    conn.close()?;
-
-    Ok(())
+    change_pde_pin(&state, "change_decoy_pin", PinRole::Decoy, current_real_pin, new_decoy_pin)
 }
 
 /// Change the duress PIN. The owner must authenticate with their real PIN.
@@ -354,27 +335,37 @@ pub fn change_duress_pin(
     current_real_pin: String,
     new_duress_pin: String,
 ) -> Result<(), AppError> {
-    ipc_auth::authorize("change_duress_pin", state.inner())?;
-    let db_path = state
-        .db_path
-        .lock()
-        .unwrap()
+    change_pde_pin(&state, "change_duress_pin", PinRole::Duress, current_real_pin, new_duress_pin)
+}
+
+fn change_pde_pin(
+    state: &AppState,
+    command: &str,
+    role: PinRole,
+    old_pin: String,
+    new_pin: String,
+) -> Result<(), AppError> {
+    let old_pin = zeroize::Zeroizing::new(old_pin);
+    let new_pin = zeroize::Zeroizing::new(new_pin);
+    let generation = state.session_generation();
+    ipc_auth::authorize(command, state)?;
+    let mut continuity = state.auth_before_replacement()?;
+    real_owner_id(state, &continuity, generation)?;
+    let verified = verify_owner_keywrap(state, &old_pin, &mut continuity)?;
+    let conn = crate::commands::auth::open_keystore_for_db_write(&verified.db_path)?;
+    let mut row = keywrap::read_by_role(&conn, role)?;
+    let dek = keywrap::unwrap_with_recovery(&row, "")?;
+    reject_pin_collision(&conn, &new_pin, role)?;
+    keywrap::rewrap_pin(&mut row, &dek, &new_pin)?;
+    keywrap::upsert(&conn, &row)?;
+    conn.close()
+}
+
+fn pde_path(state: &AppState) -> Result<std::path::PathBuf, AppError> {
+    state.db_path.lock()
+        .map_err(|_| AppError::Internal("database path lock poisoned".into()))?
         .clone()
-        .ok_or(AppError::NoDb)?;
-    let conn = crate::commands::auth::open_keystore_for_db_write(db_path.as_path())?;
-
-    let real_row = keywrap::read_by_role(&conn, PinRole::Real)?;
-    let _ = keywrap::unwrap_with_pin(&real_row, &current_real_pin)?;
-
-    let mut duress_row = keywrap::read_by_role(&conn, PinRole::Duress)?;
-    let dek_duress = keywrap::unwrap_with_recovery(&duress_row, "")?;
-
-    reject_pin_collision(&conn, &new_duress_pin, PinRole::Duress)?;
-    keywrap::rewrap_pin(&mut duress_row, &dek_duress, &new_duress_pin)?;
-    keywrap::upsert(&conn, &duress_row)?;
-    conn.close()?;
-
-    Ok(())
+        .ok_or(AppError::NoDb)
 }
 
 #[cfg(test)]

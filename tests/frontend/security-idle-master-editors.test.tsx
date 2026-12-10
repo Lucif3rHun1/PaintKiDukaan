@@ -58,6 +58,8 @@ const calls = (cmd: string) => __tauriInvokeMock.mock.calls.filter(([name]) => n
 function wire(role: Role = "owner", overrides: Record<string, unknown> = {}, proof: string | null = generation) {
   const user = { id: role === "owner" ? 1 : 2, name: "Current user", role };
   const responses: Record<string, unknown> = {
+    get_lockout_status: () => ({ locked_until: null, server_now: Date.now() }),
+    cmd_usb_gate_status: { state: "unsupported", revision: "unsupported", fault: null, incident_review_required: false, pending: [] },
     app_bootstrap: { kind: "unlocked", user_id: user.id, user: user.name, role, generation, pin_role: "real" },
     lock: { source_generation: generation },
     unlock: {
@@ -147,6 +149,7 @@ beforeEach(() => {
 
 describe("idle checkpoint for vendors and payments", () => {
   it("restores a vendor's create dialog with owner-only raw opening balance", async () => {
+    await import("../../src/domain/vendors/VendorList");
     wire();
     const user = userEvent.setup();
     open(routes.vendors);
@@ -425,6 +428,7 @@ describe("idle checkpoint for item, formula, customer and shop editors", () => {
   });
 
   it("reopens customer create and preserves the owner's uncommitted opening balance", async () => {
+    await import("../../src/domain/customers/CustomerList");
     wire();
     const user = userEvent.setup();
     open(routes.customers);
@@ -487,6 +491,7 @@ describe("idle checkpoint for item, formula, customer and shop editors", () => {
   });
 
   it("restores shop info over fresh settings without writing them during lock or hydration", async () => {
+    await import("../../src/shell/routes/Settings");
     wire();
     const user = userEvent.setup();
     open(routes.settings("shop/shop-info"));
@@ -499,6 +504,7 @@ describe("idle checkpoint for item, formula, customer and shop editors", () => {
   });
 
   it("stops a shop save after the in-flight setting and blocks replay", async () => {
+    await import("../../src/shell/routes/Settings");
     const pending = deferred<null>();
     wire("owner", { set_setting: () => pending.promise });
     const user = userEvent.setup();

@@ -11,9 +11,17 @@
  */
 
 import { listen as tauriListen, type Event, type UnlistenFn } from "@tauri-apps/api/event";
-import { takeUiLease, type Session, useSecurity } from "./state";
+import { isUsbAccessSuspended, takeUiLease, type Session, useSecurity } from "./state";
+import { ACL } from "./acl.generated";
 
 let cidCounter = 0;
+const IPC_ERROR_CODES = new Set([
+  "db", "not_found", "validation", "conflict", "unauthorized", "wrong_pin",
+  "wrong_recovery_passphrase", "too_many_attempts", "forbidden", "internal", "crypto",
+  "no_keywrap", "no_db", "not_unlocked", "invalid_pin_format", "usb_checking",
+  "usb_approval_required", "usb_snapshot_stale", "usb_unavailable", "locked_out",
+  "wiped", "path_traversal", "log_injection", "io", "cleanup_failed",
+]);
 
 function generateCorrelationId(): string {
   cidCounter = (cidCounter + 1) & 0xffff;
@@ -23,6 +31,11 @@ function generateCorrelationId(): string {
 }
 
 export async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const role = Object.hasOwn(ACL, cmd) ? ACL[cmd as keyof typeof ACL] : undefined;
+  if (isUsbAccessSuspended() && role && role !== "public"
+      && cmd !== "unlock" && cmd !== "lock" && cmd !== "cmd_quit_app") {
+    throw { code: "usb_checking", message: "USB access is paused. Check the USB status before continuing." };
+  }
   const internals = (window as unknown as Record<string, unknown>)["__TAURI_INTERNALS__"] as
     | { invoke: (cmd: string, args: unknown, options?: unknown) => Promise<T> }
     | undefined;
@@ -42,24 +55,16 @@ export async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>
     return await internals.invoke(cmd, argsWithCid, undefined);
   } catch (e) {
     if (!live()) throw e;
-    // Forward the error to the backend log with correlation ID.
-    // JSON.stringify with Object.getOwnPropertyNames preserves serialisable
-    // fields on Tauri rejection objects (e.g. {code,message}) instead of
-    // emitting the unhelpful '[object Object]' string.
-    const detail = e instanceof Error
-      ? `${e.message}\n${e.stack ?? ""}`
-      : JSON.stringify(e, e != null ? Object.getOwnPropertyNames(e) : []);
-    const msg = `[IPC:ERR] cmd=${cmd} cid=${cid} ${detail}`;
-    internals.invoke("log_frontend", {
-      level: "error",
-      message: msg,
-      correlation_id: cid,
-    }).catch((logErr: unknown) => {
-      // Log forwarding should not throw, but we log the failure to the
-      // browser console so it is not silently swallowed during debugging.
-      // eslint-disable-next-line no-console
-      console.error("[tauri.ts] failed to forward IPC error", logErr);
-    });
+    // Rejection details can contain customer data. The original goes only to the caller.
+    if (cmd !== "log_frontend") {
+      const code = typeof e === "object" && e !== null && "code" in e ? e.code : undefined;
+      const normalized = typeof code === "string" && IPC_ERROR_CODES.has(code) ? code : "internal";
+      internals.invoke("log_frontend", {
+        level: "error",
+        message: `[IPC:ERR] cmd=${role ? cmd : "unknown"} cid=${cid} code=${normalized}`,
+        correlation_id: cid,
+      }).catch(() => undefined);
+    }
     lockIfSessionGone(e, sourceSession);
     throw e;
   }

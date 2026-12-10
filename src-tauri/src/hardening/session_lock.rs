@@ -1,42 +1,44 @@
-//! Lock the app when the Windows session locks.
-//!
-//! A locked Windows session means nobody is at the machine. The app holds
-//! the database key in memory while it is unlocked, so it has to lock
-//! itself the moment the session locks — otherwise an unlocked window
-//! waits on the desktop for whoever walks back.
-//!
-//! Windows reports this through `WM_WTSSESSION_CHANGE`, which needs a
-//! window to receive. The watcher owns a message-only window on its own
-//! thread. On other platforms there is nothing to watch for.
+//! Windows OS session and power observation. The receiver never touches app auth.
 
-use tauri::AppHandle;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionLockEvent {
+    Ready,
+    Unavailable,
+    Lock,
+    Disconnect,
+    Logoff,
+    Suspend,
+    Resume,
+}
 
-/// Start the session-lock watcher.
-pub fn spawn(app: AppHandle) {
+pub fn spawn(notify: impl Fn(SessionLockEvent) + Send + Sync + 'static) {
     #[cfg(target_os = "windows")]
-    platform::spawn(app);
+    platform::spawn(notify);
     #[cfg(not(target_os = "windows"))]
-    let _ = app;
+    let _ = notify;
 }
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use std::sync::OnceLock;
+    use std::sync::Arc;
 
-    use tauri::{AppHandle, Emitter, Manager};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::RemoteDesktop::{
-        WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+        WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-        TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_WTSSESSION_CHANGE,
-        WNDCLASSW, WTS_SESSION_LOCK,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetWindowLongPtrW, RegisterClassW, SetWindowLongPtrW, TranslateMessage, UnregisterClassW,
+        GWLP_USERDATA, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_CONSOLE_DISCONNECT,
+        WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
     };
 
-    static APP: OnceLock<AppHandle> = OnceLock::new();
+    use super::SessionLockEvent;
+
+    type Notify = Arc<dyn Fn(SessionLockEvent) + Send + Sync>;
 
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
@@ -44,58 +46,62 @@ mod platform {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_WTSSESSION_CHANGE && wparam.0 as u32 == WTS_SESSION_LOCK {
-            if let Some(app) = APP.get() {
-                lock_the_app(app);
+        let event = match (msg, wparam.0 as u32) {
+            (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK) => Some(SessionLockEvent::Lock),
+            (WM_WTSSESSION_CHANGE, WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT) => {
+                Some(SessionLockEvent::Disconnect)
             }
+            (WM_WTSSESSION_CHANGE, WTS_SESSION_LOGOFF) => Some(SessionLockEvent::Logoff),
+            (WM_POWERBROADCAST, PBT_APMSUSPEND) => Some(SessionLockEvent::Suspend),
+            (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) => Some(SessionLockEvent::Resume),
+            _ => None,
+        };
+        if let Some(event) = event {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Notify;
+            if let Some(notify) = ptr.as_ref() {
+                notify(event);
+            }
+            return LRESULT(if msg == WM_POWERBROADCAST { 1 } else { 0 });
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    /// Lock the app and tell the frontend to show the lock screen.
-    fn lock_the_app(app: &AppHandle) {
-        use crate::commands::auth::AppState;
-
-        let state = app.state::<AppState>();
-        let generation = state.session_generation();
-        match crate::commands::auth::lock_app(state.inner(), generation) {
-            // Nothing was unlocked, so there is nothing to lock.
-            Ok(None) => {}
-            Err(e) => log::warn!("session lock: app lock failed: {e}"),
-            Ok(Some(notice)) => {
-                log::info!("session lock: locked the app after the Windows session locked");
-                let _ = app.emit("app://session-locked", notice);
-            }
+    pub fn spawn(notify: impl Fn(SessionLockEvent) + Send + Sync + 'static) {
+        let notify: Notify = Arc::new(notify);
+        let worker = notify.clone();
+        if std::thread::Builder::new()
+            .name("session-lock-watch".into())
+            .spawn(move || {
+                run(&worker);
+                worker(SessionLockEvent::Unavailable);
+            })
+            .is_err()
+        {
+            notify(SessionLockEvent::Unavailable);
         }
     }
 
-    pub fn spawn(app: AppHandle) {
-        let _ = APP.set(app);
-
-        std::thread::Builder::new()
-            .name("session-lock-watch".into())
-            .spawn(run)
-            .ok();
-    }
-
-    fn run() {
+    fn run(notify: &Notify) {
         unsafe {
             let class_name: Vec<u16> = "PaintKiDukaanSessionLock\0".encode_utf16().collect();
             let class = PCWSTR(class_name.as_ptr());
 
-            let instance = GetModuleHandleW(None)
-                .map(|m| HINSTANCE(m.0))
-                .unwrap_or_default();
-
+            let Ok(module) = GetModuleHandleW(None) else {
+                return;
+            };
+            let instance = HINSTANCE(module.0);
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: instance,
                 lpszClassName: class,
                 ..Default::default()
             };
-            RegisterClassW(&wc);
+            if RegisterClassW(&wc) == 0 {
+                return;
+            }
 
-            let hwnd = CreateWindowExW(
+            // A hidden top-level window receives power broadcasts; HWND_MESSAGE doesn't.
+            if let Ok(hwnd) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class,
                 PCWSTR::null(),
@@ -104,28 +110,27 @@ mod platform {
                 0,
                 0,
                 0,
-                HWND_MESSAGE,
+                None,
                 None,
                 instance,
                 None,
-            )
-            .ok();
-
-            let Some(hwnd) = hwnd else {
-                log::warn!("session lock: could not create the watcher window");
-                return;
-            };
-
-            if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_err() {
-                log::warn!("session lock: could not register for session notifications");
-                return;
+            ) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, notify as *const Notify as isize);
+                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == notify as *const Notify as isize
+                    && WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok()
+                {
+                    notify(SessionLockEvent::Ready);
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    let _ = WTSUnRegisterSessionNotification(hwnd);
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
             }
-
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            let _ = UnregisterClassW(class, instance);
         }
     }
 }

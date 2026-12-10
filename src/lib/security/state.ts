@@ -38,6 +38,11 @@ export function sessionFromAuth({ user, locked, pin_role, generation }: AuthSess
   };
 }
 
+export function isLockedIdentityResponse(response: AuthSessionResponse): boolean {
+  return response?.locked === true && response.user === null && response.pin_role === null
+    && (response.generation === "0" || isSessionGeneration(response.generation));
+}
+
 export type { Bootstrap } from "../types";
 
 export type AppPhase =
@@ -71,6 +76,15 @@ export const LOCKED_SESSION: Session = { user: null, locked: true, pinRole: null
 
 let uiEpoch = 0;
 let tornDownThrough: string | undefined;
+let usbAccessSuspended = false;
+
+export function setUsbAccessSuspended(suspended: boolean): void {
+  usbAccessSuspended = suspended;
+}
+
+export function isUsbAccessSuspended(): boolean {
+  return usbAccessSuspended;
+}
 
 // The backend increments generations on each session transition. Keep only the
 // highest confirmed teardown, including notices received before their auth reply.
@@ -87,7 +101,8 @@ export function takeUiLease(): () => boolean {
   const { session, phase } = useSecurity.getState();
   return () => {
     const current = useSecurity.getState();
-    return uiEpoch === epoch && current.session === session && current.phase === phase;
+    return uiEpoch === epoch && current.session === session && current.phase === phase
+      && (phase !== "unlocked" || !usbAccessSuspended);
   };
 }
 

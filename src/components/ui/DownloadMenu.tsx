@@ -2,9 +2,11 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { FileDown } from "lucide-react";
 import { Button } from "./Button";
 import { cn } from "./cn";
+import { takeUiLease, useSecurity } from "../../lib/security/state";
 
 export interface DownloadMenuProps {
   headers: string[];
+  numericCsvColumns?: readonly string[];
   rows: (string | number)[][];
   filename: string;
   title?: string;
@@ -17,6 +19,7 @@ export interface DownloadMenuProps {
 
 export function DownloadMenu({
   headers,
+  numericCsvColumns,
   rows,
   filename,
   title = filename,
@@ -82,22 +85,28 @@ export function DownloadMenu({
   }, [open, closeMenu]);
 
   const download = async (format: "csv" | "xlsx" | "pdf") => {
+    const live = takeUiLease();
+    if (loading || !useSecurity.getState().isUnlocked() || !live()) return;
     setLoading(true);
     try {
       const currentRows = loadRows ? await loadRows() : rows;
+      if (!live()) return;
       if (format === "pdf") {
         const { buildPdf } = await import("../../lib/pdf");
-        buildPdf(headers, currentRows, title, subtitle);
+        if (!live()) return;
+        buildPdf(headers, currentRows, title, subtitle, live);
       } else {
         const { downloadSpreadsheet } = await import("../../lib/spreadsheet");
+        if (!live()) return;
         const sheetRows = currentRows.map((row) => row.map((cell) => String(cell ?? "")));
-        downloadSpreadsheet(headers, sheetRows, filename, format);
+        if (!live()) return;
+        downloadSpreadsheet(headers, sheetRows, filename, format, live, numericCsvColumns);
       }
-      closeMenu();
+      if (live()) closeMenu();
     } catch (error) {
-      onError?.(error);
+      if (live()) onError?.(error);
     } finally {
-      setLoading(false);
+      if (ref.current) setLoading(false);
     }
   };
 

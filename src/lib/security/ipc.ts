@@ -19,10 +19,25 @@ import type {
   Role,
   UnlockResult,
 } from "../types";
+import type { UsbApproval } from "./usb";
 
 // ── Auth: owner PIN unlock / cashier/stocker login ────────────────────────
 
-export async function unlock(input: { pin: string; staff_pin?: string }): Promise<UnlockResult> {
+export interface LockoutStatus {
+  locked_until: number | null;
+  server_now: number;
+}
+
+export async function getLockoutStatus(): Promise<LockoutStatus> {
+  const result = await invoke<LockoutStatus | null>("get_lockout_status");
+  if (!result || !Number.isSafeInteger(result.server_now) || result.server_now < 0
+      || (result.locked_until !== null && (!Number.isSafeInteger(result.locked_until) || result.locked_until < 0))) {
+    throw new Error("Invalid PIN lockout status.");
+  }
+  return result;
+}
+
+export async function unlock(input: { pin: string; staff_pin?: string; usb_approval?: UsbApproval }): Promise<UnlockResult> {
   return invoke<UnlockResult>("unlock", input);
 }
 

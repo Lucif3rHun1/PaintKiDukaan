@@ -43,6 +43,7 @@ beforeEach(() => {
   deleteDraft.mockResolvedValue(undefined);
   __tauriInvokeMock.mockImplementation(async (command, args) => {
     switch (command) {
+      case "cmd_usb_gate_status": return { state: "unsupported", revision: "unsupported", fault: null, incident_review_required: false, pending: [] };
       case "app_bootstrap": return { kind: "unlocked", user_id: 7, user: "Cashier", role: "cashier" };
       case "plugin:app|version": return "0.5.2";
       case "cmd_update_check": return { kind: "upToDate" };
@@ -60,6 +61,7 @@ afterEach(() => {
 });
 
 async function openSale(dirty = false) {
+  await import("./pos/sales/SalesPage");
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   render(createElement(QueryClientProvider, { client },
     createElement(ThemeProvider, { children: createElement(App) })));

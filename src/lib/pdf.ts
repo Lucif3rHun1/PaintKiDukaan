@@ -1,11 +1,15 @@
 import { jsPDF } from "jspdf";
+import { downloadBlob } from "./download";
+import { takeUiLease, useSecurity } from "./security/state";
 
 export function buildPdf(
   headers: string[],
   rows: (string | number)[][],
   title: string,
   subtitle?: string,
+  live = takeUiLease(),
 ) {
+  if (!useSecurity.getState().isUnlocked() || !live()) return;
   const landscape = headers.length > 5;
   const doc = new jsPDF({ orientation: landscape ? "landscape" : "portrait", unit: "mm", format: "a4" });
   const pageW = doc.internal.pageSize.getWidth();
@@ -29,5 +33,6 @@ export function buildPdf(
     row.forEach((cell, i) => doc.text(String(cell ?? ""), margin + i * colW, y));
     y += 4;
   }
-  doc.save(`${title.replace(/\s+/g, "-").toLowerCase()}.pdf`);
+  // jsPDF.save() defers the click beyond the caller's lease check.
+  downloadBlob(doc.output("blob"), `${title.replace(/\s+/g, "-").toLowerCase()}.pdf`, live);
 }

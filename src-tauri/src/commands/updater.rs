@@ -228,32 +228,25 @@ pub fn cmd_quit_app(app: tauri::AppHandle) -> Result<(), String> {
     crate::graceful_shutdown(&app);
 }
 
-// audit(v0.2.0 HIGH #5, F6): best-effort write of the wipe-on-uninstall
-// marker. The matching read path lives in `installer/hooks.nsh` — when
-// this file is present, `HookPostUninstall` does `RMDir /r` of the app
-// data dir on the way out. Marker filename MUST stay in sync with the
-// NSH `${FileExists}` check.
-const WIPE_MARKER_FILENAME: &str = "pkb-wipe-on-uninstall.marker";
-
-pub fn write_wipe_marker(reason: &str) -> Result<(), String> {
-    // The marker has to sit in the SAME directory the uninstaller wipes, and
-    // that directory is the app's own data dir (`%LOCALAPPDATA%\
-    // in.paintkiduakan.master` on Windows) — where the DB, keystore, log and
-    // snapshots live. Tauri's `app.path().app_data_dir()` is the *roaming*
-    // dir on Windows, so the marker used to land in a directory the hook
-    // never wiped and the opt-in data wipe silently did nothing.
-    let dir = crate::security::app_paths::app_data_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    let path = dir.join(WIPE_MARKER_FILENAME);
-    let body = format!("pkb-wipe-on-uninstall=1\nreason={reason}\n");
-    std::fs::write(&path, body)
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(())
-}
+// Keep the filename in sync with the installer hook's legacy and current probes.
+pub(crate) const WIPE_MARKER_FILENAME: &str = "pkb-wipe-on-uninstall.marker";
+pub(crate) const WIPE_MARKER_CONTENT: &[u8] = b"pkb-wipe-on-uninstall=1\n";
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn cmd_request_data_wipe(app: tauri::AppHandle, reason: String) -> Result<(), String> {
     ipc_auth::authorize("cmd_request_data_wipe", app.state::<AppState>().inner())?;
-    write_wipe_marker(&reason)
+    // Keep the IPC argument for existing callers; consent does not need free text on disk.
+    let _ = reason;
+    let error = || "Could not record consent to erase app data on uninstall".to_string();
+    let dir = app.path().app_data_dir().map_err(|_| error())?;
+
+    #[cfg(target_os = "windows")]
+    crate::security::uninstall_data::write_marker(&dir).map_err(|_| error())?;
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::create_dir_all(&dir).map_err(|_| error())?;
+        std::fs::write(dir.join(WIPE_MARKER_FILENAME), WIPE_MARKER_CONTENT).map_err(|_| error())?;
+    }
+    Ok(())
 }

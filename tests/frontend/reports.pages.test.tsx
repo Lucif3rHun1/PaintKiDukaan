@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import type { ReactNode } from "react";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 vi.mock("../../src/pos/api", () => ({
@@ -36,6 +36,7 @@ vi.mock("@tanstack/react-virtual", () => ({
 import { SalesReport } from "../../src/pos/salesReport/SalesReport";
 import { OutstandingReport } from "../../src/pos/salesReport/OutstandingReport";
 import { reportBack } from "../../src/lib/routes";
+import { salesBreakdown } from "../../src/pos/api";
 
 function renderPage(page: ReactNode) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -65,5 +66,39 @@ describe("Reports pages", () => {
       label: "Reports",
       href: "#/reports/sales?from=2026-06-01&to=2026-06-30",
     });
+  });
+
+  it("opens the variation breakdown for each basis of the same sales group", async () => {
+    const breakdown = {
+      by_brand: [],
+      by_customer_type: [],
+      by_group: [
+        { group_id: 8, group: "Plywood", unit: "sqft", total_qty: 64, total_value: 192000,
+          variations: [{ item_id: 10, name: "Area sale", total_qty: 64, total_value: 192000 }] },
+        { group_id: 8, group: "Plywood", unit: "pc", total_qty: 2, total_value: 6000,
+          variations: [{ item_id: 11, name: "Piece sale", total_qty: 2, total_value: 6000 }] },
+      ],
+    };
+    vi.mocked(salesBreakdown).mockResolvedValue(breakdown);
+    window.location.hash = "#/reports/sales?from=2026-06-01&to=2026-06-30";
+    renderPage(<SalesReport />);
+
+    const [areaButton, countButton] = await screen.findAllByRole("button", { name: /view variations for plywood/i });
+    expect(areaButton).toHaveAccessibleName("View variations for Plywood (sqft)");
+    expect(countButton).toHaveAccessibleName("View variations for Plywood (pc)");
+    const areaRow = areaButton.closest("li");
+    const countRow = countButton.closest("li");
+    expect(areaRow).toHaveTextContent("64 sqft");
+    expect(countRow).toHaveTextContent("2 pc");
+    fireEvent.click(countButton);
+    let dialog = screen.getByRole("dialog", { name: "Plywood" });
+    expect(within(dialog).getByRole("link", { name: /piece sale.*2 pc/i })).toBeVisible();
+    expect(within(dialog).queryByRole("link", { name: /area sale/i })).not.toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    fireEvent.click(areaButton);
+    dialog = screen.getByRole("dialog", { name: "Plywood" });
+    expect(within(dialog).getByRole("link", { name: /area sale.*64 sqft/i })).toBeVisible();
+    expect(within(dialog).queryByRole("link", { name: /piece sale/i })).not.toBeInTheDocument();
   });
 });

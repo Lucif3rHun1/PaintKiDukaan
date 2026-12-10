@@ -8,6 +8,8 @@
 use std::path::Path;
 
 use rusqlite::OptionalExtension;
+use serde::Serialize;
+use tauri::State;
 
 use crate::db::keywrap;
 use crate::error::AppError;
@@ -15,7 +17,8 @@ use crate::error::AppError;
 use super::continuity::Continuity;
 use super::keystore::{
     clear_pin_failures_keystore, default_lockout_row, open_keystore_for_db_write,
-    read_lockout_from_keystore, write_lockout_to_keystore,
+    read_lockout_from_keystore, resolve_keystore_path, write_lockout_to_keystore,
+    KeystoreResolution,
 };
 use super::types::{now_unix, AppState, Session};
 
@@ -80,19 +83,28 @@ pub(crate) fn build_session(state: &AppState) -> Result<Session, AppError> {
         super::commands::lock_if_idle(state, generation)?;
     }
     let continuity = state.auth_transition();
+    let Ok(usb_ticket) = state.usb_admission() else {
+        return Ok(state.locked_session());
+    };
     let db = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+    if db.is_none() {
+        return Ok(state.locked_session());
+    }
     let user = state
         .session
         .lock()
         .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
         .clone();
+    if state.check_usb_admission(usb_ticket).is_err() {
+        return Ok(state.locked_session());
+    }
     Ok(Session {
         pin_role: user.as_ref().and(continuity.pin_role()),
         user,
-        locked: db.is_none(),
+        locked: false,
         generation: state.session_generation().to_string(),
     })
 }
@@ -109,24 +121,104 @@ pub(super) fn check_lockout(db_path: &Path, state: &AppState) -> Result<(), AppE
     Ok(())
 }
 
+#[derive(Serialize)]
+pub struct LockoutStatus {
+    locked_until: Option<u64>,
+    server_now: u64,
+}
+
+/// Read the persisted deadline without clearing expired lockouts or changing credentials.
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_lockout_status(state: State<'_, AppState>) -> Result<LockoutStatus, AppError> {
+    let unavailable = || AppError::Internal("Lockout status unavailable".into());
+    let _continuity = state.auth_before_replacement().map_err(|_| unavailable())?;
+    let db_path = state
+        .db_path
+        .lock()
+        .map_err(|_| unavailable())?
+        .clone()
+        .ok_or_else(unavailable)?;
+    let keystore = match resolve_keystore_path(&db_path).map_err(|_| unavailable())? {
+        KeystoreResolution::Canonical(path) | KeystoreResolution::FallbackReadOnly(path) => path,
+    };
+    if !keystore.is_file() {
+        return Err(unavailable());
+    }
+    let deadline = current_lockout_until(&db_path)
+        .map_err(|_| unavailable())?
+        .map(|seconds| {
+            seconds
+                .checked_mul(1000)
+                .filter(|&millis| millis < (1u64 << 53))
+                .ok_or_else(unavailable)
+        })
+        .transpose()?;
+    let server_now =
+        u64::try_from(chrono::Utc::now().timestamp_millis()).map_err(|_| unavailable())?;
+    Ok(LockoutStatus {
+        locked_until: deadline.filter(|&millis| millis > server_now),
+        server_now,
+    })
+}
+
 pub(super) fn record_pin_failure<T>(
     db_path: &Path,
     state: &AppState,
     continuity: &mut Continuity,
     error: AppError,
 ) -> Result<T, AppError> {
+    record_pin_failure_with_window(db_path, state, continuity, error, false)
+}
+
+/// The USB prompt must not clear deception on an incorrect or non-real PIN.
+/// Expire a served timeout only as part of persisting this new attempt.
+pub(super) fn record_usb_pin_failure<T>(
+    db_path: &Path,
+    state: &AppState,
+    continuity: &mut Continuity,
+    expired_window: bool,
+) -> Result<T, AppError> {
+    record_pin_failure_with_window(
+        db_path,
+        state,
+        continuity,
+        AppError::WrongPin,
+        expired_window,
+    )
+}
+
+fn record_pin_failure_with_window<T>(
+    db_path: &Path,
+    state: &AppState,
+    continuity: &mut Continuity,
+    error: AppError,
+    expired_window: bool,
+) -> Result<T, AppError> {
+    let conn = open_keystore_for_db_write(db_path)?;
+    let mut row = keywrap::read_lockout(&conn, 1)
+        .optional()?
+        .unwrap_or_else(default_lockout_row);
     let attempts = {
         let mut failed = state
             .failed_attempts
             .lock()
             .map_err(|_| AppError::Internal("failed attempts lock poisoned".into()))?;
-        *failed = failed.saturating_add(1);
-        *failed
+        let prior = if expired_window {
+            row.locked_until = None;
+            0
+        } else {
+            (*failed).max(u32::try_from(row.failed_attempts).unwrap_or(u32::MAX))
+        };
+        let attempts = prior.saturating_add(1);
+        row.failed_attempts = i64::from(attempts);
+        if attempts == DECEPTION_THRESHOLD {
+            row.deception_mode = 1;
+        }
+        keywrap::write_lockout(&conn, &row)?;
+        conn.close()?;
+        *failed = attempts;
+        attempts
     };
-    record_failed_attempt(db_path, attempts)?;
-    if attempts == DECEPTION_THRESHOLD {
-        set_deception_flag(db_path, true)?;
-    }
     if attempts >= max_failed_attempts(state) {
         apply_lockout(state, continuity, db_path, attempts)?;
     }
@@ -135,6 +227,7 @@ pub(super) fn record_pin_failure<T>(
 
 /// Persist every failed PIN attempt to the sidecar so the counter survives
 /// process restarts (spec DB6).
+#[cfg(test)]
 pub(crate) fn record_failed_attempt(db_path: &Path, attempts: u32) -> Result<(), AppError> {
     let mut row = read_lockout_from_keystore(db_path).unwrap_or_else(|_| default_lockout_row());
     row.failed_attempts = attempts as i64;
@@ -256,6 +349,7 @@ pub(super) fn clear_after_pin_unlock(
 // ---------------------------------------------------------------------------
 
 /// Read `lockouts.deception_mode`. Defaults to false when the row is missing.
+#[cfg(test)]
 pub(crate) fn read_deception_flag(db_path: &Path) -> Result<bool, AppError> {
     match read_lockout_from_keystore(db_path) {
         Ok(row) => Ok(row.deception_mode != 0),
@@ -279,6 +373,131 @@ pub(crate) fn set_deception_flag(db_path: &Path, active: bool) -> Result<(), App
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn lockout_status_survives_sealed_reopen_and_does_not_shorten_unlock_deadline() {
+        use crate::commands::auth;
+        use crate::security::usb_gate::{Inventory, UsbGate};
+        use std::sync::Arc;
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shop.db");
+        let original = AppState {
+            usb_gate: Some(Arc::new(UsbGate::for_test())),
+            ..AppState::default()
+        };
+        let pin = "123456";
+        let session = crate::commands::recovery::first_launch_setup_at_path(
+            &original,
+            &path,
+            pin.into(),
+            "synthetic recovery phrase".into(),
+            "Test Shop".into(),
+            "".into(),
+            "".into(),
+            None,
+        )
+        .unwrap();
+        assert!(session.locked);
+        let seconds = now_unix() + 900;
+        let deadline = seconds * 1000;
+        write_lockout_to_keystore(
+            &path,
+            &keywrap::LockoutRow {
+                locked_until: Some(seconds as i64),
+                failed_attempts: 5,
+                deception_mode: 1,
+                ..default_lockout_row()
+            },
+        )
+        .unwrap();
+        drop(original);
+        let sealed = auth::keystore_path(&path);
+        let before = std::fs::read(&sealed).unwrap();
+
+        let gate = Arc::new(UsbGate::for_test());
+        let app = tauri::test::mock_app();
+        app.manage(AppState {
+            usb_gate: Some(gate.clone()),
+            db_path: std::sync::Mutex::new(Some(path.clone())),
+            ..AppState::default()
+        });
+        let state = app.state::<AppState>();
+        assert!(matches!(state.usb_admission(), Err(AppError::UsbChecking)));
+        let status = get_lockout_status(state.clone()).unwrap();
+        assert_eq!(status.locked_until, Some(deadline));
+        assert!((seconds - 900) * 1000 <= status.server_now && status.server_now < deadline);
+        let wire = serde_json::to_value(status).unwrap();
+        assert_eq!(wire.as_object().unwrap().len(), 2);
+        assert_eq!(wire["locked_until"], deadline);
+        assert!(wire["server_now"].is_number());
+        assert_eq!(*state.failed_attempts.lock().unwrap(), 0);
+        assert_eq!(std::fs::read(&sealed).unwrap(), before);
+
+        auth::refresh_usb_trust(&state, Some(&path)).unwrap();
+        assert_eq!(
+            gate.reconcile(gate.native_epoch(), Inventory::new(), &[], false)
+                .unwrap(),
+            Some(false)
+        );
+        assert!(matches!(
+            auth::unlock(state.clone(), pin.into(), None, None),
+            Err(AppError::LockedOut { until }) if until == deadline
+        ));
+        assert_eq!(
+            get_lockout_status(state).unwrap().locked_until,
+            Some(deadline)
+        );
+        assert_eq!(std::fs::read(&sealed).unwrap(), before);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn lockout_status_ignores_expired_deadline_without_writing_and_refuses_bad_store() {
+        use crate::commands::auth::keystore_path;
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shop.db");
+        let sealed = keystore_path(&path);
+        let app = tauri::test::mock_app();
+        app.manage(AppState {
+            db_path: std::sync::Mutex::new(Some(path.clone())),
+            ..AppState::default()
+        });
+        let state = app.state::<AppState>();
+        let assert_unavailable = || {
+            let Err(error) = get_lockout_status(state.clone()) else {
+                panic!("unavailable sidecar must not look unlocked");
+            };
+            assert_eq!(error.code(), "internal");
+            assert_eq!(error.to_string(), "internal: Lockout status unavailable");
+        };
+        assert_unavailable();
+        assert!(!sealed.exists());
+        write_lockout_to_keystore(
+            &path,
+            &keywrap::LockoutRow {
+                locked_until: Some(now_unix().saturating_sub(60) as i64),
+                failed_attempts: 5,
+                deception_mode: 1,
+                ..default_lockout_row()
+            },
+        )
+        .unwrap();
+        let before = std::fs::read(&sealed).unwrap();
+        let status = get_lockout_status(state.clone()).unwrap();
+        assert_eq!(status.locked_until, None);
+        assert!(serde_json::to_value(status).unwrap()["locked_until"].is_null());
+        assert_eq!(std::fs::read(&sealed).unwrap(), before);
+
+        let malformed = b"not a sealed keystore";
+        std::fs::write(&sealed, malformed).unwrap();
+        assert_unavailable();
+        assert_eq!(std::fs::read(&sealed).unwrap(), malformed);
+    }
 
     /// Unwrap the first keystore write of a test, or skip the test when this
     /// build cannot hold a secret at all. `keyring` links a per-`Entry`

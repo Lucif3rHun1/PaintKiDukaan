@@ -12,13 +12,13 @@ import {
   type RestoreFromRecoveryInput,
 } from "./pin";
 import { restoreFromRecovery } from "./ipc";
-import { takeUiLease, useSecurity } from "./state";
+import { isLockedIdentityResponse, takeUiLease, useSecurity } from "./state";
 import { Alert, Button, Field } from "../../components/ui";
 
 const inputClass =
   "h-11 w-full rounded-md border border-input bg-surface-sunken px-3 text-sm text-foreground outline-none transition-[color,background-color,border-color,box-shadow] duration-fast ease-standard placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
 
-export function RestoreFromRecovery() {
+export function RestoreFromRecovery({ usbBlocked = false }: { usbBlocked?: boolean }) {
   const [step, setStep] = useState<0 | 1>(0);
   const [backendError, setBackendError] = useState<string | null>(null);
   const [showPassphrase, setShowPassphrase] = useState(false);
@@ -30,6 +30,7 @@ export function RestoreFromRecovery() {
     formState: { errors, isSubmitting },
     handleSubmit,
     trigger,
+    reset,
   } = useForm<RestoreFromRecoveryInput>({
     resolver: zodResolver(restoreFromRecoverySchema),
     mode: "onChange",
@@ -60,7 +61,13 @@ export function RestoreFromRecovery() {
         passphrase: input.passphrase,
         new_pin: input.newPin,
       });
-      if (live()) useSecurity.getState().acceptUnlock(response);
+      if (!live()) return;
+      if (isLockedIdentityResponse(response)) {
+        reset();
+        useSecurity.getState().setLocked();
+        return;
+      }
+      useSecurity.getState().acceptUnlock(response);
     } catch (error) {
       if (live()) setBackendError(extractError(error));
     }
@@ -165,7 +172,7 @@ export function RestoreFromRecovery() {
               </Button>
             ) : (
               <Button className="flex-1" variant="primary" size="lg" type="submit" loading={isSubmitting} disabled={!pinStepValid}>
-                Restore and unlock
+                {usbBlocked ? "Reset owner PIN" : "Restore and unlock"}
               </Button>
             )}
           </div>

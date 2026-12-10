@@ -1,48 +1,67 @@
 import * as XLSX from "xlsx";
+import { MAX_FILE_SIZE, type ParsedSpreadsheet, type SpreadsheetWorkerResult } from "./spreadsheetParser";
+import spreadsheetWorkerUrl from "./spreadsheet.worker.ts?worker&url";
+import { downloadBlob as downloadExportBlob } from "./download";
+import { takeUiLease, useSecurity } from "./security/state";
 
-export interface ParsedSpreadsheet {
-  headers: string[];
-  rows: string[][];
-}
+export type { ParsedSpreadsheet } from "./spreadsheetParser";
 
-// ponytail: 10 MB cap to prevent OOM from malicious files
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
+const READ_TIMEOUT_MS = 15_000;
 
 /** Parse a CSV/XLSX/XLS file into headers and rows. */
-export async function parseSpreadsheet(file: File): Promise<ParsedSpreadsheet> {
-  if (file.size > MAX_FILE_SIZE) throw new Error("File too large (max 10 MB)");
-  const ext = file.name.split(".").pop()?.toLowerCase();
-
-  if (ext === "csv" || ext === "txt") {
-    const text = await file.text();
-    return parseCsvText(text);
-  }
-
-  if (ext === "xlsx" || ext === "xls") {
-    const buffer = await file.arrayBuffer();
-    const workbook = XLSX.read(buffer, { type: "array" });
-    const sheetName = workbook.SheetNames[0];
-    if (!sheetName) throw new Error("Workbook has no sheets");
-    const sheet = workbook.Sheets[sheetName];
-    const data = XLSX.utils.sheet_to_json<string[]>(sheet, { header: 1 });
-    if (data.length < 2) {
-      throw new Error("File must have a header row and at least one data row");
+export async function parseSpreadsheet(file: File, signal?: AbortSignal): Promise<ParsedSpreadsheet> {
+  const abortReason = () => signal?.reason ?? new DOMException("Spreadsheet read cancelled.", "AbortError");
+  if (signal?.aborted) throw abortReason();
+  if (file.size > MAX_FILE_SIZE) throw new Error("File too large (max 10 MiB).");
+  if (typeof Worker !== "function") throw new Error("Safe spreadsheet parsing is unavailable. Update the WebView.");
+  return new Promise((resolve, reject) => {
+    let worker: Worker;
+    try {
+      worker = new Worker(spreadsheetWorkerUrl, { type: "module" });
+    } catch {
+      reject(new Error("Could not start safe spreadsheet parsing. Update the WebView and try again."));
+      return;
     }
-    return {
-      headers: data[0].map(String),
-      rows: data.slice(1).map((r) => r.map((c) => String(c ?? ""))),
+    let finished = false;
+    const finish = () => {
+      if (finished) return false;
+      finished = true;
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+      worker.onmessage = worker.onerror = worker.onmessageerror = null;
+      worker.terminate();
+      return true;
     };
-  }
-
-  throw new Error("Unsupported file format. Use CSV, XLSX, or XLS.");
+    const fail = (message: string) => {
+      if (finish()) reject(new Error(message));
+    };
+    const abort = () => {
+      if (finish()) reject(abortReason());
+    };
+    const timeout = setTimeout(() => fail("Spreadsheet read timed out after 15 seconds. Split the file and try again."), READ_TIMEOUT_MS);
+    worker.onmessage = ({ data }: MessageEvent<SpreadsheetWorkerResult>) => {
+      if ("error" in data) fail(data.error);
+      else if (finish()) resolve(data.parsed);
+    };
+    worker.onerror = worker.onmessageerror = () => fail("Spreadsheet reader stopped. Try a smaller, valid file.");
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) {
+      abort();
+      return;
+    }
+    try {
+      worker.postMessage(file);
+    } catch {
+      fail("Spreadsheet could not be sent to the reader.");
+    }
+  });
 }
 
 /**
  * Convert parsed spreadsheet rows back to CSV text for the backend API.
  *
- * Both of this app's CSV parsers (the Rust importer and `parseCsvText` below)
- * are line-oriented, so an in-cell line break — routine in an .xlsx notes or
- * address column — would tear one record into two and import a phantom row.
+ * The Rust importer takes one record per physical line. An in-cell line break
+ * would tear one record into two and import a phantom row.
  * Flatten it to a space instead of emitting a quoted multi-line field.
  */
 export function toCsvText(headers: string[], rows: string[][]): string {
@@ -138,16 +157,12 @@ export function downloadTemplate(
   }
 }
 
-/**
- * Excel and LibreOffice execute a cell whose text starts with `=`, `+`, `-`,
- * `@`, TAB or CR. Item names, categories and location names are free text, so
- * prefix a quote to force the cell to land as literal text — unless the whole
- * cell is a plain number, which must stay numeric (an amount may start `-`).
- */
-export function sanitizeCsvCell(s: string): string {
-  if (!/^[=+\-@\t\r]/.test(s)) return s;
-  if (/^[-+]?[\d,]*\.?\d+$/.test(s)) return s;
-  return `'${s}`;
+/** Use compatibility normalization for detection only, not the exported text. */
+export function sanitizeCsvCell(s: string, numeric = false): string {
+  const flat = s.replace(/[\r\n]+/g, " ");
+  if (numeric && /^[+-]?(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?|\.\d+)$/.test(flat)) return flat;
+  const formula = /^[\s\p{White_Space}]*[=+\-@]/u.test(flat.normalize("NFKC"));
+  return formula || /^[\t\r]/.test(s) ? `'${flat}` : flat;
 }
 
 /** Export data as a downloadable file (CSV or XLSX). */
@@ -156,24 +171,31 @@ export function downloadSpreadsheet(
   rows: string[][],
   filename: string,
   format: "csv" | "xlsx",
+  live = takeUiLease(),
+  numericCsvColumns: readonly string[] = [],
 ): void {
+  if (!useSecurity.getState().isUnlocked() || !live()) return;
   if (format === "csv") {
-    downloadBlob(
-      new Blob([toCsvText(headers, rows.map((r) => r.map(sanitizeCsvCell)))], {
+    const numeric = headers.map((header) => numericCsvColumns.includes(header));
+    const csvRows = rows.map((row) => row.map((cell, index) => sanitizeCsvCell(cell, numeric[index])));
+    downloadExportBlob(
+      new Blob([toCsvText(headers, csvRows)], {
         type: "text/csv",
       }),
       `${filename}.csv`,
+      live,
     );
   } else {
     const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Data");
     const buf = XLSX.write(wb, { bookType: "xlsx", type: "array" });
-    downloadBlob(
+    downloadExportBlob(
       new Blob([buf], {
         type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       }),
       `${filename}.xlsx`,
+      live,
     );
   }
 }
@@ -189,45 +211,4 @@ function downloadBlob(blob: Blob, filename: string): void {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
-}
-
-function parseCsvText(text: string): ParsedSpreadsheet {
-  const lines = text.split("\n").filter((l) => l.trim().length > 0);
-  if (lines.length < 2) {
-    throw new Error("CSV must have a header row and at least one data row");
-  }
-  return {
-    headers: parseCsvLine(lines[0]),
-    rows: lines.slice(1).map(parseCsvLine),
-  };
-}
-
-function parseCsvLine(line: string): string[] {
-  const fields: string[] = [];
-  let current = "";
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (inQuotes) {
-      if (c === '"') {
-        if (i + 1 < line.length && line[i + 1] === '"') {
-          current += '"';
-          i++;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        current += c;
-      }
-    } else if (c === '"') {
-      inQuotes = true;
-    } else if (c === ",") {
-      fields.push(current.trim());
-      current = "";
-    } else {
-      current += c;
-    }
-  }
-  fields.push(current.trim());
-  return fields;
 }

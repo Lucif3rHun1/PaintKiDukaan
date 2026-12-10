@@ -187,8 +187,17 @@ function InwardDetail({
                     </td>
                   </tr>
                 ) : null}
-                {p.items.map((line, idx) => (
-                  <tr key={line.id} className="border-b border-border align-middle">
+                {p.items.map((line, idx) => {
+                  const basisPrefix = `${line.basis_unit_label} / `;
+                  const sellLabel = line.measure_unit_label?.startsWith(basisPrefix)
+                    ? line.measure_unit_label.slice(basisPrefix.length)
+                    : undefined;
+                  const sellUnit = sellLabel === "Piece" ? "pc" : sellLabel || "sell units";
+                  const showPieceQty = line.measure != null && (
+                    line.piece_qty !== line.entered_qty ||
+                    (sellLabel !== line.entered_unit_label && sellUnit !== line.entered_unit_code)
+                  );
+                  return <tr key={line.id} className="border-b border-border align-middle">
                     <td className="py-2 pr-3 text-center text-xs text-muted-foreground tabular-nums">{idx + 1}</td>
                     <td className="py-2 pr-3">
                       <a href={routes.item(line.item_id)} className="font-medium text-foreground underline-offset-2 hover:underline">
@@ -198,8 +207,11 @@ function InwardDetail({
                     </td>
                     <td className="py-2 pr-3 text-right whitespace-nowrap tabular-nums">
                       {formatQty(line.entered_qty, line.entered_unit_code)}
-                      {(line.entered_unit_id !== line.basis_unit_id || line.entered_qty !== line.basis_qty) &&
-                        <span className="block text-xs text-muted-foreground">{formatQty(line.basis_qty, line.basis_unit_code)} in stock</span>}
+                       {(line.entered_unit_id !== line.basis_unit_id || line.entered_qty !== line.basis_qty) &&
+                         <span className="block text-xs text-muted-foreground">{formatQty(line.basis_qty, line.basis_unit_code)} in stock</span>}
+                       {showPieceQty && <>
+                         {" "}<span className="block text-xs text-muted-foreground">{formatQty(line.piece_qty, sellUnit)}</span>
+                       </>}
                     </td>
                     {showCost ? (
                       <>
@@ -211,8 +223,8 @@ function InwardDetail({
                         </td>
                       </>
                     ) : null}
-                  </tr>
-                ))}
+                  </tr>;
+                })}
               </tbody>
             </table>
           </div>
