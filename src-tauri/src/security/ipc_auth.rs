@@ -112,6 +112,10 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Owner,
     },
     CommandAcl {
+        name: "cmd_reset_staff_pin",
+        min_role: Role::Owner,
+    },
+    CommandAcl {
         name: "logout_for_switch",
         min_role: Role::Stocker,
     },
@@ -998,6 +1002,10 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
     },
     CommandAcl {
         name: "cmd_update_apply",
+        min_role: Role::Stocker,
+    },
+    CommandAcl {
+        name: "cmd_update_cancel",
         min_role: Role::Stocker,
     },
     CommandAcl {

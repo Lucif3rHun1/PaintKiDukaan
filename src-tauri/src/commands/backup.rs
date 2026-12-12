@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 
 use base64::Engine as _;
 use chrono::Utc;
@@ -1935,7 +1935,7 @@ pub async fn restore_into_first_launch<R: tauri::Runtime>(
 
 fn plan_fresh_restore<R: tauri::Runtime>(
     state: &AppState,
-    app: &tauri::AppHandle<R>,
+    _app: &tauri::AppHandle<R>,
     path: String,
     passphrase: Option<String>,
     new_pin: Option<String>,
@@ -1962,10 +1962,7 @@ fn plan_fresh_restore<R: tauri::Runtime>(
     {
         Some(p) => p,
         None => {
-            let dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| format!("restore failed: storage error: {e}"))?;
+            let dir = crate::security::app_paths::store_dir();
             dir.join(crate::security::app_paths::db_name())
         }
     };

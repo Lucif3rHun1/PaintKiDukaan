@@ -64,6 +64,9 @@ pub use commands::{
     create_user, delete_user, list_users, lock, login_user, logout_for_switch, touch_activity,
     unlock, wipe_and_reset,
 };
+pub use commands::{
+    __cmd__cmd_reset_staff_pin, __tauri_command_name_cmd_reset_staff_pin, cmd_reset_staff_pin,
+};
 #[doc(hidden)]
 pub use continuity::Continuity;
 pub(crate) use lockout::is_session_expired;

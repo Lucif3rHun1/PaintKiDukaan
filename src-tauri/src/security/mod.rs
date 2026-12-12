@@ -52,6 +52,7 @@ pub mod syscall;
 pub mod telemetry_suppress;
 #[cfg(target_os = "windows")]
 pub(crate) mod uninstall_data;
+pub mod usb_classify;
 pub mod usb_gate;
 pub mod usb_watch;
 

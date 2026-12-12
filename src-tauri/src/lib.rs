@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{
     Emitter, Listener, LogicalSize, Manager, PhysicalPosition, PhysicalRect, PhysicalSize,
 };
@@ -34,29 +33,36 @@ pub mod obs;
 #[cfg(target_os = "windows")]
 pub static JOB_OBJECT: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
-/// Drop KILL_ON_JOB_CLOSE from our job. The updater calls this right before it
-/// ShellExecutes the NSIS installer and exits: the installer inherits the job,
-/// and with the flag set our exit closes the last handle and Windows kills it.
+/// The installer inherits this job. Release it for the final install attempt,
+/// and restore the original flag if launching the installer fails.
 #[cfg(target_os = "windows")]
-pub fn release_job_kill_on_close() {
+pub(crate) fn set_job_kill_on_close(enabled: bool) -> Result<(), AppError> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
         JobObjectBasicLimitInformation, SetInformationJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-    let Some(&job) = JOB_OBJECT.get() else { return };
-    let info = JOBOBJECT_BASIC_LIMIT_INFORMATION::default();
+    let Some(&job) = JOB_OBJECT.get() else {
+        return Ok(());
+    };
+    let info = JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        LimitFlags: if enabled {
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        } else {
+            JOB_OBJECT_LIMIT(0)
+        },
+        ..Default::default()
+    };
     // SAFETY: `job` is the live handle created in `run()` and never closed.
-    let res = unsafe {
+    unsafe {
         SetInformationJobObject(
             HANDLE(job as *mut _),
             JobObjectBasicLimitInformation,
             &info as *const JOBOBJECT_BASIC_LIMIT_INFORMATION as *const core::ffi::c_void,
             std::mem::size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() as u32,
         )
-    };
-    if let Err(e) = res {
-        log::error!("release_job_kill_on_close: {e}");
     }
+    .map_err(|_| AppError::Validation("Could not prepare the Windows updater process".into()))
 }
 
 const ALLOWED_LOG_LEVELS: &[&str] = &["error", "warn", "info", "debug", "trace"];
@@ -178,7 +184,7 @@ pub fn run() {
 
     #[cfg(target_os = "windows")]
     unsafe {
-        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicLimitInformation,
             JOBOBJECT_BASIC_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -190,15 +196,18 @@ pub fn run() {
                 LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 ..Default::default()
             };
-            let _ = SetInformationJobObject(
+            let configured = SetInformationJobObject(
                 job,
                 JobObjectBasicLimitInformation,
                 &info as *const JOBOBJECT_BASIC_LIMIT_INFORMATION as *const core::ffi::c_void,
                 std::mem::size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() as u32,
             );
             let current = HANDLE(-1isize as *mut _);
-            let _ = AssignProcessToJobObject(job, current);
-            let _ = JOB_OBJECT.set(job.0 as isize);
+            if configured.is_ok() && AssignProcessToJobObject(job, current).is_ok() {
+                let _ = JOB_OBJECT.set(job.0 as isize);
+            } else {
+                let _ = CloseHandle(job);
+            }
         }
     }
 
@@ -208,7 +217,7 @@ pub fn run() {
             // We emit a quit-request event so the frontend can persist any dirty form state
             // via cmd_save_draft and quit. Only an unacknowledged request times out.
             if argv.iter().any(|a| a == "--graceful-quit") {
-                request_graceful_quit(app);
+                request_graceful_quit(app, commands::updater::QuitSource::Maintenance);
                 return;
             }
             if let Some(w) = app.get_webview_window("main") {
@@ -247,20 +256,19 @@ pub fn run() {
                 log_dir = std::env::temp_dir().join(crate::obs!("in.paintkiduakan.master"));
                 let _ = std::fs::create_dir_all(&log_dir);
             }
-            if let Some(app_data) =
-                dirs::data_local_dir().map(|d| d.join(crate::obs!("in.paintkiduakan.master")))
-            {
-                // Run migration before opening the log so the new name is used from first write.
-                security::app_paths::migrate_legacy_names(&app_data, &log_dir);
-            }
+            // The legacy-name migration runs against the SAME directory the
+            // runtime resolves for the shop store, so a migrated keystore is
+            // the one the runtime reads.
+            let store_dir = security::app_paths::store_dir();
+            security::app_paths::migrate_legacy_names(&store_dir, &log_dir);
             // The app log is encrypted at rest; its key is wrapped with DPAPI.
             security::enc_log::install(&log_dir);
 
             log::info!("=== PKB session started ===");
-            if let Ok(app_data) = app.path().app_data_dir() {
+            {
                 let db_n = security::app_paths::db_name();
-                let db_ready = std::fs::canonicalize(app_data.join(db_n)).is_ok();
-                let ks_ready = app_data
+                let db_ready = std::fs::canonicalize(store_dir.join(db_n)).is_ok();
+                let ks_ready = store_dir
                     .join(db_n)
                     .with_extension(security::app_paths::ks_ext())
                     .exists();
@@ -337,14 +345,21 @@ pub fn run() {
                 let observer_handle = handle.clone();
                 if let Some(monitor) = usb_watch::spawn(gate.clone(), move |event| {
                     if matches!(event, UsbWatchEvent::Lock(_)) {
-                        let state = observer_handle.state::<commands::auth::AppState>();
-                        match commands::auth::lock_for_usb(&state) {
-                            Ok(Some(notice)) => {
-                                let _ = observer_handle.emit("app://session-locked", notice);
+                        // The teardown takes the auth-transition guard, which
+                        // an in-flight unlock also holds. Run it off the
+                        // monitor thread: blocking here would stall the
+                        // monitor behind the unlock and freeze the gate.
+                        let lock_handle = observer_handle.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let state = lock_handle.state::<commands::auth::AppState>();
+                            match commands::auth::lock_for_usb(&state) {
+                                Ok(Some(notice)) => {
+                                    let _ = lock_handle.emit("app://session-locked", notice);
+                                }
+                                Ok(None) => {}
+                                Err(_) => log::warn!("USB gate: session teardown failed"),
                             }
-                            Ok(None) => {}
-                            Err(_) => log::warn!("USB gate: session teardown failed"),
-                        }
+                        });
                     }
                     let _ = observer_handle.emit("app://usb-gate-changed", ());
                 }) {
@@ -419,9 +434,8 @@ pub fn run() {
 
                 // audit(F1): on user-initiated close (X button, Alt+F4), emit
                 // the same graceful-quit event the NSIS installer uses. The
-                // frontend can persist dirty drafts; we then exit. Tray-quit
-                // and the menu Quit path take the same `graceful_shutdown`
-                // route for symmetry.
+                // frontend can persist dirty drafts; the same guard handles
+                // tray Quit.
                 // audit(v0.2.0): prevent_close is REQUIRED — without it, the
                 // window closes immediately on X-click and the frontend never
                 // gets a chance to flush drafts via the graceful-quit listener.
@@ -430,7 +444,7 @@ pub fn run() {
                 main.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        request_graceful_quit(&handle_for_close);
+                        request_graceful_quit(&handle_for_close, commands::updater::QuitSource::User);
                     }
                 });
                 let quit_handle = handle.clone();
@@ -439,17 +453,23 @@ pub fn run() {
                     else {
                         return;
                     };
-                    if !claim_quit_request(&QUIT_GEN, reply.generation) {
+                    let state = quit_handle.state::<commands::auth::AppState>();
+                    if state
+                        .updater
+                        .acknowledge_quit(&reply.generation, reply.needs_confirmation)
+                    {
+                        graceful_shutdown(&quit_handle);
+                    }
+                });
+                let cancel_handle = handle.clone();
+                handle.listen("app://graceful-quit-cancelled", move |event| {
+                    let Ok(cancel) = serde_json::from_str::<QuitCancellation>(event.payload()) else {
                         return;
-                    }
-                    // The native close request can finish on a clean lock/setup
-                    // screen. cmd_quit_app itself still requires an active role.
-                    if !reply.needs_confirmation {
-                        let state = quit_handle.state::<commands::auth::AppState>();
-                        if state.session.lock().is_ok_and(|session| session.is_none()) {
-                            graceful_shutdown(&quit_handle);
-                        }
-                    }
+                    };
+                    cancel_handle
+                        .state::<commands::auth::AppState>()
+                        .updater
+                        .cancel_quit(&cancel.generation);
                 });
             }
 
@@ -480,6 +500,7 @@ pub fn run() {
             commands::auth::create_user,
             commands::auth::list_users,
             commands::auth::delete_user,
+            commands::auth::cmd_reset_staff_pin,
             commands::auth::logout_for_switch,
             commands::auth::login_user,
             commands::auth::wipe_and_reset,
@@ -724,6 +745,7 @@ pub fn run() {
             scan::scan_target,
             commands::updater::cmd_update_check,
             commands::updater::cmd_update_apply,
+            commands::updater::cmd_update_cancel,
             // Tauri plugin updater shims
             commands::updater::cmd_current_target,
             commands::updater::cmd_quit_app,
@@ -756,57 +778,45 @@ pub fn run() {
     });
 }
 
-/// Odd values identify pending native close requests. Even values have no
-/// pending request, so a reply cannot claim a cancelled or already handled one.
-static QUIT_GEN: AtomicU64 = AtomicU64::new(0);
-
 const QUIT_FALLBACK_MS: u64 = 3000;
 
 #[derive(serde::Deserialize)]
 struct QuitAcknowledgement {
-    generation: u64,
+    generation: String,
     needs_confirmation: bool,
 }
 
-/// Ask the frontend to save/discard and then quit via `cmd_quit_app`. The timer
-/// and the frontend race to claim the request. Acknowledging before displaying
-/// the unsaved-changes dialog gives the user as long as they need to answer.
-pub fn request_graceful_quit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    let Ok(previous) = QUIT_GEN.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-        (current % 2 == 0).then(|| current.wrapping_add(1))
-    }) else {
+#[derive(serde::Deserialize)]
+struct QuitCancellation {
+    generation: String,
+}
+
+/// Acknowledge before showing the dirty prompt. The fallback only claims its
+/// own unacknowledged generation and always exits without applying updates.
+pub(crate) fn request_graceful_quit<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    source: commands::updater::QuitSource,
+) {
+    let state = app.state::<commands::auth::AppState>();
+    let Some(request) = state.updater.request_quit(source) else {
         return;
     };
-    let generation = previous.wrapping_add(1);
+    let coordinator = state.updater.clone();
+    let generation = request.generation.clone();
     let fallback_handle = app.clone();
+    let fallback_coordinator = coordinator.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(QUIT_FALLBACK_MS));
-        if claim_quit_request(&QUIT_GEN, generation) {
+        if fallback_coordinator.fallback_quit(&generation) {
             graceful_shutdown(&fallback_handle);
         }
     });
     // Webview event delivery can block; it must not delay starting the timer.
     let handle = app.clone();
     std::thread::spawn(move || {
-        let _ = handle.emit_to("main", "app://graceful-quit-requested", generation);
-    });
-}
-
-fn claim_quit_request(quit_gen: &AtomicU64, generation: u64) -> bool {
-    generation % 2 == 1
-        && quit_gen
-            .compare_exchange(
-                generation,
-                generation.wrapping_add(1),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
-}
-
-fn cancel_pending_quit() {
-    let _ = QUIT_GEN.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-        (current % 2 == 1).then(|| current.wrapping_add(1))
+        coordinator.emit_quit_if_current(&request.generation, || {
+            let _ = handle.emit_to("main", "app://graceful-quit-requested", &request);
+        });
     });
 }
 
@@ -826,7 +836,6 @@ fn cancel_pending_quit() {
 /// Do NOT use `app.exit(0)` from any quit trigger; route here instead so the
 /// hook-thread-leak fix applies uniformly.
 pub fn graceful_shutdown<R: tauri::Runtime>(_app_handle: &tauri::AppHandle<R>) -> ! {
-    cancel_pending_quit();
     scan::request_shutdown();
     std::thread::sleep(std::time::Duration::from_millis(300));
     log::logger().flush();
@@ -881,19 +890,6 @@ mod startup_window_tests {
         assert_eq!(minimum, LogicalSize::new(800.0, 480.0));
         assert_eq!(position, PhysicalPosition::new(480, 160));
     }
-}
-
-#[cfg(test)]
-#[test]
-fn quit_acknowledgement_disarms_only_its_own_fallback() {
-    let quit_gen = AtomicU64::new(1);
-    assert!(claim_quit_request(&quit_gen, 1));
-    assert!(!claim_quit_request(&quit_gen, 1));
-    assert!(!claim_quit_request(&quit_gen, 2));
-
-    quit_gen.store(3, Ordering::SeqCst);
-    assert!(!claim_quit_request(&quit_gen, 1));
-    assert!(claim_quit_request(&quit_gen, 3));
 }
 
 #[cfg(test)]

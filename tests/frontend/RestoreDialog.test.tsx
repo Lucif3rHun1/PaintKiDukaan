@@ -25,16 +25,19 @@ describe("RestoreDialog", () => {
     render(<RestoreDialog open onClose={vi.fn()} onDone={vi.fn()} />);
     const recover = screen.getByRole("button", { name: /Recover…/ });
     expect(recover).toBeDisabled();
+    expect(screen.getByLabelText("Backup password")).toHaveAccessibleDescription(/password that encrypted this file/);
+    expect(screen.getByLabelText("Current owner PIN")).toBeInTheDocument();
+    expect(screen.getByText(/current owner PIN and local security keys stay unchanged/)).toBeVisible();
 
     await user.type(screen.getByPlaceholderText("/abs/path/to/backup.pkb2"), "/b/shop.pkb2");
-    await user.type(screen.getByLabelText("Recovery password"), "long-enough-secret-1");
+    await user.type(screen.getByLabelText("Backup password"), "long-enough-secret-1");
     await user.type(screen.getByLabelText("Current owner PIN"), "123456");
     await user.click(screen.getByRole("button", { name: "Test recover" }));
     expect(await screen.findByText("Backup verified")).toBeInTheDocument();
     expect(recover).toBeEnabled();
 
     // A different password was never tested.
-    await user.type(screen.getByLabelText("Recovery password"), "4");
+    await user.type(screen.getByLabelText("Backup password"), "4");
     expect(recover).toBeDisabled();
   });
 
@@ -44,7 +47,7 @@ describe("RestoreDialog", () => {
     render(<RestoreDialog open onClose={vi.fn()} onDone={onDone} />);
 
     await user.type(screen.getByPlaceholderText("/abs/path/to/backup.pkb2"), "/b/shop.pkb1");
-    await user.type(screen.getByLabelText("Recovery password"), "long-enough-secret-1");
+    await user.type(screen.getByLabelText("Backup password"), "long-enough-secret-1");
     await user.type(screen.getByLabelText("Current owner PIN"), "123456");
     expect(screen.getByRole("button", { name: "Test recover" })).toBeDisabled();
     expect(screen.getByText(/V1 backup cannot be restored here/)).toBeInTheDocument();
@@ -60,7 +63,7 @@ describe("RestoreDialog", () => {
     render(<RestoreDialog open onClose={onClose} onDone={onDone} />);
 
     await user.type(screen.getByPlaceholderText("/abs/path/to/backup.pkb2"), "/b/shop.pkb2");
-    await user.type(screen.getByLabelText("Recovery password"), "long-enough-secret-1");
+    await user.type(screen.getByLabelText("Backup password"), "long-enough-secret-1");
     await user.type(screen.getByLabelText("Current owner PIN"), "123456");
     await user.click(screen.getByRole("button", { name: "Test recover" }));
     expect(await screen.findByText("Backup verified")).toBeInTheDocument();
@@ -91,7 +94,7 @@ describe("RestoreDialog", () => {
     render(<RestoreDialog open onClose={vi.fn()} onDone={vi.fn()} />);
 
     await user.type(screen.getByPlaceholderText("/abs/path/to/backup.pkb2"), secretPath);
-    await user.type(screen.getByLabelText("Recovery password"), "long-enough-secret-1");
+    await user.type(screen.getByLabelText("Backup password"), "long-enough-secret-1");
     await user.click(screen.getByRole("button", { name: "Test recover" }));
 
     const alert = await screen.findByText("Recovery check failed");

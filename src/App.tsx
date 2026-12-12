@@ -1,9 +1,10 @@
 import { cmdQuitApp, ipc as shellIpc } from "./shell/lib/ipc";
 import { type LockAcknowledgement, logoutForSwitch as securityLogoutForSwitch, touchActivity } from "./lib/security/ipc";
 import { toast } from "./lib/feedback/toast";
-import { Button, EmptyState, PageHeader, SkeletonRow, Toaster } from "./components/ui";
+import { Button, EmptyState, PageHeader, SkeletonRow, Toaster, UpdateBanner } from "./components/ui";
 import logo from "./assets/logo-64.png";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { emit, listen } from "@tauri-apps/api/event";
 import { z } from "zod";
 
@@ -31,24 +32,15 @@ import { getNavGuardActions, isAnyFormDirty, resetAllFormsDirty } from "./pos/ho
 import { isModalOpen } from "./lib/shortcuts";
 import { extractError } from "./lib/extractError";
 import { setHash } from "./lib/navigate";
-import { useUpdater } from "./shell/hooks/useUpdater";
+import { useUpdater, type UpdaterController } from "./shell/hooks/useUpdater";
+import type { UpdateAttempt } from "./domain/types";
 
-async function requestGracefulQuit(
-  generation: number,
-  requestConfirmation: () => void,
-  guardPending = false,
-): Promise<void> {
-  const needsConfirmation = guardPending || isAnyFormDirty();
-  await emit("app://graceful-quit-acknowledged", {
-    generation,
-    needs_confirmation: needsConfirmation,
-  });
-  if (needsConfirmation || isAnyFormDirty()) {
-    requestConfirmation();
-    return;
-  }
-  await cmdQuitApp();
-}
+type QuitRequest = { generation: string; source: "user" | "maintenance" };
+type NativeQuit = QuitRequest & { live: () => boolean };
+type Decision =
+  | { kind: "navigation"; target: string }
+  | { kind: "update"; attempt: UpdateAttempt; live: () => boolean }
+  | { kind: "quit"; native: NativeQuit; attempt: UpdateAttempt | null };
 
 /* Route pages are split into per-route Vite chunks via React.lazy so the
  * initial bundle ships only the shell + Dashboard. The `.then(m => ({ default: m.X }))`
@@ -183,16 +175,33 @@ export default function App() {
   const currentUsbStatus = usbGate.current;
   const presentedSession = useRef<typeof session | null>(null);
   const previousPhase = useRef(phase);
-  const updater = useUpdater(phase === "unlocked" && usbOpen);
+  const update = useUpdater(phase === "unlocked" && usbOpen);
   const lastTouchAt = useRef(0);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [keystoreErrorReason, setKeystoreErrorReason] = useState<string | null>(null);
   const [hash, setHashState] = useState(() => window.location.hash);
   const route = parseHash(hash);
-  const [showNavGuard, setShowNavGuard] = useState(false);
-  const [pendingNav, setPendingNav] = useState<string | null>(null);
-  const pendingQuit = useRef(false);
+  const [decision, setDecision] = useState<Decision | null>(null);
+  const [guardKey, setGuardKey] = useState<string>();
+  const pendingDecision = useRef<Decision | null>(null);
+  const nativeQuit = useRef<NativeQuit | null>(null);
   const guardBusy = useRef(false);
+  const quitHandler = useRef(onNativeQuit);
+  quitHandler.current = onNativeQuit;
+  const { isProtectingWorkspace } = update;
+
+  const setGuard = useCallback((next: Decision | null) => {
+    pendingDecision.current = next;
+    setDecision(next);
+  }, []);
+
+  const cancelNativeQuit = useCallback((native: NativeQuit) => {
+    if (nativeQuit.current !== native) return;
+    nativeQuit.current = null;
+    void emit("app://graceful-quit-cancelled", { generation: native.generation }).catch((error) => {
+      if (native.live()) toast.error(`Could not cancel quit: ${extractError(error)}`);
+    });
+  }, []);
 
   useLayoutEffect(() => {
     if (phase !== "unlocked") presentedSession.current = null;
@@ -213,14 +222,9 @@ export default function App() {
     let unlisten: (() => void) | undefined;
     let unlistenLock: (() => void) | undefined;
     let unlistenTrayLock: (() => void) | undefined;
-    void listen<number>("app://graceful-quit-requested", ({ payload }) => {
+    void listen<QuitRequest>("app://graceful-quit-requested", ({ payload }) => {
       if (disposed) return;
-      void requestGracefulQuit(payload, () => {
-        if (disposed) return;
-        pendingQuit.current = true;
-        setShowNavGuard(true);
-      }, pendingQuit.current || guardBusy.current)
-        .catch((e) => toast.error(`Could not quit: ${extractError(e)}`));
+      void quitHandler.current(payload, () => !disposed);
     }).then((dispose) => {
       if (disposed) dispose();
       else unlisten = dispose;
@@ -313,6 +317,11 @@ export default function App() {
     let suppressing = false;
     const onHash = () => {
       if (suppressing) { suppressing = false; return; }
+      if (isProtectingWorkspace()) {
+        suppressing = true;
+        window.location.replace(prevHash.current);
+        return;
+      }
       if (isAnyFormDirty()) {
         // Capture full target hash BEFORE restoring the old one
         const targetHash = window.location.hash;
@@ -323,8 +332,7 @@ export default function App() {
         // A page dialog is already asking: never stack a second overlay on it.
         // Its Save/Discard resolves the dirty state; the user re-tries the nav.
         if (isModalOpen()) return;
-        setPendingNav(targetHash);
-        setShowNavGuard(true);
+        setGuard({ kind: "navigation", target: targetHash });
         return;
       }
       prevHash.current = window.location.hash;
@@ -333,7 +341,7 @@ export default function App() {
     };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+  }, [isProtectingWorkspace, setGuard]);
 
   /* ── Role downgrade: bounce off a tab this role cannot open ─ */
   // The locked phase is an early return inside App, so `tab` survives a
@@ -391,12 +399,19 @@ export default function App() {
         no shop data stays in the query cache or the window title. ── */
   useEffect(() => {
     if (phase === "unlocked") return;
-    setShowNavGuard(false);
-    setPendingNav(null);
-    pendingQuit.current = false;
+    setGuard(null);
     queryClient.clear();
     document.title = "PaintKiDukaan";
-  }, [phase]);
+  }, [phase, setGuard]);
+
+  useEffect(() => {
+    const native = nativeQuit.current;
+    if (native && !native.live()) cancelNativeQuit(native);
+    const current = pendingDecision.current;
+    if ((current?.kind === "quit" && !current.native.live()) || (current?.kind === "update" && !current.live())) {
+      setGuard(null);
+    }
+  }, [phase, session, usbOpen, cancelNativeQuit, setGuard]);
 
   useEffect(() => {
     if (phase !== "unlocked" || usbOpen) return;
@@ -426,11 +441,11 @@ export default function App() {
   function navigate(target: string) {
     // Already there (e.g. Ctrl+N on New sale): nothing to guard.
     if (target === window.location.hash) return;
+    if (isProtectingWorkspace() || guardBusy.current) return;
     if (isAnyFormDirty()) {
       // A page dialog is already asking: never stack the guard on top of it.
       if (isModalOpen()) return;
-      setPendingNav(target);
-      setShowNavGuard(true);
+      setGuard({ kind: "navigation", target });
       return;
     }
     executeNav(target);
@@ -448,39 +463,156 @@ export default function App() {
      registered save/discard cores, then completes the pending nav or quit.
      No save action (edits, master forms) means no Save button — Discard +
      Cancel only. A failed save keeps the user on the page. */
-  const guardActions = showNavGuard ? getNavGuardActions() : null;
+  const guardActions = decision ? getNavGuardActions() : null;
 
-  function resetGuard() {
-    setShowNavGuard(false);
-    setPendingNav(null);
-    pendingQuit.current = false;
+  function requestDecision(next: Exclude<Decision, { kind: "navigation" }>) {
+    if (isAnyFormDirty()) {
+      if (isModalOpen() && !pendingDecision.current) {
+        if (next.kind === "quit") cancelNativeQuit(next.native);
+        toast.error("Close the open dialog and try again.");
+        return;
+      }
+      setGuard(next);
+    } else {
+      setGuard(null);
+      void finishDecision(next);
+    }
   }
 
-  async function handleGuardAction(action?: () => Promise<void>) {
-    if (guardBusy.current) return;
-    guardBusy.current = true;
-    const live = takeUiLease();
+  async function finishDecision(next: Decision) {
+    if (next.kind === "navigation") {
+      executeNav(next.target);
+      return;
+    }
+    if (next.kind === "update") {
+      if (next.live() && !nativeQuit.current && !isAnyFormDirty()) await startProtectedUpdate(next.attempt);
+      return;
+    }
+    const { native, attempt } = next;
+    if (nativeQuit.current !== native || !native.live() || isAnyFormDirty()) return;
+    if (attempt) {
+      const result = await startProtectedUpdate(attempt);
+      if (result !== "failed") cancelNativeQuit(native);
+      return;
+    }
     try {
-      if (action) {
-        await action();
-        if (!live()) return;
-        if (pendingQuit.current && isAnyFormDirty()) {
-          toast.error("Some changes are still unsaved. The app was not closed.");
-          return;
-        }
-      } else if (!pendingQuit.current) {
-        resetAllFormsDirty();
+      await cmdQuitApp(native.generation);
+    } catch (error) {
+      if (native.live()) toast.error(`Could not quit: ${extractError(error)}`);
+      cancelNativeQuit(native);
+    }
+  }
+
+  function startProtectedUpdate(attempt: UpdateAttempt) {
+    let outcome!: ReturnType<typeof update.start>;
+    // Do not let an editor or scanner accept new work after the last dirty check.
+    flushSync(() => { outcome = update.start(attempt); });
+    return outcome;
+  }
+
+  async function onNativeQuit(request: QuitRequest, mounted: () => boolean) {
+    if (!request || typeof request.generation !== "string" || !request.generation
+        || (request.source !== "user" && request.source !== "maintenance")
+        || nativeQuit.current?.generation === request.generation) return;
+    const live = takeUiLease();
+    const native: NativeQuit = { ...request, live: () => mounted() && live() };
+    const protecting = isProtectingWorkspace();
+    const offer = request.source === "user" ? update.getArmedOffer() : null;
+    const attempt = offer ? { offerId: offer.offerId, mode: "installOnExit" as const, quitGeneration: request.generation } : null;
+    const hold = Boolean(attempt || protecting || pendingDecision.current || guardBusy.current || isAnyFormDirty());
+    nativeQuit.current = hold ? native : null;
+    if (pendingDecision.current) {
+      // Remove superseded controls before acknowledging the replacement request.
+      flushSync(() => {
+        setGuard(null);
+        setGuardKey(request.generation);
+      });
+    }
+    try {
+      await emit("app://graceful-quit-acknowledged", { generation: request.generation, needs_confirmation: hold });
+      if (!hold || nativeQuit.current !== native) return;
+      if (!native.live()) { cancelNativeQuit(native); return; }
+      if (request.source === "maintenance") {
+        if (!update.interruptForMaintenance()) { cancelNativeQuit(native); return; }
+      } else if (protecting) {
+        cancelNativeQuit(native);
+        return;
       }
-      const shouldQuit = pendingQuit.current;
-      resetGuard();
-      if (shouldQuit) await cmdQuitApp();
-      else if (pendingNav) executeNav(pendingNav);
+      requestDecision({ kind: "quit", native, attempt });
+    } catch (error) {
+      cancelNativeQuit(native);
+      if (native.live()) toast.error(`Could not quit: ${extractError(error)}`);
+    }
+  }
+
+  function canActOn(candidate: Decision | null): candidate is Decision {
+    if (!candidate || pendingDecision.current !== candidate) return false;
+    if (candidate.kind === "quit") return nativeQuit.current === candidate.native && candidate.native.live();
+    return !nativeQuit.current && (candidate.kind === "navigation" || candidate.live());
+  }
+
+  async function handleGuardAction(candidate: Decision | null, action?: () => Promise<void>) {
+    if (guardBusy.current || !canActOn(candidate)) return;
+    const live = takeUiLease();
+    if (!live()) return;
+    guardBusy.current = true;
+    try {
+      if (action) await action();
+      else resetAllFormsDirty();
+      if (!live() || !canActOn(candidate)) return;
+      if (candidate.kind !== "navigation" && isAnyFormDirty()) {
+        toast.error("Some changes are still unsaved. No update or quit was started.");
+        return;
+      }
+      setGuard(null);
+      void finishDecision(candidate);
     } catch (e) {
-      if (live()) toast.error(extractError(e));
+      if (live() && canActOn(candidate)) toast.error(extractError(e));
     } finally {
       guardBusy.current = false;
     }
   }
+
+  function requestUpdateNow() {
+    const offer = update.getOffer();
+    if (!offer || nativeQuit.current || isProtectingWorkspace()) return;
+    requestDecision({
+      kind: "update", live: takeUiLease(),
+      attempt: { offerId: offer.offerId, mode: "restartNow", quitGeneration: null },
+    });
+  }
+
+  function retryUpdate(quitWithoutUpdating = false) {
+    const failure = update.getFailure();
+    if (!failure || isProtectingWorkspace()) return;
+    const { attempt } = failure;
+    if (attempt.mode === "restartNow") {
+      if (update.getOffer()?.offerId === attempt.offerId) requestUpdateNow();
+      return;
+    }
+    const native = nativeQuit.current;
+    if (native?.generation === attempt.quitGeneration && native.live()) {
+      requestDecision({ kind: "quit", native, attempt: quitWithoutUpdating ? null : attempt });
+    }
+  }
+
+  const updater: UpdaterController = {
+    ...update,
+    updateNow: requestUpdateNow,
+    retry: () => retryUpdate(),
+    quitWithoutUpdating: () => retryUpdate(true),
+    later: () => {
+      const failure = update.getFailure();
+      const native = nativeQuit.current;
+      if (native && failure?.attempt.quitGeneration === native.generation) cancelNativeQuit(native);
+      update.later();
+    },
+    cancel: async () => {
+      const live = takeUiLease();
+      try { await update.cancel(); }
+      catch (error) { if (live()) toast.error(`Could not cancel update: ${extractError(error)}`); }
+    },
+  };
 
   const doWipe = useCallback(async () => {
     try {
@@ -519,6 +651,17 @@ export default function App() {
   }
   if (!usbOpen && (phase === "loading" || presentedSession.current !== session)) {
     return <UsbGateBlocker gate={usbGate} />;
+  }
+  if ((update.operation || update.draining) && usbOpen) {
+    return (
+      <main className="mx-auto flex min-h-dvh w-full max-w-xl flex-col justify-center gap-3 p-4 sm:p-6">
+        <PageHeader title="Updating PaintKiDukaan" description="Work is paused until the update finishes or is cancelled." />
+        {update.operation ? <UpdateBanner updater={updater} /> : (
+          <p role="status" className="text-sm text-muted-foreground">Waiting for the previous update to stop…</p>
+        )}
+        <Toaster />
+      </main>
+    );
   }
 
   /* ── Unlocked: full app shell ──────────────────────────── */
@@ -839,10 +982,15 @@ export default function App() {
       )}
 
       <UnsavedChangesModal
-        open={showNavGuard}
-        onSaveDraft={guardActions?.saveDraft ? () => void handleGuardAction(guardActions.saveDraft) : undefined}
-        onDiscard={() => void handleGuardAction(guardActions?.discard)}
-        onCancel={() => { if (!guardBusy.current) resetGuard(); }}
+        key={guardKey}
+        open={decision !== null}
+        onSaveDraft={guardActions?.saveDraft ? () => void handleGuardAction(decision, guardActions.saveDraft) : undefined}
+        onDiscard={() => void handleGuardAction(decision, guardActions?.discard)}
+        onCancel={() => {
+          if (guardBusy.current || !canActOn(decision)) return;
+          if (decision.kind === "quit") cancelNativeQuit(decision.native);
+          setGuard(null);
+        }}
       />
     </AppShell>
     </div>

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection};
 use serde_json;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 use zeroize::Zeroizing;
 
 use crate::commands::auth::{
@@ -416,7 +416,7 @@ fn first_launch_setup_inner(
 #[tauri::command(rename_all = "snake_case")]
 pub fn first_launch_setup<R: tauri::Runtime>(
     state: State<AppState>,
-    app: AppHandle<R>,
+    _app: AppHandle<R>,
     pin: String,
     passphrase: String,
     shop_name: String,
@@ -429,10 +429,10 @@ pub fn first_launch_setup<R: tauri::Runtime>(
 ) -> Result<Session, AppError> {
     log::info!("[SETUP] first_launch_setup called");
     log::info!("[SETUP] Resolving app data dir...");
-    let app_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+    // The resolved store directory — the same one the legacy-name migration
+    // and the runtime use. Tauri's `app_data_dir()` is the roaming directory
+    // on Windows and does not hold the shop files.
+    let app_dir = crate::security::app_paths::store_dir();
     log::info!("[SETUP] App dir: {:?}", app_dir);
     std::fs::create_dir_all(&app_dir)?;
     let db_path: PathBuf = app_dir.join(crate::security::app_paths::db_name());
@@ -485,7 +485,7 @@ pub fn set_recovery_passphrase(
 #[tauri::command(rename_all = "snake_case")]
 pub fn restore_from_recovery<R: tauri::Runtime>(
     state: State<AppState>,
-    app: AppHandle<R>,
+    _app: AppHandle<R>,
     passphrase: String,
     new_pin: String,
 ) -> Result<Session, AppError> {
@@ -495,10 +495,7 @@ pub fn restore_from_recovery<R: tauri::Runtime>(
     let db_path = match state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?.clone() {
         Some(p) => p,
         None => {
-            let app_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+            let app_dir = crate::security::app_paths::store_dir();
             app_dir.join(crate::security::app_paths::db_name())
         }
     };
@@ -595,7 +592,7 @@ pub fn restore_from_recovery<R: tauri::Runtime>(
 pub async fn cmd_pick_backup_file(state: State<'_, AppState>) -> Result<Option<String>, AppError> {
     ipc_auth::authorize_err("cmd_pick_backup_file", state.inner())?;
     let file = native_dialog::DialogBuilder::file()
-        .add_filter("PaintKiDukaan Backup", ["pkb1"])
+        .add_filter("PaintKiDukaan Backup", ["pkb2"])
         .open_single_file()
         .show()
         .map_err(|e| AppError::Internal(format!("backup-file dialog error: {e}")))?;
@@ -1081,10 +1078,7 @@ mod tests {
         // The command resolves the real app-data dir, which is shared across
         // runs — and setup now refuses to overwrite an existing DB, so a run
         // that died before its cleanup would poison every later run.
-        let app_dir = handle
-            .path()
-            .app_data_dir()
-            .expect("app data dir should resolve");
+        let app_dir = crate::security::app_paths::store_dir();
         // Safety gate BEFORE the first deletion: the wipe below removes the
         // database, keystore, audit log and decoy database it finds there.
         assert_isolated_home(&app_dir);
@@ -1574,7 +1568,7 @@ mod tests {
 #[cfg(all(test, not(windows)))]
 pub(crate) mod usb_test_support {
     use crate::commands::auth::{self, AppState, UsbApproval};
-    use crate::security::usb_gate::{Inventory, Observation, SeenDevice, UsbGate, UsbGateState};
+    use crate::security::usb_gate::{Inventory, Observation, UsbGate, UsbGateState};
     use crate::AppError;
     use std::collections::BTreeSet;
     use std::sync::Arc;
@@ -1601,10 +1595,7 @@ pub(crate) mod usb_test_support {
         let link = [1; 32];
         let inventory = Inventory::from([(
             link,
-            SeenDevice {
-                durable: None,
-                links: BTreeSet::from([link]),
-            },
+            crate::security::usb_gate::reviewed_device(None, BTreeSet::from([link])),
         )]);
         let epoch = gate.interrupt().unwrap();
         assert_eq!(

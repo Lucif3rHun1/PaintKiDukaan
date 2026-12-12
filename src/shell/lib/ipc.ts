@@ -10,10 +10,11 @@
  * IDs, error forwarding, and AppError typing. Consumers needing raw `invoke`
  * import it directly from `@/lib/ipc` (or `../../lib/ipc`).
  */
+import { Channel } from "@tauri-apps/api/core";
 import { invoke } from "../../lib/ipc";
 import { tauriInvoke } from "../../lib/security/tauri";
 import type { Bootstrap } from "../../lib/types";
-import type { SecurityPolicy, UpdatePromptKind } from "../../domain/types";
+import type { SecurityPolicy, UpdateAttempt, UpdateProgress, UpdatePromptKind } from "../../domain/types";
 import type { NewPrinterInput, PrinterRecord, DiscoveredPrinter } from "../routes/settings/printing-types";
 export type { DiscoveredPrinter };
 
@@ -121,9 +122,19 @@ export interface BackupStatus {
 }
 
 export const cmdUpdateCheck = () => invoke<UpdatePromptKind>("cmd_update_check");
-export const cmdUpdateApply = () => invoke<void>("cmd_update_apply");
+export const cmdUpdateApply = ({ offerId, mode, quitGeneration }: UpdateAttempt, operationId: string, onProgress: (progress: UpdateProgress) => void) => {
+  const progress = new Channel<UpdateProgress>(onProgress);
+  return invoke<{ kind: "cancelled" }>("cmd_update_apply", {
+    offer_id: offerId,
+    operation_id: operationId,
+    mode,
+    quit_generation: quitGeneration,
+    progress,
+  }).finally(() => { progress.onmessage = () => {}; });
+};
+export const cmdUpdateCancel = (operationId: string) => invoke<void>("cmd_update_cancel", { operation_id: operationId });
 export const cmdCurrentTarget = () => invoke<string>("cmd_current_target");
-export const cmdQuitApp = () => invoke<void>("cmd_quit_app");
+export const cmdQuitApp = (quitGeneration: string) => invoke<void>("cmd_quit_app", { quit_generation: quitGeneration });
 
 /** Bounds for the safety-settings timeout slider; also the bounds a stored value must satisfy. */
 const SECURITY_POLICY_TIMEOUT_MIN = 1;

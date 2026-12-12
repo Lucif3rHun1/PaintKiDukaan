@@ -25,9 +25,9 @@ const ready: UsbGateStatus = {
 };
 const approval: UsbGateStatus = {
   ...ready, state: "approval_required", revision: "approval", incident_review_required: true, pending: [
-    { attachment_id: "device-id", label: "Device attachment", remember_scope: "device" },
-    { attachment_id: "port-id", label: "Port attachment", remember_scope: "port" },
-    { attachment_id: "temporary-id", label: "Temporary attachment", remember_scope: null },
+    { attachment_id: "device-id", label: "Logitech USB Receiver", device_class: "keyboard_and_mouse", remember_scope: "device" },
+    { attachment_id: "port-id", label: "SanDisk USB Mass Storage Device", device_class: "storage", remember_scope: "port" },
+    { attachment_id: "temporary-id", label: "USB device", device_class: "unknown", remember_scope: null },
   ],
 };
 const owner = { id: 1, name: "Owner", role: "owner" } as const;
@@ -153,13 +153,62 @@ describe("USB lock screen and native status", () => {
       throw { code: "usb_snapshot_stale", message: "opaque server text" };
     };
     await user.click(screen.getByRole("button", { name: "Approve for PaintKiDukaan" }));
-    expect(await screen.findByText(/USB access changed/)).toBeVisible();
+    expect(await screen.findByText(/connections changed/)).toBeVisible();
     expect(screen.getByLabelText("Owner PIN")).toHaveValue("");
     expect(screen.getByRole("checkbox", { name: "Remember device for connection 1" })).not.toBeChecked();
     notify();
     await screen.findByRole("heading", { name: "Review USB connections" });
     expect(calls("unlock")).toHaveLength(1);
     expect(screen.getByRole("button", { name: "Approve for PaintKiDukaan" })).toBeDisabled();
+  });
+
+  it("names the device and shows its class in the review list", async () => {
+    render(<Locked />);
+    expect(await screen.findByText(/Logitech USB Receiver/)).toBeVisible();
+    expect(screen.getByText("Keyboard and mouse")).toBeVisible();
+    expect(screen.getByText(/SanDisk USB Mass Storage Device/)).toBeVisible();
+    expect(screen.getByText("Storage device")).toBeVisible();
+  });
+
+  it.each([
+    ["usb_snapshot_stale", /connections changed/i],
+    ["usb_unavailable", /remembered USB approvals/i],
+    ["usb_approval_required", /review the USB connections/i],
+    ["usb_checking", /still being checked/i],
+  ])("reports %s with its own message", async (code, expected) => {
+    const user = userEvent.setup();
+    render(<Locked />);
+    performUnlock = () => { throw { code, message: "opaque server text" }; };
+    await user.type(await screen.findByLabelText("Owner PIN"), "123456");
+    await user.click(screen.getByRole("button", { name: "Approve for PaintKiDukaan" }));
+    expect(await screen.findByText(expected)).toBeVisible();
+  });
+
+  it("keeps the typed PIN when the gate re-checks the same devices", async () => {
+    const user = userEvent.setup();
+    render(<Locked />);
+    await user.type(await screen.findByLabelText("Owner PIN"), "123456");
+    await user.click(screen.getByRole("checkbox", { name: "Remember device for connection 1" }));
+    // The monitor re-checks the device list: the status goes away and comes
+    // back with the same pending devices.
+    notify();
+    await waitFor(() => expect(calls("cmd_usb_gate_status").length).toBeGreaterThan(1));
+    expect(screen.getByLabelText("Owner PIN")).toHaveValue("123456");
+    expect(screen.getByRole("checkbox", { name: "Remember device for connection 1" })).toBeChecked();
+  });
+
+  it("drops the review list once the gate leaves approval, so a later re-check cannot revive it", async () => {
+    render(<Locked />);
+    await screen.findByRole("heading", { name: "Review USB connections" });
+    status = ready;
+    notify();
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Review USB connections" })).toBeNull());
+    const reads = calls("cmd_usb_gate_status").length;
+    status = { ...ready, state: "checking" };
+    notify();
+    await waitFor(() => expect(calls("cmd_usb_gate_status").length).toBeGreaterThan(reads));
+    await act(async () => {});
+    expect(screen.queryByRole("heading", { name: "Review USB connections" })).toBeNull();
   });
 
   it("uses both credentials for staff resume without accepting an intermediate owner session", async () => {
@@ -317,7 +366,7 @@ describe("authority establishment with USB approval pending", () => {
     await ui.click(await screen.findByRole("button", { name: /Restore from a backup/ }));
     await ui.type(screen.getByLabelText("Backup file path"), "/fixture/shop.pkb2");
     await ui.click(screen.getByRole("button", { name: "Continue" }));
-    await ui.type(screen.getByLabelText("Recovery password"), passphrase);
+    await ui.type(screen.getByLabelText("Backup password"), passphrase);
     await ui.click(screen.getByRole("button", { name: "Continue" }));
     await ui.type(screen.getByLabelText("New owner PIN"), pin);
     await ui.type(screen.getByLabelText("Confirm new owner PIN"), pin);
@@ -367,13 +416,22 @@ describe("authority establishment with USB approval pending", () => {
 });
 
 describe("remembered USB trust", () => {
-  it.each([cashier.role, "decoy"] as const)("never calls trust IPC for %s", async (role) => {
+  it("never calls trust IPC for cashier", async () => {
     status = ready;
-    useSecurity.getState().setSession({ user: role === "cashier" ? cashier : owner, locked: false, pinRole: role === "decoy" ? "decoy" : "real", generation: "41" });
+    useSecurity.getState().setSession({ user: cashier, locked: false, pinRole: "real", generation: "41" });
     useSecurity.getState().setPhase("unlocked");
     queryTest(<Trust />);
     await waitFor(() => expect(calls("cmd_usb_gate_status")).toHaveLength(1));
     expect(screen.queryByText("USB trust")).not.toBeInTheDocument();
+    expect(calls("cmd_usb_trust_list")).toHaveLength(0);
+  });
+
+  it.each(["decoy", "duress"] as const)("shows an empty panel without trust IPC for %s", async (pinRole) => {
+    status = ready;
+    useSecurity.getState().setSession({ user: owner, locked: false, pinRole, generation: "41" });
+    useSecurity.getState().setPhase("unlocked");
+    queryTest(<Trust />);
+    expect(await screen.findByText("No remembered USB approvals")).toBeVisible();
     expect(calls("cmd_usb_trust_list")).toHaveLength(0);
   });
 

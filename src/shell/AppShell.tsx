@@ -301,6 +301,9 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
               {bootstrapError}
             </p>
           ) : null}
+          <div className="shrink-0 [&:has(>*)]:mb-3">
+            <UpdateBanner updater={updater} hideOffer={hash === routes.settings("system/updates")} />
+          </div>
           {children}
         </main>
       </div>
@@ -309,7 +312,6 @@ export function AppShell({ route, hash, user, bootstrapError, onNavigate, onLock
       ))}
       <Toaster />
       <ShortcutOverlay open={showShortcuts} onClose={() => setShowShortcuts(false)} groups={shortcutGroups} />
-      <UpdateBanner pending={updater.pending} apply={updater.apply} />
     </div>
   );
 }

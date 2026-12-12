@@ -10,7 +10,7 @@ import { toast } from "../../../lib/feedback/toast";
 export function UsbTrustPanel() {
   const gate = useContext(UsbGateContext);
   const session = useSecurity((state) => state.phase === "unlocked" ? state.session : null);
-  if (!gate || !session || session.locked || session.user?.role !== "owner" || session.pinRole !== "real") return null;
+  if (!gate || !session || session.locked || session.user?.role !== "owner") return null;
   if (gate.status?.state === "unsupported") {
     return (
       <Section title="USB trust">
@@ -19,11 +19,13 @@ export function UsbTrustPanel() {
     );
   }
   if (gate.status?.state !== "ready") return null;
-  return <TrustEntries key={`${session.user.id}:${session.generation}`} gate={gate} actor={`${session.user.id}:${session.generation}`} />;
+  const actor = `${session.user.id}:${session.generation}`;
+  return <TrustEntries key={actor} gate={gate} actor={actor} deceptive={session.pinRole !== "real"} />;
 }
 
-function TrustEntries({ gate, actor }: { gate: UsbGate; actor: string }) {
-  const entries = useQuery({ queryKey: ["usb-trust", actor], queryFn: listUsbTrust, retry: false, gcTime: 0, staleTime: 0 });
+function TrustEntries({ gate, actor, deceptive }: { gate: UsbGate; actor: string; deceptive: boolean }) {
+  // Fake Shop sessions render the same panel; the backend refuses them, so show no approvals instead of an error.
+  const entries = useQuery({ queryKey: ["usb-trust", actor], queryFn: deceptive ? async () => [] : listUsbTrust, retry: false, gcTime: 0, staleTime: 0 });
   const [selected, setSelected] = useState<UsbTrustEntry | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
   useLayoutEffect(() => {

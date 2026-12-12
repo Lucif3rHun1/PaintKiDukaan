@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 use zeroize::Zeroizing;
 
 use crate::crypto::kdf::{self, random_salt};
@@ -80,14 +80,15 @@ pub(crate) fn reconcile_before_bootstrap(
 /// mock app in tests; the frontend contract is unchanged (no payload args).
 #[tauri::command(rename_all = "snake_case")]
 pub fn app_bootstrap<R: tauri::Runtime>(
-    app: AppHandle<R>,
+    _app: AppHandle<R>,
     state: State<AppState>,
 ) -> Result<Bootstrap, AppError> {
     let mut continuity = state.auth_before_replacement()?;
-    let app_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+    // The shop store lives in the resolved app-data directory. Tauri's
+    // `app_data_dir()` is the roaming directory on Windows and does not hold
+    // the shop files — the legacy-name migration and the log directory both
+    // resolve through `app_paths`.
+    let app_dir = crate::security::app_paths::store_dir();
     let db_path = app_dir.join(crate::security::app_paths::db_name());
 
     // PLAN §7.5: reconcile a pending restore journal BEFORE the empty-proof.
@@ -95,10 +96,12 @@ pub fn app_bootstrap<R: tauri::Runtime>(
     // torn/uncertain blocks with a recoverable error, bytes preserved.
     // Second root is the dirs authority (PLAN §6); missing/dup falls back
     // to the app dir so containment still checks against one real root.
-    let second_root = dirs::data_local_dir()
-        .map(|d| d.join(crate::obs!("in.paintkiduakan.master")))
-        .filter(|p| p != &app_dir && p.exists())
-        .unwrap_or_else(|| app_dir.clone());
+    let second_root = crate::security::app_paths::roaming_data_dir();
+    let second_root = if second_root != app_dir && second_root.exists() {
+        second_root
+    } else {
+        app_dir.clone()
+    };
     if std::fs::symlink_metadata(crate::backup_v2::journal::journal_path_for(&db_path)).is_ok() {
         continuity.replace_database();
         if let Some(gate) = state.usb_gate.as_ref() {
@@ -697,14 +700,23 @@ pub fn create_user(
     let salt_bytes = salt.to_vec();
 
     let ts = (now_unix() as i64) * 1000;
-    db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, 6, ?5, ?6)",
-            rusqlite::params![name, role, &salt_bytes, &verifier, ts, ts],
-        )
-    })
-    .map_err(AppError::Db)?;
+    // Staff sign-in looks up `name = ?1 AND is_active = 1`, so a second active
+    // account with the exact same name could never sign in.
+    let inserted = db
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO users (name, role, pin_salt, pin_verifier, pin_length, created_at, updated_at) \
+                 SELECT ?1, ?2, ?3, ?4, 6, ?5, ?6 \
+                 WHERE NOT EXISTS (SELECT 1 FROM users WHERE name = ?1 AND is_active = 1)",
+                rusqlite::params![name, role, &salt_bytes, &verifier, ts, ts],
+            )
+        })
+        .map_err(AppError::Db)?;
+    if inserted == 0 {
+        return Err(AppError::Conflict(
+            "Another active account already uses this sign-in name".into(),
+        ));
+    }
 
     // Read back the inserted user to get the id.
     let user = db.with_conn(|conn| {
@@ -836,6 +848,143 @@ pub fn delete_user(state: State<AppState>, user_id: i64) -> Result<(), AppError>
     }
 
     Ok(())
+}
+
+/// Replace a staff PIN and reactivate the same historical account.
+#[tauri::command(rename_all = "snake_case")]
+pub fn cmd_reset_staff_pin(
+    state: State<AppState>,
+    user_id: i64,
+    new_pin: String,
+    owner_pin: String,
+) -> Result<User, AppError> {
+    let new_pin = Zeroizing::new(new_pin);
+    let owner_pin = Zeroizing::new(owner_pin);
+    let generation = state.session_generation();
+    let usb_ticket = state.usb_admission()?;
+    crate::security::ipc_auth::authorize("cmd_reset_staff_pin", &state)?;
+    let mut continuity = state.auth_before_replacement()?;
+    let actor = match super::session::real_owner_id(&state, &continuity, generation) {
+        Ok(actor) => actor,
+        Err(refused) => {
+            // Decoy/duress: fail like a wrong owner PIN would — same format
+            // checks, same PIN-KDF cost — so the refusal is not a timing tell.
+            if matches!(
+                continuity.pin_role(),
+                Some(keywrap::PinRole::Decoy | keywrap::PinRole::Duress)
+            ) {
+                validate_owner_pin(&new_pin)?;
+                validate_owner_pin(&owner_pin)?;
+                if let Ok(mut burn) =
+                    kdf::derive_pin_kek(&owner_pin, &random_salt(), &kdf::KdfParams::PIN)
+                {
+                    kdf::zeroize_key(&mut burn);
+                }
+            }
+            return Err(refused);
+        }
+    };
+    state.check_usb_admission(usb_ticket)?;
+    validate_owner_pin(&new_pin)?;
+
+    // Failed owner verification can tear down the session; no DB or session
+    // mutex is held at this point.
+    let verified = super::session::verify_owner_keywrap(&state, &owner_pin, &mut continuity)
+        .map_err(|error| match error {
+            AppError::Db(_) | AppError::Crypto(_) | AppError::Io(_) | AppError::Internal(_) => {
+                AppError::Internal("Could not verify owner credentials".into())
+            }
+            error => error,
+        })?;
+    drop(owner_pin);
+    let salt = random_salt();
+    let verifier = Zeroizing::new(
+        kdf::derive_pin_kek(&new_pin, &salt, &kdf::KdfParams::PIN)
+            .map_err(|_| AppError::Crypto("Could not reset staff PIN".into()))?,
+    );
+    drop(new_pin);
+
+    let db_guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Internal("database lock poisoned".into()))?;
+    let db = db_guard.as_ref().ok_or(AppError::NotUnlocked)?;
+    if !bool::from(db.dek().ct_eq(&*verified.dek)) {
+        return Err(AppError::Unauthorized("owner verification failed".into()));
+    }
+    let user = write_staff_pin(db, user_id, actor, &salt, verifier.as_slice(), || {
+        if super::session::real_owner_id(&state, &continuity, generation)? != actor {
+            return Err(AppError::Unauthorized("owner verification failed".into()));
+        }
+        state.check_usb_admission(usb_ticket)
+    })
+    .map_err(|error| match error {
+        AppError::Db(_) => AppError::Internal("Could not reset staff PIN".into()),
+        error => error,
+    })?;
+    drop(db_guard);
+    crate::obs::audit_event(
+        "SECURITY",
+        &format!("staff_pin_reset actor_id={actor} user_id={user_id}"),
+    );
+    Ok(user)
+}
+
+fn write_staff_pin(
+    db: &db::Db,
+    user_id: i64,
+    actor: i64,
+    salt: &[u8],
+    verifier: &[u8],
+    before_commit: impl FnOnce() -> Result<(), AppError>,
+) -> Result<User, AppError> {
+    use rusqlite::OptionalExtension;
+
+    db.with_tx(|tx| {
+        let owner_active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'owner' AND is_active = 1)",
+            [actor],
+            |r| r.get(0),
+        )?;
+        if !owner_active {
+            return Err(AppError::Unauthorized("owner verification failed".into()));
+        }
+        let (name, role): (String, String) = tx
+            .query_row(
+                "SELECT name, role FROM users WHERE id = ?1",
+                [user_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| AppError::NotFound("Staff account not found".into()))?;
+        if !matches!(role.as_str(), "cashier" | "stocker") {
+            return Err(AppError::Forbidden("Only staff PINs can be reset".into()));
+        }
+        // Staff sign-in compares the stored name with `name = ?1` across active users.
+        let duplicate_active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE name = ?1 AND is_active = 1 AND id <> ?2)",
+            rusqlite::params![name, user_id],
+            |r| r.get(0),
+        )?;
+        if duplicate_active {
+            return Err(AppError::Conflict(
+                "Resolve the active account with the same sign-in name before resetting this PIN"
+                    .into(),
+            ));
+        }
+        tx.execute(
+            "UPDATE users SET pin_salt = ?1, pin_verifier = ?2, pin_length = 6, \
+                 is_active = 1, updated_at = ?3 WHERE id = ?4",
+            rusqlite::params![salt, verifier, (now_unix() as i64) * 1000, user_id],
+        )?;
+        before_commit()?;
+        Ok(User {
+            id: user_id,
+            name,
+            role,
+            is_active: true,
+        })
+    })
 }
 
 /// Non-owner login: authenticate a cashier or stocker by name + PIN.
@@ -986,6 +1135,314 @@ mod tests {
     use crate::commands::recovery::first_launch_setup_at_path;
     use crate::db::keywrap::PinRole;
     use tauri::Manager;
+
+    #[cfg(not(windows))]
+    mod staff_pin_reset {
+        use super::*;
+
+        const OWNER_PIN: &str = "123456";
+        const OLD_PIN: &str = "654321";
+        const NEW_PIN: &str = "678901";
+
+        fn shop() -> (tauri::App<tauri::test::MockRuntime>, tempfile::TempDir) {
+            let app = tauri::test::mock_app();
+            app.manage(AppState::default());
+            let root = tempfile::tempdir().unwrap();
+            first_launch_setup_at_path(
+                app.state::<AppState>().inner(),
+                &root.path().join("shop.db"),
+                OWNER_PIN.into(),
+                "synthetic staff recovery phrase".into(),
+                "Test shop".into(),
+                String::new(),
+                String::new(),
+                None,
+            )
+            .unwrap();
+            (app, root)
+        }
+
+        fn staff_snapshot(state: &AppState, id: i64) -> (Vec<u8>, Vec<u8>, bool) {
+            let guard = state.db.lock().unwrap();
+            guard.as_ref().unwrap().with_raw(|conn| {
+                conn.query_row(
+                    "SELECT pin_salt, pin_verifier, is_active FROM users WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap()
+            })
+        }
+
+        #[test]
+        fn restored_inactive_cashier_reactivates_in_place_and_keeps_history() {
+            let (app, _dir) = shop();
+            let state = app.state::<AppState>();
+            let staff = create_user(
+                state.clone(),
+                "Cashier".into(),
+                "cashier".into(),
+                OLD_PIN.into(),
+            )
+            .unwrap();
+            {
+                let guard = state.db.lock().unwrap();
+                guard.as_ref().unwrap().with_tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO locations (name, created_at, updated_at, created_by) VALUES ('Historical location', 1, 1, ?1)",
+                        [staff.id],
+                    )?;
+                    // Build the same post-restore row state without opening an archive or using platform storage.
+                    tx.execute("UPDATE users SET is_active = 0 WHERE role <> 'owner'", [])
+                }).unwrap();
+            }
+            assert!(!staff_snapshot(&state, staff.id).2);
+            let user =
+                cmd_reset_staff_pin(state.clone(), staff.id, NEW_PIN.into(), OWNER_PIN.into())
+                    .unwrap();
+            assert_eq!(
+                serde_json::to_value(user).unwrap(),
+                serde_json::json!({
+                    "id": staff.id, "name": "Cashier", "role": "cashier", "is_active": true,
+                })
+            );
+            {
+                let guard = state.db.lock().unwrap();
+                let db = guard.as_ref().unwrap();
+                assert!(matches!(
+                    verify_user_pin(db, Some(UserLookup::Name("Cashier")), OLD_PIN),
+                    Err(AppError::WrongPin)
+                ));
+                let history = db
+                    .with_raw(|tx| {
+                        tx.query_row(
+                    "SELECT u.id, u.name FROM locations l JOIN users u ON u.id = l.created_by \
+                     WHERE l.name = 'Historical location'",
+                    [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                    })
+                    .unwrap();
+                assert_eq!(history, (staff.id, "Cashier".into()));
+            }
+            logout_for_switch(state.clone()).unwrap();
+            let session = login_user(state, "Cashier".into(), NEW_PIN.into()).unwrap();
+            assert_eq!(session.user.unwrap().id, staff.id);
+        }
+
+        #[test]
+        fn active_stocker_pin_resets_and_invalid_targets_are_rejected() {
+            let (app, _dir) = shop();
+            let state = app.state::<AppState>();
+            let staff = create_user(
+                state.clone(),
+                "Stocker".into(),
+                "stocker".into(),
+                OLD_PIN.into(),
+            )
+            .unwrap();
+            let original = staff_snapshot(&state, staff.id);
+            let owner = staff_snapshot(&state, 1);
+            assert!(matches!(
+                cmd_reset_staff_pin(state.clone(), 1, NEW_PIN.into(), OWNER_PIN.into()),
+                Err(AppError::Forbidden(_))
+            ));
+            assert!(matches!(
+                cmd_reset_staff_pin(state.clone(), i64::MAX, NEW_PIN.into(), OWNER_PIN.into()),
+                Err(AppError::NotFound(_))
+            ));
+            assert!(matches!(
+                cmd_reset_staff_pin(state.clone(), staff.id, "bad".into(), OWNER_PIN.into()),
+                Err(AppError::InvalidPinFormat)
+            ));
+            assert_eq!(staff_snapshot(&state, staff.id), original);
+            assert_eq!(staff_snapshot(&state, 1), owner);
+
+            let user =
+                cmd_reset_staff_pin(state.clone(), staff.id, NEW_PIN.into(), OWNER_PIN.into())
+                    .unwrap();
+            assert_eq!(
+                (user.id, user.role.as_str(), user.is_active),
+                (staff.id, "stocker", true)
+            );
+            let guard = state.db.lock().unwrap();
+            let db = guard.as_ref().unwrap();
+            assert!(matches!(
+                verify_user_pin(db, Some(UserLookup::Name("Stocker")), OLD_PIN),
+                Err(AppError::WrongPin)
+            ));
+            assert_eq!(
+                verify_user_pin(db, Some(UserLookup::Name("Stocker")), NEW_PIN)
+                    .unwrap()
+                    .id,
+                staff.id
+            );
+        }
+
+        #[test]
+        fn create_user_refuses_a_duplicate_active_login_name() {
+            let (app, _dir) = shop();
+            let state = app.state::<AppState>();
+            let first = create_user(
+                state.clone(),
+                "Ravi".into(),
+                "cashier".into(),
+                OLD_PIN.into(),
+            )
+            .unwrap();
+            let before = staff_snapshot(&state, first.id);
+            assert!(matches!(
+                create_user(
+                    state.clone(),
+                    "Ravi".into(),
+                    "stocker".into(),
+                    NEW_PIN.into()
+                ),
+                Err(AppError::Conflict(_))
+            ));
+            assert_eq!(staff_snapshot(&state, first.id), before);
+            // Same rules as the reset path: case-sensitive, and inactive accounts don't count.
+            create_user(
+                state.clone(),
+                "ravi".into(),
+                "cashier".into(),
+                NEW_PIN.into(),
+            )
+            .unwrap();
+            delete_user(state.clone(), first.id).unwrap();
+            let again = create_user(
+                state.clone(),
+                "Ravi".into(),
+                "stocker".into(),
+                NEW_PIN.into(),
+            )
+            .unwrap();
+            assert_ne!(again.id, first.id);
+        }
+
+        #[test]
+        fn duplicate_active_login_name_refuses_reset_without_mutating_either_account() {
+            let (app, _dir) = shop();
+            let state = app.state::<AppState>();
+            let historical = create_user(
+                state.clone(),
+                "Shared name".into(),
+                "cashier".into(),
+                OLD_PIN.into(),
+            )
+            .unwrap();
+            delete_user(state.clone(), historical.id).unwrap();
+            let active = create_user(
+                state.clone(),
+                "Shared name".into(),
+                "stocker".into(),
+                "654322".into(),
+            )
+            .unwrap();
+            let old = staff_snapshot(&state, historical.id);
+            let current = staff_snapshot(&state, active.id);
+            let reset =
+                |id| cmd_reset_staff_pin(state.clone(), id, NEW_PIN.into(), OWNER_PIN.into());
+            assert!(matches!(reset(historical.id), Err(AppError::Conflict(_))));
+            assert_eq!(staff_snapshot(&state, historical.id), old);
+            assert_eq!(staff_snapshot(&state, active.id), current);
+
+            {
+                let guard = state.db.lock().unwrap();
+                guard
+                    .as_ref()
+                    .unwrap()
+                    .with_raw(|conn| {
+                        conn.execute(
+                            "UPDATE users SET name = 'shared name' WHERE id = ?1",
+                            [active.id],
+                        )
+                    })
+                    .unwrap();
+            }
+            assert!(
+                reset(historical.id).unwrap().is_active,
+                "existing login is case-sensitive"
+            );
+        }
+
+        #[test]
+        fn wrong_owner_pin_uses_persisted_budget_and_non_real_or_staff_sessions_are_denied() {
+            let (app, dir) = shop();
+            let state = app.state::<AppState>();
+            let staff = create_user(
+                state.clone(),
+                "Cashier".into(),
+                "cashier".into(),
+                OLD_PIN.into(),
+            )
+            .unwrap();
+            delete_user(state.clone(), staff.id).unwrap();
+            let before = staff_snapshot(&state, staff.id);
+            let path = dir.path().join("shop.db");
+            let reset = |pin: &str| {
+                cmd_reset_staff_pin(state.clone(), staff.id, NEW_PIN.into(), pin.into())
+            };
+            assert!(matches!(reset("999999"), Err(AppError::WrongPin)));
+            assert_eq!(
+                read_lockout_from_keystore(&path).unwrap().failed_attempts,
+                1
+            );
+            for role in [PinRole::Decoy, PinRole::Duress] {
+                state.auth_transition().authenticated(role);
+                assert!(matches!(reset(OWNER_PIN), Err(AppError::Unauthorized(_))));
+            }
+            {
+                let mut continuity = state.auth_transition();
+                state.replace_session(&mut state.session.lock().unwrap(), Some(staff.clone()));
+                continuity.authenticated(PinRole::Real);
+            }
+            assert!(matches!(reset(OWNER_PIN), Err(AppError::Unauthorized(_))));
+            assert_eq!(
+                read_lockout_from_keystore(&path).unwrap().failed_attempts,
+                1
+            );
+            assert_eq!(staff_snapshot(&state, staff.id), before);
+        }
+
+        #[test]
+        fn stale_generation_at_commit_rolls_back_pin_and_activation() {
+            let (app, _dir) = shop();
+            let state = app.state::<AppState>();
+            let staff = create_user(
+                state.clone(),
+                "Cashier".into(),
+                "cashier".into(),
+                OLD_PIN.into(),
+            )
+            .unwrap();
+            delete_user(state.clone(), staff.id).unwrap();
+            let before = staff_snapshot(&state, staff.id);
+            let generation = state.session_generation();
+            let continuity = state.auth_before_replacement().unwrap();
+            let actor =
+                super::super::super::session::real_owner_id(&state, &continuity, generation)
+                    .unwrap();
+            let result = {
+                let guard = state.db.lock().unwrap();
+                write_staff_pin(
+                    guard.as_ref().unwrap(),
+                    staff.id,
+                    actor,
+                    &[1; 32],
+                    &[2; 32],
+                    || {
+                        state
+                            .session_generation
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        super::super::super::session::real_owner_id(&state, &continuity, generation)
+                            .map(|_| ())
+                    },
+                )
+            };
+            assert!(matches!(result, Err(AppError::Unauthorized(_))));
+            assert_eq!(staff_snapshot(&state, staff.id), before);
+        }
+    }
 
     fn continuity_shop() -> Option<(tauri::App<tauri::test::MockRuntime>, tempfile::TempDir)> {
         let app = tauri::test::mock_app();

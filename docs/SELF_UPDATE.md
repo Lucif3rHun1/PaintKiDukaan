@@ -1,82 +1,25 @@
 # Self-Update Pipeline
 
+Unlock the app, then choose when to update. The app never requires an update
+to open and does not download a package until you authorize an install.
+Use **Settings → System → Updates** to check again or return to an offer.
+
 ## Why
 
-Before v0.1.38, self-update used a hand-rolled Ed25519 signature verifier +
-TLS-protected SHA-256 path that packed bare app directories into a zip,
-verified them against a hardcoded public key, staged them on disk, and
-atomically swapped them into the install dir on the next launch. The
-mechanism worked but every CI signing run was a 20-minute cycle of
-"generate raw Ed25519 seed → base64-encode → publish v0.1.x" with no
-escape hatch.
-
-v0.1.38 replaces the hand-rolled updater with `tauri-plugin-updater`. The
-plugin owns:
-
-- HTTP fetch of `latest.json`
-- Minisign signature verification (Ed25519 under the hood; Minisign box
-  format on the wire)
-- Download progress events
-- Install (NSIS passive `/P /UPDATE` on Windows, `tauri_current_app` swap on macOS, in-process
-  rename on Linux AppImage)
-- Cross-platform atomic-swap-or-rollback policy
-
-We retain the same end-to-end security guarantees (Minisign signature is
-Ed25519, just packaged in the Minisign keybox format) but lose nothing in
-the swap — the plugin is the supported path.
-
-The first v0.1.38 release drops support for the v0.1.37 raw-Ed25519
-verifier. Users on v0.1.37 must download the v0.1.38 installer from
-GitHub Releases manually (one-time per machine). From v0.1.38 onwards,
-all updates flow through the plugin.
+Since v0.1.38 the app uses the Tauri updater plugin instead of the old
+hand-rolled Ed25519 verifier. The plugin still checks the feed, verifies the
+Minisign package signature, and installs the bundle. The app controls when
+to check, download, and install. The custom updater in the
+[roadmap](../AGENTS.md#roadmap) is a proposal, not this implementation.
 
 ## Architecture
 
-```
-                    Tauri CLI build (CI)
-                    ┌────────────────────────────┐
-                    │ pnpm tauri build --target X│
-                    │ env: TAURI_SIGNING_PRIVATE_│
-                    │      KEY                   │
-                    └──────────┬─────────────────┘
-                               │
-                               │ writes <bundle>.sig next to each bundle
-                               ▼
-                    ┌────────────────────────────┐
-                    │ Tauri CLI bundle outputs   │
-                    │  nsis/*.exe + .sig         │
-                    │  macos/*.app.tar.gz + .sig │
-                    │  appimage/*.AppImage + .sig│
-                    └──────────┬─────────────────┘
-                               │
-                               │ upload-artifact (per platform)
-                               ▼
-                    ┌────────────────────────────┐
-                    │ latest-json job            │
-                    │ reads <bundle>.sig content │
-                    │ builds latest.json         │
-                    │  { platform: { url, sig } }│
-                    └──────────┬─────────────────┘
-                               │
-                               │ gh release upload
-                               ▼
-                    ┌────────────────────────────┐
-                    │ GitHub Release tag vX.Y.Z  │
-                    │ latest.json + 4 bundles    │
-                    │ + 4 .sig files             │
-                    └──────────┬─────────────────┘
-                               │
-                               │ Plugin runs check() on next launch
-                               ▼
-                    ┌────────────────────────────┐
-                    │ Client: tauri-plugin-updater
-                    │  check() → fetch latest.json│
-                    │  verify Minisign signature │
-                    │    against embedded pubkey  │
-                    │  download() → bundle bytes │
-                    │  install() → platform swap │
-                    └────────────────────────────┘
-```
+The [shell banner](../src/components/ui/UpdateBanner.tsx) and
+[Updates settings](../src/shell/settings/Updates.tsx) share one
+[controller](../src/shell/hooks/useUpdater.ts) in [`App.tsx`](../src/App.tsx).
+The [Rust commands](../src-tauri/src/commands/updater.rs) own the cached
+offer, transfer, and install authorization. The [CI signing](#ci-signing)
+pipeline supplies the signed platform bundles and feed.
 
 ## Keypair Ceremony
 
@@ -104,156 +47,129 @@ trusted-comment header. The same keypair signs every release artifact.
    `minisign.key` is the scrypt-encrypted private key (base64 + comment
    header); `minisign.pub` is the public key (also base64 + comment header).
 3. Set two GitHub repository secrets (Settings → Secrets and variables → Actions):
-   - `TAURI_SIGNING_PRIVATE_KEY` — base64 of the **entire** `minisign.key`
-     keybox file, comment header included: `base64 -w0 < minisign.key`
-     (macOS: `base64 -i minisign.key | tr -d '\n'`). Both Tauri CLI and the
-     CI preflight base64-decode this value before use.
+    - `TAURI_SIGNING_PRIVATE_KEY` — base64 of the **entire** `minisign.key`
+      keybox file, including the comment header, without line wrapping.
+      Transfer it through the approved secrets workflow without printing it.
    - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` — the password you typed at the
      `minisign -G` prompt.
-4. Embed the **public key** in the binary via the build script:
-   `src-tauri/build.rs` reads `TAURI_UPDATER_PUBKEY` from the
-   environment (or `.cargo/config.toml`) and emits
-   `cargo:rustc-env=TAURI_UPDATER_PUBKEY=...`. `src-tauri/src/lib.rs`
-   references it via `env!("TAURI_UPDATER_PUBKEY")` when wiring
-   `tauri_plugin_updater::Builder`.
-5. Confirm locally with `scripts/dev-setup-minisign.sh`, which mints a
-   test-only keypair under `src-tauri/tests/keypair/` and exports
-   `TAURI_UPDATER_PUBKEY` to the current shell.
+4. Set the CI secret `TAURI_UPDATER_PUBKEY` to the matching public key.
+   See [Trust anchor](#trust-anchor) for how CI embeds it in the binary.
+5. Use disposable test keys and a disposable checkout for development
+   signing checks. Never use production credentials in development.
 
 ### Rotation
 
 When rotating (suspected compromise, periodic hygiene):
 
-1. Generate a new keypair with `minisign -G` as above.
-2. Update `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
-   in GitHub Actions secrets.
-3. Update the **GitHub Actions secret `TAURI_UPDATER_PUBKEY`** — this is the
-   anchor that released binaries actually trust (see [Trust anchor](#trust-anchor)).
-   Editing `tauri.conf.json` does nothing. Update `.cargo/config.toml` too, but
-   only so local builds work; it never reaches a shipped binary.
-4. Record the new key's fingerprint in the [Key Rotation Log](#key-rotation-log)
-   below (`minisign -V` prints it; it is also the trailing hex of the
-   `untrusted comment:` line in `minisign.pub`). This log is the only place the
-   live anchor is auditable from the repo — skipping it is what made the
-   previous anchor unknowable.
-5. Ship a release. Every existing user receives the new release as an
-   update — the embedded pubkey rotates automatically. **You MUST also
-   bump the release version** because the plugin won't downgrade.
+1. Generate a new password-encrypted keypair as above. Confirm which anchor
+   installed clients actually trust before planning the transition.
+2. Coordinate the transition before replacing the three CI inputs. An existing
+   binary still trusts its embedded key. A release signed only with the new key
+   does not rotate existing clients. Use an authorized transition signed by the
+   trusted old key if it is still safe, or use a verified manual installer.
+3. With release approval, update the signing inputs and build with the matching
+   public key. Bump the version for an in-app update. Record the verified public
+   key fingerprint and transition in the [Key Rotation Log](#key-rotation-log).
 
 ### Trust anchor
 
-There is **exactly one** updater trust anchor: the GitHub Actions secret
-`TAURI_UPDATER_PUBKEY`. `src-tauri/build.rs` reads it at compile time and
-re-exports it as `cargo:rustc-env`; `src-tauri/src/lib.rs` passes it to
-`tauri_plugin_updater::Builder::pubkey(env!("TAURI_UPDATER_PUBKEY"))`, which
-overwrites whatever the plugin parsed out of `tauri.conf.json`.
-
-`plugins.updater.pubkey` in `src-tauri/tauri.conf.json` is therefore **not**
-the anchor. It is deliberately the empty string: the plugin's `Config` makes
-the field mandatory so it cannot simply be deleted, and an empty value both
-removes the decoy and fails closed — if the `.pubkey()` builder call were ever
-dropped, signature verification would reject every update rather than silently
-trusting a stale key. `src-tauri/tests/fixtures/tauri.conf.json` has used the
-same empty-plus-override pattern since the fixture was written.
-
-It previously held a real-looking key (`FBD4225D4ED090D3`) that no shipped
-binary ever consulted. Because that value disagreed with the keypair committed
-at `c443dad` (`CB9DEF1F2B283EB2`), it invited the conclusion that the leaked
-committed key was not the live one — a conclusion the repo cannot support
-either way, since the live value lives only in the CI secret. **Until a
-rotation is completed and logged below, treat `CB9DEF1F2B283EB2` as
-potentially live.**
+The build injects one runtime public key. [`build.rs`](../src-tauri/build.rs)
+reads `TAURI_UPDATER_PUBKEY`; [`lib.rs`](../src-tauri/src/lib.rs) passes it
+to the plugin builder. CI also supplies that public key to the CLI bundler
+through the generated config from
+[`write-updater-config.cjs`](../scripts/write-updater-config.cjs). The empty
+`plugins.updater.pubkey` in the checked-in
+[Tauri config](../src-tauri/tauri.conf.json) is not the runtime anchor.
+A build without an embedded key reports updates unavailable before checking
+the feed. Config and static key presence do not prove which key installed
+clients actually use.
 
 ### Backup
 
-Store `minisign.key` in your enterprise secrets manager (1Password /
-Vault / AWS Secrets Manager) outside Git. The CI secret is the only
-production copy; losing it means you cannot ship further updates.
+Back up the encrypted private key in the approved secrets manager outside the
+worktree. Losing access to the active signing key breaks the in-app update path
+for clients that still trust its public key.
 
 ## CI Signing
 
-`.github/workflows/ci.yml` does not sign with `minisign` itself — it only
-runs a pre-build probe that decodes both secrets and asserts the key is
-password-encrypted. The signing proper is Tauri CLI's: it detects
-`TAURI_SIGNING_PRIVATE_KEY` (and its password env var) at build time and
-signs every bundle artifact automatically, writing a `.sig` file next to
-each:
+[Tag CI](../.github/workflows/ci.yml) is the sole GitHub Release publisher.
+Manual `v*` tags keep working as before. Additionally, a master push whose
+package version changed across the push (push-event before SHA -> pushed
+SHA) is tagged (`v<package version>`) at that exact commit after all check
+gates pass, and the same run builds and publishes it — no second trigger,
+and GITHUB_TOKEN pushes start no new runs, so there is no recursion. A
+missing or all-zero before SHA never releases, an unchanged version never
+releases even when its tag is absent, and an existing tag is never moved.
+This auto-tag is opt-in via the `AUTO_RELEASE_ENABLED=1` repo variable
+(Settings > Variables, not a secret). No new secrets: signing still uses
+the existing `TAURI_SIGNING_PRIVATE_KEY`,
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, and `TAURI_UPDATER_PUBKEY` secrets.
+Its non-Windows preflight checks that the signing key is encrypted and
+matches the public key. Pinned Tauri CLI 2.11.2 signs the bundles.
+Its `.sig` files already contain base64-encoded Minisign boxes: the
+[manifest writer](../scripts/write-updater-manifest.cjs) validates that shape
+and copies the text into `platforms.<target>.signature`, trimming surrounding
+whitespace only. Encoding the `.sig` again breaks plugin verification.
 
-```yaml
-- name: Build Tauri app
-  env:
-    TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-    TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-  run: pnpm tauri build --target ${{ matrix.target }}
-```
+The writer requires exactly one bundle and matching `.sig` for each
+Windows and macOS x86_64 and arm64 target. It rejects asset-name collisions
+and a tag that differs from `v<package version>`. Windows builds use NSIS
+executables; macOS builds use architecture-specific `.app.tar.gz` assets.
+The manifest's size and SHA-256 fields do not replace signature verification.
 
-The `latest-json` job downloads all four platform artifacts and embeds
-`base64 -w0 < <bundle>.sig` as the `signature` field per platform:
-
-```json
-{
-  "version": "0.1.38",
-  "notes": "Release 0.1.38",
-  "pub_date": "2026-...",
-  "platforms": {
-    "darwin-aarch64":   { "url": "https://.../PaintKiDukaan.app.tar.gz",   "signature": "<base64 of .sig>" },
-    "darwin-x86_64":    { "url": "https://.../PaintKiDukaan.app.tar.gz",   "signature": "<base64 of .sig>" },
-    "windows-x86_64":   { "url": "https://.../PaintKiDukaan_0.1.38_x64-setup.exe", "signature": "<base64 of .sig>" },
-    "windows-aarch64":  { "url": "https://.../PaintKiDukaan_0.1.38_arm64-setup.exe", "signature": "<base64 of .sig>" }
-  }
-}
-```
-
-The `signature` field must be the **base64 encoding of the whole `.sig`
-file** — the Minisign box, comment headers included — i.e.
-`base64 -w0 < bundle.sig`, which is what `.github/workflows/ci.yml` emits.
-The plugin base64-decodes this field first and only then hands the decoded
-box to `minisign_verify::Signature::decode`, so pasting the raw multi-line
-box fails to parse and every client is blocked (auto-update is mandatory:
-there is no skip branch).
+The [manual Windows workflow](../.github/workflows/release.yml) uses
+`contents: read` and uploads a build artifact from the workspace `target/`
+directory. It uses the same config writer but does not publish a release or
+write a live feed.
 
 ## Update Flow (in-app)
 
-1. **App launches.** `tauri_plugin_updater::Builder::build()` runs in
-   `lib.rs::run()` setup. The plugin reads `latest.json` at the URL
-   declared in `tauri.conf.json` and decides whether to update.
-2. **Plugin events.** Frontend subscribes to `tauri://update-available`,
-   `tauri://update-download-progress`, and `tauri://update-downloaded`
-   via `window.__TAURI__.event.listen`. A simple progress overlay in
-   `public/splash.html` reflects these events.
-3. **Download + verify.** Plugin downloads the bundle, verifies the
-   Minisign signature against the embedded pubkey. If either fails, the
-   plugin surfaces an error and aborts.
-4. **Install.** On the next plugin `install()` call (called from
-   `cmd_update_apply` after the user confirms), the plugin:
-   - **Windows:** launches the NSIS installer in passive mode (`/P /UPDATE`,
-     progress window, no prompts) and exits the app; the installer relaunches
-     it. Before exiting, `release_job_kill_on_close` (lib.rs) clears
-     KILL_ON_JOB_CLOSE on the app's Job Object, otherwise the app's exit kills
-     the installer. Windows clients on <= 0.4.0 lack this and need one manual
-     install of the fixed release.
-   - **macOS:** moves the current `.app` to a temp backup
-     (`tauri_current_app`), then moves the new `.app` into place.
-   - **Linux AppImage:** in-process `std::fs::rename` to a `tmp_app_image`
-     path; restores on extract error.
-5. **Process exit + relaunch.** Windows: the installer relaunches the new
-   binary. macOS: `cmd_update_apply` calls `app.restart()` after install.
+After authorized unlock with USB admission open, the controller checks in
+the background. A newer version produces a nonmodal offer; a failed check
+does not block work.
 
-There is **no custom splash, no "Restart to apply?" prompt, no atomic
-`.bak` swap**. The plugin's auto-install path is the only update path.
-Customers who want to defer updates can disable them in app settings
-(this is a future UI affordance — for v0.1.38 the plugin auto-installs
-on launch).
+| Choice | What happens |
+| --- | --- |
+| **Update now** | Resolve unsaved changes before any transfer. **Save as Draft** is offered only where the current page supports it; **Discard** and **Cancel** are the other choices. Then the app unmounts the workspace, shows progress, and requests relaunch on success. |
+| **Update on exit** | Arm that exact offer in memory for this session. Nothing downloads yet. On an acknowledged normal quit (window close or tray Quit), resolve unsaved changes, then download and install without relaunching. |
+| **Later** | Dismiss the offer and leave it unarmed. Settings still shows the current offer. |
+
+Save failure or **Cancel** at the unsaved-changes prompt stops the transition.
+An update error leaves the app open with **Retry**. An on-exit error also offers
+**Quit without updating**. Maintenance quit and native fallback after a missing
+acknowledgement are plain exits; neither can consume the arm. Lock, session
+change, or USB suspension invalidates the offer and aborts stale work before
+install commit. Nothing is staged across restarts.
+
+### Command and install boundaries
+
+- `cmd_update_check` returns `unavailable`, `upToDate`, `checkFailed`, or
+  `updateAvailable` with an `offerId`. `cmd_update_apply` uses that exact cached
+  Tauri `Update`, not a second check. `restartNow` has no quit generation;
+  `installOnExit` needs the same acknowledged user `quit_generation`.
+- Apply sends download, verification, and installation progress on its IPC
+  channel. Only the matching operation can cancel before commit. The backend
+  rechecks session generation, active role, USB admission, and the held quit
+  generation where applicable. Cancel cannot interrupt an installer after
+  commit.
+- Checks use HTTPS and a 15-second timeout. Package transfer uses HTTPS,
+  a 120-second timeout, and a 256 MiB cap on compressed package bytes. The cap
+  is not a heap or expanded archive limit. The pinned Tauri plugin verifies
+  and installs the bytes; an unverified package does not reach install.
+- On Windows the app clears the Job Object's kill-on-close flag for installer
+  launch and restores it on launch failure. The plugin launches NSIS with
+  `/UPDATE` and requests its relaunch only for **Update now**. The pre-exit
+  callback is deliberately a no-op: do not call `cleanup_before_exit` or stop
+  the scanner irreversibly before the fallible launch. On other platforms the
+  app restarts or exits after the plugin returns install success.
 
 ## First-Install Flow (NSIS)
 
-New users download `PaintKiDukaan_*_setup.exe` from GitHub Releases and
-run it. NSIS is unsigned, so Windows shows the SmartScreen prompt.
-Users click **More info → Run anyway**. Acceptable one-time friction.
-
-For long-term zero-friction first-install, apply for [SignPath.io OSS
-program](https://signpath.io/) (free EV cert, ~2 weeks review) and
-re-enable Authenticode signing in the NSIS bundle config.
+First install uses a separately verified `PaintKiDukaan_*_setup.exe` from
+the intended GitHub Release. An updater Minisign signature is not Windows
+Authenticode provenance or a reason to bypass SmartScreen. Certificate
+provenance and SmartScreen behavior for the current pipeline are unverified.
+SignPath remains a future option, not a current signing claim.
 
 ## 0.1.37 → 0.1.38 Upgrade
 
@@ -266,58 +182,46 @@ Users on v0.1.37 must:
 1. Open https://github.com/tinyhumansai/paintkiduakan/releases/tag/v0.1.38
 2. Download `PaintKiDukaan_0.1.38_<arch>-setup.exe` (Windows) or
    `PaintKiDukaan.app.tar.gz` (macOS) manually.
-3. Run the installer (Windows SmartScreen one-time prompt) or extract +
-   drag `.app` to Applications (macOS).
-4. From v0.1.38 onwards, in-app updates flow through the plugin
-   automatically.
-
-Document this prominently in the v0.1.38 release notes.
+3. Verify the installer independently before running it, or extract the
+   verified `.app` to Applications on macOS.
+4. Later releases can use the in-app updater. This historical transition
+   does not validate today's artifacts or trust anchor.
 
 ## Threat Model
 
-| Threat                            | Mitigation                                              |
-| --------------------------------- | ------------------------------------------------------- |
-| Tampered `latest.json` (MITM)     | TLS + GitHub Releases domain check (`is_trusted_update_url` is now plugin-internal) |
-| Tampered bundle payload           | Minisign signature verified against embedded pubkey      |
-| Replayed old release              | Plugin version comparison (`version_comparator` config) |
-| Crash mid-install                 | Plugin's per-platform recovery (NSIS rollback / tempfile swap / in-process rename) |
-| SmartScreen (os error 4551)       | **Bypassed for updates** (in-app install); one-time NSIS friction for first install |
+| Threat | Boundary |
+| --- | --- |
+| Feed and bundle transfer | HTTPS only. The feed itself is not signed. |
+| Tampered bundle payload | Minisign package signature verified against the embedded public key. |
+| Version or replay claims | The plugin compares the advertised version. Pinned CLI 2.11.2 signs a trusted comment with timestamp and filename, not release version. `requireSignedVersion` is unchanged; do not claim signed version binding. |
+| Installer side effects | Verification precedes install; cancellation stops at commit. Packaged upgrade, recovery from installer failure, and Windows trust prompts need native validation. |
 
 ## Troubleshooting
 
-- **"signature verification failed"** — `TAURI_SIGNING_PRIVATE_KEY` rotated
-  without updating the embedded pubkey, or vice versa. Verify both come
-  from the same `minisign -G` invocation.
-- **"no update found"** — Plugin's version_comparator returned false.
-  Check `latest.json` version field matches a semver newer than
-  `CARGO_PKG_VERSION`.
-- **"checksum mismatch" / "extracting failed"** — Plugin can't extract the
-  bundle. On Windows, NSIS bundle's central directory is corrupt or the
-  file isn't a real NSIS installer. Re-run `pnpm tauri build` and confirm
-  `target/<triple>/release/bundle/nsis/*.exe` is non-empty.
-- **App refuses to update, stays on old version** — Plugin's `check()`
-  hit an error. Check the session log + the network tab for HTTP errors.
-- **dev_verify_update fails locally** — Run `scripts/dev-setup-minisign.sh`
-  to mint a fresh test keypair, then re-export `TAURI_UPDATER_PUBKEY`.
-  Confirm `src-tauri/tests/fixtures/tauri.conf.json` exists and
-  `src-tauri/tests/fixtures/dist/` is non-empty.
+- **Updates unavailable:** The build has no updater public key. Do not
+  install a different key to make the check pass.
+- **Update check failed:** Retry in Settings. An up-to-date result means
+  no newer compatible release was offered; it does not mean a check error
+  has passed.
+- **Update signature verification failed:** Check the exact platform pair,
+  one-layer `.sig` encoding, and client trust anchor. Do not bypass verification.
+- **Could not install the update:** Retry or leave the app open. If this
+  was an on-exit update, **Quit without updating** exits without retrying.
+
+Independent offline verification accepted the release writer. See the
+[manifest regression tests](../tests/updater-manifest.test.ts). Compilation and
+offline checks do not replace integrated runtime verification. No installer
+launch, live feed/release check, or publication was performed here. The live
+signing provenance, installed anchor, real published artifact, Authenticode,
+and SmartScreen remain unverified.
 
 ## Key Rotation Log
 
 - v0.1.35 — initial raw-Ed25519 keypair generated for development.
   Used by `sign-ed25519.py` + `commands/updater.rs` verifier.
   **Retired at v0.1.38.**
-- v0.1.38 — fresh Minisign keypair generated via
-  `minisign -G -p minisign.pub -s minisign.key -W`. Public key embedded
-  via `src-tauri/build.rs`; private key held only as
-  `$TAURI_SIGNING_PRIVATE_KEY` + `$TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
-  GitHub Actions secrets.
-  **Compromised by construction — MUST be rotated.** `-W` disabled password
-  encryption, so `$TAURI_SIGNING_PRIVATE_KEY` is a bare Ed25519 seed and the
-  password secret protects nothing. Rotate per the steps above (without
-  `-W`); the CI preflight now fails the build until that is done.
-- v0.4.0 — no key change. The decoy `plugins.updater.pubkey`
-  (`FBD4225D4ED090D3`) was cleared from `src-tauri/tauri.conf.json`; the sole
-  anchor is now unambiguously the `TAURI_UPDATER_PUBKEY` GitHub Actions secret.
-  **Live fingerprint: UNRECORDED.** It was never written down and cannot be
-  read from this repo. The next rotation MUST fill it in here (step 4 above).
+- v0.1.38 — historical notes record a Minisign key generated without password
+  encryption. That does not meet the current release requirement. It does not
+  establish that a private key was disclosed or that this anchor is still live.
+- v0.4.0 — the unused public key was cleared from checked-in Tauri config.
+  This was not a recorded rotation. **Live fingerprint: unrecorded.**

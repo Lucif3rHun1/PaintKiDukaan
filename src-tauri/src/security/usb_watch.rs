@@ -86,11 +86,19 @@ mod native {
     use sha2::{Digest, Sha256};
     use windows::core::{HRESULT, PCWSTR};
     use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+    use windows::Win32::Devices::Properties::{
+        DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_NAME, DEVPROPKEY, DEVPROPTYPE,
+        DEVPROP_TYPE_STRING,
+    };
     use windows::Win32::Devices::Usb::GUID_DEVINTERFACE_USB_DEVICE;
     use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS};
-    use windows::Win32::System::Registry::REG_DWORD;
+    use windows::Win32::System::Registry::{REG_DWORD, REG_MULTI_SZ};
 
     use super::*;
+    use crate::security::usb_classify::{
+        classify, display_name, hid_collections_pending, interface_classes, interface_number,
+        is_auto_allowed, split_multi_sz, UsbDeviceDescriptor, UsbInterfaceFacts,
+    };
     use crate::security::usb_gate::{
         Fingerprint, Inventory, Observation, SeenDevice, UsbGateFault, MAX_DEVICES, MAX_INTERFACES,
     };
@@ -102,6 +110,10 @@ mod native {
     const MAX_EVENTS: usize = 128;
     const MAX_LINK: usize = 1024;
     const MAX_USB_PARENT_DEPTH: usize = 8;
+    const MAX_CHILDREN: usize = 32;
+    // ponytail: one shared wait per scan for HID collection nodes; a HID
+    // device whose collections never appear costs this on every sweep.
+    const HID_SETTLE: Duration = Duration::from_millis(500);
 
     #[derive(Clone, Copy)]
     enum Event {
@@ -369,8 +381,12 @@ mod native {
                                     retry_after = None;
                                     next_sweep = now + SWEEP;
                                     if incident {
-                                        observer(UsbWatchEvent::Lock(LockReason::UsbArrival));
+                                        // Publish the review list before the
+                                        // teardown: the owner must see the
+                                        // devices, and the teardown runs on
+                                        // its own thread.
                                         input.gate.finish_incident_notification(epoch);
+                                        observer(UsbWatchEvent::Lock(LockReason::UsbArrival));
                                     }
                                     observer(UsbWatchEvent::StatusChanged);
                                 }
@@ -520,6 +536,15 @@ mod native {
         }
     }
 
+    /// What the scan learned about one physical device.
+    #[derive(Default)]
+    struct DeviceFacts {
+        durable: Option<Fingerprint>,
+        physical: u32,
+        id: String,
+        links: BTreeSet<Fingerprint>,
+    }
+
     fn inventory() -> Result<Inventory, UsbGateFault> {
         let set = DeviceSet(unsafe {
             SetupDiGetClassDevsW(
@@ -530,8 +555,9 @@ mod native {
             )
             .map_err(|_| UsbGateFault::Monitor)?
         });
-        let mut inventory = Inventory::new();
+        let descriptors = usb_interfaces();
         let mut nodes = BTreeMap::new();
+        let mut facts: BTreeMap<Fingerprint, DeviceFacts> = BTreeMap::new();
         for index in 0..=MAX_INTERFACES {
             let mut interface = SP_DEVICE_INTERFACE_DATA {
                 cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
@@ -547,32 +573,234 @@ mod native {
                 )
             } {
                 Err(error) if error.code() == HRESULT::from_win32(ERROR_NO_MORE_ITEMS.0) => {
-                    return Ok(inventory);
+                    break;
                 }
                 Err(_) => return Err(UsbGateFault::Monitor),
                 Ok(()) if index == MAX_INTERFACES => return Err(UsbGateFault::InventoryLimit),
                 Ok(()) => {}
             }
             let (devinst, link) = interface_detail(&set, &interface)?;
-            let (physical, instance, durable) = physical_identity(devinst)?;
+            let (physical, instance, durable, id) = physical_identity(devinst)?;
             if nodes
                 .insert(instance, physical)
                 .is_some_and(|prior| prior != physical)
             {
                 return Err(UsbGateFault::Monitor);
             }
-            let entry = inventory.entry(instance).or_insert_with(|| SeenDevice {
+            let entry = facts.entry(instance).or_insert_with(|| DeviceFacts {
                 durable,
-                links: BTreeSet::new(),
+                physical,
+                id,
+                ..Default::default()
             });
             if entry.durable != durable || !entry.links.insert(link) {
                 return Err(UsbGateFault::Monitor);
             }
-            if inventory.len() > MAX_DEVICES {
+            if facts.len() > MAX_DEVICES {
                 return Err(UsbGateFault::InventoryLimit);
             }
         }
-        Err(UsbGateFault::InventoryLimit)
+        let mut inventory = Inventory::new();
+        let settle = Instant::now() + HID_SETTLE;
+        for (instance, facts) in facts {
+            let triples = descriptors.get(&facts.id);
+            let mut found = interface_facts(facts.physical, triples);
+            // Windows adds HID collection nodes after the device's own arrival.
+            // A device with no cached interfaces yet stays Unknown (owner review).
+            while hid_collections_pending(&found) && Instant::now() < settle {
+                std::thread::sleep(POLL);
+                found = interface_facts(facts.physical, triples);
+            }
+            let interfaces = interface_classes(&found);
+            let class = classify(&interfaces);
+            let auto_allowed = is_auto_allowed(&interfaces);
+            let name = device_name(facts.physical);
+            inventory.insert(
+                instance,
+                SeenDevice {
+                    durable: facts.durable,
+                    links: facts.links,
+                    descriptor: UsbDeviceDescriptor {
+                        name,
+                        class,
+                        auto_allowed,
+                    },
+                },
+            );
+        }
+        Ok(inventory)
+    }
+
+    /// (interface number, class, subclass, protocol) for one device.
+    type InterfaceTriple = (u8, u8, u8, u8);
+
+    /// Interface triples read from the hub-cached configuration descriptor,
+    /// keyed by upper-case device instance id. A device nusb cannot probe is
+    /// absent, classifies as Unknown, and needs owner review.
+    fn usb_interfaces() -> BTreeMap<String, Vec<InterfaceTriple>> {
+        use nusb::MaybeFuture;
+        let Ok(devices) = nusb::list_devices().wait() else {
+            return BTreeMap::new();
+        };
+        devices
+            .map(|device| {
+                let interfaces = device
+                    .interfaces()
+                    .map(|i| (i.interface_number(), i.class(), i.subclass(), i.protocol()))
+                    .collect();
+                (
+                    device.instance_id().to_string_lossy().to_ascii_uppercase(),
+                    interfaces,
+                )
+            })
+            .collect()
+    }
+
+    /// Join the descriptor triples with the HID collections Windows has
+    /// enumerated below the device (composite: below the `&MI_xx` child).
+    fn interface_facts(
+        physical: u32,
+        interfaces: Option<&Vec<InterfaceTriple>>,
+    ) -> Vec<UsbInterfaceFacts> {
+        let Some(interfaces) = interfaces else {
+            return Vec::new();
+        };
+        let below = children(physical);
+        let composite = below
+            .as_ref()
+            .is_some_and(|nodes| nodes.iter().any(|(id, _)| interface_number(id).is_some()));
+        interfaces
+            .iter()
+            .map(|&(number, class, subclass, protocol)| {
+                let hid_collections = if class != 0x03 {
+                    Vec::new()
+                } else if composite {
+                    let nodes = below.as_deref().unwrap_or_default();
+                    let mut collections = Vec::new();
+                    for (_, node) in nodes
+                        .iter()
+                        .filter(|(id, _)| interface_number(id) == Some(number))
+                    {
+                        collections.extend(collection_ids(children(*node)));
+                    }
+                    collections
+                } else if interfaces.len() == 1 {
+                    collection_ids(below.clone())
+                } else {
+                    Vec::new()
+                };
+                UsbInterfaceFacts {
+                    class,
+                    subclass,
+                    protocol,
+                    hid_collections,
+                }
+            })
+            .collect()
+    }
+
+    /// Hardware ids of each HID collection node. An unreadable child list
+    /// yields one empty collection, which classifies as plain HID.
+    fn collection_ids(nodes: Option<Vec<(String, u32)>>) -> Vec<Vec<String>> {
+        match nodes {
+            Some(nodes) => nodes.iter().map(|&(_, node)| hardware_ids(node)).collect(),
+            None => vec![Vec::new()],
+        }
+    }
+
+    /// Instance ids and devnodes of a node's children; `None` when the list
+    /// cannot be read completely.
+    fn children(devinst: u32) -> Option<Vec<(String, u32)>> {
+        let mut found = Vec::new();
+        let mut child = 0;
+        let mut status = unsafe { CM_Get_Child(&mut child, devinst, 0) };
+        while status == CR_SUCCESS {
+            if found.len() == MAX_CHILDREN {
+                return None;
+            }
+            found.push((device_id(child)?, child));
+            let current = child;
+            status = unsafe { CM_Get_Sibling(&mut child, current, 0) };
+        }
+        (status == CR_NO_SUCH_DEVNODE).then_some(found)
+    }
+
+    fn device_id(devinst: u32) -> Option<String> {
+        let mut id = [0u16; MAX_DEVICE_ID_LEN as usize];
+        if unsafe { CM_Get_Device_IDW(devinst, &mut id, 0) } != CR_SUCCESS {
+            return None;
+        }
+        let end = id.iter().position(|&unit| unit == 0)?;
+        Some(String::from_utf16_lossy(&id[..end]))
+    }
+
+    /// Every entry of the node's REG_MULTI_SZ hardware-id list.
+    fn hardware_ids(devinst: u32) -> Vec<String> {
+        match devnode_property(devinst, CM_DRP_HARDWAREID, 4096) {
+            Some((kind, bytes)) if kind == REG_MULTI_SZ.0 => {
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .collect();
+                split_multi_sz(&units)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The name shown to the owner: the device's own product string, then
+    /// the localized name Windows shows in Device Manager.
+    fn device_name(physical: u32) -> String {
+        let product = devnode_text(physical, &DEVPKEY_Device_BusReportedDeviceDesc);
+        let name = devnode_text(physical, &DEVPKEY_NAME);
+        display_name(product.as_deref(), name.as_deref(), None)
+    }
+
+    fn devnode_text(devinst: u32, key: &DEVPROPKEY) -> Option<String> {
+        let mut kind = DEVPROPTYPE::default();
+        let mut text = [0u16; 512];
+        let mut bytes = size_of_val(&text) as u32;
+        let status = unsafe {
+            CM_Get_DevNode_PropertyW(
+                devinst,
+                key,
+                &mut kind,
+                Some(text.as_mut_ptr().cast()),
+                &mut bytes,
+                0,
+            )
+        };
+        if status != CR_SUCCESS || kind != DEVPROP_TYPE_STRING {
+            return None;
+        }
+        let units = &text[..(bytes as usize / 2).min(text.len())];
+        let end = units
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(units.len());
+        Some(String::from_utf16_lossy(&units[..end]))
+    }
+
+    /// Read a devnode registry property into a bounded buffer.
+    fn devnode_property(devinst: u32, property: u32, cap: usize) -> Option<(u32, Vec<u8>)> {
+        let mut kind = 0u32;
+        let mut bytes = cap as u32;
+        let mut buffer = vec![0u8; cap];
+        let status = unsafe {
+            CM_Get_DevNode_Registry_PropertyW(
+                devinst,
+                property,
+                Some(&mut kind),
+                Some(buffer.as_mut_ptr().cast()),
+                &mut bytes,
+                0,
+            )
+        };
+        if status != CR_SUCCESS {
+            return None;
+        }
+        buffer.truncate(bytes as usize);
+        Some((kind, buffer))
     }
 
     fn interface_detail(
@@ -623,7 +851,7 @@ mod native {
 
     fn physical_identity(
         mut devinst: u32,
-    ) -> Result<(u32, Fingerprint, Option<Fingerprint>), UsbGateFault> {
+    ) -> Result<(u32, Fingerprint, Option<Fingerprint>, String), UsbGateFault> {
         for _ in 0..MAX_USB_PARENT_DEPTH {
             let mut id = [0u16; MAX_DEVICE_ID_LEN as usize];
             let status = unsafe { CM_Get_Device_IDW(devinst, &mut id, 0) };
@@ -672,7 +900,7 @@ mod native {
                 // No proof of stable topology: permit connection approval only.
                 None
             };
-            return Ok((devinst, key, durable));
+            return Ok((devinst, key, durable, String::from_utf16_lossy(&id[..end])));
         }
         Err(UsbGateFault::Monitor)
     }

@@ -225,7 +225,9 @@ mod platform {
     use crate::crypto::wrap;
 
     #[cfg(not(test))]
-    fn service() -> String { crate::obs!("paintkiduakan-master") }
+    fn service() -> String {
+        crate::obs!("paintkiduakan-master")
+    }
 
     /// Per-DB keyring user derived from SHA-256 of the db_id (first 8 bytes → 16 hex chars).
     fn keyring_user(db_id: &str) -> String {
@@ -235,22 +237,37 @@ mod platform {
     }
 
     #[cfg(not(test))]
-    fn keyring_entry(user: &str) -> Result<Entry, super::DpapiError> {
-        Entry::new(&service(), user).map_err(|e| super::DpapiError::KeyringStore(e.to_string()))
+    fn keyring_entry(user: &str) -> keyring::Result<Entry> {
+        Entry::new(&service(), user)
     }
 
     /// Put the envelope key into the OS keyring.
     #[cfg(not(test))]
     fn store_secret(user: &str, secret: &str) -> Result<(), super::DpapiError> {
-        keyring_entry(user)?
-            .set_password(secret)
-            .map_err(|e| super::DpapiError::KeyringStore(e.to_string()))
+        keyring_entry(user)
+            .and_then(|entry| entry.set_password(secret))
+            .map_err(|_| super::DpapiError::KeyringStore("cannot store envelope key".into()))
     }
 
-    /// Take it back out. `None` when the entry is absent or unreadable.
+    /// Only `NoEntry` from the password lookup itself proves absence.
     #[cfg(not(test))]
-    fn fetch_secret(user: &str) -> Option<String> {
-        keyring_entry(user).ok()?.get_password().ok()
+    fn fetch_secret(user: &str) -> Result<Option<String>, super::DpapiError> {
+        let entry = keyring_entry(user).map_err(|_| {
+            super::DpapiError::KeyringRetrieve("cannot open envelope key entry".into())
+        })?;
+        classify_password(entry.get_password())
+    }
+
+    fn classify_password(
+        result: keyring::Result<String>,
+    ) -> Result<Option<String>, super::DpapiError> {
+        match result {
+            Ok(secret) => Ok(Some(secret)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(super::DpapiError::KeyringRetrieve(
+                "cannot read envelope key from secure storage".into(),
+            )),
+        }
     }
 
     /// Unit tests get a process-local store instead of the real one. With a
@@ -264,7 +281,24 @@ mod platform {
         std::sync::Mutex::new(Vec::new());
 
     #[cfg(test)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TestKeyringFault {
+        DeniedRead,
+        DroppedWrite,
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        static TEST_KEYRING_FAULT: std::cell::Cell<Option<TestKeyringFault>> = const {
+            std::cell::Cell::new(None)
+        };
+    }
+
+    #[cfg(test)]
     fn store_secret(user: &str, secret: &str) -> Result<(), super::DpapiError> {
+        if TEST_KEYRING_FAULT.with(|fault| fault.get()) == Some(TestKeyringFault::DroppedWrite) {
+            return Ok(());
+        }
         let mut mem = TEST_KEYRING.lock().unwrap();
         match mem.iter_mut().find(|(u, _)| u == user) {
             Some(slot) => slot.1 = secret.to_string(),
@@ -274,13 +308,28 @@ mod platform {
     }
 
     #[cfg(test)]
-    fn fetch_secret(user: &str) -> Option<String> {
+    fn fetch_secret(user: &str) -> Result<Option<String>, super::DpapiError> {
+        classify_password(test_get_password(user))
+    }
+
+    #[cfg(test)]
+    fn test_get_password(user: &str) -> keyring::Result<String> {
+        if TEST_KEYRING_FAULT.with(|fault| fault.get()) == Some(TestKeyringFault::DeniedRead) {
+            return Err(keyring::Error::NoStorageAccess("synthetic denial".into()));
+        }
         let mem = TEST_KEYRING.lock().unwrap();
         mem.iter()
             .find(|(u, _)| u == user)
             .map(|(_, secret)| secret.clone())
+            .ok_or(keyring::Error::NoEntry)
     }
 
+    #[cfg(test)]
+    fn read_machine_id() -> String {
+        "synthetic-machine-id".into()
+    }
+
+    #[cfg(not(test))]
     fn read_machine_id() -> String {
         #[cfg(target_os = "macos")]
         {
@@ -296,7 +345,7 @@ mod platform {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(not(test), target_os = "macos"))]
     fn read_macos_platform_uuid() -> Option<String> {
         extern "C" {
             fn sysctlbyname(
@@ -311,7 +360,13 @@ mod platform {
         let mut buf = vec![0u8; 64];
         let mut len = buf.len();
         let ret = unsafe {
-            sysctlbyname(name.as_ptr(), buf.as_mut_ptr(), &mut len, std::ptr::null(), 0)
+            sysctlbyname(
+                name.as_ptr(),
+                buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
         };
         if ret != 0 {
             return None;
@@ -335,19 +390,20 @@ mod platform {
         key
     }
 
-    /// Read the envelope key out of the OS keyring. `None` when the entry is
-    /// absent or the wrong length.
-    fn load_key(db_id: &str) -> Option<[u8; 32]> {
-        let encoded = fetch_secret(&keyring_user(db_id))?;
+    /// Read the envelope key without treating unreadable data as absent.
+    fn load_key(db_id: &str) -> Result<Option<[u8; 32]>, super::DpapiError> {
+        let Some(encoded) = fetch_secret(&keyring_user(db_id))? else {
+            return Ok(None);
+        };
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&encoded)
-            .ok()?;
-        if bytes.len() != 32 {
-            return None;
-        }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes);
-        Some(key)
+            .map_err(|_| {
+                super::DpapiError::KeyringRetrieve("invalid envelope key encoding".into())
+            })?;
+        bytes
+            .try_into()
+            .map(Some)
+            .map_err(|_| super::DpapiError::KeyringRetrieve("invalid envelope key length".into()))
     }
 
     /// Mint a fresh random envelope key and persist it in the keyring.
@@ -372,7 +428,7 @@ mod platform {
         let key = crate::crypto::kdf::random_dek();
         let encoded = base64::engine::general_purpose::STANDARD.encode(key);
         store_secret(&keyring_user(db_id), &encoded)?;
-        if load_key(db_id) != Some(key) {
+        if !matches!(load_key(db_id), Ok(Some(saved)) if saved == key) {
             return Err(super::DpapiError::KeyringStore(
                 "keyring accepted the envelope key but cannot return it".to_string(),
             ));
@@ -380,37 +436,126 @@ mod platform {
         Ok(key)
     }
 
+    // Serialize lookup and creation in this process; keyring writes are not
+    // atomic create-if-absent across processes.
+    static KEY_CREATION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     pub fn dpapi_encrypt(plaintext: &[u8], db_id: &str) -> Result<Vec<u8>, super::DpapiError> {
-        let key = match load_key(db_id) {
-            Some(k) => k,
-            None => create_key(db_id)?,
+        let key = {
+            let _guard = KEY_CREATION.lock();
+            match load_key(db_id)? {
+                Some(key) => key,
+                None => create_key(db_id)?,
+            }
         };
         wrap::encrypt_blob(&key, plaintext)
             .map_err(|e| super::DpapiError::KeyringStore(e.to_string()))
     }
 
     pub fn dpapi_decrypt(ciphertext: &[u8], db_id: &str) -> Result<Vec<u8>, super::DpapiError> {
-        if let Some(key) = load_key(db_id) {
+        if let Some(key) = load_key(db_id)? {
             if let Ok(plain) = wrap::decrypt_blob(&key, ciphertext) {
                 return Ok(plain);
             }
         }
-        // Legacy blob: sealed before the envelope key became a real secret, or
-        // the keyring entry drifted (macOS Keychain cleared). Still open it —
-        // an attacker can recompute the derived key without our help, so
-        // refusing here would lock out only the owner — then mint a random key
-        // so the reseal that always follows an open upgrades the envelope. If
-        // that mint fails the next open simply lands here again.
+        // Legacy reads must not replace the key for an existing sealed copy.
+        // Only explicit encryption may create a key for a missing entry.
         let fallback = derive_key(db_id);
-        let plain = wrap::decrypt_blob(&fallback, ciphertext)
-            .map_err(|e| super::DpapiError::KeyringRetrieve(e.to_string()))?;
-        let _ = create_key(db_id);
-        Ok(plain)
+        wrap::decrypt_blob(&fallback, ciphertext)
+            .map_err(|e| super::DpapiError::KeyringRetrieve(e.to_string()))
     }
 
     #[cfg(test)]
     mod tests {
+        use super::super::DpapiError;
         use super::*;
+
+        #[test]
+        fn envelope_provider_guards_keys() {
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let known_key = [0x41; 32];
+            let plaintext: &[u8] = b"synthetic envelope";
+            let db_id = "envelope-guards-existing";
+            let user = keyring_user(db_id);
+            let encoded_key = b64.encode(known_key);
+            store_secret(&user, &encoded_key).unwrap();
+
+            let encrypted = dpapi_encrypt(plaintext, db_id).unwrap();
+            assert_eq!(
+                wrap::decrypt_blob(&known_key, &encrypted).unwrap(),
+                plaintext
+            );
+            assert_eq!(test_get_password(&user).unwrap(), encoded_key);
+
+            let wrong = wrap::encrypt_blob(&[0x42; 32], plaintext).unwrap();
+            assert!(dpapi_decrypt(&wrong, db_id).is_err());
+            assert_eq!(test_get_password(&user).unwrap(), encoded_key);
+
+            let legacy = wrap::encrypt_blob(&derive_key(db_id), plaintext).unwrap();
+            TEST_KEYRING_FAULT.with(|fault| fault.set(Some(TestKeyringFault::DeniedRead)));
+            let denied_encrypt = dpapi_encrypt(plaintext, db_id);
+            let denied_decrypt = dpapi_decrypt(&legacy, db_id);
+            TEST_KEYRING_FAULT.with(|fault| fault.set(None));
+            let denial_preserved = matches!(denied_encrypt, Err(DpapiError::KeyringRetrieve(_)))
+                && matches!(denied_decrypt, Err(DpapiError::KeyringRetrieve(_)))
+                && test_get_password(&user).unwrap() == encoded_key;
+
+            let mut failures = Vec::new();
+            if !denial_preserved {
+                failures.push("provider denial was not a non-mutating read error");
+                store_secret(&user, &encoded_key).unwrap();
+            }
+            for (db_id, encoded) in [
+                ("envelope-guards-invalid-base64", "not base64!".into()),
+                ("envelope-guards-invalid-length", b64.encode([0x43; 31])),
+            ] {
+                let user = keyring_user(db_id);
+                store_secret(&user, &encoded).unwrap();
+                let encrypted = dpapi_encrypt(plaintext, db_id);
+                let legacy = wrap::encrypt_blob(&derive_key(db_id), plaintext).unwrap();
+                let decrypted = dpapi_decrypt(&legacy, db_id);
+                if !matches!(encrypted, Err(DpapiError::KeyringRetrieve(_)))
+                    || !matches!(decrypted, Err(DpapiError::KeyringRetrieve(_)))
+                    || test_get_password(&user).unwrap() != encoded
+                {
+                    failures.push(db_id);
+                }
+            }
+
+            assert_eq!(dpapi_decrypt(&legacy, db_id).unwrap(), plaintext);
+            if test_get_password(&user).unwrap() != encoded_key
+                || dpapi_decrypt(&encrypted, db_id).ok().as_deref() != Some(plaintext)
+            {
+                failures.push("legacy read changed the existing rollback key");
+            }
+
+            let db_id = "envelope-guards-missing";
+            let user = keyring_user(db_id);
+            let legacy = wrap::encrypt_blob(&derive_key(db_id), plaintext).unwrap();
+            assert!(matches!(
+                test_get_password(&user),
+                Err(keyring::Error::NoEntry)
+            ));
+            assert_eq!(dpapi_decrypt(&legacy, db_id).unwrap(), plaintext);
+            if !matches!(test_get_password(&user), Err(keyring::Error::NoEntry)) {
+                failures.push("legacy read created a key for an absent entry");
+            }
+            let encrypted = dpapi_encrypt(plaintext, db_id).unwrap();
+            assert!(test_get_password(&user).is_ok());
+            assert_eq!(dpapi_decrypt(&encrypted, db_id).unwrap(), plaintext);
+
+            let db_id = "envelope-guards-dropped-write";
+            TEST_KEYRING_FAULT.with(|fault| fault.set(Some(TestKeyringFault::DroppedWrite)));
+            let result = dpapi_encrypt(plaintext, db_id);
+            TEST_KEYRING_FAULT.with(|fault| fault.set(None));
+            assert!(matches!(result, Err(DpapiError::KeyringStore(_))));
+            assert!(matches!(
+                test_get_password(&keyring_user(db_id)),
+                Err(keyring::Error::NoEntry)
+            ));
+
+            assert!(failures.is_empty(), "{failures:?}");
+        }
 
         /// The envelope key must be a secret the machine holds, not a hash over
         /// data anyone holding the machine can read.
@@ -426,7 +571,7 @@ mod platform {
                 "envelope key must not be derivable from public machine data"
             );
             assert_eq!(
-                load_key(&db_id),
+                load_key(&db_id).expect("keyring read must succeed"),
                 Some(key),
                 "the minted key must come back out of the keyring"
             );

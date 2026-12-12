@@ -1,12 +1,11 @@
 name: release
 
 on:
-  # Tag builds are owned by ci.yml (build matrix + latest-json + Release).
-  # This workflow is manual-only fallback so v* tags never double-build Windows.
+  # Manual Windows artifact only. ci.yml owns tagged builds and release publishing.
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   NODE_VERSION: 22
@@ -37,7 +36,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          workspaces: src-tauri -> target
+          workspaces: . -> target
           key: x86_64-pc-windows-msvc
 
       - name: Cache vcpkg binary packages (Windows)
@@ -70,7 +69,7 @@ jobs:
         # var alone leaves `plugins.updater.pubkey` empty and the build dies
         # at the updater-artifact step with "Missing comment in public key".
         run: |
-          printf '{"plugins":{"updater":{"pubkey":"%s"}}}' "$TAURI_UPDATER_PUBKEY" > updater-config.json
+          node scripts/write-updater-config.cjs updater-config.json
           pnpm tauri build --config updater-config.json --target x86_64-pc-windows-msvc
 
       - name: Upload build artifact
@@ -78,13 +77,5 @@ jobs:
         with:
           name: windows-x86_64
           if-no-files-found: error
-          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe*
+          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe*
           retention-days: 7
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
-        with:
-          files: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe*
-          generate_release_notes: true
-          draft: false
-          prerelease: false

@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::security::usb_classify::{UsbDeviceClass, UsbDeviceDescriptor};
 
 pub type Fingerprint = [u8; 32];
 pub type DurableTrust = Result<BTreeSet<Fingerprint>, UsbGateFault>;
@@ -44,6 +47,7 @@ pub enum RememberScope {
 pub struct PendingAttachment {
     pub attachment_id: String,
     pub label: String,
+    pub device_class: UsbDeviceClass,
     pub remember_scope: Option<RememberScope>,
 }
 
@@ -82,8 +86,6 @@ pub struct RememberCandidate {
     pub label: String,
 }
 
-const DEVICE_LABEL: &str = "USB device";
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg(any(target_os = "windows", test))]
 pub(crate) enum Observation {
@@ -91,11 +93,40 @@ pub(crate) enum Observation {
     Removal(Fingerprint),
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Debug, Eq)]
 pub(crate) struct SeenDevice {
     pub durable: Option<Fingerprint>,
-    #[cfg(any(target_os = "windows", test))]
+    /// Interface link digests. Always present so the identity comparison
+    /// below is the same on every platform.
     pub links: BTreeSet<Fingerprint>,
+    /// Readable identity shown to the owner during review.
+    pub descriptor: UsbDeviceDescriptor,
+}
+
+impl PartialEq for SeenDevice {
+    /// Identity comparison only: the durable fingerprint and the interface
+    /// links. The readable name and class are descriptive metadata — a
+    /// renamed device is the same device and must not invalidate an approval.
+    fn eq(&self, other: &Self) -> bool {
+        self.durable == other.durable && self.links == other.links
+    }
+}
+
+/// Test helper: a device that always needs owner review.
+#[cfg(test)]
+pub(crate) fn reviewed_device(
+    durable: Option<Fingerprint>,
+    links: BTreeSet<Fingerprint>,
+) -> SeenDevice {
+    SeenDevice {
+        durable,
+        links,
+        descriptor: UsbDeviceDescriptor {
+            name: "USB Mass Storage Device".into(),
+            class: UsbDeviceClass::Storage,
+            auto_allowed: false,
+        },
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -114,7 +145,18 @@ struct State {
     observed_epoch: Option<u64>,
     fault: Option<UsbGateFault>,
     incident: bool,
+    /// Counts incident causes not already shown as a pending attachment.
+    /// Bound into the revision, so a staged approval cannot clear an
+    /// incident raised after the owner's decision.
+    incidents: u64,
     notifying: bool,
+}
+
+impl State {
+    fn raise_incident(&mut self) {
+        self.incident = true;
+        self.incidents = self.incidents.wrapping_add(1);
+    }
 }
 
 pub struct UsbGate {
@@ -162,6 +204,7 @@ impl UsbGate {
                 observed_epoch: None,
                 fault: rng_failed.then_some(UsbGateFault::Monitor),
                 incident: false,
+                incidents: 0,
                 notifying: false,
             }),
         }
@@ -174,6 +217,18 @@ impl UsbGate {
 
     pub fn native_epoch(&self) -> u64 {
         self.word.load(SeqCst) / EPOCH
+    }
+
+    /// Waits up to `limit` while a native event is still being scanned. An
+    /// unscanned event cannot be classified, so approval checks still fail
+    /// closed if the scan does not finish in time.
+    pub fn wait_for_scan(&self, limit: std::time::Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        while self.snapshot().state == UsbGateState::Checking
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     pub fn admission(&self) -> Option<u64> {
@@ -203,11 +258,17 @@ impl UsbGate {
         for attachment in attachments.values_mut() {
             let key = attachment.device.durable;
             if trust.is_err() || (trusted(previous, key) && !trusted(&trust, key)) {
-                lost_trust |= attachment.approved || trusted(previous, key);
+                // An auto-allowed keyboard or mouse never needed trust, so
+                // losing it is not an incident.
+                if !attachment.device.descriptor.auto_allowed {
+                    lost_trust |= attachment.approved || trusted(previous, key);
+                }
                 attachment.approved = false;
             }
         }
-        state.incident |= lost_trust;
+        if lost_trust {
+            state.raise_incident();
+        }
         state.trust = trust;
         state.trust_loaded = true;
         self.publish(&state, word);
@@ -227,12 +288,10 @@ impl UsbGate {
         if renew_handles(&mut state).is_err() {
             fail_state(&mut state, UsbGateFault::Monitor);
             self.close_terminal();
-        } else if state
-            .attachments
-            .values()
-            .any(|entry| !trusted(&state.trust, entry.device.durable))
-        {
-            state.incident = true;
+        } else if state.attachments.values().any(|entry| {
+            !entry.device.descriptor.auto_allowed && !trusted(&state.trust, entry.device.durable)
+        }) {
+            state.raise_incident();
         }
         self.publish(&state, word);
     }
@@ -256,7 +315,7 @@ impl UsbGate {
                         RememberCandidate {
                             fingerprint,
                             scope: RememberScope::Device,
-                            label: DEVICE_LABEL.into(),
+                            label: entry.device.descriptor.name.clone(),
                         },
                     )
                 })
@@ -340,7 +399,9 @@ impl UsbGate {
                 present = true;
             }
         }
-        state.incident |= present;
+        if present {
+            state.raise_incident();
+        }
         self.publish(&state, word);
         Ok(())
     }
@@ -424,6 +485,28 @@ impl UsbGate {
         let mut invalidated = BTreeSet::new();
         let mut last_by_link = BTreeMap::new();
         let mut incident = continuity_lost;
+        // An incident cause other than an attachment still pending under its
+        // existing handle. Only this one invalidates a staged approval.
+        let mut fresh = continuity_lost;
+        // Links owned only by an auto-allowed keyboard or mouse, before or
+        // after this batch. A benign device that flaps, including on its first
+        // arrival, must not raise an incident. A link that any reviewed device
+        // owned or owns is never benign.
+        let mut benign_links: BTreeSet<Fingerprint> = BTreeSet::new();
+        let mut reviewed_links: BTreeSet<Fingerprint> = BTreeSet::new();
+        for device in state
+            .attachments
+            .values()
+            .map(|entry| &entry.device)
+            .chain(inventory.values())
+        {
+            if device.descriptor.auto_allowed {
+                benign_links.extend(device.links.iter().copied());
+            } else {
+                reviewed_links.extend(device.links.iter().copied());
+            }
+        }
+        benign_links.retain(|link| !reviewed_links.contains(link));
         for &observation in observations {
             let link = match observation {
                 Observation::Arrival(link) | Observation::Removal(link) => link,
@@ -439,8 +522,10 @@ impl UsbGate {
             if matches!(
                 last_by_link.insert(link, observation),
                 Some(Observation::Arrival(_))
-            ) {
+            ) && !benign_links.contains(&link)
+            {
                 incident = true;
+                fresh = true;
             }
         }
         for (link, observation) in last_by_link {
@@ -450,9 +535,12 @@ impl UsbGate {
                     if let Some(key) = present {
                         invalidated.insert(*key);
                     }
-                    let durable = present.and_then(|key| inventory[key].durable);
-                    if !trusted(&state.trust, durable) {
+                    let device = present.map(|key| &inventory[key]);
+                    let durable = device.and_then(|device| device.durable);
+                    let benign = device.is_some_and(|device| device.descriptor.auto_allowed);
+                    if !benign && !trusted(&state.trust, durable) {
                         incident = true;
+                        fresh = true;
                     }
                 }
                 Observation::Removal(_) => {
@@ -500,6 +588,7 @@ impl UsbGate {
             let keep = state.attachments.get(&key).filter(|entry| {
                 !continuity_lost && !invalidated.contains(&key) && entry.device == device
             });
+            let kept = keep.is_some();
             let (handle, approved) = match keep {
                 Some(entry) => (entry.handle.clone(), entry.approved),
                 None => (random_handle()?, false),
@@ -507,8 +596,12 @@ impl UsbGate {
             if !handles.insert(handle.clone()) {
                 return Err(UsbGateFault::Monitor);
             }
-            if !approved && !trusted(&state.trust, device.durable) {
+            if !approved
+                && !device.descriptor.auto_allowed
+                && !trusted(&state.trust, device.durable)
+            {
                 incident = true;
+                fresh |= !kept;
             }
             attachments.insert(
                 key,
@@ -531,6 +624,9 @@ impl UsbGate {
         state.observed_epoch = Some(epoch);
         state.attachments = attachments;
         state.incident |= incident;
+        if fresh {
+            state.raise_incident();
+        }
         state.notifying = incident;
         self.publish(&state, word & !OPEN);
         Ok(Some(incident))
@@ -560,10 +656,11 @@ impl UsbGate {
             && state.trust.is_ok()
             && !state.notifying
             && !state.incident
-            && state
-                .attachments
-                .values()
-                .all(|entry| entry.approved || trusted(&state.trust, entry.device.durable))
+            && state.attachments.values().all(|entry| {
+                entry.approved
+                    || entry.device.descriptor.auto_allowed
+                    || trusted(&state.trust, entry.device.durable)
+            })
         {
             self.word
                 .compare_exchange(word, word | OPEN, SeqCst, SeqCst)
@@ -574,9 +671,10 @@ impl UsbGate {
     }
 
     fn status(&self, state: &State, word: u64) -> UsbGateStatus {
+        let pending = self.pending(state);
         let mut status = UsbGateStatus {
             state: UsbGateState::Checking,
-            revision: self.revision(word),
+            revision: self.revision(state, &pending),
             fault: None,
             pending: Vec::new(),
             incident_review_required: state.incident || word >= TERMINAL,
@@ -595,22 +693,43 @@ impl UsbGate {
             status.state = UsbGateState::Ready;
         } else {
             status.state = UsbGateState::ApprovalRequired;
-            status.pending = state
-                .attachments
-                .values()
-                .filter(|entry| !entry.approved && !trusted(&state.trust, entry.device.durable))
-                .map(|entry| PendingAttachment {
-                    attachment_id: entry.handle.clone(),
-                    label: DEVICE_LABEL.into(),
-                    remember_scope: entry.device.durable.map(|_| RememberScope::Device),
-                })
-                .collect();
+            status.pending = pending;
         }
         status
     }
 
-    fn revision(&self, word: u64) -> String {
-        format!("{}-{}", self.nonce, word >> 1)
+    /// The attachments that still need an owner decision.
+    ///
+    /// Auto-allowed devices (keyboards and mice) are never listed: they do
+    /// not require review and do not hold the gate closed.
+    fn pending(&self, state: &State) -> Vec<PendingAttachment> {
+        state
+            .attachments
+            .values()
+            .filter(|entry| !entry.approved && !trusted(&state.trust, entry.device.durable))
+            .filter(|entry| !entry.device.descriptor.auto_allowed)
+            .map(|entry| PendingAttachment {
+                attachment_id: entry.handle.clone(),
+                label: entry.device.descriptor.name.clone(),
+                device_class: entry.device.descriptor.class,
+                remember_scope: entry.device.durable.map(|_| RememberScope::Device),
+            })
+            .collect()
+    }
+
+    /// The revision binds an approval to the exact pending set and incident
+    /// count, NOT to the monitor epoch. A benign native event (a keyboard
+    /// re-plug, an identical rescan) must not invalidate an owner's staged
+    /// approval; a changed pending set or any new incident does.
+    fn revision(&self, state: &State, pending: &[PendingAttachment]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"PaintKiDukaan USB revision v2\0");
+        hasher.update(state.incidents.to_le_bytes());
+        for item in pending {
+            hasher.update(item.attachment_id.as_bytes());
+            hasher.update([0]);
+        }
+        format!("{}-{}", self.nonce, hex::encode(&hasher.finalize()[..8]))
     }
 
     fn check_pending(
@@ -623,15 +742,17 @@ impl UsbGate {
         if word >= TERMINAL || state.trust.is_err() {
             return Err(GateError::Unavailable);
         }
-        if revision != self.revision(word) || state.observed_epoch != Some(word / EPOCH) {
+        if state.observed_epoch != Some(word / EPOCH) {
             return Err(GateError::Stale);
         }
-        let pending = self.status(state, word);
-        if pending.state != UsbGateState::ApprovalRequired
-            || (pending.pending.is_empty() && !state.incident)
-            || pending.pending.len() != ids.len()
+        let pending = self.pending(state);
+        if revision != self.revision(state, &pending) {
+            return Err(GateError::Stale);
+        }
+        if self.status(state, word).state != UsbGateState::ApprovalRequired
+            || (pending.is_empty() && !state.incident)
+            || pending.len() != ids.len()
             || pending
-                .pending
                 .iter()
                 .any(|item| !ids.contains(&item.attachment_id))
         {
@@ -704,7 +825,7 @@ fn renew_handles(state: &mut State) -> Result<(), UsbGateFault> {
 }
 
 fn fail_state(state: &mut State, fault: UsbGateFault) {
-    state.incident = true;
+    state.raise_incident();
     state.fault = Some(fault);
     state.attachments.clear();
     state.observed_epoch = None;
@@ -729,12 +850,46 @@ mod tests {
         gate
     }
 
+    fn descriptor(name: &str, class: UsbDeviceClass, auto_allowed: bool) -> UsbDeviceDescriptor {
+        UsbDeviceDescriptor {
+            name: name.to_string(),
+            class,
+            auto_allowed,
+        }
+    }
+
+    /// A device that needs owner review.
     fn device(node: u8, durable: Option<u8>, links: &[u8]) -> Inventory {
         BTreeMap::from([(
             key(node),
             SeenDevice {
                 durable: durable.map(key),
                 links: links.iter().copied().map(key).collect(),
+                descriptor: descriptor("USB Mass Storage Device", UsbDeviceClass::Storage, false),
+            },
+        )])
+    }
+
+    /// A keyboard: auto-allowed, never listed for review.
+    fn keyboard(node: u8, durable: Option<u8>, links: &[u8]) -> Inventory {
+        BTreeMap::from([(
+            key(node),
+            SeenDevice {
+                durable: durable.map(key),
+                links: links.iter().copied().map(key).collect(),
+                descriptor: descriptor("USB Keyboard", UsbDeviceClass::Keyboard, true),
+            },
+        )])
+    }
+
+    /// A keyboard that also exposes a disk: needs review.
+    fn mixed_keyboard(node: u8, durable: Option<u8>, links: &[u8]) -> Inventory {
+        BTreeMap::from([(
+            key(node),
+            SeenDevice {
+                durable: durable.map(key),
+                links: links.iter().copied().map(key).collect(),
+                descriptor: descriptor("USB Composite Device", UsbDeviceClass::Mixed, false),
             },
         )])
     }
@@ -780,6 +935,191 @@ mod tests {
             false
         ));
         assert_eq!(gate.admission(), None);
+    }
+
+    /// A keyboard or mouse never needs owner review: it is not listed, it
+    /// raises no incident, and it does not close the gate.
+    #[test]
+    fn auto_allowed_input_devices_never_need_review() {
+        let gate = gate(&[]);
+        assert!(!scan(&gate, Inventory::new(), &[], false));
+        let ticket = gate.admission().expect("empty inventory admits");
+        assert!(!scan(
+            &gate,
+            keyboard(2, None, &[4]),
+            &[Observation::Arrival(key(4))],
+            false
+        ));
+        let status = gate.snapshot();
+        assert_eq!(status.state, UsbGateState::Ready);
+        assert!(status.pending.is_empty());
+        assert!(!status.incident_review_required);
+        assert!(gate.admission_is_current(ticket));
+    }
+
+    /// A composite that mixes a keyboard with another class still needs
+    /// review, and it is listed with its real name and class.
+    #[test]
+    fn composite_with_a_non_input_interface_is_listed_for_review() {
+        let gate = gate(&[]);
+        assert!(!scan(&gate, Inventory::new(), &[], false));
+        assert!(scan(
+            &gate,
+            mixed_keyboard(2, None, &[4]),
+            &[Observation::Arrival(key(4))],
+            false
+        ));
+        let status = gate.snapshot();
+        assert_eq!(status.state, UsbGateState::ApprovalRequired);
+        assert_eq!(status.pending.len(), 1);
+        assert_eq!(status.pending[0].label, "USB Composite Device");
+        assert_eq!(status.pending[0].device_class, UsbDeviceClass::Mixed);
+        assert_eq!(gate.admission(), None);
+    }
+
+    /// The approval revision is bound to the pending set, not to the monitor
+    /// epoch: a keyboard that flaps mid-entry must not invalidate an owner's
+    /// staged approval.
+    #[test]
+    fn benign_events_keep_the_staged_approval_valid() {
+        let gate = gate(&[]);
+        assert!(!scan(&gate, Inventory::new(), &[], false));
+        assert!(scan(
+            &gate,
+            device(2, None, &[4]),
+            &[Observation::Arrival(key(4))],
+            false
+        ));
+        let staged = stage(&gate);
+        let revision = gate.snapshot().revision;
+        // A keyboard is plugged in while the owner types the PIN.
+        gate.interrupt().unwrap();
+        scan(
+            &gate,
+            device(2, None, &[4])
+                .into_iter()
+                .chain(keyboard(6, None, &[7]))
+                .collect(),
+            &[Observation::Arrival(key(7))],
+            false,
+        );
+        assert_eq!(gate.snapshot().revision, revision);
+        assert!(gate.validate_stage(&staged));
+        assert!(gate.approve(staged, None).is_ok());
+    }
+
+    /// Events that leave the pending set unchanged (an identical rescan or a
+    /// rename) keep the staged approval valid. An event whose scan has not
+    /// finished cannot be classified, so approval fails closed until it does.
+    #[test]
+    fn unrelated_event_between_stage_and_approve_still_approves() {
+        let gate = gate(&[]);
+        assert!(!scan(&gate, Inventory::new(), &[], false));
+        assert!(scan(
+            &gate,
+            device(2, None, &[4]),
+            &[Observation::Arrival(key(4))],
+            false
+        ));
+        let staged = stage(&gate);
+        gate.interrupt().unwrap();
+        assert!(!gate.validate_stage(&staged));
+        scan(&gate, device(2, None, &[4]), &[], false);
+        assert!(gate.validate_stage(&staged));
+        gate.interrupt().unwrap();
+        let mut renamed = device(2, None, &[4]);
+        renamed.get_mut(&key(2)).unwrap().descriptor.name = "Renamed Disk".into();
+        scan(&gate, renamed, &[], false);
+        let ticket = gate.approve(staged, None).unwrap();
+        assert!(gate.admission_is_current(ticket));
+    }
+
+    /// A keyboard whose first arrival is reported twice in one batch is not an
+    /// incident; the same double arrival from a reviewed device still is, even
+    /// when that device is trusted.
+    #[test]
+    fn double_first_arrival_is_an_incident_only_for_reviewed_devices() {
+        let gate = gate(&[3]);
+        assert!(!scan(&gate, Inventory::new(), &[], false));
+        let twice = [Observation::Arrival(key(4)), Observation::Arrival(key(4))];
+        gate.interrupt().unwrap();
+        assert!(!scan(&gate, keyboard(2, None, &[4]), &twice, false));
+        assert_eq!(gate.snapshot().state, UsbGateState::Ready);
+
+        let gate = self::gate(&[3]);
+        assert!(!scan(&gate, Inventory::new(), &[], false));
+        gate.interrupt().unwrap();
+        assert!(scan(&gate, device(2, Some(3), &[4]), &twice, false));
+        assert_eq!(gate.admission(), None);
+    }
+
+    /// A device that arrives between the owner's decision and the commit
+    /// invalidates the staged approval.
+    #[test]
+    fn arrival_between_decision_and_commit_is_stale() {
+        let gate = gate(&[]);
+        assert!(!scan(&gate, Inventory::new(), &[], false));
+        assert!(scan(
+            &gate,
+            device(2, None, &[4]),
+            &[Observation::Arrival(key(4))],
+            false
+        ));
+        let staged = stage(&gate);
+        gate.interrupt().unwrap();
+        assert!(scan(
+            &gate,
+            device(2, None, &[4])
+                .into_iter()
+                .chain(device(6, None, &[7]))
+                .collect(),
+            &[Observation::Arrival(key(7))],
+            false
+        ));
+        assert!(!gate.validate_stage(&staged));
+        assert_eq!(gate.approve(staged, None), Err(GateError::Stale));
+    }
+
+    /// A reviewed device that arrives and leaves between the owner's decision
+    /// and the commit leaves the pending set unchanged, but it is a new
+    /// incident the owner never saw, so the staged approval is stale.
+    #[test]
+    fn transient_reviewed_device_between_decision_and_commit_is_stale() {
+        let gate = gate(&[]);
+        assert!(!scan(&gate, Inventory::new(), &[], false));
+        assert!(scan(
+            &gate,
+            device(2, None, &[4]),
+            &[Observation::Arrival(key(4))],
+            false
+        ));
+        let staged = stage(&gate);
+        let revision = gate.snapshot().revision;
+        gate.interrupt().unwrap();
+        assert!(scan(
+            &gate,
+            device(2, None, &[4]),
+            &[Observation::Arrival(key(7)), Observation::Removal(key(7))],
+            false
+        ));
+        assert_eq!(gate.snapshot().pending.len(), 1);
+        assert_ne!(gate.snapshot().revision, revision);
+        assert!(!gate.validate_stage(&staged));
+        assert_eq!(gate.approve(staged, None), Err(GateError::Stale));
+        assert_eq!(gate.admission(), None);
+        let ticket = gate.approve(stage(&gate), None).unwrap();
+        assert!(gate.admission_is_current(ticket));
+
+        // The same transient while only an empty incident review is staged.
+        let gate = self::gate(&[]);
+        assert!(!scan(&gate, Inventory::new(), &[], false));
+        gate.interrupt().unwrap();
+        let twice = [Observation::Arrival(key(4)), Observation::Removal(key(4))];
+        assert!(scan(&gate, Inventory::new(), &twice, false));
+        let staged = stage(&gate);
+        gate.interrupt().unwrap();
+        assert!(scan(&gate, Inventory::new(), &twice, false));
+        assert_eq!(gate.approve(staged, None), Err(GateError::Stale));
     }
 
     #[test]

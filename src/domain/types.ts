@@ -12,9 +12,20 @@ import type { Sale } from "../pos/types";
 export type Role = "owner" | "cashier" | "stocker";
 
 export type UpdatePromptKind =
+  | { kind: "unavailable" }
   | { kind: "upToDate" }
-  | { kind: "updateAvailable"; version: string; notes: string | null }
+  | { kind: "updateAvailable"; offerId: string; version: string; notes: string | null }
   | { kind: "checkFailed"; reason: string };
+
+export type UpdateAttempt = { offerId: string } & (
+  | { mode: "restartNow"; quitGeneration: null }
+  | { mode: "installOnExit"; quitGeneration: string }
+);
+
+export type UpdateProgress = { operationId: string } & (
+  | { phase: "downloading"; receivedBytes: number; totalBytes: number | null }
+  | { phase: "verifying" | "installing" }
+);
 
 /**
  * Which PIN was used to unlock the database.

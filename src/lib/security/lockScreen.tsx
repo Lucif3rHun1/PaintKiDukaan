@@ -12,7 +12,7 @@ import { takeUiLease, useSecurity } from "./state";
 import { clearIdleCheckpoint, isStaffResumeAvailable } from "./idleCheckpoint";
 import { getLockoutStatus, loginUser, unlock } from "./ipc";
 import { Alert, Button } from "../../components/ui";
-import { isUsbGateError, usbAdmissionOpen, type UsbGate } from "./usb";
+import { isUsbGateError, usbAdmissionOpen, usbGateErrorMessage, type UsbGate, type UsbGateStatus } from "./usb";
 import { UsbApprovalReview, UsbGateBlocker } from "./usbGateView";
 
 const pinClass = "h-14 w-full rounded-md border border-input bg-surface-sunken px-4 text-center text-2xl font-semibold tracking-[0.5em] text-foreground outline-none transition-[color,background-color,border-color,box-shadow] duration-fast ease-standard placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
@@ -43,7 +43,18 @@ export function LockScreen({ usbGate }: { usbGate?: UsbGate }) {
   const [remembered, setRemembered] = useState<ReadonlySet<string>>(new Set());
   const submitting = useRef(false);
   const usbStatus = usbGate?.status;
-  const approval = usbStatus?.state === "approval_required" ? usbStatus : null;
+  const liveApproval = usbStatus?.state === "approval_required" ? usbStatus : null;
+  // The monitor clears the status while it re-checks the device list. Keep
+  // the last review list so a benign USB event does not unmount the PIN
+  // field while the owner is typing.
+  const [stickyApproval, setStickyApproval] = useState<UsbGateStatus | null>(null);
+  const usbChecking = usbStatus === undefined || usbStatus?.state === "checking";
+  useEffect(() => {
+    // A review the gate has moved past (ready, unavailable) must not come
+    // back on the next re-check.
+    if (liveApproval || !usbChecking) setStickyApproval(liveApproval);
+  }, [liveApproval, usbChecking]);
+  const approval = liveApproval ?? (usbChecking ? stickyApproval : null);
 
   const {
     register,
@@ -62,8 +73,13 @@ export function LockScreen({ usbGate }: { usbGate?: UsbGate }) {
   const pin = useWatch({ control, name: "pin" });
   const usbAllowsPin = !usbGate || usbAdmissionOpen(usbStatus) || approval !== null;
   const pinReady = lockout.kind === "ready";
+  // While the monitor re-checks the device list the review is still on
+  // screen, but the decision must wait for the current list: approving a
+  // snapshot the backend has already superseded is what caused the retry
+  // loop.
   const canSubmit = usbAllowsPin && pinReady && unlockSchema.safeParse({ pin }).success
-    && (!resumeStaff || unlockSchema.safeParse({ pin: staffPin }).success);
+    && (!resumeStaff || unlockSchema.safeParse({ pin: staffPin }).success)
+    && (!approval || liveApproval !== null);
   const selectedUser = loginUsers.find((user) => user.id === selectedUserId) ?? loginUsers[0] ?? null;
 
   const refreshLockout = useCallback(async () => {
@@ -138,11 +154,20 @@ export function LockScreen({ usbGate }: { usbGate?: UsbGate }) {
     }
   }, [loginUsers, selectedUserId]);
 
+  // Clear the typed PIN only when the approval set really changed. A gate
+  // event that did not alter the pending devices must not wipe the field
+  // the owner is typing into.
+  const reviewKey = approval
+    ? `${approval.revision}|${approval.pending.map((device) => device.attachment_id).join(",")}`
+    : "";
+  const lastReviewKey = useRef<string | null>(null);
   useLayoutEffect(() => {
+    if (lastReviewKey.current === reviewKey) return;
+    lastReviewKey.current = reviewKey;
     resetField("pin");
     setStaffPin("");
     setRemembered(new Set());
-  }, [usbStatus, resetField]);
+  }, [reviewKey, resetField]);
 
   async function onSubmit(input: UnlockInput) {
     if (!canSubmit || lockoutRef.current.kind !== "ready" || submitting.current
@@ -179,7 +204,9 @@ export function LockScreen({ usbGate }: { usbGate?: UsbGate }) {
         const newest = await usbGate.refresh();
         if (!live()) return;
         if (!usbAdmissionOpen(newest) || usbGate.current() !== newest) {
-          setBackendError("USB access changed during sign-in. Check the connections and enter your PIN again.");
+          setBackendError(newest?.state === "approval_required"
+            ? "The USB connections changed during sign-in. Review the current connections and enter your PIN again."
+            : "USB access changed during sign-in. Check the connections and enter your PIN again.");
           return;
         }
       }
@@ -202,7 +229,9 @@ export function LockScreen({ usbGate }: { usbGate?: UsbGate }) {
       reset();
       setStaffPin("");
       if (usbGate && isUsbGateError(error)) {
-        setBackendError("USB access changed. Review the current status and enter your PIN again.");
+        setBackendError(usbGateErrorMessage(error)
+          ?? "USB access changed. Review the current status and enter your PIN again.");
+        setRemembered(new Set());
         void usbGate.refresh();
         return;
       }

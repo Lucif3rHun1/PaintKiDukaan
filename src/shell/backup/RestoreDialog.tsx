@@ -5,7 +5,6 @@ import { Alert, Button, Card, InlineDialog } from "../../components/ui";
 import {
   LEGACY_V1_REFUSAL,
   RECOVERY_PASSPHRASE_MIN_LENGTH,
-  describePassphraseProblem,
   isLegacyV1Envelope,
   isMissingCredentialError,
   restoreExisting,
@@ -84,9 +83,8 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
       setError(LEGACY_V1_REFUSAL);
       return;
     }
-    const problem = describePassphraseProblem(passphrase);
-    if (!path || problem) {
-      setError(problem ?? "Pick a backup file and enter the recovery password.");
+    if (!path || passphrase.length < RECOVERY_PASSPHRASE_MIN_LENGTH) {
+      setError(!path ? "Pick a backup file." : `Backup password must be at least ${RECOVERY_PASSPHRASE_MIN_LENGTH} characters.`);
       return;
     }
     setBusy(true);
@@ -117,7 +115,7 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
     } catch (e) {
       if (isMissingCredentialError(e) && passphrase.length < RECOVERY_PASSPHRASE_MIN_LENGTH) {
         setError(
-          "No recovery password is held for this backup. Type the recovery password above and test again, or record an explicit Skip at day close — the close is never bypassed silently.",
+          "Enter the password that encrypted this backup, then test again.",
         );
       } else {
         setError(sanitizeBackupError(e));
@@ -136,13 +134,14 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
         open={open}
         onClose={close}
         title="Recover from backup file"
-        description="Pick a v2 backup file, enter the recovery password and your current owner PIN. The previous shop data is saved separately."
+        description="Choose a v2 backup. Use its backup password and confirm with your current owner PIN."
         size="md"
       >
         <div className="space-y-4">
           <Alert variant="warning" title="Current shop data will be replaced">
-            Test the selected backup first. Applying recovery keeps the previous data separately, but interrupts current work.
-            Non-owner accounts stay disabled afterwards; their history is preserved and the owner resets passwords.
+            Test the backup first. Applying it interrupts current work and saves the previous data separately.
+            Your current owner PIN and local security keys stay unchanged. Staff history is preserved. Staff stay disabled
+            until you reactivate each account with a new PIN in Settings → Team → Users.
           </Alert>
 
           {legacy ? (
@@ -182,7 +181,7 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
               </label>
 
               <label className="block text-sm">
-                <span className="mb-1 block font-medium text-foreground">Recovery password</span>
+                <span className="mb-1 block font-medium text-foreground">Backup password</span>
                 <input
                   type="password"
                   value={passphrase}
@@ -192,9 +191,13 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
                   }}
                   className="input"
                   autoComplete="off"
+                  aria-describedby="backup-password-hint"
                   placeholder={`At least ${RECOVERY_PASSPHRASE_MIN_LENGTH} characters`}
                 />
               </label>
+              <p id="backup-password-hint" className="text-xs text-muted-foreground">
+                Use the password that encrypted this file. It may differ from your current shop recovery password.
+              </p>
 
               <div className="block text-sm">
                 <label className="mb-1 block font-medium text-foreground" htmlFor="owner-pin">

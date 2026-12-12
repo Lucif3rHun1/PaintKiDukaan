@@ -220,7 +220,7 @@ export function PdeSetupWizard({ onComplete, onCancel }: PdeSetupWizardProps) {
           <p className="text-xs text-muted-foreground">
             {step === "opt-in" && "Set up a Fake Shop with a fake PIN and an emergency PIN."}
             {step === "decoy-pin" && "This PIN opens the fake shop."}
-            {step === "duress-pin" && "This PIN permanently deletes your real shop data, then opens the fake shop."}
+            {step === "duress-pin" && "This PIN opens the same Fake Shop as the fake PIN."}
             {step === "fake-data" && "Configure what the fake shop looks like to an intruder."}
             {step === "confirm" && "Review your Fake Shop settings before finishing setup."}
           </p>
@@ -241,10 +241,9 @@ export function PdeSetupWizard({ onComplete, onCancel }: PdeSetupWizardProps) {
           <div className="rounded-xl border border-warning/30 bg-warning/10 p-4">
             <p className="text-sm font-medium text-warning">What is a Fake Shop?</p>
             <p className="mt-1 text-xs leading-5 text-warning/80">
-              A Fake Shop creates a separate protected shop with sample data. If someone forces you
-              to unlock the app, the <strong>fake PIN</strong> shows believable sample data. The{" "}
-              <strong>emergency PIN</strong> permanently deletes your real shop data and shows the fake shop.
-              An intruder cannot tell which PIN is real.
+              The Fake Shop is a separate shop with sample data. Both the <strong>fake PIN</strong> and the{" "}
+              <strong>emergency PIN</strong> open it instead of your real shop. Neither PIN deletes
+              real shop data, security keys, or backups.
             </p>
           </div>
           <label className="surface-sunken flex cursor-pointer items-center gap-3 rounded-lg border border-border p-4">
@@ -308,13 +307,9 @@ export function PdeSetupWizard({ onComplete, onCancel }: PdeSetupWizardProps) {
       {/* Step: duress PIN */}
       {step === "duress-pin" && (
         <div className="space-y-4">
-          <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-3">
-            <p className="text-sm font-medium text-destructive">Warning</p>
-            <p className="mt-1 text-xs leading-5 text-destructive/80">
-              The emergency PIN will <strong>permanently and irreversibly</strong> delete your real shop
-              data after unlock. Only set this if you understand the consequences.
-            </p>
-          </div>
+          <Alert variant="info" title="Emergency PIN does not erase data">
+            It opens the same Fake Shop as the fake PIN. Real shop data, security keys, and backups are not deleted.
+          </Alert>
           <div>
             <label className={labelClass} htmlFor="duressPin">Emergency PIN *</label>
             <div className="relative">
@@ -403,9 +398,8 @@ export function PdeSetupWizard({ onComplete, onCancel }: PdeSetupWizardProps) {
             <p className="text-sm font-medium text-primary">What happens next</p>
             <ul className="space-y-1 text-xs leading-5 text-primary/80">
               <li>• A separate protected fake shop will be created with sample data.</li>
-              <li>• Your <strong>fake PIN</strong> shows believable sample data — the intruder sees a real-looking shop.</li>
-              <li>• Your <strong>emergency PIN</strong> permanently deletes your real shop data after unlock, then shows the fake shop.</li>
-              <li>• An intruder cannot distinguish real, fake, or emergency PINs from each other.</li>
+              <li>• Your <strong>fake PIN</strong> and <strong>emergency PIN</strong> open the same Fake Shop.</li>
+              <li>• Real shop data, security keys, and backups are not deleted.</li>
             </ul>
           </div>
         </div>

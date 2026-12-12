@@ -47,12 +47,14 @@ describe("FirstLaunchRestore: normal pointer flow", () => {
     await user.type(screen.getByLabelText("Backup file path"), DUMMY_PATH);
     await user.click(screen.getByRole("button", { name: "Continue" }));
 
-    const passphrase = await screen.findByLabelText("Recovery password");
+    const passphrase = await screen.findByLabelText("Backup password");
+    expect(passphrase).toHaveAccessibleDescription(/password that encrypted this file/);
     await user.type(passphrase, DUMMY_PASSPHRASE);
     await user.click(screen.getByRole("button", { name: "Continue" }));
 
     expect(await screen.findByRole("button", { name: "Restore and continue" })).toBeVisible();
     expect(screen.getByText("This will replace the starting shop data.")).toBeVisible();
+    expect(screen.getByText(/Forgot PIN uses the shop recovery password saved when this backup was made/)).toBeVisible();
     expect(ipcMocks.restoreIntoFirstLaunch).not.toHaveBeenCalled();
   });
 });
@@ -71,11 +73,11 @@ describe("FirstLaunchRestore: premature submit at the passphrase step", () => {
 
     await user.type(screen.getByLabelText("Backup file path"), DUMMY_PATH);
     await user.click(screen.getByRole("button", { name: "Continue" }));
-    await user.type(await screen.findByLabelText("Recovery password"), DUMMY_PASSPHRASE);
+    await user.type(await screen.findByLabelText("Backup password"), DUMMY_PASSPHRASE);
 
     expect(screen.queryByRole("button", { name: "Restore and continue" })).not.toBeInTheDocument();
 
-    const form = screen.getByLabelText("Recovery password").closest("form");
+    const form = screen.getByLabelText("Backup password").closest("form");
     expect(form).not.toBeNull();
     fireEvent.submit(form as HTMLFormElement);
 
@@ -100,7 +102,7 @@ describe("FirstLaunchRestore: explicit Confirm step", () => {
 
     await user.type(screen.getByLabelText("Backup file path"), DUMMY_PATH);
     await user.click(screen.getByRole("button", { name: "Continue" }));
-    await user.type(await screen.findByLabelText("Recovery password"), DUMMY_PASSPHRASE);
+    await user.type(await screen.findByLabelText("Backup password"), DUMMY_PASSPHRASE);
     await user.click(screen.getByRole("button", { name: "Continue" }));
 
     // Fresh install: no installed owner exists, so the copy takes a NEW
@@ -120,7 +122,7 @@ describe("FirstLaunchRestore: explicit Confirm step", () => {
 
     await user.type(screen.getByLabelText("Backup file path"), DUMMY_PATH);
     await user.click(screen.getByRole("button", { name: "Continue" }));
-    await user.type(await screen.findByLabelText("Recovery password"), DUMMY_PASSPHRASE);
+    await user.type(await screen.findByLabelText("Backup password"), DUMMY_PASSPHRASE);
     await user.click(screen.getByRole("button", { name: "Continue" }));
 
     await user.type(await screen.findByLabelText("New owner PIN"), DUMMY_NEW_PIN);
@@ -140,13 +142,13 @@ describe("FirstLaunchRestore: validation blocks submit", () => {
 
     await user.type(screen.getByLabelText("Backup file path"), DUMMY_PATH);
     await user.click(screen.getByRole("button", { name: "Continue" }));
-    await user.type(await screen.findByLabelText("Recovery password"), "short");
+    await user.type(await screen.findByLabelText("Backup password"), "short");
 
-    const form = screen.getByLabelText("Recovery password").closest("form");
+    const form = screen.getByLabelText("Backup password").closest("form");
     expect(form).not.toBeNull();
     fireEvent.submit(form as HTMLFormElement);
 
-    expect(await screen.findByText("Recovery passphrase must be at least 12 characters")).toBeVisible();
+    expect(await screen.findByText("Backup password must be 12–256 characters.")).toBeVisible();
     expect(ipcMocks.restoreIntoFirstLaunch).not.toHaveBeenCalled();
     // The failed submit does not advance to the Confirm step either.
     expect(screen.queryByRole("button", { name: "Restore and continue" })).not.toBeInTheDocument();

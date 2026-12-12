@@ -78,8 +78,22 @@ fn fingerprints(entries: &[keywrap::UsbEnrollment]) -> BTreeSet<Fingerprint> {
 
 fn usb_error(error: GateError) -> AppError {
     match error {
-        GateError::Stale | GateError::InvalidSelection => AppError::UsbSnapshotStale,
-        GateError::Unavailable => AppError::UsbUnavailable,
+        GateError::Stale => {
+            log::warn!(
+                "[USB] stage=approval_snapshot stale: the device list changed during sign-in"
+            );
+            AppError::UsbSnapshotStale
+        }
+        GateError::InvalidSelection => {
+            log::warn!(
+                "[USB] stage=approval_selection invalid: the approved list no longer matches the pending devices"
+            );
+            AppError::UsbSnapshotStale
+        }
+        GateError::Unavailable => {
+            log::warn!("[USB] stage=gate_unavailable: the USB trust store could not be read");
+            AppError::UsbUnavailable
+        }
     }
 }
 
@@ -109,7 +123,8 @@ fn usb_store(
         let entries = keywrap::read_usb_trust(&conn)?;
         Ok((conn, entries))
     });
-    read.map_err(|_| {
+    read.map_err(|error| {
+        log::warn!("[USB] stage=keystore_read: the USB trust store could not be read: {error}");
         if let Some(gate) = gate {
             gate.set_durable_trust(Err(UsbGateFault::Keystore));
         }
@@ -139,6 +154,9 @@ pub(crate) fn refresh_usb_trust(state: &AppState, db_path: Option<&Path>) -> Res
 
 type UsbApprovedSession = (crate::db::Db, User, Option<String>);
 
+/// Bounded wait for an in-flight native scan, below the monitor's 5 s deadline.
+const USB_SCAN_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
 pub(crate) fn authorize_usb_unlock(
     state: &AppState,
     db_path: &Path,
@@ -164,26 +182,33 @@ pub(crate) fn authorize_usb_unlock(
         return Err(AppError::UsbSnapshotStale);
     }
     let generation = state.session_generation();
-    let epoch = gate.native_epoch();
     let ids: Vec<_> = approval
         .devices
         .iter()
         .map(|d| d.attachment_id.clone())
         .collect();
+    gate.wait_for_scan(USB_SCAN_WAIT);
     let stage = gate
         .stage_approval(&approval.revision, &ids)
         .map_err(usb_error)?;
-    if !super::keystore::keystore_path(db_path).is_file() {
+    // The trust store must exist under one of its two names. An install that
+    // only carries the migrated `<db>.<ks_ext>` file is readable and must not
+    // become a permanent blocker.
+    if super::keystore::usb_store_path(db_path).is_err() {
         gate.set_durable_trust(Err(UsbGateFault::Keystore));
+        log::warn!("[USB] stage=keystore_missing: no USB trust store next to the shop database");
         return Err(AppError::UsbUnavailable);
     }
     let (conn, mut entries) = usb_store(Some(gate), db_path)?;
     gate.set_durable_trust(Ok(fingerprints(&entries)));
+    // The approval is bound to the pending-set revision, not the native epoch:
+    // an event that leaves the pending set unchanged keeps the stage valid.
     let check_stage = || {
-        if state.session_generation() != generation
-            || gate.native_epoch() != epoch
-            || !gate.validate_stage(&stage)
-        {
+        gate.wait_for_scan(USB_SCAN_WAIT);
+        if state.session_generation() != generation || !gate.validate_stage(&stage) {
+            log::warn!(
+                "[USB] stage=approval_recheck: the USB state moved while the PIN was verified"
+            );
             return Err(AppError::UsbSnapshotStale);
         }
         Ok(())
@@ -256,14 +281,17 @@ pub(crate) fn authorize_usb_unlock(
     } else {
         verify_usb_store_current(db_path, &conn).map_err(usb_store_error)?;
     }
-    if state.session_generation() != generation || gate.native_epoch() != epoch {
+    if state.session_generation() != generation {
         return Err(AppError::UsbSnapshotStale);
     }
+    gate.wait_for_scan(USB_SCAN_WAIT);
     let ticket = gate.approve(stage, durable).map_err(usb_error)?;
-    if gate.native_epoch() != epoch {
-        return Err(AppError::UsbSnapshotStale);
+    // Any event after the commit closes admission until its scan; fail closed.
+    match state.check_usb_admission(Some(ticket)) {
+        Err(AppError::UsbUnavailable) => return Err(AppError::UsbUnavailable),
+        Err(_) => return Err(AppError::UsbSnapshotStale),
+        Ok(()) => {}
     }
-    state.check_usb_admission(Some(ticket))?;
     Ok((Some(ticket), Some((db, user, None))))
 }
 
@@ -471,7 +499,7 @@ use crate::db::keywrap;
 #[cfg(test)]
 mod usb_tests {
     use super::*;
-    use crate::security::usb_gate::{Inventory, Observation, SeenDevice, UsbGate};
+    use crate::security::usb_gate::{Inventory, Observation, UsbGate};
     use std::sync::Arc;
 
     #[cfg(not(windows))]
@@ -509,6 +537,83 @@ mod usb_tests {
             .unwrap()
             .is_empty());
         assert_locked_then_approve(state, &gate, pin);
+    }
+
+    /// An event still being scanned when the owner submits is waited for: a
+    /// keyboard keeps the approval, a reviewed device makes it stale.
+    #[cfg(not(windows))]
+    #[test]
+    fn in_flight_usb_event_is_classified_before_approval_commits() {
+        use crate::commands::recovery::usb_test_support::{app_with_usb_gate, attach_unknown_usb};
+        use crate::security::usb_classify::{UsbDeviceClass, UsbDeviceDescriptor};
+
+        for benign in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("shop.db");
+            let (app, gate) = app_with_usb_gate();
+            let state = app.state::<AppState>();
+            attach_unknown_usb(&state, &gate);
+            crate::commands::recovery::first_launch_setup_at_path(
+                &state,
+                &path,
+                "123456".into(),
+                "test recovery phrase".into(),
+                "Test Shop".into(),
+                "".into(),
+                "".into(),
+                None,
+            )
+            .unwrap();
+            let status = gate.snapshot();
+            let approval = UsbApproval {
+                revision: status.revision.clone(),
+                devices: vec![UsbApprovalDevice {
+                    attachment_id: status.pending[0].attachment_id.clone(),
+                    remember: false,
+                }],
+            };
+            let mut second =
+                crate::security::usb_gate::reviewed_device(None, BTreeSet::from([[5; 32]]));
+            if benign {
+                second.descriptor = UsbDeviceDescriptor {
+                    name: "USB Keyboard".into(),
+                    class: UsbDeviceClass::Keyboard,
+                    auto_allowed: true,
+                };
+            }
+            let inventory = Inventory::from([
+                (
+                    [1; 32],
+                    crate::security::usb_gate::reviewed_device(None, BTreeSet::from([[1; 32]])),
+                ),
+                ([5; 32], second),
+            ]);
+            let epoch = gate.interrupt().unwrap();
+            let monitor = gate.clone();
+            let worker = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                monitor
+                    .reconcile(epoch, inventory, &[Observation::Arrival([5; 32])], false)
+                    .unwrap()
+                    .unwrap();
+                monitor.finish_incident_notification(epoch);
+            });
+            let result = super::super::commands::unlock(
+                state.clone(),
+                "123456".into(),
+                None,
+                Some(approval),
+            );
+            worker.join().unwrap();
+            if benign {
+                assert!(!result.unwrap().locked);
+                assert_eq!(gate.snapshot().state, UsbGateState::Ready);
+            } else {
+                assert!(matches!(result, Err(AppError::UsbSnapshotStale)));
+                assert!(state.session.lock().unwrap().is_none());
+                assert_eq!(gate.snapshot().state, UsbGateState::ApprovalRequired);
+            }
+        }
     }
 
     #[test]
@@ -569,17 +674,17 @@ mod usb_tests {
         let inventory = Inventory::from([
             (
                 [1; 32],
-                SeenDevice {
-                    durable: Some([3; 32]),
-                    links: BTreeSet::from([[1; 32]]),
-                },
+                crate::security::usb_gate::reviewed_device(
+                    Some([3; 32]),
+                    BTreeSet::from([[1; 32]]),
+                ),
             ),
             (
                 [2; 32],
-                SeenDevice {
-                    durable: Some([4; 32]),
-                    links: BTreeSet::from([[2; 32]]),
-                },
+                crate::security::usb_gate::reviewed_device(
+                    Some([4; 32]),
+                    BTreeSet::from([[2; 32]]),
+                ),
             ),
         ]);
         let epoch = gate.interrupt().unwrap();

@@ -106,6 +106,54 @@ pub fn app_data_dir() -> std::path::PathBuf {
         .join(crate::obs!("in.paintkiduakan.master"))
 }
 
+/// The roaming counterpart of [`app_data_dir`] (`%APPDATA%` on Windows).
+///
+/// Windows builds that resolved the shop store through Tauri's
+/// `app_data_dir()` wrote it here. The store resolver keeps such an install
+/// working instead of orphaning its files.
+pub fn roaming_data_dir() -> std::path::PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(crate::obs!("in.paintkiduakan.master"))
+}
+
+/// The directory that actually holds the shop store.
+///
+/// The canonical directory is [`app_data_dir`]. A Windows build that wrote
+/// the store into the roaming directory is still honoured: the first
+/// candidate that already holds a database wins, the opaque name first and
+/// the legacy plaintext name second. A candidate with no live database but
+/// with a pending restore journal or a keystore (a restore that crashed
+/// mid-swap) still counts as the store, so bootstrap reconciles it instead
+/// of reading as a fresh install. With no store anywhere the canonical
+/// directory is used, so a fresh install lands in one place.
+pub fn store_dir() -> std::path::PathBuf {
+    pick_store_dir(&[app_data_dir(), roaming_data_dir()])
+}
+
+fn pick_store_dir(candidates: &[std::path::PathBuf]) -> std::path::PathBuf {
+    use crate::commands::auth::{keystore_path, migrated_keystore_path};
+    let has_db = |d: &std::path::Path| d.join(db_name()).is_file();
+    let has_legacy_db = |d: &std::path::Path| d.join(crate::obs!("paintkiduakan.db")).is_file();
+    let has_restore_state = |d: &std::path::Path| {
+        let db = d.join(db_name());
+        let legacy = d.join(crate::obs!("paintkiduakan.db"));
+        // symlink_metadata: a torn journal must still be seen, as bootstrap does.
+        std::fs::symlink_metadata(crate::backup_v2::journal::journal_path_for(&db)).is_ok()
+            || keystore_path(&db).is_file()
+            || migrated_keystore_path(&db).is_file()
+            || keystore_path(&legacy).is_file()
+    };
+    let checks: [&dyn Fn(&std::path::Path) -> bool; 3] =
+        [&has_db, &has_legacy_db, &has_restore_state];
+    for check in checks {
+        if let Some(found) = candidates.iter().find(|c| check(c)) {
+            return found.clone();
+        }
+    }
+    candidates[0].clone()
+}
+
 /// Main encrypted database filename. Example: `a7f3c291d2e4.db`
 pub fn db_name() -> &'static str {
     DB_NAME.get_or_init(|| format!("{}.db", derive("main")))
@@ -216,5 +264,50 @@ pub fn migrate_legacy_names(app_data_dir: &std::path::Path, log_dir: &std::path:
     let oldest_store = app_data_dir.join(crate::obs!(".duress_backup"));
     if oldest_store.exists() && !new_store.exists() {
         let _ = std::fs::rename(&oldest_store, &new_store);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_dir_follows_roaming_restore_journal_or_keystore() {
+        let make = || {
+            let t = tempfile::tempdir().unwrap();
+            let local = t.path().join("local");
+            let roaming = t.path().join("roaming");
+            std::fs::create_dir_all(&local).unwrap();
+            std::fs::create_dir_all(&roaming).unwrap();
+            (t, local, roaming)
+        };
+
+        // Nothing anywhere: canonical Local.
+        let (_t, local, roaming) = make();
+        assert_eq!(pick_store_dir(&[local.clone(), roaming.clone()]), local);
+
+        // Roaming holds only a restore journal (crashed restore, no live DB).
+        let (_t, local, roaming) = make();
+        let jp = crate::backup_v2::journal::journal_path_for(&roaming.join(db_name()));
+        std::fs::write(jp, b"{torn").unwrap();
+        assert_eq!(pick_store_dir(&[local.clone(), roaming.clone()]), roaming);
+
+        // Roaming holds only the keystore.
+        let (_t, local, roaming) = make();
+        let ks = crate::commands::auth::keystore_path(&roaming.join(db_name()));
+        std::fs::write(ks, b"ks").unwrap();
+        assert_eq!(pick_store_dir(&[local.clone(), roaming.clone()]), roaming);
+
+        // Both qualify: Local still preferred.
+        std::fs::write(
+            crate::commands::auth::keystore_path(&local.join(db_name())),
+            b"ks",
+        )
+        .unwrap();
+        assert_eq!(pick_store_dir(&[local.clone(), roaming.clone()]), local);
+
+        // A live DB in Roaming outranks restore state in Local.
+        std::fs::write(roaming.join(db_name()), b"db").unwrap();
+        assert_eq!(pick_store_dir(&[local.clone(), roaming.clone()]), roaming);
     }
 }

@@ -67,7 +67,11 @@ describe("Ctrl+N in the shell", () => {
         user={{ name: "U", role }}
         onNavigate={onNavigate}
         onLock={vi.fn()}
-        updater={{ pending: { kind: "upToDate" }, currentVersion: "0", check: vi.fn(), apply: vi.fn() }}
+        updater={{
+          pending: { kind: "upToDate" }, currentVersion: "0", check: vi.fn(),
+          armed: false, dismissed: false, operation: null, failure: null,
+          updateNow: vi.fn(), arm: vi.fn(), later: vi.fn(), cancel: vi.fn(), retry: vi.fn(), quitWithoutUpdating: vi.fn(),
+        }}
       >
         <input aria-label="field" />
       </AppShell>,

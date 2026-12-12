@@ -45,6 +45,7 @@ tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-process = "2.4"
 tauri-plugin-updater = "2"
+reqwest = { version = "0.13.4", default-features = false }
 # tauri-plugin-global-shortcut — removed (unused, CWE-1104)
 # tauri-plugin-oauth — removed (unused, CWE-1104)
 # tauri-plugin-keyring-store — removed (unused, CWE-1104)
@@ -131,8 +132,12 @@ dunce = "1"
 # Security: Windows APIs (registry, firewall COM, system, power)
 [target.'cfg(target_os = "windows")'.dependencies]
 raw-window-handle = "0.6"
+# USB gate: per-interface class/subclass/protocol from the hub-cached
+# configuration descriptor (enumeration only; no async runtime features).
+nusb = { version = "=0.2.9", default-features = false }
 windows = { version = "0.58", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
     "Win32_Devices_Usb",
     "Win32_System_Registry",
     "Win32_Foundation",

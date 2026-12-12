@@ -141,7 +141,7 @@ describe("Lane U: backup API contracts", () => {
     render(createElement(RestoreDialog, { open: true, onClose, onDone }));
 
     await user.type(screen.getByPlaceholderText("/abs/path/to/backup.pkb2"), "/b/shop.pkb2");
-    await user.type(screen.getByLabelText("Recovery password"), "long-enough-secret-1");
+    await user.type(screen.getByLabelText("Backup password"), "long-enough-secret-1");
     await user.type(screen.getByLabelText("Current owner PIN"), "000000");
     await user.click(screen.getByRole("button", { name: "Test recover" }));
     await screen.findByText("Backup verified");

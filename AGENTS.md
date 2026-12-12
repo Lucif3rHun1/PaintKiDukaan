@@ -197,12 +197,12 @@ When adding item-related features, check `src/domain/types.ts` for the canonical
 The app startup sequence:
 
 1. **Rust `run()` starts** → `src-tauri/src/lib.rs`
-2. **Dev builds** (`cfg!(debug_assertions)`): skip update check, show main window immediately
-3. **Release builds**: main window opens; the bundled Tauri updater plugin checks for updates asynchronously against the configured `tauri.conf.json` updater endpoint
+2. The main window opens for authentication without waiting for the updater.
+3. After authorized unlock, the app checks asynchronously and offers **Update now**, **Update on exit**, or **Later** when an update is available. Builds without an updater public key report **Updates unavailable**.
 
 Notes:
-- Update flow uses the bundled Tauri updater plugin (minisign-signed bundles), not a custom SHA-256+Ed25519 implementation
-- `cmd_quit_app` (invoke handler in `commands/updater.rs`) calls `graceful_shutdown` — the single choke-point for every quit path
+- Only an acknowledged user quit can use the same-session update arm. Maintenance and unacknowledged fallback exits never install it.
+- **Updater or quit changes:** Read [the update and quit contract](docs/SELF_UPDATE.md#update-flow-in-app) before changing the offer, transfer, or shutdown path.
 - See `## Roadmap` for the planned custom SHA-256+Ed25519 self-update work
 
 ## Dev Server
@@ -213,7 +213,7 @@ Notes:
 
 ## Build
 
-- GitHub Actions release workflow (`.github/workflows/release.yml`); no Makefile or Docker
+- `.github/workflows/ci.yml` publishes tagged releases. The manual `.github/workflows/release.yml` only uploads a Windows build artifact. No Makefile or Docker.
 - Pure Tauri desktop bundling via `pnpm tauri:build`
 - The WebView CSP is configured in [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) (`app.security.csp`).
 
@@ -239,7 +239,7 @@ Notes:
 never exist in the working tree — `minisign.key` is gitignored.
 `updater.key` / `updater.pubkey` are legacy; do not reintroduce.
 
-**Bundled Tauri updater:** the Rust side imports the official Tauri updater plugin (declared in `Cargo.toml`) for the release-build update flow. The commands in `src-tauri/src/commands/updater.rs` are thin wrappers around it.
+**Bundled Tauri updater:** `src-tauri/src/commands/updater.rs` coordinates offers, bounded transfers, and quit authorization. The pinned Tauri plugin verifies and installs the signed bundles.
 
 ## Common Tasks
 
@@ -287,8 +287,8 @@ Version must be synced across three files before any commit:
 2. Commit: `git commit -am "release: vX.Y.Z"`
 3. Tag: `git tag vX.Y.Z`
 4. Push tag: `git push origin vX.Y.Z`
-5. GitHub Actions builds platform artifacts and uploads them to a GitHub Release (NSIS installer + signed zip)
-6. CI generates `latest.json` with per-platform download URLs and the minisign signature of each update artifact
+5. Tag CI builds and signs the platform bundles (NSIS installers and macOS app archives).
+6. CI checks the bundle/signature pairs and writes `latest.json`, then publishes the bundles, signatures, and manifest to the tagged GitHub Release.
 
 ### Updater
 

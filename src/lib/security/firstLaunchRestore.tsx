@@ -31,7 +31,7 @@ interface FirstLaunchRestoreProps {
 
 const STEPS = [
   { key: "file", label: "File", icon: HardDrive, description: "Select your backup file to restore from" },
-  { key: "passphrase", label: "Passphrase", icon: ShieldCheck, description: "Enter your recovery password to unlock the backup" },
+  { key: "passphrase", label: "Password", icon: ShieldCheck, description: "Enter the password that encrypted this backup file" },
   { key: "confirm", label: "Confirm", icon: FileWarning, description: "Replace the starting shop data with the restored backup" },
 ] as const;
 
@@ -285,14 +285,15 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
           {step === 1 ? (
             <div>
               <label className={labelClass} htmlFor="restorePassphrase">
-                Recovery password *
+                Backup password *
               </label>
               <div className="relative">
                 <input
                   id="restorePassphrase"
                   className={`${inputClass} pr-11`}
-                  aria-label="Recovery password"
+                  aria-label="Backup password"
                   aria-invalid={Boolean(errors.passphrase)}
+                  aria-describedby="archive-password-hint"
                   autoComplete="off"
                   placeholder="At least 12 characters"
                   type={showPassphrase ? "text" : "password"}
@@ -302,12 +303,15 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
                   className="absolute inset-y-0 right-0 flex w-11 items-center justify-center rounded-md text-muted-foreground transition-colors duration-fast hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 motion-reduce:transition-none"
                   type="button"
                   onClick={() => setShowPassphrase((v) => !v)}
-                  aria-label={showPassphrase ? "Hide recovery password" : "Show recovery password"}
+                  aria-label={showPassphrase ? "Hide backup password" : "Show backup password"}
                 >
                   {showPassphrase ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                 </button>
               </div>
-              {fieldError(errors.passphrase?.message, { icon: FileWarning })}
+              <p id="archive-password-hint" className="mt-1 text-xs text-muted-foreground">
+                Use the password that encrypted this file. It may differ from your current shop recovery password.
+              </p>
+              {fieldError(errors.passphrase?.message && "Backup password must be 12–256 characters.", { icon: FileWarning })}
             </div>
           ) : null}
 
@@ -316,9 +320,9 @@ export function FirstLaunchRestore({ onCancel }: FirstLaunchRestoreProps) {
               <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-3">
                 <p className="text-sm font-medium text-destructive">This will replace the starting shop data.</p>
                 <p className="mt-1 text-xs leading-5 text-destructive/80">
-                  This copy keeps the backup&apos;s recovery password. Set a new owner PIN to lock this device —
-                  the old owner PIN does not carry over, and non-owner accounts stay disabled until the owner
-                  resets passwords.
+                  Set a new owner PIN. The old PIN does not carry over. Forgot PIN uses the shop recovery
+                  password saved when this backup was made. Staff history is preserved. Staff stay disabled until you
+                  reactivate each account with a new PIN in Settings → Team → Users.
                 </p>
               </div>
               <div className="rounded-xl border border-border bg-background/60 p-3 text-sm">

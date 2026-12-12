@@ -29,7 +29,8 @@ function shell(hash: string) {
         pending: { kind: "upToDate" },
         currentVersion: "0.3.2",
         check: vi.fn(),
-        apply: vi.fn(),
+        armed: false, dismissed: false, operation: null, failure: null,
+        updateNow: vi.fn(), arm: vi.fn(), later: vi.fn(), cancel: vi.fn(), retry: vi.fn(), quitWithoutUpdating: vi.fn(),
       }}
     >
       <div>Settings content</div>

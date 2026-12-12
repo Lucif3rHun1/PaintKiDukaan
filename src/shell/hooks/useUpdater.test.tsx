@@ -1,89 +1,132 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
-import { getVersion } from "@tauri-apps/api/app";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import type { UpdatePromptKind } from "@/domain/types";
+import { setUsbAccessSuspended, useSecurity } from "@/lib/security/state";
 import * as updaterIpc from "@/shell/lib/ipc";
 import { useUpdater } from "./useUpdater";
 
-vi.mock("@tauri-apps/api/app", () => ({
-  getVersion: vi.fn().mockResolvedValue("0.3.2"),
-}));
+vi.mock("@tauri-apps/api/app", () => ({ getVersion: vi.fn(async () => "0.5.3") }));
 vi.mock("@/shell/lib/ipc", () => ({
-  cmdUpdateApply: vi.fn(),
-  cmdUpdateCheck: vi.fn(),
-}));
-vi.mock("@/lib/feedback/toast", () => ({
-  toast: { error: vi.fn(), success: vi.fn() },
+  cmdUpdateApply: vi.fn(), cmdUpdateCheck: vi.fn(), cmdUpdateCancel: vi.fn(),
 }));
 
-describe("useUpdater", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    vi.mocked(getVersion).mockResolvedValue("0.3.2");
-    vi.mocked(updaterIpc.cmdUpdateCheck).mockResolvedValue({ kind: "upToDate" });
-    vi.mocked(updaterIpc.cmdUpdateApply).mockResolvedValue(undefined);
-  });
+const check = vi.mocked(updaterIpc.cmdUpdateCheck);
+const apply = vi.mocked(updaterIpc.cmdUpdateApply);
+const cancel = vi.mocked(updaterIpc.cmdUpdateCancel);
+const offer = { kind: "updateAvailable", offerId: "offer", version: "0.5.4", notes: null } as const;
+const attempt = { offerId: offer.offerId, mode: "restartNow", quitGeneration: null } as const;
 
-  it("checks once when the unlocked flow becomes enabled", async () => {
-    // Given: the updater hook mounts while the app is locked.
-    const { result, rerender } = renderHook(({ enabled }) => useUpdater(enabled), {
-      initialProps: { enabled: false },
-    });
-    expect(updaterIpc.cmdUpdateCheck).not.toHaveBeenCalled();
+function deferred<T>() {
+  let finish!: (value: T) => void;
+  const pending = new Promise<T>((resolve) => { finish = resolve; });
+  return { pending, finish };
+}
 
-    // When: the app unlocks and then re-renders again.
-    rerender({ enabled: true });
-    rerender({ enabled: true });
+function unlock(id = 1, generation = "101") {
+  useSecurity.getState().acceptSession({ user: { id, name: "Cashier", role: "cashier" }, locked: false, pinRole: "real", generation });
+}
 
-    // Then: one update check runs and the installed version is exposed.
-    await waitFor(() => expect(updaterIpc.cmdUpdateCheck).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(result.current.currentVersion).toBe("0.3.2"));
-  });
+beforeEach(() => {
+  vi.resetAllMocks();
+  useSecurity.getState().reset();
+  setUsbAccessSuspended(false);
+  unlock();
+  check.mockResolvedValue(offer);
+  apply.mockResolvedValue({ kind: "cancelled" });
+  cancel.mockResolvedValue(undefined);
+});
 
-  it("applies the pending update without a separate quit call", async () => {
-    // Given: an available update is loaded into the hook.
-    vi.mocked(updaterIpc.cmdUpdateCheck).mockResolvedValue({
-      kind: "updateAvailable",
-      version: "0.3.3",
-      notes: null,
-    });
-    const { result } = renderHook(() => useUpdater(true));
-    await waitFor(() => expect(result.current.pending.kind).toBe("updateAvailable"));
+afterEach(() => {
+  cleanup();
+  setUsbAccessSuspended(false);
+  useSecurity.getState().reset();
+});
 
-    // When: the required restart action is used.
-    await act(() => result.current.apply());
+it("starts one authorized check and never claims current before its result", async () => {
+  const response = deferred<UpdatePromptKind>();
+  check.mockReturnValue(response.pending);
+  const { result, rerender } = renderHook(({ enabled }) => useUpdater(enabled), { initialProps: { enabled: false } });
+  expect(check).not.toHaveBeenCalled();
+  expect(result.current.pending).toEqual({ kind: "checking" });
+  rerender({ enabled: true });
+  rerender({ enabled: true });
+  act(() => { void result.current.check(); });
+  expect(check).toHaveBeenCalledOnce();
+  expect(result.current.pending).toEqual({ kind: "checking" });
+  await act(async () => response.finish({ kind: "upToDate" }));
+  expect(result.current.pending.kind).toBe("upToDate");
+  expect(result.current.currentVersion).toBe("0.5.3");
+});
 
-    // Then: Rust owns exit/relaunch; the hook only asks it to apply.
-    expect(updaterIpc.cmdUpdateApply).toHaveBeenCalledTimes(1);
-  });
+it.each(["failure", "no offer"] as const)("a completed recheck invalidates old consent on %s", async (outcome) => {
+  const { result } = renderHook(() => useUpdater(true));
+  await waitFor(() => expect(result.current.pending).toEqual(offer));
+  act(() => result.current.arm());
+  expect(result.current.getArmedOffer()).toEqual(offer);
+  expect(apply).not.toHaveBeenCalled();
+  if (outcome === "failure") check.mockRejectedValueOnce(new Error("Network unavailable"));
+  else check.mockResolvedValueOnce({ kind: "upToDate" });
+  await act(() => result.current.check());
+  expect(result.current.pending.kind).toBe(outcome === "failure" ? "checkFailed" : "upToDate");
+  expect(result.current.getArmedOffer()).toBeNull();
+  expect(await result.current.start(attempt)).toBe("stale");
+  expect(apply).not.toHaveBeenCalled();
+});
 
-  it("does not overwrite updateAvailable with checkFailed when a manual recheck fails", async () => {
-    // Given: the automatic check has established that an update is required.
-    const checkSpy = vi.mocked(updaterIpc.cmdUpdateCheck)
-      .mockResolvedValueOnce({ kind: "updateAvailable", version: "0.3.3", notes: null })
-      .mockRejectedValueOnce(new Error("network unavailable"));
-    const { result } = renderHook(() => useUpdater(true));
-    await waitFor(() => expect(result.current.pending.kind).toBe("updateAvailable"));
+it("ignores stale progress and forbids cancellation after install commits", async () => {
+  const response = deferred<{ kind: "cancelled" }>();
+  apply.mockReturnValue(response.pending);
+  const { result } = renderHook(() => useUpdater(true));
+  await waitFor(() => expect(result.current.pending).toEqual(offer));
+  act(() => { void result.current.start(attempt); });
+  await waitFor(() => expect(apply).toHaveBeenCalledOnce());
+  const [sent, id, onProgress] = apply.mock.calls[0];
+  expect(sent).toEqual(attempt);
+  expect(typeof id).toBe("string");
+  act(() => onProgress({ operationId: "older-operation", phase: "installing" }));
+  expect(result.current.operation?.progress.phase).toBe("downloading");
+  act(() => onProgress({ operationId: id, phase: "installing" }));
+  act(() => onProgress({ operationId: id, phase: "verifying" }));
+  expect(result.current.operation?.progress.phase).toBe("installing");
+  await act(() => result.current.cancel());
+  expect(cancel).not.toHaveBeenCalled();
+  await act(async () => response.finish({ kind: "cancelled" }));
+});
 
-    // When: a manual recheck fails.
-    await act(() => result.current.check());
+it("cancels a transfer on session change, drains before rechecking, and drops stale results", async () => {
+  const response = deferred<{ kind: "cancelled" }>();
+  apply.mockReturnValue(response.pending);
+  const { result } = renderHook(() => useUpdater(true));
+  await waitFor(() => expect(result.current.pending).toEqual(offer));
+  act(() => { void result.current.start(attempt); });
+  await waitFor(() => expect(apply).toHaveBeenCalledOnce());
+  const [, id, onProgress] = apply.mock.calls[0];
+  act(() => unlock(2, "102"));
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(id);
+  expect(result.current.operation).toBeNull();
+  expect(result.current.draining).toBe(true);
+  expect(check).toHaveBeenCalledOnce();
+  act(() => onProgress({ operationId: id, phase: "installing" }));
+  expect(result.current.operation).toBeNull();
+  check.mockResolvedValueOnce({ kind: "unavailable" });
+  await act(async () => response.finish({ kind: "cancelled" }));
+  expect(result.current.draining).toBe(false);
+  expect(result.current.pending).toEqual({ kind: "unavailable" });
+  expect(result.current.failure).toBeNull();
+});
 
-    // Then: the known required update remains blocking.
-    expect(result.current.pending).toEqual({ kind: "updateAvailable", version: "0.3.3", notes: null });
-  });
-
-  it("clears checkFailed when a later check succeeds", async () => {
-    // Given: the automatic check failed.
-    const checkSpy = vi.mocked(updaterIpc.cmdUpdateCheck)
-      .mockRejectedValueOnce(new Error("network unavailable"))
-      .mockResolvedValueOnce({ kind: "upToDate" });
-    const { result } = renderHook(() => useUpdater(true));
-    await waitFor(() => expect(result.current.pending.kind).toBe("checkFailed"));
-
-    // When: a later check reports no available update.
-    await act(() => result.current.check());
-
-    // Then: the stale failure is replaced.
-    expect(result.current.pending).toEqual({ kind: "upToDate" });
-  });
+it("serializes checks across an interrupted USB lease and ignores the old offer", async () => {
+  const response = deferred<UpdatePromptKind>();
+  check.mockReturnValueOnce(response.pending).mockResolvedValueOnce({ kind: "upToDate" });
+  const { result, rerender } = renderHook(({ enabled }) => useUpdater(enabled), { initialProps: { enabled: true } });
+  setUsbAccessSuspended(true);
+  rerender({ enabled: false });
+  setUsbAccessSuspended(false);
+  rerender({ enabled: true });
+  expect(check).toHaveBeenCalledOnce();
+  await act(async () => response.finish(offer));
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(result.current.pending).toEqual({ kind: "upToDate" });
+  expect(result.current.getArmedOffer()).toBeNull();
 });

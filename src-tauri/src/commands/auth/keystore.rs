@@ -697,6 +697,20 @@ pub(crate) fn open_keystore_for_db_write(db_path: &Path) -> Result<KeystoreConn,
     open_keystore(&canonical)
 }
 
+/// The keystore file the USB trust store lives in, if there is one.
+///
+/// The canonical `<db>.keystore` is preferred; an install that only carries
+/// the migrated `<db>.<ks_ext>` name resolves to that file instead. A
+/// missing store is an error — a missing sidecar is not a valid empty USB
+/// policy.
+pub(crate) fn usb_store_path(db_path: &Path) -> Result<PathBuf, AppError> {
+    match resolve_keystore_path(db_path)? {
+        KeystoreResolution::Canonical(path) if path.is_file() => Ok(path),
+        KeystoreResolution::Canonical(_) => Err(AppError::NoKeywrap),
+        KeystoreResolution::FallbackReadOnly(path) => Ok(path),
+    }
+}
+
 /// Open the authority for an existing installation. A missing sidecar is
 /// not a valid empty USB policy.
 pub(crate) fn open_usb_store(db_path: &Path) -> Result<KeystoreConn, AppError> {
@@ -713,12 +727,19 @@ pub(crate) fn open_usb_store(db_path: &Path) -> Result<KeystoreConn, AppError> {
     Ok(conn)
 }
 
+/// Prove the USB trust store the caller read is still the live one.
+///
+/// The live store is whichever file the resolver names: the canonical
+/// `<db>.keystore`, or — for an install that only carries the migrated name —
+/// the migrated `<db>.<ks_ext>` file. A migrated-only install must not be
+/// turned into a permanent blocker: an approval without "remember" changes
+/// nothing on disk, so it only has to prove it read the current bytes.
 pub(crate) fn verify_usb_store_current(
     db_path: &Path,
     conn: &KeystoreConn,
 ) -> Result<(), AppError> {
-    let KeystoreResolution::Canonical(path) = resolve_keystore_path(db_path)? else {
-        return Err(AppError::UsbUnavailable);
+    let path = match resolve_keystore_path(db_path)? {
+        KeystoreResolution::Canonical(path) | KeystoreResolution::FallbackReadOnly(path) => path,
     };
     let current = sha2::Sha256::digest(read_bounded(&path, SEALED_MAX)?);
     if conn.original_path == path && conn.expected_hash.as_deref() == Some(&current[..]) {
@@ -1017,6 +1038,36 @@ mod tests {
         let after = snap();
         let fresh: Vec<_> = after.difference(&before).collect();
         assert!(fresh.is_empty(), "new plaintext temp created: {fresh:?}");
+    }
+
+    /// A migrated-only install must not become a permanent blocker: an
+    /// approval without "remember" changes nothing on disk, so it only has
+    /// to prove it read the current bytes of the live store.
+    #[test]
+    fn fallback_only_store_passes_the_no_remember_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("shop.db");
+        let sealed = seed_fallback(&db);
+        assert!(!keystore_path(&db).exists());
+
+        let conn = open_usb_store(&db).expect("migrated-only store opens");
+        verify_usb_store_current(&db, &conn)
+            .expect("the migrated name is the live store until it is re-sealed");
+        drop(conn);
+
+        // The read must not create the canonical file or touch the original.
+        assert!(!keystore_path(&db).exists());
+        assert_eq!(std::fs::read(migrated_keystore_path(&db)).unwrap(), sealed);
+    }
+
+    /// No store at all is still an error: a missing sidecar is not a valid
+    /// empty USB policy.
+    #[test]
+    fn missing_store_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("shop.db");
+        assert!(usb_store_path(&db).is_err());
+        assert!(open_usb_store(&db).is_err());
     }
 
     /// Canonical present, migrated absent: the runtime path wins.

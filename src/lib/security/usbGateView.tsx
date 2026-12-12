@@ -1,5 +1,5 @@
 import { Alert, Button } from "../../components/ui";
-import type { UsbGate, UsbGateStatus } from "./usb";
+import { usbDeviceClassLabel, type UsbGate, type UsbGateStatus } from "./usb";
 
 export function UsbGateBlocker({ gate, onRecover }: { gate: UsbGate; onRecover?: () => void }) {
   const state = gate.status?.state;
@@ -53,6 +53,7 @@ export function UsbApprovalReview({ status, remembered, onRemember, disabled }: 
           {status.pending.map((device, index) => (
             <li key={device.attachment_id} className="space-y-1.5 px-3 py-2">
               <p className="break-words text-sm font-medium">{index + 1}. {device.label}</p>
+              <p className="text-xs text-muted-foreground">{usbDeviceClassLabel(device.device_class)}</p>
               {device.remember_scope ? (
                 <label className="flex items-start gap-2 text-sm">
                   <input type="checkbox" className="mt-0.5 size-4 shrink-0 focus-visible:ring-2 focus-visible:ring-ring"

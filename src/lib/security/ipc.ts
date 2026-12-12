@@ -117,6 +117,10 @@ export async function deleteUser(userId: number): Promise<void> {
   return invoke<void>("delete_user", { user_id: userId });
 }
 
+export function resetStaffPin(userId: number, newPin: string, ownerPin: string): Promise<ListedUser & { is_active: boolean }> {
+  return invoke("cmd_reset_staff_pin", { user_id: userId, new_pin: newPin, owner_pin: ownerPin });
+}
+
 export interface Device {
   id: string;
   name: string;

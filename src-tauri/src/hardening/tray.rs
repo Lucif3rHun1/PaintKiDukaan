@@ -49,7 +49,7 @@ pub fn init<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Erro
             "show" => show_main_window(app),
             "hide" => hide_main_window(app),
             "lock" => lock_workstation(app),
-            "quit" => crate::graceful_shutdown(app),
+            "quit" => crate::request_graceful_quit(app, crate::commands::updater::QuitSource::User),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
