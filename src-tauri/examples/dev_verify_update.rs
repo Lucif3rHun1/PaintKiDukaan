@@ -57,7 +57,13 @@ fn make_fixture(path: &Path) -> io::Result<()> {
     fs::create_dir_all(&bin)?;
     fs::write(bin.join("fixture"), vec![0u8; 1024])?;
     let s = Command::new("tar")
-        .args(["-czf", &path.to_string_lossy(), "-C", &base.to_string_lossy(), "fixture.app"])
+        .args([
+            "-czf",
+            &path.to_string_lossy(),
+            "-C",
+            &base.to_string_lossy(),
+            "fixture.app",
+        ])
         .status()?;
     fs::remove_dir_all(&app)?;
     if !s.success() {
@@ -72,7 +78,13 @@ fn make_fixture(path: &Path) -> io::Result<()> {
     let img = base.join("fixture.AppImage");
     fs::write(&img, vec![0u8; 1024])?;
     let s = Command::new("tar")
-        .args(["-czf", &path.to_string_lossy(), "-C", &base.to_string_lossy(), "fixture.AppImage"])
+        .args([
+            "-czf",
+            &path.to_string_lossy(),
+            "-C",
+            &base.to_string_lossy(),
+            "fixture.AppImage",
+        ])
         .status()?;
     fs::remove_file(&img)?;
     if !s.success() {
@@ -83,10 +95,22 @@ fn make_fixture(path: &Path) -> io::Result<()> {
 
 fn sign(path: &Path, key: &Path, sig: &Path) -> io::Result<()> {
     let mut child = Command::new("minisign")
-        .args(["-S", "-m", &path.to_string_lossy(), "-s", &key.to_string_lossy(), "-x", &sig.to_string_lossy()])
+        .args([
+            "-S",
+            "-m",
+            &path.to_string_lossy(),
+            "-s",
+            &key.to_string_lossy(),
+            "-x",
+            &sig.to_string_lossy(),
+        ])
         .stdin(Stdio::piped())
         .spawn()?;
-    child.stdin.take().unwrap().write_all(format!("{}\n", DEV_PASSWORD).as_bytes())?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{}\n", DEV_PASSWORD).as_bytes())?;
     let status = child.wait()?;
     if !status.success() {
         return Err(io::Error::other("minisign sign failed"));
@@ -173,7 +197,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = update.download(|_, _| {}, || {}).await?;
     let actual_hash = sha256(&bytes);
     if actual_hash != expected_hash {
-        return Err(format!("SHA-256 mismatch: expected {expected_hash}, got {actual_hash}").into());
+        return Err(
+            format!("SHA-256 mismatch: expected {expected_hash}, got {actual_hash}").into(),
+        );
     }
     println!("passes: GREEN ({}ms)", start.elapsed().as_millis());
     Ok(())

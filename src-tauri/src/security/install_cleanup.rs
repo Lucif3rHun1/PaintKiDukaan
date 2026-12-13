@@ -7,7 +7,9 @@ fn read_reg_string(
     subkey: &str,
     value: &str,
 ) -> Option<String> {
-    use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ,
+    };
 
     // Encode subkey and value name as UTF-16 with NUL terminator (wide API).
     let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
@@ -120,10 +122,11 @@ fn register_uninstall_inner() -> Result<(), AppError> {
 
     // Write into the NSIS-created uninstall key so Add/Remove Programs
     // shows a single entry instead of duplicates.
-    let key_path_w: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\in.paintkiduakan.master"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let key_path_w: Vec<u16> =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\in.paintkiduakan.master"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
 
     unsafe {
         let mut hkey = windows::Win32::System::Registry::HKEY(std::ptr::null_mut());

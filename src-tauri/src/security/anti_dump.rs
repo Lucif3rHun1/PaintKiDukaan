@@ -338,7 +338,9 @@ fn exclude_wer_inner() -> Result<(), AppError> {
         fn setrlimit(resource: i32, rlim: *const [u64; 2]) -> i32;
     }
     // RLIMIT_CORE = 4 on Linux.
-    unsafe { setrlimit(4, &[0u64, 0u64]); }
+    unsafe {
+        setrlimit(4, &[0u64, 0u64]);
+    }
     Ok(())
 }
 
@@ -350,7 +352,9 @@ fn lock_memory_inner(addr: *mut c_void, size: usize) -> Result<(), AppError> {
         fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
     }
     // MADV_NOCORE (8) excludes pages from core dumps on macOS. No entitlement needed.
-    unsafe { madvise(addr, size, 8); }
+    unsafe {
+        madvise(addr, size, 8);
+    }
     Ok(())
 }
 
@@ -362,7 +366,9 @@ fn hide_page_inner(addr: *mut c_void) -> Result<u32, AppError> {
     extern "C" {
         fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
     }
-    unsafe { madvise(addr, PAGE_SIZE, 8); }
+    unsafe {
+        madvise(addr, PAGE_SIZE, 8);
+    }
     Ok(0)
 }
 
@@ -373,7 +379,9 @@ fn restore_page_inner(_addr: *mut c_void, _original_protect: u32) -> Result<(), 
 
 #[cfg(target_os = "macos")]
 fn setup_page_guard_inner(_addr_hint: *mut c_void) -> Result<PageGuardGuard, AppError> {
-    Ok(PageGuardGuard { _phantom: std::marker::PhantomData })
+    Ok(PageGuardGuard {
+        _phantom: std::marker::PhantomData,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -383,7 +391,9 @@ fn exclude_wer_inner() -> Result<(), AppError> {
         fn setrlimit(resource: i32, rlim: *const [u64; 2]) -> i32;
     }
     // RLIMIT_CORE = 4 on macOS. Set both soft and hard to 0.
-    unsafe { setrlimit(4, &[0u64, 0u64]); }
+    unsafe {
+        setrlimit(4, &[0u64, 0u64]);
+    }
     Ok(())
 }
 

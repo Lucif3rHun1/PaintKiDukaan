@@ -7,9 +7,9 @@ use zeroize::Zeroizing;
 
 use crate::commands::auth::{
     clear_lockout_keystore, default_lockout_row, now_unix, read_keywrap_from_keystore,
-    read_lockout_from_keystore, real_owner_id, refresh_usb_trust, teardown_session,
-    validate_owner_pin, verify_owner_keywrap,
-    write_keywrap_to_keystore, write_lockout_to_keystore, AppState, Session, User,
+    read_lockout_from_keystore, refresh_usb_trust, teardown_session, validate_owner_pin,
+    verify_owner_keywrap, write_keywrap_to_keystore, write_lockout_to_keystore, AppState, Session,
+    User,
 };
 use crate::crypto::kdf::{self, random_dek, random_salt, KdfParams, KEK_LEN};
 use crate::crypto::wrap::wrap_dek;
@@ -72,7 +72,10 @@ pub(crate) fn wipe_existing_setup(db_path: &Path) -> std::io::Result<()> {
         // verifying — `SecureLog::new` continues an existing chain by design.
         db_path.with_extension("al"),
         // ponytail: decoy DB lives next to the real one
-        db_path.parent().unwrap_or(db_path).join(crate::obs!("pkb_cache_v2.db")),
+        db_path
+            .parent()
+            .unwrap_or(db_path)
+            .join(crate::obs!("pkb_cache_v2.db")),
     ];
     // de-duplicate in case with_extension collapsed to the same path
     to_remove.sort();
@@ -188,7 +191,9 @@ pub(crate) fn first_launch_setup_at_path(
     phone: String,
     gstin: Option<String>,
 ) -> Result<Session, AppError> {
-    first_launch_setup_inner(state, db_path, pin, passphrase, shop_name, address, phone, gstin, None)
+    first_launch_setup_inner(
+        state, db_path, pin, passphrase, shop_name, address, phone, gstin, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -225,7 +230,9 @@ fn first_launch_setup_inner(
     }
     // ponytail: frontend enforces 12 chars, backend must too
     if passphrase.len() < 12 {
-        return Err(AppError::Validation("recovery passphrase must be at least 12 characters".into()));
+        return Err(AppError::Validation(
+            "recovery passphrase must be at least 12 characters".into(),
+        ));
     }
     // Fail closed on leftover recovery state (F-04). The old code wiped the
     // database family here — including the keystore sidecar and the audit log
@@ -374,11 +381,17 @@ fn first_launch_setup_inner(
         role: "owner".into(),
         is_active: true,
     };
-    let mut db_guard = state.db.lock()
+    let mut db_guard = state
+        .db
+        .lock()
         .map_err(|_| AppError::Internal("database lock poisoned".into()))?;
-    let mut session = state.session.lock()
+    let mut session = state
+        .session
+        .lock()
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
-    let mut recovery = state.recovery_passphrase.lock()
+    let mut recovery = state
+        .recovery_passphrase
+        .lock()
         .map_err(|_| AppError::Internal("recovery passphrase lock poisoned".into()))?;
     crate::commands::settings::hydrate_session_settings(&db, state)?;
     arm_audit_log(db.dek(), db_path);
@@ -437,9 +450,13 @@ pub fn first_launch_setup<R: tauri::Runtime>(
     std::fs::create_dir_all(&app_dir)?;
     let db_path: PathBuf = app_dir.join(crate::security::app_paths::db_name());
 
-    let pde = decoy_pin.zip(duress_pin).zip(fake_shop_name)
+    let pde = decoy_pin
+        .zip(duress_pin)
+        .zip(fake_shop_name)
         .map(|((dp, dup), name)| (Zeroizing::new(dp), Zeroizing::new(dup), name));
-    first_launch_setup_inner(&state, &db_path, pin, passphrase, shop_name, address, phone, gstin, pde)
+    first_launch_setup_inner(
+        &state, &db_path, pin, passphrase, shop_name, address, phone, gstin, pde,
+    )
 }
 
 /// Change the recovery passphrase (owner-only).
@@ -454,12 +471,13 @@ pub fn set_recovery_passphrase(
     let generation = state.session_generation();
     ipc_auth::authorize("set_recovery_passphrase", state.inner())?;
     let mut continuity = state.auth_before_replacement()?;
-    real_owner_id(&state, &continuity, generation)?;
-
     // ponytail: frontend enforces 12 chars, backend must too
     if new_passphrase.len() < 12 {
-        return Err(AppError::Validation("recovery passphrase must be at least 12 characters".into()));
+        return Err(AppError::Validation(
+            "recovery passphrase must be at least 12 characters".into(),
+        ));
     }
+    crate::commands::auth::real_owner_with_pin(&state, &mut continuity, generation, &current_pin)?;
 
     let mut verified = verify_owner_keywrap(&state, &current_pin, &mut continuity)?;
     drop(current_pin);
@@ -492,7 +510,12 @@ pub fn restore_from_recovery<R: tauri::Runtime>(
     let mut continuity = state.auth_before_replacement()?;
     validate_owner_pin(&new_pin)?;
 
-    let db_path = match state.db_path.lock().map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?.clone() {
+    let db_path = match state
+        .db_path
+        .lock()
+        .map_err(|e| AppError::Internal(format!("lock poisoned: {e}")))?
+        .clone()
+    {
         Some(p) => p,
         None => {
             let app_dir = crate::security::app_paths::store_dir();
@@ -541,13 +564,21 @@ pub fn restore_from_recovery<R: tauri::Runtime>(
         })
     })?;
 
-    let mut db_guard = state.db.lock()
+    let mut db_guard = state
+        .db
+        .lock()
         .map_err(|_| AppError::Internal("database lock poisoned".into()))?;
-    let mut session = state.session.lock()
+    let mut session = state
+        .session
+        .lock()
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
-    let mut path = state.db_path.lock()
+    let mut path = state
+        .db_path
+        .lock()
         .map_err(|_| AppError::Internal("database path lock poisoned".into()))?;
-    let mut attempts = state.failed_attempts.lock()
+    let mut attempts = state
+        .failed_attempts
+        .lock()
         .map_err(|_| AppError::Internal("failed attempts lock poisoned".into()))?;
     // Drops the whole lockout row: attempt counter, lockout window and the
     // deception flag. An owner who recovered after tripping deception mode was
@@ -636,7 +667,9 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn pin_recovery_with_usb_approval_pending_rotates_pin_and_stays_locked() {
-        use super::usb_test_support::{app_with_usb_gate, assert_locked_then_approve, attach_unknown_usb};
+        use super::usb_test_support::{
+            app_with_usb_gate, assert_locked_then_approve, attach_unknown_usb,
+        };
         use tauri::Manager;
 
         let dir = tempfile::tempdir().unwrap();
@@ -671,8 +704,14 @@ mod tests {
         .unwrap();
         assert!(recovered.locked && recovered.user.is_none() && recovered.pin_role.is_none());
         let row = read_keywrap_from_keystore(&path).unwrap();
-        assert!(matches!(keywrap::unwrap_with_pin(&row, old_pin), Err(AppError::WrongPin)));
-        assert_eq!(*keywrap::unwrap_with_pin(&row, new_pin).unwrap(), *original_dek);
+        assert!(matches!(
+            keywrap::unwrap_with_pin(&row, old_pin),
+            Err(AppError::WrongPin)
+        ));
+        assert_eq!(
+            *keywrap::unwrap_with_pin(&row, new_pin).unwrap(),
+            *original_dek
+        );
         assert_eq!(row.rec_wrapped_dek, original.rec_wrapped_dek);
         assert_locked_then_approve(state, &gate, new_pin);
     }
@@ -697,7 +736,10 @@ mod tests {
             if let Some(bytes) = corrupt {
                 std::fs::write(&store, bytes).unwrap();
             }
-            assert!(matches!(refresh_usb_trust(&state, Some(&path)), Err(AppError::UsbUnavailable)));
+            assert!(matches!(
+                refresh_usb_trust(&state, Some(&path)),
+                Err(AppError::UsbUnavailable)
+            ));
             assert_eq!(gate.snapshot().state, UsbGateState::Unavailable);
             assert_eq!(gate.snapshot().fault, Some(UsbGateFault::Keystore));
             let result = restore_from_recovery(
@@ -802,7 +844,11 @@ mod tests {
         let db_path = Path::new("/tmp/pkd/shop.db");
         let (path, key) = audit_sink_for(&dek, db_path);
 
-        assert_eq!(path, Path::new("/tmp/pkd/shop.al"), "sidecar sits beside the DB");
+        assert_eq!(
+            path,
+            Path::new("/tmp/pkd/shop.al"),
+            "sidecar sits beside the DB"
+        );
         assert_ne!(key, dek, "the audit key must not be the DEK itself");
         assert_eq!(
             hex::encode(key),
@@ -894,7 +940,8 @@ mod tests {
         wipe_existing_setup(&db_path).expect("retry wipe");
 
         let dek = random_dek();
-        let db = Db::create_new(&db_path, &dek).expect("Db::create_new with real file + prod cipher");
+        let db =
+            Db::create_new(&db_path, &dek).expect("Db::create_new with real file + prod cipher");
 
         let ts = (now_unix() as i64) * 1000;
         db.with_conn::<_, _, rusqlite::Error>(|conn| {
@@ -1158,7 +1205,11 @@ mod tests {
         let pin = "123456".to_string();
         let passphrase = "very-strong-recovery-passphrase".to_string();
 
-        state.settings.lock().unwrap().insert("label.print_config_items".into(), "old layout".into());
+        state
+            .settings
+            .lock()
+            .unwrap()
+            .insert("label.print_config_items".into(), "old layout".into());
         let session = first_launch_setup_at_path(
             &state,
             &db_path,
@@ -1479,8 +1530,7 @@ mod tests {
     fn setup_refuses_when_restore_journal_present() {
         let dir = unique_test_dir("setup-journal");
         let db_path = dir.join("paintkiduakan.db");
-        let journal =
-            crate::backup_v2::journal::journal_path_for(&db_path);
+        let journal = crate::backup_v2::journal::journal_path_for(&db_path);
         std::fs::write(&journal, b"{torn").unwrap();
 
         let state = AppState::default();
@@ -1554,7 +1604,10 @@ mod tests {
             }
         };
 
-        assert!(!session.locked, "the fresh setup must leave the app unlocked");
+        assert!(
+            !session.locked,
+            "the fresh setup must leave the app unlocked"
+        );
         assert!(db_path.exists(), "the database must be created");
         assert!(
             db_path.with_extension("keystore").exists(),
@@ -1610,7 +1663,11 @@ pub(crate) mod usb_test_support {
         assert_eq!(gate.snapshot().state, UsbGateState::ApprovalRequired);
     }
 
-    pub(crate) fn assert_locked_then_approve(state: State<'_, AppState>, gate: &UsbGate, pin: &str) {
+    pub(crate) fn assert_locked_then_approve(
+        state: State<'_, AppState>,
+        gate: &UsbGate,
+        pin: &str,
+    ) {
         let session = auth::current_session(state.clone()).unwrap();
         assert!(session.locked && session.user.is_none() && session.pin_role.is_none());
         assert!(state.db.lock().unwrap().is_none());

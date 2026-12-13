@@ -4,9 +4,9 @@ use tauri::{
 
 pub mod commands;
 pub mod crypto;
+pub mod db;
 #[cfg(debug_assertions)]
 mod dev_bridge;
-pub mod db;
 pub mod error;
 pub mod security;
 pub mod session;
@@ -27,8 +27,6 @@ pub mod sys_tool;
 pub use error::AppError;
 
 pub mod obs;
-
-
 
 #[cfg(target_os = "windows")]
 pub static JOB_OBJECT: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
@@ -180,15 +178,13 @@ pub fn run() {
     // visible window on every login.
     let start_minimized = std::env::args().any(|a| a == "--pkb-start-minimized");
 
-    
-
     #[cfg(target_os = "windows")]
     unsafe {
         use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicLimitInformation,
-            JOBOBJECT_BASIC_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            SetInformationJobObject,
+            SetInformationJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
 
         if let Ok(job) = CreateJobObjectW(None, None) {
@@ -762,9 +758,9 @@ pub fn run() {
     app.run(|_app_handle, _event| {
         #[cfg(target_os = "windows")]
         if matches!(_event, tauri::RunEvent::Exit) {
-            if let Some(monitor) = _app_handle.try_state::<
-                std::sync::Mutex<Option<security::usb_watch::UsbMonitor>>,
-            >() {
+            if let Some(monitor) =
+                _app_handle.try_state::<std::sync::Mutex<Option<security::usb_watch::UsbMonitor>>>()
+            {
                 let _ = monitor.lock().unwrap_or_else(|e| e.into_inner()).take();
             }
         }

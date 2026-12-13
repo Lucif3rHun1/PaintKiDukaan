@@ -383,9 +383,7 @@ fn get_loopback_listeners() -> Vec<LoopbackListener> {
 fn is_loopback_addr(local: &str) -> bool {
     // ponytail: explicit prefix match over std::net parsing — inputs come
     // straight from netstat/ss and are never validated upstream.
-    local.starts_with("127.0.0.1:")
-        || local.starts_with("[::1]:")
-        || local.starts_with("::1:")
+    local.starts_with("127.0.0.1:") || local.starts_with("[::1]:") || local.starts_with("::1:")
 }
 
 /// Parse netstat -ano output for loopback LISTENING entries (IPv4 or IPv6).

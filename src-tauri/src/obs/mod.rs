@@ -51,8 +51,7 @@ pub fn clear_correlation_id() {
 
 /// Global SecureLog instance for security audit events. Armed by
 /// `init_audit_log` at unlock, cleared by `close_audit_log` at lock.
-static AUDIT_LOG: Mutex<Option<super::security::secure_log::SecureLog>> =
-    Mutex::new(None);
+static AUDIT_LOG: Mutex<Option<super::security::secure_log::SecureLog>> = Mutex::new(None);
 
 /// Point the audit sink at `path`, keyed with `key`. Called from the unlock
 /// path once the DEK is available.

@@ -256,12 +256,11 @@ mod command_tests {
 
 #[cfg(test)]
 mod tests {
-    
+
     use crate::db::Db;
 
     #[test]
     fn create_rename_deactivate() {
-
         let db = Db::open_in_memory().unwrap();
         let loc = {
             let mut name = String::from("Rack A");

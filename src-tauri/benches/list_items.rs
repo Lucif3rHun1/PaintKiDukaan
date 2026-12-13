@@ -13,8 +13,17 @@ const PAGE_SIZE: i64 = 25;
 const ITERATIONS: usize = 100;
 
 const ITEMS_SORT_WHITELIST: &[&str] = &[
-    "name", "sku_code", "barcode", "category", "brand", "retail_price_paise",
-    "cost_paise", "current_qty", "min_stock", "created_at", "updated_at",
+    "name",
+    "sku_code",
+    "barcode",
+    "category",
+    "brand",
+    "retail_price_paise",
+    "cost_paise",
+    "current_qty",
+    "min_stock",
+    "created_at",
+    "updated_at",
 ];
 
 /// Minimal item for benchmark row mapping (matches real `Item` column order).
@@ -54,7 +63,11 @@ fn main() {
         let t = Instant::now();
         let page = run_paged(&conn, offset, PAGE_SIZE, None, None, None);
         let elapsed = t.elapsed();
-        assert_eq!(page.rows.len() as i64, PAGE_SIZE, "expected {PAGE_SIZE} rows");
+        assert_eq!(
+            page.rows.len() as i64,
+            PAGE_SIZE,
+            "expected {PAGE_SIZE} rows"
+        );
         assert_eq!(page.total, SEED_ROWS as i64, "expected total = {SEED_ROWS}");
         samples.push(elapsed.as_micros());
     }
@@ -65,7 +78,11 @@ fn main() {
     let p99 = samples[(ITERATIONS as f64 * 0.99) as usize];
     let max = *samples.last().unwrap();
 
-    println!("\ncmd_list_items_paged at {}k rows, page_size={}", SEED_ROWS / 1000, PAGE_SIZE);
+    println!(
+        "\ncmd_list_items_paged at {}k rows, page_size={}",
+        SEED_ROWS / 1000,
+        PAGE_SIZE
+    );
     println!("  p50: {} µs", p50);
     println!("  p95: {} µs ({:.2} ms)", p95, p95 as f64 / 1000.0);
     println!("  p99: {} µs", p99);
@@ -83,20 +100,35 @@ fn main() {
     }
     search_samples.sort_unstable();
     let search_p95 = search_samples[(ITERATIONS as f64 * 0.95) as usize];
-    println!("\n  search('Item 5') p95: {} µs ({:.2} ms)", search_p95, search_p95 as f64 / 1000.0);
+    println!(
+        "\n  search('Item 5') p95: {} µs ({:.2} ms)",
+        search_p95,
+        search_p95 as f64 / 1000.0
+    );
 
     // Also benchmark with sort by retail_price_paise DESC.
     let mut sort_samples = Vec::with_capacity(ITERATIONS);
     for _ in 0..ITERATIONS {
         let t = Instant::now();
-        let page = run_paged(&conn, 0, PAGE_SIZE, None, Some("retail_price_paise"), Some("desc"));
+        let page = run_paged(
+            &conn,
+            0,
+            PAGE_SIZE,
+            None,
+            Some("retail_price_paise"),
+            Some("desc"),
+        );
         let elapsed = t.elapsed();
         assert_eq!(page.rows.len() as i64, PAGE_SIZE);
         sort_samples.push(elapsed.as_micros());
     }
     sort_samples.sort_unstable();
     let sort_p95 = sort_samples[(ITERATIONS as f64 * 0.95) as usize];
-    println!("  sort(price DESC) p95: {} µs ({:.2} ms)", sort_p95, sort_p95 as f64 / 1000.0);
+    println!(
+        "  sort(price DESC) p95: {} µs ({:.2} ms)",
+        sort_p95,
+        sort_p95 as f64 / 1000.0
+    );
 
     // Gate: p95 < 100ms (100,000 µs).
     assert!(

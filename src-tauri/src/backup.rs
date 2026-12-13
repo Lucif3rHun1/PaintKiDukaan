@@ -386,7 +386,9 @@ pub fn decrypt_and_verify(
     let ciphertext_len = body_ciphertext.len();
     if ciphertext_len < 16 {
         key.zeroize();
-        return Err(BackupError::InvalidEnvelope("ciphertext too short for AES-GCM tag"));
+        return Err(BackupError::InvalidEnvelope(
+            "ciphertext too short for AES-GCM tag",
+        ));
     }
     let chunk0_plaintext_size = (header.chunk_size as usize).min(ciphertext_len - 16);
     let chunk0_ciphertext_size = chunk0_plaintext_size + 16;
@@ -403,7 +405,10 @@ pub fn decrypt_and_verify(
         &header_bytes,
     ) {
         Ok(p) => p,
-        Err(e) => { key.zeroize(); return Err(e); }
+        Err(e) => {
+            key.zeroize();
+            return Err(e);
+        }
     };
 
     let manifest: BackupManifest =
@@ -424,7 +429,10 @@ pub fn decrypt_and_verify(
         1,
     ) {
         Ok(p) => p,
-        Err(e) => { key.zeroize(); return Err(e); }
+        Err(e) => {
+            key.zeroize();
+            return Err(e);
+        }
     };
 
     let mut full_plaintext = Vec::with_capacity(total_plaintext_len);

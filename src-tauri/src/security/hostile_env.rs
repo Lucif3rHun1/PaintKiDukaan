@@ -62,7 +62,7 @@ const NTDLL_WEIGHT: u8 = 15;
 /// Run all hostile environment detectors and compute a weighted risk score.
 pub fn check_all() -> HostileEnvReport {
     let debug = anti_debug::detect();
-    let vm    = anti_vm::detect();
+    let vm = anti_vm::detect();
     let sniff = anti_sniff::detect();
     let ntdll = ntdll_integrity::check_ntdll_integrity();
 
@@ -71,15 +71,15 @@ pub fn check_all() -> HostileEnvReport {
     log_sniff_signals(&sniff);
     log_ntdll_signals(&ntdll);
 
-    let debug_raw  = compute_debug_score(&debug);
-    let vm_raw     = compute_vm_score(&vm);
-    let sniff_raw  = compute_sniff_score(&sniff);
-    let ntdll_raw  = compute_ntdll_score(&ntdll);
+    let debug_raw = compute_debug_score(&debug);
+    let vm_raw = compute_vm_score(&vm);
+    let sniff_raw = compute_sniff_score(&sniff);
+    let ntdll_raw = compute_ntdll_score(&ntdll);
 
-    let debug_pts  = (debug_raw  as u16 * DEBUG_WEIGHT  as u16) / 100;
-    let vm_pts     = (vm_raw     as u16 * VM_WEIGHT     as u16) / 100;
-    let sniff_pts  = (sniff_raw  as u16 * SNIFF_WEIGHT  as u16) / 100;
-    let mut ntdll_pts = (ntdll_raw  as u16 * NTDLL_WEIGHT  as u16) / 100;
+    let debug_pts = (debug_raw as u16 * DEBUG_WEIGHT as u16) / 100;
+    let vm_pts = (vm_raw as u16 * VM_WEIGHT as u16) / 100;
+    let sniff_pts = (sniff_raw as u16 * SNIFF_WEIGHT as u16) / 100;
+    let mut ntdll_pts = (ntdll_raw as u16 * NTDLL_WEIGHT as u16) / 100;
 
     // ponytail: skip ntdll during 30s startup grace. Windows Update hot-patches
     // ntdll in memory without updating on-disk copy → hash mismatch until reboot.
@@ -93,11 +93,19 @@ pub fn check_all() -> HostileEnvReport {
     log::debug!(
         "hostile_env: raw  debug={raw_d}×{w_d}/100={pts_d}  vm={raw_v}×{w_v}/100={pts_v}  \
          sniff={raw_s}×{w_s}/100={pts_s}  ntdll={raw_n}×{w_n}/100={pts_n}  base={base}",
-        raw_d = debug_raw,  w_d = DEBUG_WEIGHT,  pts_d = debug_pts,
-        raw_v = vm_raw,     w_v = VM_WEIGHT,     pts_v = vm_pts,
-        raw_s = sniff_raw,  w_s = SNIFF_WEIGHT,  pts_s = sniff_pts,
-        raw_n = ntdll_raw,  w_n = NTDLL_WEIGHT,  pts_n = ntdll_pts,
-        base  = base_score,
+        raw_d = debug_raw,
+        w_d = DEBUG_WEIGHT,
+        pts_d = debug_pts,
+        raw_v = vm_raw,
+        w_v = VM_WEIGHT,
+        pts_v = vm_pts,
+        raw_s = sniff_raw,
+        w_s = SNIFF_WEIGHT,
+        pts_s = sniff_pts,
+        raw_n = ntdll_raw,
+        w_n = NTDLL_WEIGHT,
+        pts_n = ntdll_pts,
+        base = base_score,
     );
 
     #[allow(unused_mut)]
@@ -112,11 +120,20 @@ pub fn check_all() -> HostileEnvReport {
         "hostile_env: score={total}  (debug={pts_d} vm={pts_v} sniff={pts_s} \
          ntdll={pts_n} amsi=+{amsi})",
         total = score,
-        pts_d = debug_pts, pts_v = vm_pts, pts_s = sniff_pts, pts_n = ntdll_pts,
-        amsi  = amsi_bump,
+        pts_d = debug_pts,
+        pts_v = vm_pts,
+        pts_s = sniff_pts,
+        pts_n = ntdll_pts,
+        amsi = amsi_bump,
     );
 
-    HostileEnvReport { debug, vm, sniff, ntdll, score }
+    HostileEnvReport {
+        debug,
+        vm,
+        sniff,
+        ntdll,
+        score,
+    }
 }
 
 // ─── Detailed signal loggers ───────────────────────────────────────────────
@@ -125,8 +142,12 @@ fn log_vm_signals(vm: &anti_vm::VmReport) {
     log::debug!(
         "hostile_env/vm: hypervisor_cpu={} vm_registry={} vm_mac_oui={} \
          sandbox_dll={} disk_anomaly={}  evidence={:?}",
-        vm.hypervisor_cpu, vm.vm_registry, vm.vm_mac_oui,
-        vm.sandbox_dll, vm.disk_anomaly, vm.evidence,
+        vm.hypervisor_cpu,
+        vm.vm_registry,
+        vm.vm_mac_oui,
+        vm.sandbox_dll,
+        vm.disk_anomaly,
+        vm.evidence,
     );
 }
 
@@ -141,10 +162,17 @@ fn log_debug_signals(debug: &anti_debug::DebugReport) {
         "hostile_env/debug/comprehensive: debug_port={} obj_handle={} flags={} \
          parent_dbg={} instr_cb={} kernel_dbg={} hv_brand={:?} hv_feat_flag={} \
          kuser_hv={} self_patch={} ntdll_hooked={}  evidence={:?}",
-        cr.debug_port, cr.debug_object_handle, cr.debug_flags,
-        cr.parent_debugger, cr.instrumentation_callback, cr.kernel_debugger,
-        cr.hypervisor_brand, cr.hypervisor_feature_flag,
-        cr.kuser_hypervisor, cr.self_patch_detected, cr.ntdll_hooked,
+        cr.debug_port,
+        cr.debug_object_handle,
+        cr.debug_flags,
+        cr.parent_debugger,
+        cr.instrumentation_callback,
+        cr.kernel_debugger,
+        cr.hypervisor_brand,
+        cr.hypervisor_feature_flag,
+        cr.kuser_hypervisor,
+        cr.self_patch_detected,
+        cr.ntdll_hooked,
         cr.evidence,
     );
 }
@@ -160,8 +188,10 @@ fn log_sniff_signals(sniff: &anti_sniff::SniffReport) {
 fn log_ntdll_signals(ntdll: &ntdll_integrity::NtdllReport) {
     log::debug!(
         "hostile_env/ntdll: hash_match={} hook_count={} hooked={:?} error={:?}",
-        ntdll.text_hash_match, ntdll.hook_count,
-        ntdll.hooked_functions, ntdll.error,
+        ntdll.text_hash_match,
+        ntdll.hook_count,
+        ntdll.hooked_functions,
+        ntdll.error,
     );
 }
 
@@ -169,40 +199,41 @@ fn log_ntdll_signals(ntdll: &ntdll_integrity::NtdllReport) {
 // Require at least one other signal (score > 0) before adding the +30 penalty.
 #[cfg(target_os = "windows")]
 fn amsi_check_with_log(score: &mut u8) -> u8 {
-    let (initialized, detected, init_failed) =
-        match super::amsi_check::init_amsi("PaintKiDukaan") {
-            Ok(ctx) if ctx.initialized => {
-                let verdict = super::amsi_check::self_scan_eicar(&ctx);
-                log::debug!(
-                    "hostile_env/amsi: initialized=true  raw_result={}  detected={}  explanation='{}'",
-                    verdict.raw_result, verdict.detected, verdict.explanation,
-                );
-                if !verdict.scanned {
-                    // The scan could not run (no AV provider registered, the
-                    // provider disabled, or the call failed). A host without
-                    // AV is not a bypass, so it contributes no penalty - the
-                    // same treatment the uninitialized case gets below.
-                    log::info!(
+    let (initialized, detected, init_failed) = match super::amsi_check::init_amsi("PaintKiDukaan") {
+        Ok(ctx) if ctx.initialized => {
+            let verdict = super::amsi_check::self_scan_eicar(&ctx);
+            log::debug!(
+                "hostile_env/amsi: initialized=true  raw_result={}  detected={}  explanation='{}'",
+                verdict.raw_result,
+                verdict.detected,
+                verdict.explanation,
+            );
+            if !verdict.scanned {
+                // The scan could not run (no AV provider registered, the
+                // provider disabled, or the call failed). A host without
+                // AV is not a bypass, so it contributes no penalty - the
+                // same treatment the uninitialized case gets below.
+                log::info!(
                         "hostile_env/amsi: no_provider reason='AmsiScanBuffer did not run' app='{}' (+0 pts)",
                         ctx.app_name,
                     );
-                    (false, false, false)
-                } else {
-                    (true, verdict.detected, false)
-                }
+                (false, false, false)
+            } else {
+                (true, verdict.detected, false)
             }
-            Ok(ctx) => {
-                log::info!(
+        }
+        Ok(ctx) => {
+            log::info!(
                     "hostile_env/amsi: no_provider reason='AmsiInitialize returned non-null but no AV provider registered' app='{}' initialized=false (+0 pts)",
                     ctx.app_name,
                 );
-                (false, false, false)
-            }
-            Err(e) => {
-                log::debug!("hostile_env/amsi: init failed — {e} → treating as bypassed (+30 pts)");
-                (false, false, true)
-            }
-        };
+            (false, false, false)
+        }
+        Err(e) => {
+            log::debug!("hostile_env/amsi: init failed — {e} → treating as bypassed (+30 pts)");
+            (false, false, true)
+        }
+    };
 
     let bump = amsi_bump_for(initialized, detected, init_failed);
 
@@ -210,9 +241,7 @@ fn amsi_check_with_log(score: &mut u8) -> u8 {
         return 0;
     }
     if *score == 0 {
-        log::debug!(
-            "hostile_env/amsi: bypass signal ignored — no corroborating signals (score=0)"
-        );
+        log::debug!("hostile_env/amsi: bypass signal ignored — no corroborating signals (score=0)");
         return 0;
     }
 
@@ -476,7 +505,10 @@ mod tests {
             loopback_listener: true,
             ..Default::default()
         });
-        assert_eq!(score, 0, "loopback_listener signal must not contribute to sniff score");
+        assert_eq!(
+            score, 0,
+            "loopback_listener signal must not contribute to sniff score"
+        );
     }
 
     #[test]
@@ -626,20 +658,43 @@ mod tests {
     #[test]
     fn clean_win11_minimal_state_under_lock() {
         let debug = DebugReport::default();
-        let vm = VmReport { hypervisor_cpu: true, ..Default::default() };
+        let vm = VmReport {
+            hypervisor_cpu: true,
+            ..Default::default()
+        };
         let sniff = SniffReport::default();
-        let ntdll = NtdllReport { text_hash_match: true, ..Default::default() };
+        let ntdll = NtdllReport {
+            text_hash_match: true,
+            ..Default::default()
+        };
         let total = compute_score(&debug, &vm, &sniff, &ntdll);
-        assert!(total < 25, "clean Win11 minimal must score < 25, got {}", total);
+        assert!(
+            total < 25,
+            "clean Win11 minimal must score < 25, got {}",
+            total
+        );
     }
 
     #[test]
     fn clean_win11_with_loopback_listener_still_under_lock() {
         let debug = DebugReport::default();
-        let vm = VmReport { hypervisor_cpu: true, ..Default::default() };
-        let sniff = SniffReport { loopback_listener: true, ..Default::default() };
-        let ntdll = NtdllReport { text_hash_match: true, ..Default::default() };
+        let vm = VmReport {
+            hypervisor_cpu: true,
+            ..Default::default()
+        };
+        let sniff = SniffReport {
+            loopback_listener: true,
+            ..Default::default()
+        };
+        let ntdll = NtdllReport {
+            text_hash_match: true,
+            ..Default::default()
+        };
         let total = compute_score(&debug, &vm, &sniff, &ntdll);
-        assert!(total < 25, "loopback_listener FP must not push past lock, got {}", total);
+        assert!(
+            total < 25,
+            "loopback_listener FP must not push past lock, got {}",
+            total
+        );
     }
 }

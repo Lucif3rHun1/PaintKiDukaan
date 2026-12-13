@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -166,6 +166,8 @@ pub struct UsbGate {
     // Closing or publishing admission must change/check the whole word.
     word: AtomicU64,
     state: Mutex<State>,
+    // Signalled when a scan settles, so `wait_for_scan` need not poll.
+    scanned: Condvar,
 }
 
 impl Default for UsbGate {
@@ -207,6 +209,7 @@ impl UsbGate {
                 incidents: 0,
                 notifying: false,
             }),
+            scanned: Condvar::new(),
         }
     }
 
@@ -223,12 +226,26 @@ impl UsbGate {
     /// unscanned event cannot be classified, so approval checks still fail
     /// closed if the scan does not finish in time.
     pub fn wait_for_scan(&self, limit: std::time::Duration) {
+        // Short slices also catch a lock-free close to terminal, which is not signalled.
+        const RECHECK: std::time::Duration = std::time::Duration::from_millis(100);
         let deadline = std::time::Instant::now() + limit;
-        while self.snapshot().state == UsbGateState::Checking
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        let mut state = self.state.lock();
+        while self.scanning(&state, self.word.load(SeqCst)) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            self.scanned
+                .wait_for(&mut state, (deadline - now).min(RECHECK));
         }
+    }
+
+    /// A native event has not been scanned yet, or its incident is still being
+    /// announced. This is the `Checking` state.
+    fn scanning(&self, state: &State, word: u64) -> bool {
+        self.supported
+            && word < TERMINAL
+            && (state.observed_epoch != Some(word / EPOCH) || state.notifying)
     }
 
     pub fn admission(&self) -> Option<u64> {
@@ -436,6 +453,7 @@ impl UsbGate {
         self.close_terminal();
         let mut state = self.state.lock();
         fail_state(&mut state, fault);
+        self.scanned.notify_all();
     }
 
     #[cfg(any(target_os = "windows", test))]
@@ -629,6 +647,7 @@ impl UsbGate {
         }
         state.notifying = incident;
         self.publish(&state, word & !OPEN);
+        self.scanned.notify_all();
         Ok(Some(incident))
     }
 
@@ -637,6 +656,7 @@ impl UsbGate {
         let mut state = self.state.lock();
         if state.observed_epoch == Some(epoch) {
             state.notifying = false;
+            self.scanned.notify_all();
         }
     }
 
@@ -684,7 +704,7 @@ impl UsbGate {
         } else if word >= TERMINAL {
             status.state = UsbGateState::Unavailable;
             status.fault = Some(state.fault.unwrap_or(UsbGateFault::Monitor));
-        } else if state.observed_epoch != Some(word / EPOCH) || state.notifying {
+        } else if self.scanning(state, word) {
             // Inventory is stale, including any previous approval handles.
         } else if let Err(fault) = state.trust {
             status.state = UsbGateState::Unavailable;
@@ -912,6 +932,29 @@ mod tests {
             .map(|item| item.attachment_id)
             .collect();
         gate.stage_approval(&status.revision, &ids).unwrap()
+    }
+
+    #[test]
+    fn wait_for_scan_wakes_when_the_scan_lands_and_gives_up_at_the_limit() {
+        use std::time::{Duration, Instant};
+        let gate = std::sync::Arc::new(gate(&[]));
+        let started = Instant::now();
+        gate.wait_for_scan(Duration::from_millis(250));
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert_eq!(gate.snapshot().state, UsbGateState::Checking);
+
+        let scanner = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                scan(&gate, Inventory::new(), &[], false);
+            })
+        };
+        let started = Instant::now();
+        gate.wait_for_scan(Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(gate.snapshot().state, UsbGateState::Ready);
+        scanner.join().unwrap();
     }
 
     #[test]

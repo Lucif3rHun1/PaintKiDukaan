@@ -146,6 +146,9 @@ jobs:
         continue-on-error: true
         env:
           TAURI_UPDATER_PUBKEY: "dGVzdA=="
+      - name: cargo fmt
+        timeout-minutes: 5
+        run: cargo fmt --all --check
       - name: cargo clippy
         timeout-minutes: 15
         # Feature on so the cheap-KDF cfg branches lint too; they must stay
@@ -317,7 +320,8 @@ jobs:
         run: cargo install cargo-audit --version 0.22.0 --locked
       - name: cargo audit
         timeout-minutes: 10
-        run: cargo audit
+        # The lockfile lives at the workspace root, not in src-tauri.
+        run: cargo audit --file "$GITHUB_WORKSPACE/Cargo.lock"
 
   # ============================================================
   # Auto-tag (master pushes only): after every check gates, tag the exact

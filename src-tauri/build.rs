@@ -17,17 +17,26 @@ fn main() {
 fn generate_rbac(repo_root: &str) {
     use std::path::Path;
     let toml_path = Path::new(repo_root).join("commands.toml");
-    let toml = std::fs::read_to_string(&toml_path)
-        .expect("commands.toml not found at repo root");
+    let toml = std::fs::read_to_string(&toml_path).expect("commands.toml not found at repo root");
 
     let mut entries: Vec<(String, String)> = Vec::new();
     let mut in_commands = false;
     for line in toml.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') { continue; }
-        if line == "[commands]" { in_commands = true; continue; }
-        if line.starts_with('[') { in_commands = false; continue; }
-        if !in_commands { continue; }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[commands]" {
+            in_commands = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            in_commands = false;
+            continue;
+        }
+        if !in_commands {
+            continue;
+        }
         if let Some(eq) = line.find('=') {
             let name = line[..eq].trim().to_string();
             let role = line[eq + 1..].trim().trim_matches('"').to_string();
@@ -38,7 +47,7 @@ fn generate_rbac(repo_root: &str) {
     // Rust drift-check table
     let mut rust = String::from(
         "// AUTO-GENERATED from commands.toml - do not edit.\n\n\
-         pub const CHECK_ACL: &[(&str, &str)] = &[\n"
+         pub const CHECK_ACL: &[(&str, &str)] = &[\n",
     );
     for (name, role) in &entries {
         rust.push_str(&format!("    (\"{name}\", \"{role}\"),\n"));
@@ -53,7 +62,7 @@ fn generate_rbac(repo_root: &str) {
     let mut ts = String::from(
         "// AUTO-GENERATED from commands.toml - do not edit.\n\n\
          export type Role = \"owner\" | \"cashier\" | \"stocker\" | \"public\";\n\n\
-         export const ACL = {\n"
+         export const ACL = {\n",
     );
     for (name, role) in &entries {
         ts.push_str(&format!("  \"{name}\": \"{role}\" as Role,\n"));
@@ -66,7 +75,7 @@ fn generate_rbac(repo_root: &str) {
          }\n\n\
          export function minRole(cmd: keyof typeof ACL): Role {\n\
          \x20\x20return ACL[cmd];\n\
-         }\n"
+         }\n",
     );
 
     let ts_path = Path::new(repo_root).join("src/lib/security/acl.generated.ts");

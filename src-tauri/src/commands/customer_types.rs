@@ -220,8 +220,7 @@ pub fn cmd_list_customer_types_paged(
         params.push(Box::new(limit));
         params.push(Box::new(offset));
 
-        let base_select =
-            "SELECT id, name, is_active, created_at, updated_at FROM customer_types";
+        let base_select = "SELECT id, name, is_active, created_at, updated_at FROM customer_types";
         let count_select = "SELECT COUNT(*) FROM customer_types";
 
         let (rows, total) = paged_query(
@@ -251,7 +250,6 @@ mod tests {
     use crate::db::Db;
 
     fn fresh_db() -> Db {
-
         Db::open_in_memory().unwrap()
     }
 

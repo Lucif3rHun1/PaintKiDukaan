@@ -709,7 +709,9 @@ async fn close_shop_day(state: &AppState, mut req: NewDayClose, generation: u64)
     if req.backup_decision == "back_up"
         && (source_file.is_none() || db.file_identity() != source_file)
     {
-        return Err(AppError::Unauthorized("owner session changed during backup".into()));
+        return Err(AppError::Unauthorized(
+            "owner session changed during backup".into(),
+        ));
     }
     Ok(trigger_day_close_shop(db, req)?)
 }

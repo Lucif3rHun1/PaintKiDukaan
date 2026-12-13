@@ -131,7 +131,11 @@ pub fn cmd_list_categories_paged(
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
-    let sort_field = sanitize_sort(query.sort_field.as_deref(), CATEGORIES_SORT_WHITELIST, "name");
+    let sort_field = sanitize_sort(
+        query.sort_field.as_deref(),
+        CATEGORIES_SORT_WHITELIST,
+        "name",
+    );
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
 
     db.with_raw(|c| {

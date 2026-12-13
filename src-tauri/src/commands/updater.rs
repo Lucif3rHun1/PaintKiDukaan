@@ -948,7 +948,9 @@ mod tests {
     #[tokio::test]
     async fn stall_deadline_resets_per_step_and_exact_cancel_interrupts_pending_chunk() {
         let stall = Duration::from_millis(200);
-        let error = within::<()>(stall, std::future::pending()).await.unwrap_err();
+        let error = within::<()>(stall, std::future::pending())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("timed out"));
         // A slow but progressing download outlives one stall window in total.
         let started = Instant::now();

@@ -123,7 +123,10 @@ pub fn prune_pkb2(dir: &Path, keep: usize) -> std::io::Result<Vec<PathBuf>> {
                 log::info!("[backup] retention deleted {}", path.display());
                 deleted.push(path);
             }
-            Err(e) => log::warn!("[backup] retention could not delete {}: {e}", path.display()),
+            Err(e) => log::warn!(
+                "[backup] retention could not delete {}: {e}",
+                path.display()
+            ),
         }
     }
     Ok(deleted)
@@ -205,7 +208,10 @@ async fn tick<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
     match create_using_authorized_owner(state, phrase, witness, generation).await {
         Ok(metadata) => {
-            log::info!("[backup] scheduled backup written to {}", metadata.envelope_path);
+            log::info!(
+                "[backup] scheduled backup written to {}",
+                metadata.envelope_path
+            );
             if let Some(dir) = std::path::Path::new(&metadata.envelope_path).parent() {
                 let keep = cfg.retention_count.max(1) as usize;
                 if let Err(e) = prune_pkb2(dir, keep) {
@@ -281,7 +287,9 @@ mod tests {
         );
         assert!(dir.path().join(&new).exists(), "newest survives");
         assert!(
-            dir.path().join("paintkiduakan-20260101-120000.pkb1").exists(),
+            dir.path()
+                .join("paintkiduakan-20260101-120000.pkb1")
+                .exists(),
             "v1 archives are never pruned"
         );
         assert!(dir.path().join("paintkiduakan-not-a-uuid.pkb2").exists());

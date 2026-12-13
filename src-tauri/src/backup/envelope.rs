@@ -154,7 +154,9 @@ impl Pkb1Header {
         // (manifest_len > chunk_size causes slice out-of-bounds in chunked decrypt).
         const MAX_ARGON2_M_COST_KIB: u32 = 524_288; // 512 MiB — must be >= writer's 256 MiB
         if argon2_m_cost_kib > MAX_ARGON2_M_COST_KIB {
-            return Err(BackupError::InvalidEnvelope("argon2 m_cost exceeds maximum"));
+            return Err(BackupError::InvalidEnvelope(
+                "argon2 m_cost exceeds maximum",
+            ));
         }
         if argon2_t_cost == 0 || argon2_t_cost > 16 {
             return Err(BackupError::InvalidEnvelope("argon2 t_cost out of range"));

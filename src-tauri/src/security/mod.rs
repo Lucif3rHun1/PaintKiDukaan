@@ -1,6 +1,5 @@
 #[cfg(feature = "antitamper")]
 pub mod amsi_check;
-pub mod app_paths;
 #[cfg(feature = "antitamper")]
 pub mod anti_debug;
 #[cfg(feature = "antitamper")]
@@ -16,6 +15,7 @@ pub mod anti_screenshot;
 pub mod anti_sniff;
 #[cfg(feature = "antitamper")]
 pub mod anti_vm;
+pub mod app_paths;
 // NOT antitamper-gated: the persisted rollback check below is the one guard
 // here that a default shop build actually needs, and `antitamper` ships off.
 pub mod clock_guard;
@@ -84,7 +84,6 @@ pub fn install<R: tauri::Runtime>(
     builder: tauri::Builder<R>,
     state: &crate::commands::auth::AppState,
 ) -> tauri::Builder<R> {
-    
     ipc_auth::install(builder, state)
 }
 
@@ -265,7 +264,9 @@ fn run_security_init_inner(
             let verdict = amsi_check::self_scan_eicar(&ctx);
             log::debug!(
                 "security: AMSI scan raw_result={} detected={} — {}",
-                verdict.raw_result, verdict.detected, verdict.explanation,
+                verdict.raw_result,
+                verdict.detected,
+                verdict.explanation,
             );
             if !verdict.scanned {
                 // The scan could not run (no AV provider registered, the
@@ -278,7 +279,8 @@ fn run_security_init_inner(
             } else if !verdict.detected {
                 log::warn!(
                     "security: AMSI bypassed (raw_result={}) — {}",
-                    verdict.raw_result, verdict.explanation,
+                    verdict.raw_result,
+                    verdict.explanation,
                 );
             }
         }

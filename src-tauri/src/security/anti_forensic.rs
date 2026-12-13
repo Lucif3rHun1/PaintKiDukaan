@@ -128,7 +128,9 @@ pub fn purge_app_data(app_data_dir: &Path) -> Result<(), AppError> {
 }
 
 fn is_in_use_error(e: &AppError) -> bool {
-    let AppError::Internal(msg) = e else { return false; };
+    let AppError::Internal(msg) = e else {
+        return false;
+    };
     let m = msg.as_str();
     m.contains("os error 32")      // Windows ERROR_SHARING_VIOLATION
         || m.contains("os error 33")   // Windows ERROR_LOCK_VIOLATION
@@ -316,8 +318,7 @@ pub fn clear_macos_recent_items() -> Result<(), AppError> {
 /// Scrub it at startup so stale forensic artifacts from prior sessions are removed.
 pub fn clear_ebwebview_cache() -> Result<(), AppError> {
     // EBWebView lives under LocalAppData, not AppData.
-    let ebwebview = crate::security::app_paths::app_data_dir()
-        .join(obs!("EBWebView"));
+    let ebwebview = crate::security::app_paths::app_data_dir().join(obs!("EBWebView"));
     if !ebwebview.exists() {
         return Ok(());
     }
@@ -354,10 +355,10 @@ pub fn install<R: tauri::Runtime>(
     // ponytail: removed clear_user_assist() and clear_recent_and_jumplists() —
     // these affect ALL apps on the system, not just ours.
     clear_macos_recent_items().ok(); // self-scoped: only in.paintkiduakan.master defaults
-    // ponytail: clear_ebwebview_cache() removed — secure-deleting EBWebView
-    // files while WebView2 is running corrupts rendering (blank screen).
-    // WebView2 needs its profile data to render. This should only be called
-    // during explicit cleanup/uninstall, not at startup.
+                                     // ponytail: clear_ebwebview_cache() removed — secure-deleting EBWebView
+                                     // files while WebView2 is running corrupts rendering (blank screen).
+                                     // WebView2 needs its profile data to render. This should only be called
+                                     // during explicit cleanup/uninstall, not at startup.
 
     Ok(())
 }

@@ -1,9 +1,9 @@
 //! Database layer — SQLCipher connection management with zeroize-on-drop DEK.
 
+mod file_identity;
 pub mod keywrap;
 pub mod list;
 pub mod migrations;
-mod file_identity;
 
 pub(crate) use file_identity::FileIdentity;
 
@@ -42,13 +42,11 @@ pub fn is_supported_schema_id(id: &str) -> bool {
 /// Free of paths and SQL text: it crosses the IPC boundary inside
 /// `AppError::Db`, whose user message is generic.
 fn unknown_schema_error() -> rusqlite::Error {
-    rusqlite::Error::InvalidParameterName(
-        format!(
-            "unknown or unsupported database schema; database left untouched. \
+    rusqlite::Error::InvalidParameterName(format!(
+        "unknown or unsupported database schema; database left untouched. \
              Expected {SCHEMA_ID_CURRENT}. Use an app release that supports this database \
              or restore a compatible backup."
-        ),
-    )
+    ))
 }
 
 use std::path::Path;
@@ -161,7 +159,9 @@ impl Db {
             // journal before we have even checked the key and schema.
             let probe = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             Self::apply_key_and_cipher(&probe, dek)?;
-            probe.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))?;
+            probe.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
         }
         let preserve_wal = sidecar_exists("-wal")?;
         let conn = Connection::open_with_flags(
@@ -275,8 +275,12 @@ impl Db {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !table || identity_columns != 2
-            || !matches!((version, columns, app_columns), (0, 2, 0) | (SCHEMA_VERSION_CURRENT, 4, 2))
+        if !table
+            || identity_columns != 2
+            || !matches!(
+                (version, columns, app_columns),
+                (0, 2, 0) | (SCHEMA_VERSION_CURRENT, 4, 2)
+            )
         {
             return Ok(None);
         }

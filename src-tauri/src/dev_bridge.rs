@@ -82,7 +82,13 @@ fn handle(app: &AppHandle, mut stream: TcpStream) -> std::io::Result<()> {
     };
 
     let Some(window) = app.get_webview_window("main") else {
-        return respond(&mut stream, "503 Service Unavailable", &origin, "text/plain", b"");
+        return respond(
+            &mut stream,
+            "503 Service Unavailable",
+            &origin,
+            "text/plain",
+            b"",
+        );
     };
     let webview = window.as_ref().clone();
     let request = InvokeRequest {
@@ -106,15 +112,29 @@ fn handle(app: &AppHandle, mut stream: TcpStream) -> std::io::Result<()> {
         );
     });
     if dispatched.is_err() {
-        return respond(&mut stream, "503 Service Unavailable", &origin, "text/plain", b"");
+        return respond(
+            &mut stream,
+            "503 Service Unavailable",
+            &origin,
+            "text/plain",
+            b"",
+        );
     }
     match rx.recv_timeout(Duration::from_secs(300)) {
-        Ok(InvokeResponse::Ok(InvokeResponseBody::Json(json))) => {
-            respond(&mut stream, "200 OK", &origin, "application/json", json.as_bytes())
-        }
-        Ok(InvokeResponse::Ok(InvokeResponseBody::Raw(bytes))) => {
-            respond(&mut stream, "200 OK", &origin, "application/octet-stream", &bytes)
-        }
+        Ok(InvokeResponse::Ok(InvokeResponseBody::Json(json))) => respond(
+            &mut stream,
+            "200 OK",
+            &origin,
+            "application/json",
+            json.as_bytes(),
+        ),
+        Ok(InvokeResponse::Ok(InvokeResponseBody::Raw(bytes))) => respond(
+            &mut stream,
+            "200 OK",
+            &origin,
+            "application/octet-stream",
+            &bytes,
+        ),
         Ok(InvokeResponse::Err(err)) => respond(
             &mut stream,
             "500 Internal Server Error",
@@ -122,7 +142,13 @@ fn handle(app: &AppHandle, mut stream: TcpStream) -> std::io::Result<()> {
             "application/json",
             err.0.to_string().as_bytes(),
         ),
-        Err(_) => respond(&mut stream, "504 Gateway Timeout", &origin, "text/plain", b""),
+        Err(_) => respond(
+            &mut stream,
+            "504 Gateway Timeout",
+            &origin,
+            "text/plain",
+            b"",
+        ),
     }
 }
 

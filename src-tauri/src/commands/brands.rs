@@ -295,8 +295,7 @@ pub fn cmd_list_brands_paged(
         params.push(Box::new(limit));
         params.push(Box::new(offset));
 
-        let base_select =
-            "SELECT b.id, b.name, b.prefix, COALESCE(s.next_seq, 1) \
+        let base_select = "SELECT b.id, b.name, b.prefix, COALESCE(s.next_seq, 1) \
              FROM brands b LEFT JOIN brand_sequences s ON s.brand_id = b.id";
         let count_select = "SELECT COUNT(*) FROM brands b";
 

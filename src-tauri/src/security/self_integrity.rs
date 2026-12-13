@@ -403,11 +403,19 @@ fn verify_authenticode_inner(path: &std::path::Path) -> Result<AuthenticodeRepor
             None
         };
 
-        Ok(AuthenticodeReport { signed, signer, trusted: signed })
+        Ok(AuthenticodeReport {
+            signed,
+            signer,
+            trusted: signed,
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Ok(AuthenticodeReport { signed: false, signer: None, trusted: false })
+        Ok(AuthenticodeReport {
+            signed: false,
+            signer: None,
+            trusted: false,
+        })
     }
 }
 

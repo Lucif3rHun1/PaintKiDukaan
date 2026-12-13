@@ -344,7 +344,7 @@ pub fn cmd_usb_trust_revoke<R: tauri::Runtime>(
         if gate.snapshot().state == UsbGateState::Unsupported {
             return Err(AppError::UsbUnavailable);
         }
-        real_owner_id(&state, &continuity, generation)?;
+        real_owner_with_pin(&state, &mut continuity, generation, &pin).map_err(usb_pin_error)?;
         let verified =
             verify_owner_keywrap(&state, &pin, &mut continuity).map_err(usb_pin_error)?;
         let (conn, mut entries) = usb_store(Some(gate), &verified.db_path)?;
@@ -412,6 +412,26 @@ pub(crate) fn real_owner_id(
         .ok_or_else(|| AppError::Unauthorized("owner verification failed".into()))
 }
 
+/// [`real_owner_id`] for a command that also takes the owner PIN. A decoy or
+/// duress session is refused through [`verify_owner_keywrap`], so it looks
+/// and counts exactly like a wrong owner PIN in a real session.
+pub(crate) fn real_owner_with_pin(
+    state: &AppState,
+    continuity: &mut Continuity,
+    generation: u64,
+    pin: &str,
+) -> Result<i64, AppError> {
+    real_owner_id(state, continuity, generation).or_else(|refused| {
+        if matches!(
+            continuity.pin_role(),
+            Some(keywrap::PinRole::Decoy | keywrap::PinRole::Duress)
+        ) {
+            verify_owner_keywrap(state, pin, continuity)?;
+        }
+        Err(refused)
+    })
+}
+
 pub(crate) struct VerifiedOwnerKeywrap {
     pub db_path: PathBuf,
     pub row: keywrap::KeywrapRow,
@@ -425,12 +445,10 @@ pub(crate) fn verify_owner_keywrap(
     pin: &str,
     continuity: &mut Continuity,
 ) -> Result<VerifiedOwnerKeywrap, AppError> {
-    if matches!(
+    let deceptive = matches!(
         continuity.pin_role(),
         Some(keywrap::PinRole::Decoy | keywrap::PinRole::Duress)
-    ) {
-        return Err(AppError::Unauthorized("owner verification failed".into()));
-    }
+    );
     validate_owner_pin(pin)?;
 
     let db_path = state
@@ -449,6 +467,19 @@ pub(crate) fn verify_owner_keywrap(
     };
 
     let row = read_keywrap_from_keystore(&db_path)?;
+    if deceptive {
+        // A decoy or duress session refuses every owner PIN exactly as a real
+        // session refuses a wrong one: same KDF cost, same failure counter,
+        // same lockout. The real key is never unwrapped here.
+        if let Ok(params) = serde_json::from_slice(&row.pin_params) {
+            if let Ok(mut burn) =
+                crate::crypto::kdf::derive_pin_kek(pin, &crate::crypto::kdf::random_salt(), &params)
+            {
+                crate::crypto::kdf::zeroize_key(&mut burn);
+            }
+        }
+        return record_pin_failure(&db_path, state, continuity, AppError::WrongPin);
+    }
     if row.role != keywrap::PinRole::Real {
         return Err(AppError::Unauthorized("owner verification failed".into()));
     }

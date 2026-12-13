@@ -323,7 +323,13 @@ pub fn change_decoy_pin(
     current_real_pin: String,
     new_decoy_pin: String,
 ) -> Result<(), AppError> {
-    change_pde_pin(&state, "change_decoy_pin", PinRole::Decoy, current_real_pin, new_decoy_pin)
+    change_pde_pin(
+        &state,
+        "change_decoy_pin",
+        PinRole::Decoy,
+        current_real_pin,
+        new_decoy_pin,
+    )
 }
 
 /// Change the duress PIN. The owner must authenticate with their real PIN.
@@ -335,7 +341,13 @@ pub fn change_duress_pin(
     current_real_pin: String,
     new_duress_pin: String,
 ) -> Result<(), AppError> {
-    change_pde_pin(&state, "change_duress_pin", PinRole::Duress, current_real_pin, new_duress_pin)
+    change_pde_pin(
+        &state,
+        "change_duress_pin",
+        PinRole::Duress,
+        current_real_pin,
+        new_duress_pin,
+    )
 }
 
 fn change_pde_pin(
@@ -350,7 +362,7 @@ fn change_pde_pin(
     let generation = state.session_generation();
     ipc_auth::authorize(command, state)?;
     let mut continuity = state.auth_before_replacement()?;
-    real_owner_id(state, &continuity, generation)?;
+    crate::commands::auth::real_owner_with_pin(state, &mut continuity, generation, &old_pin)?;
     let verified = verify_owner_keywrap(state, &old_pin, &mut continuity)?;
     let conn = crate::commands::auth::open_keystore_for_db_write(&verified.db_path)?;
     let mut row = keywrap::read_by_role(&conn, role)?;
@@ -362,7 +374,9 @@ fn change_pde_pin(
 }
 
 fn pde_path(state: &AppState) -> Result<std::path::PathBuf, AppError> {
-    state.db_path.lock()
+    state
+        .db_path
+        .lock()
         .map_err(|_| AppError::Internal("database path lock poisoned".into()))?
         .clone()
         .ok_or(AppError::NoDb)
@@ -402,15 +416,11 @@ mod tests {
         true
     }
 
-
     #[test]
     fn decoy_db_path_is_sibling() {
         let real = std::path::PathBuf::from("/data/paintkiduakan.db");
         let decoy = decoy_db_path(&real);
-        assert_eq!(
-            decoy,
-            std::path::PathBuf::from("/data/pkb_cache_v2.db")
-        );
+        assert_eq!(decoy, std::path::PathBuf::from("/data/pkb_cache_v2.db"));
     }
 
     /// Regression: the seed looked up a sale unit code that schema_final

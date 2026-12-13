@@ -88,4 +88,4 @@ pub use session::{__cmd__current_session, __tauri_command_name_current_session, 
 
 // --- Public free functions used by middleware / cross-slice callers ---
 pub use session::{current_user, verify_owner_pin};
-pub(crate) use session::{real_owner_id, verify_owner_keywrap};
+pub(crate) use session::{real_owner_id, real_owner_with_pin, verify_owner_keywrap};

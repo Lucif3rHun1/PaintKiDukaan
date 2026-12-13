@@ -633,9 +633,8 @@ pub fn change_pin(
     let generation = state.session_generation();
     crate::security::ipc_auth::authorize("change_pin", state.inner())?;
     let mut continuity = state.auth_before_replacement()?;
-    super::session::real_owner_id(&state, &continuity, generation)?;
-
     validate_owner_pin(&new_pin)?;
+    super::session::real_owner_with_pin(&state, &mut continuity, generation, &old_pin)?;
     let mut verified = super::session::verify_owner_keywrap(&state, &old_pin, &mut continuity)?;
     drop(old_pin);
     keywrap::rewrap_pin(&mut verified.row, &verified.dek, &new_pin)?;
@@ -864,38 +863,16 @@ pub fn cmd_reset_staff_pin(
     let usb_ticket = state.usb_admission()?;
     crate::security::ipc_auth::authorize("cmd_reset_staff_pin", &state)?;
     let mut continuity = state.auth_before_replacement()?;
-    let actor = match super::session::real_owner_id(&state, &continuity, generation) {
-        Ok(actor) => actor,
-        Err(refused) => {
-            // Decoy/duress: fail like a wrong owner PIN would — same format
-            // checks, same PIN-KDF cost — so the refusal is not a timing tell.
-            if matches!(
-                continuity.pin_role(),
-                Some(keywrap::PinRole::Decoy | keywrap::PinRole::Duress)
-            ) {
-                validate_owner_pin(&new_pin)?;
-                validate_owner_pin(&owner_pin)?;
-                if let Ok(mut burn) =
-                    kdf::derive_pin_kek(&owner_pin, &random_salt(), &kdf::KdfParams::PIN)
-                {
-                    kdf::zeroize_key(&mut burn);
-                }
-            }
-            return Err(refused);
-        }
-    };
-    state.check_usb_admission(usb_ticket)?;
     validate_owner_pin(&new_pin)?;
+    let actor =
+        super::session::real_owner_with_pin(&state, &mut continuity, generation, &owner_pin)
+            .map_err(hide_internal_owner_error)?;
+    state.check_usb_admission(usb_ticket)?;
 
     // Failed owner verification can tear down the session; no DB or session
     // mutex is held at this point.
     let verified = super::session::verify_owner_keywrap(&state, &owner_pin, &mut continuity)
-        .map_err(|error| match error {
-            AppError::Db(_) | AppError::Crypto(_) | AppError::Io(_) | AppError::Internal(_) => {
-                AppError::Internal("Could not verify owner credentials".into())
-            }
-            error => error,
-        })?;
+        .map_err(hide_internal_owner_error)?;
     drop(owner_pin);
     let salt = random_salt();
     let verifier = Zeroizing::new(
@@ -928,6 +905,15 @@ pub fn cmd_reset_staff_pin(
         &format!("staff_pin_reset actor_id={actor} user_id={user_id}"),
     );
     Ok(user)
+}
+
+fn hide_internal_owner_error(error: AppError) -> AppError {
+    match error {
+        AppError::Db(_) | AppError::Crypto(_) | AppError::Io(_) | AppError::Internal(_) => {
+            AppError::Internal("Could not verify owner credentials".into())
+        }
+        error => error,
+    }
 }
 
 fn write_staff_pin(
@@ -1387,9 +1373,15 @@ mod tests {
                 read_lockout_from_keystore(&path).unwrap().failed_attempts,
                 1
             );
-            for role in [PinRole::Decoy, PinRole::Duress] {
+            // Decoy and duress refuse even the right PIN exactly like a wrong
+            // one, and each refusal counts toward the same lockout.
+            for (role, attempts) in [(PinRole::Decoy, 2), (PinRole::Duress, 3)] {
                 state.auth_transition().authenticated(role);
-                assert!(matches!(reset(OWNER_PIN), Err(AppError::Unauthorized(_))));
+                assert!(matches!(reset(OWNER_PIN), Err(AppError::WrongPin)));
+                assert_eq!(
+                    read_lockout_from_keystore(&path).unwrap().failed_attempts,
+                    attempts
+                );
             }
             {
                 let mut continuity = state.auth_transition();
@@ -1399,7 +1391,7 @@ mod tests {
             assert!(matches!(reset(OWNER_PIN), Err(AppError::Unauthorized(_))));
             assert_eq!(
                 read_lockout_from_keystore(&path).unwrap().failed_attempts,
-                1
+                3
             );
             assert_eq!(staff_snapshot(&state, staff.id), before);
         }
