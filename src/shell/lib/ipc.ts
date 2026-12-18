@@ -121,7 +121,8 @@ export interface BackupStatus {
   last_backup_portable: boolean | null;
 }
 
-export const cmdUpdateCheck = () => invoke<UpdatePromptKind>("cmd_update_check");
+export const cmdUpdateCheck = (preserveOfferId?: string) =>
+  invoke<UpdatePromptKind>("cmd_update_check", preserveOfferId ? { preserve_offer_id: preserveOfferId } : undefined);
 export const cmdUpdateApply = ({ offerId, mode, quitGeneration }: UpdateAttempt, operationId: string, onProgress: (progress: UpdateProgress) => void) => {
   const progress = new Channel<UpdateProgress>(onProgress);
   return invoke<{ kind: "cancelled" }>("cmd_update_apply", {

@@ -33,6 +33,7 @@ export interface UpdaterController extends UpdateState {
 const initial: UpdateState = {
   pending: { kind: "checking" }, armed: false, dismissed: false, operation: null, failure: null,
 };
+export const UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 const progressOrder = { downloading: 0, verifying: 1, installing: 2 };
 
 export function useUpdater(enabled: boolean) {
@@ -42,6 +43,7 @@ export function useUpdater(enabled: boolean) {
   const value = useRef(initial);
   const scope = useRef({ enabled: false, session });
   const checking = useRef<Promise<void> | null>(null);
+  const refreshing = useRef(false);
   const active = useRef<Active | null>(null);
   const transfer = useRef<Active | null>(null);
   const [draining, setDraining] = useState(false);
@@ -57,23 +59,55 @@ export function useUpdater(enabled: boolean) {
     return () => scope.current === captured && captured.enabled && useSecurity.getState().isUnlocked() && live();
   }, []);
 
-  const check = useCallback((): Promise<void> => {
-    if (checking.current) return checking.current;
+  const runCheck = useCallback((mode: "manual" | "auto"): Promise<void> => {
+    if (checking.current) {
+      // A manual check must not be swallowed by a quiet refresh that may keep the old offer.
+      return mode === "manual" && refreshing.current
+        ? checking.current.then(() => runCheck("manual"))
+        : checking.current;
+    }
     const live = currentLease();
     if (!live() || active.current || transfer.current) return Promise.resolve();
-    patch({ pending: { kind: "checking" } });
+    const { pending, dismissed, armed, failure } = value.current;
+    if (mode === "auto" && failure) return Promise.resolve();
+    // A plain check drops the backend's cached offer first, so an offer that is not safely
+    // dismissed (shown, armed, or being applied) is never rechecked in the background.
+    const heldId = mode === "auto" && pending.kind === "updateAvailable" ? pending.offerId : null;
+    if (mode === "auto" && pending.kind === "updateAvailable" && (!dismissed || armed)) return Promise.resolve();
+    if (mode === "manual") patch({ pending: { kind: "checking" } });
+    refreshing.current = heldId !== null;
     const task = (async () => {
       let result: UpdatePromptKind;
       try {
-        result = await cmdUpdateCheck();
+        result = await cmdUpdateCheck(heldId ?? undefined);
       } catch (error) {
         result = { kind: "checkFailed", reason: extractError(error) };
       }
-      if (live()) patch({ pending: result, armed: false, dismissed: false, failure: null });
-    })().finally(() => { checking.current = null; });
+      if (!live() || active.current || transfer.current) return;
+      if (heldId === null) {
+        patch({ pending: result, armed: false, dismissed: false, failure: null });
+        return;
+      }
+      const now = value.current;
+      const unchanged = now.pending.kind === "updateAvailable" && now.pending.offerId === heldId
+        && now.dismissed && !now.armed && !now.failure;
+      // Same offer, non-offer, or failure: the backend kept the old offer usable. Only a newer
+      // offer replaces it, and never after the user acted on the old one meanwhile.
+      if (unchanged && result.kind === "updateAvailable" && result.offerId !== heldId) {
+        patch({ pending: result, armed: false, dismissed: false, failure: null });
+      }
+    })().finally(() => { checking.current = null; refreshing.current = false; });
     checking.current = task;
     return task;
   }, [currentLease, patch]);
+
+  const check = useCallback(() => runCheck("manual"), [runCheck]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const timer = setInterval(() => { void runCheck("auto"); }, UPDATE_CHECK_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [enabled, session, runCheck]);
 
   useLayoutEffect(() => {
     if (scope.current.enabled === enabled && scope.current.session === session) return;

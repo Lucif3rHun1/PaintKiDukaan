@@ -156,7 +156,77 @@ fn stale_quit() -> AppError {
 struct Offer<T> {
     id: String,
     lease: Lease,
+    version: String,
+    notes: Option<String>,
     update: T,
+}
+
+impl<T> Offer<T> {
+    fn prompt(&self) -> UpdatePromptKind {
+        UpdatePromptKind::UpdateAvailable {
+            offer_id: self.id.clone(),
+            version: self.version.clone(),
+            notes: self.notes.clone(),
+        }
+    }
+}
+
+fn version_parts(version: &str) -> (Vec<u64>, Option<&str>) {
+    let release = version.split_once('+').map_or(version, |(core, _)| core);
+    match release.split_once('-') {
+        Some((core, prerelease)) => (
+            core.split('.')
+                .map(|part| part.parse().unwrap_or(0))
+                .collect(),
+            Some(prerelease),
+        ),
+        None => (
+            release
+                .split('.')
+                .map(|part| part.parse().unwrap_or(0))
+                .collect(),
+            None,
+        ),
+    }
+}
+
+fn compare_prerelease(candidate: &str, existing: &str) -> bool {
+    let mut candidate_parts = candidate.split('.');
+    let mut existing_parts = existing.split('.');
+    loop {
+        match (candidate_parts.next(), existing_parts.next()) {
+            (None, None) => return false,
+            (Some(_), None) => return true,
+            (None, Some(_)) => return false,
+            (Some(left), Some(right)) if left == right => continue,
+            (Some(left), Some(right)) => {
+                return match (left.parse::<u64>(), right.parse::<u64>()) {
+                    (Ok(left), Ok(right)) => left > right,
+                    (Ok(_), Err(_)) => false,
+                    (Err(_), Ok(_)) => true,
+                    (Err(_), Err(_)) => left > right,
+                };
+            }
+        }
+    }
+}
+
+fn is_newer_version(candidate: &str, existing: &str) -> bool {
+    let (candidate_core, candidate_pre) = version_parts(candidate);
+    let (existing_core, existing_pre) = version_parts(existing);
+    for index in 0..candidate_core.len().max(existing_core.len()) {
+        let left = candidate_core.get(index).copied().unwrap_or(0);
+        let right = existing_core.get(index).copied().unwrap_or(0);
+        if left != right {
+            return left > right;
+        }
+    }
+    match (candidate_pre, existing_pre) {
+        (None, None) => false,
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(left), Some(right)) => compare_prerelease(left, right),
+    }
 }
 
 struct Attempt {
@@ -188,6 +258,10 @@ struct Applying {
 struct UpdateState<T> {
     checking: bool,
     offer: Option<Offer<T>>,
+    /// One previous offer, kept only for a check that preserved it, so a race
+    /// between publishing a newer offer and applying/arming/quit can still use
+    /// the exact offer the user saw. Cleared by a manual check.
+    fallback: Option<Offer<T>>,
     applying: Option<Applying>,
     quit: Option<PendingQuit>,
     exiting: bool,
@@ -230,6 +304,7 @@ impl<T> UpdateCoordinator<T> {
             state: Mutex::new(UpdateState {
                 checking: false,
                 offer: None,
+                fallback: None,
                 applying: None,
                 quit: None,
                 exiting: false,
@@ -238,14 +313,47 @@ impl<T> UpdateCoordinator<T> {
         }
     }
 
-    fn begin_check(&self) -> Result<CheckGuard<'_, T>, AppError> {
+    fn begin_check(
+        &self,
+        lease: Lease,
+        preserve_offer_id: Option<&str>,
+    ) -> Result<CheckGuard<'_, T>, AppError> {
+        if let Some(id) = preserve_offer_id {
+            if id.is_empty() || id.len() > MAX_IPC_ID_LEN {
+                return Err(AppError::Validation("Invalid update offer ID".into()));
+            }
+        }
         let mut state = self.state.lock();
         if state.checking || state.applying.is_some() || state.quit.is_some() || state.terminal() {
             return Err(busy());
         }
+        let preserve_offer_id = match preserve_offer_id {
+            Some(id) => {
+                let matches = |offer: &Offer<T>| offer.id == id && offer.lease == lease;
+                // Arming during a refresh can leave the UI holding the fallback after Later.
+                if state.fallback.as_ref().is_some_and(matches) {
+                    let UpdateState {
+                        offer, fallback, ..
+                    } = &mut *state;
+                    std::mem::swap(offer, fallback);
+                } else if !state.offer.as_ref().is_some_and(matches) {
+                    return Err(AppError::Conflict(
+                        "Update offer is no longer current. Check again.".into(),
+                    ));
+                }
+                Some(id.to_owned())
+            }
+            None => {
+                state.offer = None;
+                state.fallback = None;
+                None
+            }
+        };
         state.checking = true;
-        state.offer = None;
-        Ok(CheckGuard(self))
+        Ok(CheckGuard {
+            coordinator: self,
+            preserve_offer_id,
+        })
     }
 
     fn begin_apply(
@@ -260,7 +368,7 @@ impl<T> UpdateCoordinator<T> {
         T: Clone,
     {
         let mut state = self.state.lock();
-        if state.checking || state.applying.is_some() || state.terminal() {
+        if state.applying.is_some() || state.terminal() {
             return Err(busy());
         }
         match (mode, quit_generation.as_deref()) {
@@ -268,14 +376,20 @@ impl<T> UpdateCoordinator<T> {
             (ApplyMode::InstallOnExit, Some(generation)) if state.hold_user_quit(generation) => {}
             _ => return Err(stale_quit()),
         }
-        let offer = state
+        let update = state
             .offer
             .as_ref()
             .filter(|offer| offer.id == offer_id && offer.lease == lease)
+            .or_else(|| {
+                state
+                    .fallback
+                    .as_ref()
+                    .filter(|offer| offer.id == offer_id && offer.lease == lease)
+            })
+            .map(|offer| offer.update.clone())
             .ok_or_else(|| {
                 AppError::Conflict("Update offer is no longer current. Check again.".into())
             })?;
-        let update = offer.update.clone();
         let attempt = Arc::new(Attempt {
             id: operation_id,
             quit_generation,
@@ -388,22 +502,59 @@ impl<T> UpdateCoordinator<T> {
     }
 }
 
-struct CheckGuard<'a, T>(&'a UpdateCoordinator<T>);
+struct CheckGuard<'a, T> {
+    coordinator: &'a UpdateCoordinator<T>,
+    preserve_offer_id: Option<String>,
+}
 
 impl<T> CheckGuard<'_, T> {
-    fn publish(&self, offer: Option<Offer<T>>) -> Result<(), AppError> {
-        let mut state = self.0.state.lock();
+    fn publish(&self, candidate: Option<Offer<T>>) -> Result<Option<UpdatePromptKind>, AppError> {
+        let mut state = self.coordinator.state.lock();
         if state.terminal() || state.quit.is_some() {
             return Err(busy());
         }
-        state.offer = offer;
-        Ok(())
+        let Some(candidate) = candidate else {
+            if self.preserve_offer_id.is_none() {
+                state.offer = None;
+                state.fallback = None;
+            }
+            return Ok(None);
+        };
+        if state.applying.is_some() {
+            return state
+                .offer
+                .as_ref()
+                .map(|offer| Some(offer.prompt()))
+                .ok_or_else(busy);
+        }
+        let Some(preserve_id) = self.preserve_offer_id.as_deref() else {
+            let prompt = candidate.prompt();
+            state.offer = Some(candidate);
+            state.fallback = None;
+            return Ok(Some(prompt));
+        };
+        let Some(old) = state.offer.take() else {
+            let prompt = candidate.prompt();
+            state.offer = Some(candidate);
+            state.fallback = None;
+            return Ok(Some(prompt));
+        };
+        if old.id == preserve_id && is_newer_version(&candidate.version, &old.version) {
+            let prompt = candidate.prompt();
+            state.fallback = Some(old);
+            state.offer = Some(candidate);
+            Ok(Some(prompt))
+        } else {
+            let prompt = old.prompt();
+            state.offer = Some(old);
+            Ok(Some(prompt))
+        }
     }
 }
 
 impl<T> Drop for CheckGuard<'_, T> {
     fn drop(&mut self) {
-        self.0.state.lock().checking = false;
+        self.coordinator.state.lock().checking = false;
     }
 }
 
@@ -481,10 +632,11 @@ where
 pub async fn cmd_update_check(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
+    preserve_offer_id: Option<String>,
 ) -> Result<UpdatePromptKind, AppError> {
     let lease = Lease::capture(&state, "cmd_update_check")?;
     let coordinator = &state.updater;
-    let check = coordinator.begin_check()?;
+    let check = coordinator.begin_check(lease, preserve_offer_id.as_deref())?;
     let checked = tokio::select! {
         biased;
         error = lease.lost(&state) => return Err(error),
@@ -512,6 +664,8 @@ pub async fn cmd_update_check(
                 Some(Offer {
                     id: offer_id,
                     lease,
+                    version: update.version.clone(),
+                    notes: update.body.clone(),
                     update,
                 }),
                 result,
@@ -520,8 +674,8 @@ pub async fn cmd_update_check(
         Ok(None) => (None, UpdatePromptKind::UpToDate),
         Err(result) => (None, result),
     };
-    check.publish(offer)?;
-    Ok(result)
+    let published = check.publish(offer)?;
+    Ok(published.unwrap_or(result))
 }
 
 struct PackageBuffer {
@@ -823,16 +977,32 @@ mod tests {
         usb_ticket: None,
     };
 
-    fn publish(coordinator: &UpdateCoordinator<u32>, offer: &str, payload: u32, lease: Lease) {
+    fn offer(offer: &str, version: &str, payload: u32, lease: Lease) -> Offer<u32> {
+        Offer {
+            id: offer.into(),
+            lease,
+            version: version.into(),
+            notes: None,
+            update: payload,
+        }
+    }
+
+    fn publish_version(
+        coordinator: &UpdateCoordinator<u32>,
+        offer_id: &str,
+        version: &str,
+        payload: u32,
+        lease: Lease,
+    ) {
         coordinator
-            .begin_check()
+            .begin_check(lease, None)
             .unwrap()
-            .publish(Some(Offer {
-                id: offer.into(),
-                lease,
-                update: payload,
-            }))
+            .publish(Some(offer(offer_id, version, payload, lease)))
             .unwrap();
+    }
+
+    fn publish(coordinator: &UpdateCoordinator<u32>, offer_id: &str, payload: u32, lease: Lease) {
+        publish_version(coordinator, offer_id, "2.0.0", payload, lease);
     }
 
     #[test]
@@ -875,12 +1045,12 @@ mod tests {
     fn exact_offer_replacement_and_single_flight() {
         let coordinator = Arc::new(UpdateCoordinator::new());
         publish(&coordinator, "old", 10, LEASE);
-        let check = coordinator.begin_check().unwrap();
-        assert!(coordinator.begin_check().is_err());
+        let check = coordinator.begin_check(LEASE, None).unwrap();
+        assert!(coordinator.begin_check(LEASE, None).is_err());
         assert!(coordinator
             .begin_apply("old", "a".into(), LEASE, ApplyMode::RestartNow, None)
             .is_err());
-        check.publish(None).unwrap();
+        assert!(check.publish(None).unwrap().is_none());
         drop(check);
         assert!(coordinator
             .begin_apply("old", "a".into(), LEASE, ApplyMode::RestartNow, None)
@@ -893,12 +1063,291 @@ mod tests {
             .begin_apply("new", "a".into(), LEASE, ApplyMode::RestartNow, None)
             .unwrap();
         assert_eq!(selected, 20);
-        assert!(coordinator.begin_check().is_err());
+        assert!(coordinator.begin_check(LEASE, None).is_err());
         assert!(coordinator
             .begin_apply("new", "b".into(), LEASE, ApplyMode::RestartNow, None)
             .is_err());
         drop(operation);
-        assert!(coordinator.begin_check().is_ok());
+        assert!(coordinator.begin_check(LEASE, None).is_ok());
+    }
+
+    #[test]
+    fn preserve_refresh_keeps_offer_usable_during_refresh_and_after_non_newer_results() {
+        for outcome in ["failure", "same version", "older version"] {
+            let coordinator = Arc::new(UpdateCoordinator::new());
+            publish(&coordinator, "old", 10, LEASE);
+            let check = coordinator.begin_check(LEASE, Some("old")).unwrap();
+            let (during, guard) = coordinator
+                .begin_apply("old", "during".into(), LEASE, ApplyMode::RestartNow, None)
+                .unwrap();
+            assert_eq!(during, 10);
+            assert_eq!(
+                check.publish(None).unwrap(),
+                None,
+                "non-offer result is returned unchanged"
+            );
+            drop(guard);
+            let published = match outcome {
+                "failure" => None,
+                "same version" => Some(offer("retry", "2.0.0", 99, LEASE)),
+                _ => Some(offer("rollback", "1.9.9", 99, LEASE)),
+            };
+            let result = check.publish(published).unwrap();
+            drop(check);
+            if outcome == "failure" {
+                assert_eq!(result, None);
+            } else {
+                assert_eq!(
+                    result,
+                    Some(UpdatePromptKind::UpdateAvailable {
+                        offer_id: "old".into(),
+                        version: "2.0.0".into(),
+                        notes: None,
+                    }),
+                    "same or older offer is ignored; old offer id is returned"
+                );
+            }
+            assert!(coordinator
+                .begin_apply("retry", "x".into(), LEASE, ApplyMode::RestartNow, None)
+                .is_err());
+            assert!(coordinator
+                .begin_apply("rollback", "x".into(), LEASE, ApplyMode::RestartNow, None)
+                .is_err());
+            let (selected, operation) = coordinator
+                .begin_apply("old", "a".into(), LEASE, ApplyMode::RestartNow, None)
+                .unwrap();
+            assert_eq!(selected, 10, "old offer stays exact after {outcome}");
+            drop(operation);
+        }
+    }
+
+    #[test]
+    fn newer_offer_replaces_preserved_offer_but_bounded_fallback_keeps_old_exact() {
+        let coordinator = Arc::new(UpdateCoordinator::new());
+        publish(&coordinator, "old", 10, LEASE);
+        let check = coordinator.begin_check(LEASE, Some("old")).unwrap();
+        assert_eq!(
+            check
+                .publish(Some(offer("new", "2.1.0", 20, LEASE)))
+                .unwrap(),
+            Some(UpdatePromptKind::UpdateAvailable {
+                offer_id: "new".into(),
+                version: "2.1.0".into(),
+                notes: None,
+            })
+        );
+        drop(check);
+        let (selected, operation) = coordinator
+            .begin_apply("old", "race".into(), LEASE, ApplyMode::RestartNow, None)
+            .unwrap();
+        assert_eq!(
+            selected, 10,
+            "old offer is not substituted by the newer one"
+        );
+        drop(operation);
+        let (selected, operation) = coordinator
+            .begin_apply("new", "current".into(), LEASE, ApplyMode::RestartNow, None)
+            .unwrap();
+        assert_eq!(selected, 20);
+        drop(operation);
+
+        let check = coordinator.begin_check(LEASE, Some("new")).unwrap();
+        check
+            .publish(Some(offer("newer", "2.2.0", 30, LEASE)))
+            .unwrap();
+        drop(check);
+        assert!(
+            coordinator
+                .begin_apply("old", "b".into(), LEASE, ApplyMode::RestartNow, None)
+                .is_err(),
+            "fallback holds only one previous offer"
+        );
+        let (selected, operation) = coordinator
+            .begin_apply("new", "fallback".into(), LEASE, ApplyMode::RestartNow, None)
+            .unwrap();
+        assert_eq!(selected, 20);
+        drop(operation);
+        let (selected, operation) = coordinator
+            .begin_apply(
+                "newer",
+                "current".into(),
+                LEASE,
+                ApplyMode::RestartNow,
+                None,
+            )
+            .unwrap();
+        assert_eq!(selected, 30);
+        drop(operation);
+        let manual = coordinator.begin_check(LEASE, None).unwrap();
+        manual.publish(None).unwrap();
+        drop(manual);
+        assert!(coordinator
+            .begin_apply("new", "c".into(), LEASE, ApplyMode::RestartNow, None)
+            .is_err());
+        assert!(coordinator
+            .begin_apply("newer", "c".into(), LEASE, ApplyMode::RestartNow, None)
+            .is_err());
+    }
+
+    #[test]
+    fn later_after_racing_arm_can_refresh_the_fallback_and_notify_again() {
+        let coordinator = Arc::new(UpdateCoordinator::new());
+        publish(&coordinator, "armed", 10, LEASE);
+        // The UI arms the original offer before this response and ignores the new one.
+        coordinator
+            .begin_check(LEASE, Some("armed"))
+            .unwrap()
+            .publish(Some(offer("ignored", "2.1.0", 20, LEASE)))
+            .unwrap();
+        for stale in [
+            Lease {
+                generation: 8,
+                ..LEASE
+            },
+            Lease {
+                usb_ticket: Some(1),
+                ..LEASE
+            },
+        ] {
+            assert!(coordinator.begin_check(stale, Some("armed")).is_err());
+        }
+        // Later disarms the original offer. A failed refresh must not strand it.
+        coordinator
+            .begin_check(LEASE, Some("armed"))
+            .unwrap()
+            .publish(None)
+            .unwrap();
+        let refresh = coordinator.begin_check(LEASE, Some("armed")).unwrap();
+        let next = offer("rediscovered", "2.1.0", 30, LEASE);
+        let prompt = next.prompt();
+        assert_eq!(refresh.publish(Some(next)).unwrap(), Some(prompt));
+        drop(refresh);
+        for (id, expected) in [("armed", 10), ("rediscovered", 30)] {
+            let (selected, _guard) = coordinator
+                .begin_apply(id, "apply".into(), LEASE, ApplyMode::RestartNow, None)
+                .unwrap();
+            assert_eq!(selected, expected);
+        }
+    }
+
+    #[test]
+    fn preserved_refresh_requires_matching_offer_and_same_lease() {
+        let coordinator = Arc::new(UpdateCoordinator::new());
+        publish(&coordinator, "old", 10, LEASE);
+        assert!(coordinator.begin_check(LEASE, Some("missing")).is_err());
+        let other = Lease {
+            generation: 8,
+            ..LEASE
+        };
+        assert!(coordinator.begin_check(other, Some("old")).is_err());
+        assert!(coordinator.begin_check(LEASE, Some("")).is_err());
+        let too_long = "x".repeat(MAX_IPC_ID_LEN + 1);
+        assert!(coordinator.begin_check(LEASE, Some(&too_long)).is_err());
+        assert!(!coordinator.state.lock().checking);
+        let (selected, operation) = coordinator
+            .begin_apply("old", "a".into(), LEASE, ApplyMode::RestartNow, None)
+            .unwrap();
+        assert_eq!(selected, 10);
+        drop(operation);
+    }
+
+    #[test]
+    fn newer_offer_keeps_old_usable_for_racing_apply_and_quit() {
+        let coordinator = Arc::new(UpdateCoordinator::new());
+        publish(&coordinator, "old", 10, LEASE);
+        let check = coordinator.begin_check(LEASE, Some("old")).unwrap();
+        let (selected, operation) = coordinator
+            .begin_apply("old", "apply".into(), LEASE, ApplyMode::RestartNow, None)
+            .unwrap();
+        assert_eq!(selected, 10);
+        assert_eq!(
+            check
+                .publish(Some(offer("new", "2.1.0", 20, LEASE)))
+                .unwrap(),
+            Some(UpdatePromptKind::UpdateAvailable {
+                offer_id: "old".into(),
+                version: "2.0.0".into(),
+                notes: None,
+            }),
+            "publishing during apply keeps the old offer and never swaps ids"
+        );
+        drop(operation);
+        assert!(
+            coordinator
+                .begin_apply("new", "n".into(), LEASE, ApplyMode::RestartNow, None)
+                .is_err(),
+            "newer offer was not published while apply was active"
+        );
+        let (selected, _retry) = coordinator
+            .begin_apply("old", "retry".into(), LEASE, ApplyMode::RestartNow, None)
+            .unwrap();
+        assert_eq!(selected, 10, "retry still uses the exact old offer");
+        drop(_retry);
+        drop(check);
+
+        let coordinator = Arc::new(UpdateCoordinator::new());
+        publish(&coordinator, "old", 10, LEASE);
+        let check = coordinator.begin_check(LEASE, Some("old")).unwrap();
+        let user = coordinator.request_quit(QuitSource::User).unwrap();
+        assert!(!coordinator.acknowledge_quit(&user.generation, true));
+        assert!(check
+            .publish(Some(offer("new", "2.1.0", 20, LEASE)))
+            .is_err());
+        drop(check);
+        let (selected, _exit) = coordinator
+            .begin_apply(
+                "old",
+                "exit".into(),
+                LEASE,
+                ApplyMode::InstallOnExit,
+                Some(user.generation.clone()),
+            )
+            .unwrap();
+        assert_eq!(selected, 10, "held quit still applies the exact old offer");
+    }
+
+    #[test]
+    fn racing_quit_apply_uses_preserved_old_offer_from_fallback() {
+        let coordinator = Arc::new(UpdateCoordinator::new());
+        publish(&coordinator, "old", 10, LEASE);
+        let check = coordinator.begin_check(LEASE, Some("old")).unwrap();
+        check
+            .publish(Some(offer("new", "2.1.0", 20, LEASE)))
+            .unwrap();
+        drop(check);
+        let user = coordinator.request_quit(QuitSource::User).unwrap();
+        assert!(!coordinator.acknowledge_quit(&user.generation, true));
+        let (selected, operation) = coordinator
+            .begin_apply(
+                "old",
+                "exit".into(),
+                LEASE,
+                ApplyMode::InstallOnExit,
+                Some(user.generation.clone()),
+            )
+            .unwrap();
+        assert_eq!(selected, 10);
+        assert!(operation.commit(|| Ok(())).unwrap());
+        drop(operation);
+        let stale = Lease {
+            generation: 9,
+            ..LEASE
+        };
+        assert!(coordinator
+            .begin_apply("new", "stale".into(), stale, ApplyMode::RestartNow, None)
+            .is_err());
+    }
+
+    #[test]
+    fn version_order_treats_same_or_older_as_non_newer() {
+        assert!(is_newer_version("2.0.0", "1.9.9"));
+        assert!(is_newer_version("2.1.0", "2.0.9"));
+        assert!(is_newer_version("2.0.0", "2.0.0-rc.1"));
+        assert!(is_newer_version("2.0.0-rc.10", "2.0.0-rc.2"));
+        assert!(!is_newer_version("2.0.0", "2.0.0"));
+        assert!(!is_newer_version("1.9.9", "2.0.0"));
+        assert!(!is_newer_version("2.0.0-rc.1", "2.0.0"));
+        assert!(!is_newer_version("2.0.0+build.2", "2.0.0+build.1"));
     }
 
     #[test]

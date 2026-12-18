@@ -126,7 +126,19 @@ write a live feed.
 
 After authorized unlock with USB admission open, the controller checks in
 the background. A newer version produces a nonmodal offer; a failed check
-does not block work.
+does not block work. While unlocked with USB admission open, the controller
+repeats the check every hour (`UPDATE_CHECK_INTERVAL_MS` in `useUpdater.ts`).
+A plain `cmd_update_check` discards the cached offer before it contacts the
+feed, so hourly checks never run against a shown, armed, or applying offer.
+They run when no offer is held (a failed check shows **Check failed**; the next
+hour retries). After **Later**, the hourly refresh passes `preserve_offer_id`
+with the dismissed offer. The backend keeps that offer usable and returns it, or
+a non-offer or failure on no newer release; the UI then changes nothing. A newer
+`updateAvailable` replaces it, clears **Later**, and shows the banner again.
+The result is dropped if the user armed, started, or otherwise changed the
+choice, or the session changed, while the refresh ran; an armed offer is never
+substituted. A manual check waits for a running refresh, then runs normally.
+Hourly checks stop on lock, session change, or USB suspension.
 
 | Choice | What happens |
 | --- | --- |
