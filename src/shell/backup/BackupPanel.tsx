@@ -263,6 +263,7 @@ export function BackupPanel() {
       <RestoreDialog
         open={restoreOpen}
         onClose={() => setRestoreOpen(false)}
+        onTestSuccess={refresh}
         onDone={refresh}
       />
     </div>

@@ -63,6 +63,54 @@ afterEach(() => {
   useSecurity.getState().reset();
 });
 
+describe("BackupPanel: last test restore", () => {
+  async function testRecovery() {
+    const user = userEvent.setup();
+    render(<BackupPanel />);
+    expect(await screen.findByText("Never tested")).toBeInTheDocument();
+    expect(screen.getByText("Not yet verified")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Restore from file/ }));
+    await user.type(screen.getByLabelText(/Backup file path/), "/b/shop.pkb2");
+    await user.type(screen.getByLabelText("Backup password"), "long-enough-secret-1");
+    await user.click(screen.getByRole("button", { name: "Test recover" }));
+    return async () => {
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      expect(apiMocks.restoreExisting).not.toHaveBeenCalled();
+    };
+  }
+
+  it("shows the verified time after Cancel without applying recovery or reopening settings", async () => {
+    const testedAt = Date.UTC(2025, 3, 18, 11, 22, 33);
+    apiMocks.testRestore.mockImplementationOnce(async () => {
+      apiMocks.status.mockResolvedValue(statusOf({ last_test_restore_unix_ms: testedAt }));
+      return { ok: true, db_quick_check: "ok", message: "" };
+    });
+
+    const cancel = await testRecovery();
+    await screen.findByText("Backup verified");
+    await cancel();
+
+    expect(await screen.findByText("Recovery verified")).toBeInTheDocument();
+    expect(screen.getByText(new Date(testedAt).toLocaleString("en-IN"))).toBeInTheDocument();
+    expect(screen.queryByText("Never tested")).not.toBeInTheDocument();
+  });
+
+  it("leaves recovery unverified when the test fails", async () => {
+    apiMocks.testRestore.mockRejectedValueOnce(new Error("Invalid backup password"));
+
+    const cancel = await testRecovery();
+    await screen.findByText("Recovery check failed");
+    expect(screen.queryByText("Backup verified")).not.toBeInTheDocument();
+    await cancel();
+
+    expect(screen.getByText("Never tested")).toBeInTheDocument();
+    expect(screen.getByText("Not yet verified")).toBeInTheDocument();
+    expect(screen.queryByText("Recovery verified")).not.toBeInTheDocument();
+  });
+});
+
 describe("Lane U: scheduled pause without credential", () => {
   it("shows visibly PAUSED while no RAM credential is held", async () => {
     apiMocks.hasRamPassphrase.mockReturnValue(false);

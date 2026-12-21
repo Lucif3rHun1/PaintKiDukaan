@@ -17,6 +17,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 export interface RestoreDialogProps {
   open: boolean;
   onClose: () => void;
+  onTestSuccess?: () => void;
   onDone: () => void;
 }
 
@@ -30,7 +31,7 @@ export interface RestoreDialogProps {
  * rows. V1 envelopes are refused with a clear reason (D4) — never
  * consumed, never deleted. Secrets are masked and cleared on close.
  */
-export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
+export function RestoreDialog({ open, onClose, onTestSuccess, onDone }: RestoreDialogProps) {
   const [path, setPath] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [ownerPin, setOwnerPin] = useState("");
@@ -96,6 +97,7 @@ export function RestoreDialog({ open, onClose, onDone }: RestoreDialogProps) {
         setError(`quick_check: ${r.db_quick_check} — ${r.message}`);
       } else {
         setTested(true);
+        onTestSuccess?.();
       }
     } catch (e) {
       setError(sanitizeBackupError(e));
