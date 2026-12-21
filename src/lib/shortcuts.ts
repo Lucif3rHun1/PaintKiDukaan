@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 
-export type ShortcutScope = "global" | "page";
+type ShortcutScope = "global" | "page";
 
 export interface ShortcutDef {
   /** Key string: "F1".."F12", "a".."z", "0".."9", "?", "Enter", "Escape", etc. Case-insensitive. */

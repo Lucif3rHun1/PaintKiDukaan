@@ -616,40 +616,7 @@ mod tests {
 
     #[test]
     fn receipt_starts_with_init_and_ends_with_cut() {
-        let data = ReceiptData {
-            shop_name: "Test Shop".into(),
-            shop_address: None,
-            shop_phone: None,
-            shop_gstin: None,
-            header: None,
-            footer: None,
-            terms: None,
-            paper_size: Some("thermal-80mm".into()),
-            sale_number: "INV-0001".into(),
-            created_at: parse_test_ts("2026-06-23"),
-            customer_name: None,
-            items: vec![ReceiptItem {
-                name: "Paint".into(),
-                sku: None,
-                qty: "1".into(),
-                unit: "L".into(),
-                unit_price: "Rs.100.00".into(),
-                line_total: "Rs.100.00".into(),
-                line_discount: None,
-            }],
-            subtotal: "Rs.100.00".into(),
-            discount: "Rs.0.00".into(),
-            total: "Rs.100.00".into(),
-            refund_total: None,
-            net_total: None,
-            paid: "Rs.100.00".into(),
-            due: "Rs.0.00".into(),
-            payments: vec![ReceiptPayment {
-                mode: "CASH".into(),
-                amount: "Rs.100.00".into(),
-            }],
-        };
-        let bytes = build_receipt(data);
+        let bytes = build_receipt(minimal_receipt_data());
         assert!(bytes.starts_with(&[ESC, b'@']));
         assert!(bytes.ends_with(&[GS, b'V', 0x42, 0x00]));
         assert!(bytes.contains(&LF));

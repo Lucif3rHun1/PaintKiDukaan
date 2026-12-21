@@ -717,19 +717,6 @@ dependencies = [
 
 [[package]]
 name = "core-graphics"
-version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa95a34622365fa5bbf40b20b75dba8dfa8c94c734aea8ac9a5ca38af14316f1"
-dependencies = [
- "bitflags 2.13.0",
- "core-foundation 0.10.1",
- "core-graphics-types",
- "foreign-types 0.5.0",
- "libc",
-]
-
-[[package]]
-name = "core-graphics"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "064badf302c3194842cf2c5d61f56cc88e54a759313879cdf03abdd27d0c3b97"
@@ -1792,15 +1779,6 @@ dependencies = [
  "libc",
  "pkg-config",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "hmac"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
-dependencies = [
- "digest 0.10.7",
 ]
 
 [[package]]
@@ -2908,36 +2886,31 @@ dependencies = [
 
 [[package]]
 name = "paintkiduakan-master"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "argon2",
  "base64 0.22.1",
  "chrono",
- "core-foundation 0.10.1",
- "core-graphics 0.24.0",
  "dirs 5.0.1",
  "dunce",
  "fs2",
  "getrandom 0.2.17",
  "hex",
  "hidapi",
- "hmac",
  "keyring",
  "libc",
  "log",
  "native-dialog",
  "nusb",
  "parking_lot",
- "password-hash",
  "rand",
  "rand_core",
  "raw-window-handle",
  "rdev",
  "reqwest",
  "rusqlite",
- "rusqlite_migration",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3440,16 +3413,6 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec",
  "sqlite-wasm-rs",
-]
-
-[[package]]
-name = "rusqlite_migration"
-version = "2.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ebdcf690caa87fbe286387def857714dd5582121df5bc1e985cbc8bba3bbb7b"
-dependencies = [
- "log",
- "rusqlite",
 ]
 
 [[package]]

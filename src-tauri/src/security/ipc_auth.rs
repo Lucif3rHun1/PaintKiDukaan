@@ -564,6 +564,11 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         name: "cmd_vendor_ledger",
         min_role: Role::Owner,
     },
+    // The intent handler additionally authorizes the specific write command.
+    CommandAcl {
+        name: "cmd_write_intent",
+        min_role: Role::Cashier,
+    },
     // Sales
     CommandAcl {
         name: "cmd_create_sale",
@@ -724,6 +729,10 @@ pub const COMMAND_ACL: &[CommandAcl] = &[
         min_role: Role::Owner,
     },
     // Reports
+    CommandAcl {
+        name: "cmd_accounting_reconciliation",
+        min_role: Role::Owner,
+    },
     CommandAcl {
         name: "cmd_daily_sales",
         min_role: Role::Cashier,
@@ -1191,7 +1200,7 @@ mod tests {
             db_path: Mutex::new(None),
             failed_attempts: Mutex::new(0),
             settings: BoundedSettings::new(),
-            scan_target: parking_lot::RwLock::new(String::new()),
+            scanner: Default::default(),
             last_backup_unix_ms: Mutex::new(None),
             last_backup_portable: Mutex::new(None),
             recovery_passphrase: Mutex::new(None),

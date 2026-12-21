@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mockWriteIntents } from "../../../tests/frontend/write-intent-fixture";
 
 import { invalidateList, invalidateSaleDetails } from "../../lib/query";
 import type { Sale } from "../types";
@@ -59,6 +60,7 @@ function renderPage(id = 7) {
 describe("SaleDetailPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockWriteIntents("cmd_convert_quotation", "record_customer_payment");
     window.location.hash = "#/sales/7";
     api.listReturnsPaged.mockResolvedValue({ rows: [], total: 0 });
     api.listSalePayments.mockResolvedValue([]);
@@ -112,7 +114,7 @@ describe("SaleDetailPage", () => {
       paid_amount: 50000,
       payment_modes: [{ mode: "cash", amount: 50000 }],
       acknowledge_flag: false,
-    });
+    }, expect.any(String));
     expect(api.convertToFbill).not.toHaveBeenCalled();
   });
 
@@ -178,6 +180,7 @@ describe("SaleDetailPage", () => {
     await waitFor(() =>
       expect(customerApi.recordCustomerPayment).toHaveBeenCalledWith(
         expect.objectContaining({ customer_id: 3, sale_id: 7, amount: 25000 }),
+        expect.any(String),
       ),
     );
     expect(await screen.findByText("Paid")).toBeTruthy();

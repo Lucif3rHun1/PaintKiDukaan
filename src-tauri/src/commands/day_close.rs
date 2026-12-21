@@ -25,7 +25,8 @@ use rusqlite::params;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
-use crate::commands::auth::AppState;
+use crate::commands::auth::{AppState, Continuity};
+use crate::commands::idempotency;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -80,7 +81,7 @@ pub struct BackupGate {
     pub last_backup_unix_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NewDayClose {
     pub date: Option<String>,
     pub opening_cash: i64,
@@ -94,7 +95,7 @@ pub struct NewDayClose {
     /// credential-needed error (never silently skips, never DEK-fallbacks).
     /// `skip`/`fresh` ignore it. Added for the v2 contract; `#[serde(default)]`
     /// keeps older payloads decoding while the UI catches up.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub backup_passphrase: Option<String>,
 }
 
@@ -455,40 +456,54 @@ pub fn admin_reopen(
     reason: &str,
 ) -> Result<bool, DayCloseError> {
     let reason = reason.trim();
+    let row = db.with_conn_immediate(|c| reopen_in(c, id, actor_user_id, reason))?;
+    if let Some(r) = &row {
+        audit_reopen(r, actor_user_id, reason);
+    }
+    Ok(row.is_some())
+}
+
+fn reopen_in(
+    c: &rusqlite::Connection,
+    id: i64,
+    actor_user_id: i64,
+    reason: &str,
+) -> Result<Option<DayClose>, DayCloseError> {
     if reason.is_empty() {
         return Err(DayCloseError::MissingReason);
     }
-    let before = get(db, id)?;
-    let now = now_ms();
-    let n = db.with_conn(|c| -> Result<usize, DayCloseError> {
-        Ok(c.execute(
-            "UPDATE day_close SET reopened_at = ?2, reopened_by = ?3, updated_at = ?2
-             WHERE id = ?1 AND reopened_at IS NULL",
-            params![id, now, actor_user_id],
-        )?)
-    })?;
-    if n > 0 {
-        if let Some(r) = before {
-            crate::obs::audit_event(
-                "AUDIT",
-                &format!(
-                    "[day_close] reopen id={id} actor={actor_user_id} day={} user_id={:?} \
-                     opening={} cash_sales={} cash_in={} cash_out={} closing={} counted={} \
-                     variance={} reason={reason:?}",
-                    r.day,
-                    r.user_id,
-                    r.opening_cash_paise,
-                    r.cash_sales_paise,
-                    r.cash_in_paise,
-                    r.cash_out_paise,
-                    r.closing_cash_paise,
-                    r.actual_cash_paise,
-                    r.variance_paise
-                ),
-            );
-        }
-    }
-    Ok(n > 0)
+    Ok(c.query_row(
+        "UPDATE day_close SET reopened_at = ?2, reopened_by = ?3, updated_at = ?2
+         WHERE id = ?1 AND reopened_at IS NULL
+         RETURNING id, day, location_id, user_id, opening_cash_paise, cash_sales_paise,
+                   card_sales_paise, upi_sales_paise, expenses_paise, closing_cash_paise,
+                   actual_cash_paise, variance_paise, note, created_at, updated_at,
+                   cash_in_paise, cash_out_paise",
+        params![id, now_ms(), actor_user_id],
+        row_to_day_close,
+    )
+    .optional()?)
+}
+
+fn audit_reopen(r: &DayClose, actor_user_id: i64, reason: &str) {
+    let id = r.id;
+    crate::obs::audit_event(
+        "AUDIT",
+        &format!(
+            "[day_close] reopen id={id} actor={actor_user_id} day={} user_id={:?} \
+             opening={} cash_sales={} cash_in={} cash_out={} closing={} counted={} \
+             variance={} reason={reason:?}",
+            r.day,
+            r.user_id,
+            r.opening_cash_paise,
+            r.cash_sales_paise,
+            r.cash_in_paise,
+            r.cash_out_paise,
+            r.closing_cash_paise,
+            r.actual_cash_paise,
+            r.variance_paise
+        ),
+    );
 }
 
 /// Shop-level close: inserts a row with `user_id = NULL`, enforcing
@@ -496,6 +511,14 @@ pub fn admin_reopen(
 /// `day_close_shop_uniq`.
 pub fn trigger_day_close_shop(db: &Db, req: NewDayClose) -> Result<i64, DayCloseError> {
     let day = validate_request(&req)?;
+    db.with_conn_immediate(|c| close_in(c, &req, day))
+}
+
+fn close_in(
+    c: &rusqlite::Connection,
+    req: &NewDayClose,
+    day: String,
+) -> Result<i64, DayCloseError> {
     // B7: one shop, one drawer. The old code seeded off the lowest-id active
     // cashier and filtered sales to that user, so the owner's (or a second
     // cashier's) cash sat in the drawer but never in `cash_sales_paise` — and
@@ -505,61 +528,47 @@ pub fn trigger_day_close_shop(db: &Db, req: NewDayClose) -> Result<i64, DayClose
     // Taken literally: ₹0 is a real opening. The carry-forward is only the
     // form's prefill (`last_opening_shop`), never substituted here.
     let opening = req.opening_cash;
-    let id = db.with_conn_immediate(|c| -> Result<i64, DayCloseError> {
-        if closed_exists(c, &day)? {
-            return Err(DayCloseError::AlreadyClosed { date: day });
-        }
-        let location_id = active_location(c)?;
-        // Snapshot and close together: a posting either precedes this snapshot or sees the close.
-        let summary = cash_sales_in(c, &day)?;
-        let closing = closing_cash(opening, summary.cash_sales_paise, req.cash_in, req.cash_out);
-        let var = variance(req.counted_cash, closing);
-        let now = now_ms();
-        let id: i64 = c.query_row(
-            "INSERT INTO day_close
-                (day, location_id, user_id, opening_cash_paise, cash_sales_paise, card_sales_paise,
-                 upi_sales_paise, expenses_paise, closing_cash_paise, actual_cash_paise,
-                 variance_paise, note, created_at, updated_at,
-                 cash_in_paise, cash_out_paise)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14)
-             RETURNING id",
-            params![
-                day,
-                location_id,
-                opening,
-                summary.cash_sales_paise,
-                summary.card_sales_paise,
-                summary.upi_sales_paise,
-                0i64, // expenses_paise: dead, bound only because the column is NOT NULL
-                closing,
-                req.counted_cash,
-                var,
-                req.notes,
-                now,
-                req.cash_in,
-                req.cash_out,
-            ],
-            |r| r.get(0),
-        )?;
-        Ok(id)
-    })?;
+    let location_id = open_day_location(c, &day)?;
+    // Snapshot and close together: a posting either precedes this snapshot or sees the close.
+    let summary = cash_sales_in(c, &day)?;
+    let closing = closing_cash(opening, summary.cash_sales_paise, req.cash_in, req.cash_out);
+    let var = variance(req.counted_cash, closing);
+    let now = now_ms();
+    let id: i64 = c.query_row(
+        "INSERT INTO day_close
+            (day, location_id, user_id, opening_cash_paise, cash_sales_paise, card_sales_paise,
+             upi_sales_paise, expenses_paise, closing_cash_paise, actual_cash_paise,
+             variance_paise, note, created_at, updated_at,
+             cash_in_paise, cash_out_paise)
+         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14)
+         RETURNING id",
+        params![
+            day,
+            location_id,
+            opening,
+            summary.cash_sales_paise,
+            summary.card_sales_paise,
+            summary.upi_sales_paise,
+            0i64, // expenses_paise: dead, bound only because the column is NOT NULL
+            closing,
+            req.counted_cash,
+            var,
+            req.notes,
+            now,
+            req.cash_in,
+            req.cash_out,
+        ],
+        |r| r.get(0),
+    )?;
     Ok(id)
 }
 
-/// Reject invalid requests and existing closes before sealing a backup.
-fn precheck_day_close(db: &Db, req: &NewDayClose) -> Result<String, DayCloseError> {
-    let day = validate_request(req)?;
-    let closed = db.with_conn(|c| -> Result<bool, DayCloseError> {
-        let closed = closed_exists(c, &day)?;
-        if !closed {
-            active_location(c)?;
-        }
-        Ok(closed)
-    })?;
-    if closed {
-        return Err(DayCloseError::AlreadyClosed { date: day });
+/// Reject existing closes both before sealing a backup and at commit.
+fn open_day_location(c: &rusqlite::Connection, day: &str) -> Result<i64, DayCloseError> {
+    if closed_exists(c, day)? {
+        return Err(DayCloseError::AlreadyClosed { date: day.into() });
     }
-    Ok(day)
+    active_location(c)
 }
 
 fn today() -> String {
@@ -629,29 +638,58 @@ pub fn cmd_backup_gate_check(
 pub async fn cmd_trigger_day_close(
     state: tauri::State<'_, AppState>,
     req: NewDayClose,
+    request_id: String,
 ) -> AppResult<i64> {
     let generation = state.session_generation();
-    ipc_auth::authorize_err("cmd_trigger_day_close", state.inner())?;
-    close_shop_day(state.inner(), req, generation).await
+    close_shop_day(state.inner(), req, generation, &request_id).await
 }
 
-async fn close_shop_day(state: &AppState, mut req: NewDayClose, generation: u64) -> AppResult<i64> {
+fn day_write_session(
+    state: &AppState,
+    generation: u64,
+) -> AppResult<parking_lot::MutexGuard<'_, Continuity>> {
+    let guard = state.auth_before_replacement()?;
+    if state.session_generation() != generation {
+        return Err(AppError::Unauthorized("owner session changed".into()));
+    }
+    Ok(guard)
+}
+
+async fn close_shop_day(
+    state: &AppState,
+    mut req: NewDayClose,
+    generation: u64,
+    request_id: &str,
+) -> AppResult<i64> {
+    const COMMAND: &str = "cmd_trigger_day_close";
+    static CLOSE_BACKUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let phrase = req.backup_passphrase.take().map(zeroize::Zeroizing::new);
+    let actor_id = crate::session::require_auth(COMMAND, state)?.id;
+    let backup = req.backup_decision == "back_up";
     // Keep the checked date if a request without a date crosses midnight during backup.
-    let (date, source_file) = {
+    // Fingerprint the original request, not the server-resolved date.
+    let (date, source_file, _permit) = if backup {
+        let _continuity = day_write_session(state, generation)?;
         let guard = state
             .db
             .lock()
             .map_err(|_| AppError::Internal("lock poisoned".into()))?;
         let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-        let date = precheck_day_close(db, &req)?;
-        let file = if req.backup_decision == "back_up" {
-            db.file_identity()
-        } else {
-            None
-        };
-        (date, file)
+        if let Some(id) =
+            db.with_raw(|c| idempotency::lookup::<i64>(c, request_id, actor_id, COMMAND, &req))?
+        {
+            return Ok(id);
+        }
+        let date = validate_request(&req)?;
+        db.with_conn(|c| open_day_location(c, &date))?;
+        // The shared backup permit ends before the close commits. Cover that gap too.
+        let permit = CLOSE_BACKUP
+            .try_lock()
+            .map_err(|_| AppError::Conflict("A day close backup is already running".into()))?;
+        (Some(date), db.file_identity(), Some(permit))
+    } else {
+        (None, None, None)
     };
-    req.date = Some(date);
 
     // The pre-close backup seals a portable PKB2 archive via the shared
     // creation core — same owner-session witness gate as manual/scheduled
@@ -659,61 +697,46 @@ async fn close_shop_day(state: &AppState, mut req: NewDayClose, generation: u64)
     // and never falls back to a machine-bound key: without the typed phrase
     // the close refuses with a stable credential-needed error. `skip` and
     // `fresh` stay explicit operator decisions and are preserved as-is.
-    if req.backup_decision == "back_up" {
+    if backup {
         #[cfg(test)]
         BACKUP_BRANCH_ENTRIES.with(|entries| entries.set(entries.get() + 1));
-        let phrase = req
-            .backup_passphrase
-            .clone()
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| {
-                AppError::Validation("backup phrase required — enter it or choose Skip".into())
-            })?;
+        let phrase = phrase.filter(|p| !p.is_empty()).ok_or_else(|| {
+            AppError::Validation("backup phrase required — enter it or choose Skip".into())
+        })?;
         crate::backup_v2::validate_passphrase(&phrase).map_err(|_| {
             AppError::Validation("backup phrase must be at least 12 characters".into())
         })?;
-        let witness = {
-            let session = state
-                .session
-                .lock()
-                .map_err(|_| AppError::Internal("lock poisoned".into()))?;
-            match session.as_ref() {
-                Some(u) if u.is_active && u.role == "owner" => {
-                    crate::commands::backup::OwnerWitness { user_id: u.id }
-                }
-                _ => {
-                    return Err(AppError::Unauthorized(
-                        "command 'cmd_trigger_day_close' denied: owner session required".into(),
-                    ))
-                }
-            }
-        };
-        let phrase = zeroize::Zeroizing::new(phrase);
+        let witness = crate::commands::backup::OwnerWitness { user_id: actor_id };
         crate::commands::backup::create_using_authorized_owner(state, phrase, witness, generation)
             .await
             .map_err(AppError::Internal)?;
     }
 
-    let _continuity = if req.backup_decision == "back_up" {
-        let guard = state.auth_before_replacement()?;
-        crate::commands::auth::real_owner_id(state, &guard, generation)?;
-        Some(guard)
-    } else {
-        None
-    };
+    let continuity = day_write_session(state, generation)?;
+    if backup && crate::commands::auth::real_owner_id(state, &continuity, generation)? != actor_id {
+        return Err(AppError::Unauthorized(
+            "owner session changed during backup".into(),
+        ));
+    }
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    if req.backup_decision == "back_up"
-        && (source_file.is_none() || db.file_identity() != source_file)
-    {
+    if backup && (source_file.is_none() || db.file_identity() != source_file) {
         return Err(AppError::Unauthorized(
             "owner session changed during backup".into(),
         ));
     }
-    Ok(trigger_day_close_shop(db, req)?)
+    db.with_conn_immediate(|c| {
+        idempotency::run(c, request_id, actor_id, COMMAND, &req, || {
+            let day = match date {
+                Some(day) => day,
+                None => validate_request(&req)?,
+            };
+            Ok(close_in(c, &req, day)?)
+        })
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -842,19 +865,30 @@ pub fn cmd_admin_reopen_day(
     state: tauri::State<'_, AppState>,
     id: i64,
     reason: String,
+    request_id: String,
 ) -> AppResult<bool> {
-    ipc_auth::authorize_err("cmd_admin_reopen_day", state.inner())?;
+    const COMMAND: &str = "cmd_admin_reopen_day";
+    let generation = state.session_generation();
+    let actor_id = crate::session::require_auth(COMMAND, state.inner())?.id;
+    let _continuity = day_write_session(state.inner(), generation)?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let session = state
-        .session
-        .lock()
-        .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
-    let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
-    Ok(admin_reopen(db, id, user.id, &reason)?)
+    let reason = reason.trim();
+    let mut reopened = None;
+    let result = db.with_conn_immediate(|c| -> AppResult<bool> {
+        idempotency::run(c, &request_id, actor_id, COMMAND, &(id, reason), || {
+            reopened = reopen_in(c, id, actor_id, reason)?;
+            Ok(reopened.is_some())
+        })
+    })?;
+    // Only a newly committed reopen has a row to audit, never a replay.
+    if let Some(r) = &reopened {
+        audit_reopen(r, actor_id, reason);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -1351,6 +1385,7 @@ mod tests {
                 backup_passphrase: Some("twelve-chars-minimum".into()),
             },
             state.session_generation(),
+            "78d2b4e6-3b67-4caa-a27c-663c5054cf57",
         )
         .await
         .expect_err("an already closed day must be refused");

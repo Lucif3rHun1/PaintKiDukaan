@@ -480,6 +480,23 @@ fn fixed_qty(qty: f64) -> Option<(i128, i128)> {
     None
 }
 
+fn product_micros(pieces: f64, measure: f64) -> Option<i128> {
+    if !(0.0..=SAFE_MAX).contains(&pieces) || !(0.0..=SAFE_MAX).contains(&measure) {
+        return None;
+    }
+    let (p, ps) = fixed_qty(pieces)?;
+    let (m, ms) = fixed_qty(measure)?;
+    // Even SAFE_MAX² × 10⁶ fits in i128.
+    Some(p * m * (1_000_000 / (ps * ms)))
+}
+
+pub(crate) fn rounded_basis_qty(pieces: f64, measure: f64) -> f64 {
+    match product_micros(pieces, measure) {
+        Some(micros) => ((micros + 500) / 1000) as f64 / 1000.0,
+        None => (pieces * measure * 1000.0).round() / 1000.0,
+    }
+}
+
 fn price_paise(qty: f64, rate: i64, what: &str) -> AppResult<i64> {
     checked_rate(rate)?;
     if let Some((qty, scale)) = fixed_qty(qty) {
@@ -499,9 +516,12 @@ fn within_measure_tolerance(pieces: f64, measure: f64, basis: f64, expected: f64
     if ulp(expected) > MEASURE_EPS {
         return (basis - expected).abs() <= MEASURE_EPS;
     }
-    if pieces.fract() == 0.0 {
-        if let Some((measure, scale)) = fixed_qty(measure) {
-            let half_millis = (pieces as i128) * measure * (2000 / scale);
+    if let Some(micros) = product_micros(pieces, measure) {
+        if let Some((qty, scale)) = fixed_qty(basis) {
+            return (qty * (1_000_000 / scale) - micros).abs() <= 500;
+        }
+        if micros % 500 == 0 {
+            let half_millis = micros / 500;
             // Form the inclusive decimal bounds before converting to f64.
             if half_millis < SAFE_MAX as i128 {
                 let lower = (half_millis - 1) as f64 / 2000.0;

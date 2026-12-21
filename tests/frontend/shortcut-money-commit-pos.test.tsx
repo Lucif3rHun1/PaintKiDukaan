@@ -3,6 +3,7 @@
 // a shortcut that submitted without blurring saved the previous amount: the
 // bill kept the old tender, the old discount and the old rate.
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { freshWriteIntent } from "./write-intent-fixture";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -280,6 +281,7 @@ describe("resuming a held bill", () => {
     convert = vi.fn().mockResolvedValue(42);
     ipc = installIpc({
       cmd_get_held_bill: held,
+      cmd_write_intent: freshWriteIntent("cmd_convert_held_to_final"),
       cmd_convert_held_to_final: convert,
       cmd_get_sale: { id: 42, no: "INV-0042", total: 144500 },
       list_items: [],
@@ -377,13 +379,25 @@ describe("resuming a held bill", () => {
     });
     fireEvent.keyDown(document.body, { key: "F9" });
     fireEvent.keyDown(document.body, { key: "s", ctrlKey: true });
-    expect(ipc.of("cmd_convert_held_to_final")).toHaveLength(1);
+    await waitFor(() => expect(ipc.of("cmd_convert_held_to_final")).toHaveLength(1));
+    const target = { command: "cmd_convert_held_to_final", target_id: 7 };
+    expect(ipc.of("cmd_write_intent").map(call => call.args)).toEqual([
+      { ...target, action: "claim", _cid: expect.any(String) },
+    ]);
     expect(ipc.last("cmd_convert_held_to_final")?.args).toMatchObject({
+      request_id: expect.any(String),
       req: { held_id: 7, sale: { kind: "final" } },
     });
+    const request_id = ipc.last("cmd_convert_held_to_final")!.args.request_id;
     expectNoOtherWrites();
     await act(async () => finish(42));
     expect(await screen.findByLabelText("Last saved")).toHaveTextContent("INV-0042");
+    expect(ipc.of("cmd_convert_held_to_final")).toHaveLength(1);
+    expect(ipc.of("cmd_write_intent").map(call => call.args)).toEqual([
+      { ...target, action: "claim", _cid: expect.any(String) },
+      { ...target, action: "ack", request_id, _cid: expect.any(String) },
+    ]);
+    expectNoOtherWrites();
   });
 });
 

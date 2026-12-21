@@ -4,7 +4,8 @@
 // `Spinner` lives at module scope on purpose: it used to be declared inside the
 // page's render, which gave it a new component identity every render and
 // remounted its <input> on each keystroke.
-import { Button, Card } from "../components/ui";
+import { Alert, Button, Card } from "../components/ui";
+import { extractError } from "../lib/extractError";
 import { TsplLabelPreview } from "../pos/TsplLabelPreview";
 import { buildTsplString } from "../pos/tspl";
 import type { TsplConfig } from "../pos/tsplConfig";
@@ -63,6 +64,15 @@ export function LabelConfigurator({
 }: Props) {
   const cellWmm = rollWidthMm / cols;
   const previewH = Math.round(PREVIEW_W * (heightMm / cellWmm));
+  let rawTspl = "";
+  let previewError = "";
+  if (previewLabel) {
+    try {
+      rawTspl = buildTsplString([previewLabel], rollWidthMm, heightMm, cols, config);
+    } catch (error) {
+      previewError = extractError(error);
+    }
+  }
 
   return (
     <Card depth="flat" className="space-y-3 bg-surface-sunken p-3">
@@ -102,7 +112,9 @@ export function LabelConfigurator({
       </div>
 
       <div className="flex justify-center pt-1">
-        {previewLabel ? (
+        {previewError ? (
+          <Alert variant="warning" role="status">{previewError}</Alert>
+        ) : previewLabel ? (
           <TsplLabelPreview
             label={previewLabel}
             rollWidthMm={rollWidthMm} heightMm={heightMm} labelsPerRow={cols}
@@ -117,13 +129,13 @@ export function LabelConfigurator({
       </div>
 
       {/* Raw TSPL viewer — shows exactly what gets sent to the printer */}
-      {previewLabel && (
+      {rawTspl && (
         <details className="group">
           <summary className="cursor-pointer select-none text-xs text-muted-foreground hover:text-foreground">
             Raw TSPL ▸
           </summary>
           <pre className="mt-1 max-h-48 overflow-auto rounded border border-border bg-surface-sunken p-2 font-mono text-xs leading-relaxed text-foreground">
-            {buildTsplString([previewLabel], rollWidthMm, heightMm, cols, config)}
+            {rawTspl}
           </pre>
         </details>
       )}

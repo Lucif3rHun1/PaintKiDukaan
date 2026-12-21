@@ -74,6 +74,43 @@ fn unknown_stock_cost_stays_unknown_in_a_sealed_sale_after_later_costing() {
 // ============================================================================
 
 #[test]
+fn sale_retry_reuses_invoice_but_distinct_identical_sales_post_twice() {
+    use paintkiduakan_lib::commands::auth::AppState;
+    use tauri::Manager;
+
+    let app = app_with_db(setup().db, OWNER_ID, "owner");
+    let state = app.state::<AppState>();
+    let sell = |key: &str, mode| {
+        let sale = final_sale(
+            None,
+            TEST_DAY,
+            RED_RETAIL,
+            vec![pay(mode, RED_RETAIL)],
+            vec![item_line(ITEM_RED_ID, 1.0, RED_RETAIL)],
+        );
+        sales::cmd_create_sale(state.clone(), sale, key.into())
+    };
+    let key = request_id();
+    let first = sell(&key, "cash").unwrap();
+    assert_eq!(sell(&key, "cash").unwrap(), first);
+    assert_app_error(sell(&key, "upi"), |e| matches!(e, AppError::Conflict(_)));
+    let second = sell(&request_id(), "cash").unwrap();
+    assert_ne!(first, second);
+    let db = state.db.lock().unwrap().take().unwrap();
+    assert_eq!(
+        stock_qty(&db, ITEM_RED_ID, LOCATION_ID),
+        PRELOADED_STOCK - 2.0
+    );
+    assert_ne!(sale_no(&db, first), sale_no(&db, second));
+    for id in [first, second] {
+        assert_eq!(
+            sale_payment_totals(&db, id),
+            vec![("cash".into(), RED_RETAIL)]
+        );
+    }
+}
+
+#[test]
 fn finalize_sale_walk_in_pays_full_in_paise() {
     let fx = setup();
     let total = RED_RETAIL; // 1 unit × ₹100 = 10000 paise

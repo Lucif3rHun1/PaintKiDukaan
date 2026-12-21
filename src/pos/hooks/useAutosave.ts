@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { saveDraft, getDraft, deleteDraft } from "../api";
 import type { Draft } from "../../domain/types";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { takeUiLease } from "../../lib/security/state";
+import type { WriteIntent } from "../../lib/useWriteIntent";
 
 export type SaveStatus = "idle" | "dirty" | "saving" | "saved" | "error";
 
@@ -11,6 +12,7 @@ interface UseAutosaveReturn {
   draft: Draft | null;
   loading: boolean;
   status: SaveStatus;
+  saveNow: (value?: unknown) => Promise<void>;
   resetDraft: () => Promise<void>;
 }
 
@@ -21,7 +23,9 @@ const isEmptyData = (data: unknown): boolean => {
   return false;
 };
 
-export function useAutosave(formType: string, data: unknown, memoryRestored = false): UseAutosaveReturn {
+export function useAutosave(
+  formType: string, data: unknown, memoryRestored = false, intent?: RefObject<WriteIntent | undefined>,
+): UseAutosaveReturn {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [loading, setLoading] = useState(!memoryRestored);
   const [status, setStatus] = useState<SaveStatus>("idle");
@@ -30,6 +34,41 @@ export function useAutosave(formType: string, data: unknown, memoryRestored = fa
   const isInitialMount = useRef(true);
   const isRestoring = useRef(false);
   const memoryBaseline = useRef(memoryRestored ? data : undefined);
+
+  // A delayed draft must never overwrite the request ID saved before submission.
+  const enqueue = useCallback(<T,>(run: () => Promise<T>) => {
+    const next = inFlight.current ? inFlight.current.then(run, run) : run();
+    inFlight.current = next;
+    const done = () => { if (inFlight.current === next) inFlight.current = null; };
+    void next.then(done, done);
+    return next;
+  }, []);
+
+  const persist = useCallback((value: unknown) => {
+    const live = takeUiLease();
+    const json = JSON.stringify(intent?.current ? { ...value as object, intent: intent.current } : value);
+    return enqueue(async () => {
+      if (!live()) throw new Error("Draft was not saved in this session.");
+      return saveDraft(formType, json);
+    });
+  }, [enqueue, formType, intent]);
+
+  const saveNow = useCallback(async (value: unknown = data) => {
+    if (isEmptyData(value)) return;
+    if (timer.current) clearTimeout(timer.current);
+    const live = takeUiLease();
+    setStatus("saving");
+    try {
+      const saved = await persist(value);
+      if (live()) {
+        setDraft(saved);
+        setStatus("saved");
+      }
+    } catch (e) {
+      if (live()) setStatus("error");
+      throw e;
+    }
+  }, [data, persist]);
 
   // Load existing draft on mount
   useEffect(() => {
@@ -82,8 +121,7 @@ export function useAutosave(formType: string, data: unknown, memoryRestored = fa
     timer.current = setTimeout(() => {
       if (!live()) return;
       setStatus("saving");
-      const json = JSON.stringify(data);
-      const p = saveDraft(formType, json)
+      void persist(data)
         .then((saved) => {
           if (!cancelled && live()) {
             setDraft(saved);
@@ -95,25 +133,24 @@ export function useAutosave(formType: string, data: unknown, memoryRestored = fa
             setStatus("error");
             toast.error(extractError(e));
           }
-        })
-        .finally(() => { inFlight.current = null; });
-      inFlight.current = p;
+        });
     }, 2000);
 
     return () => {
       cancelled = true;
       if (timer.current) clearTimeout(timer.current);
     };
-  }, [formType, data]);
+  }, [formType, data, persist]);
 
   // Reset draft: cancel pending save, delete from DB and clear local state
   const resetDraft = useCallback(async () => {
     const live = takeUiLease();
     if (timer.current) clearTimeout(timer.current);
-    if (inFlight.current) await inFlight.current.catch(() => {});
-    if (!live()) return;
+    if (intent) intent.current = undefined;
     try {
-      await deleteDraft(formType);
+      await enqueue(async () => {
+        if (live()) await deleteDraft(formType);
+      });
     } catch {
       // ignore — best effort
     }
@@ -121,7 +158,7 @@ export function useAutosave(formType: string, data: unknown, memoryRestored = fa
       setDraft(null);
       setStatus("idle");
     }
-  }, [formType]);
+  }, [enqueue, formType, intent]);
 
-  return { draft, loading, status, resetDraft };
+  return { draft, loading, status, saveNow, resetDraft };
 }

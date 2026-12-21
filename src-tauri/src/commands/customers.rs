@@ -6,7 +6,7 @@
 //! - `customer_outstanding` = opening + Σ(net final sale − net counter paid) − Σ(khata payments).
 //! - A duplicate phone is `AppError::ConflictWith` carrying the existing id.
 
-use crate::commands::_util::{case_fold_lower, nullable};
+use crate::commands::_util::{case_fold_lower, nullable, validate_phone};
 use crate::commands::auth::AppState;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
 use crate::db::Db;
@@ -32,7 +32,7 @@ pub struct Customer {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CustomerOutstanding {
     pub customer_id: i64,
     pub opening_balance_paise: i64,
@@ -78,22 +78,6 @@ pub struct CustomerUpdate {
     #[serde(default, deserialize_with = "nullable")]
     pub notes: Option<Option<String>>,
     pub is_active: Option<bool>,
-}
-
-fn validate_phone(phone: &str) -> AppResult<()> {
-    // Cheap literal regex (avoids pulling in `regex` crate).
-    if phone.len() != 10 {
-        return Err(AppError::Validation("phone must be 10 digits".into()));
-    }
-    let bytes = phone.as_bytes();
-    let first = bytes[0] as char;
-    if !('6'..='9').contains(&first) {
-        return Err(AppError::Validation("phone must start with 6-9".into()));
-    }
-    if !bytes.iter().all(|b| b.is_ascii_digit()) {
-        return Err(AppError::Validation("phone must be digits only".into()));
-    }
-    Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -776,15 +760,27 @@ mod tests {
                     SELECT 1, 10, id, code, label, id, code, label, 10, 10, 100000, 'per_piece', 'custom', 1000, 1000
                     FROM units WHERE code = 'pc';
                  UPDATE sales SET status = 'final' WHERE id = 1;
-                 INSERT INTO sale_returns (sale_id, refund_total_paise, created_at) VALUES (1, 100, 1);
-                 INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at) VALUES (1, 'cash', 100, 1);
+                 INSERT INTO sale_returns (sale_id, refund_total_paise, created_at) VALUES (1, 60, 1), (1, 40, 2);
+                 INSERT INTO sale_return_payments (sale_return_id, mode, amount_paise, created_at) VALUES (1, 'cash', 60, 1), (2, 'cash', 40, 2);
                  UPDATE sales SET paid_amount = paid_amount - 100 WHERE id = 1;
                  INSERT INTO sales (no, customer_id, status, user_id, subtotal, bill_discount, total, paid_amount, created_at, updated_at)
-                    VALUES ('QTN-1', 3, 'quotation', 1, 5000, 0, 5000, 0, 0, 0);
-                 INSERT INTO customer_payments (customer_id, mode, amount_paise, created_at, created_by) VALUES (1, 'cash', 200, 0, 1);
+                    VALUES ('QTN-1', 3, 'quotation', 1, 5000, 0, 5000, 0, 0, 0),
+                           ('HELD-1', 1, 'held', 1, 2000, 0, 2000, 0, 0, 0),
+                           ('FB-1', 2, 'fbill', 1, 3000, 0, 3000, 0, 0, 0);
+                 INSERT INTO customer_payments (customer_id, mode, amount_paise, created_at, created_by) VALUES (1, 'cash', 125, 0, 1), (1, 'upi', 75, 0, 1);
                  INSERT INTO customer_payments (customer_id, mode, amount_paise, created_at, created_by) VALUES (2, 'cash', 300, 0, 1);",
             )
             .unwrap();
+            let balances = c
+                .prepare(&format!(
+                    "SELECT c.outstanding_paise, {OUTSTANDING_SQL} FROM {WITH_BALANCES} c ORDER BY c.id"
+                ))
+                .unwrap()
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(balances, [(500, 500), (-300, -300), (0, 0), (50, 50)]);
         });
         let q = |v: serde_json::Value| -> ListQuery { serde_json::from_value(v).unwrap() };
 
@@ -831,12 +827,29 @@ pub(crate) const FINAL_NET_SQL: &str = final_net_sql!();
 
 /// Same balance as `customer_outstanding_impl` and the outstanding report:
 /// opening + Σ(final net − net counter paid) − Σ(khata payments).
+#[cfg(test)]
 pub(crate) const OUTSTANDING_SQL: &str = concat!(
     "(c.opening_balance_paise + COALESCE((SELECT SUM(",
     final_net_sql!(),
     " - s.paid_amount) FROM sales s WHERE s.customer_id = c.id AND s.status = 'final'), 0) \
     - COALESCE((SELECT SUM(p.amount_paise) FROM customer_payments p WHERE p.customer_id = c.id), 0))"
 );
+
+// Group each side before joining so multiple refunds and payments never multiply bills.
+pub(crate) const WITH_BALANCES: &str = "(
+    SELECT c.*, COALESCE(p.paid, 0) AS khata_received_paise,
+           c.opening_balance_paise + COALESCE(b.due, 0) - COALESCE(p.paid, 0) AS outstanding_paise
+    FROM customers c
+    LEFT JOIN (
+        SELECT s.customer_id, SUM(s.total - COALESCE(r.refunded, 0) - s.paid_amount) AS due
+        FROM sales s
+        LEFT JOIN (SELECT sale_id, SUM(refund_total_paise) AS refunded FROM sale_returns GROUP BY sale_id) r
+          ON r.sale_id = s.id
+        WHERE s.status = 'final' AND s.customer_id IS NOT NULL GROUP BY s.customer_id
+    ) b ON b.customer_id = c.id
+    LEFT JOIN (SELECT customer_id, SUM(amount_paise) AS paid FROM customer_payments GROUP BY customer_id) p
+      ON p.customer_id = c.id
+)";
 
 /// `WITH bill_paid(sale_id, net_total, paid)`: each final bill's net value and
 /// what counts as paid: its net counter payment, linked khata payments, and its
@@ -856,7 +869,7 @@ pub(crate) fn bill_paid_cte() -> String {
              SELECT s.id, s.customer_id, s.date, {FINAL_NET_SQL} AS net_total,
                     s.paid_amount + COALESCE((SELECT SUM(p.amount_paise) FROM customer_payments p WHERE p.sale_id = s.id), 0) AS own_paid
              FROM sales s WHERE s.status = 'final'),
-         customer_due AS MATERIALIZED (SELECT c.id, {OUTSTANDING_SQL} AS outstanding FROM customers c),
+         customer_due AS MATERIALIZED (SELECT id, outstanding_paise AS outstanding FROM {WITH_BALANCES}),
          bill_paid AS (
              SELECT b.id AS sale_id, b.net_total,
                     MIN(b.net_total, b.own_paid + CASE WHEN b.customer_id IS NULL THEN 0 ELSE MAX(0,
@@ -898,7 +911,7 @@ pub(crate) fn list_customers_paged(
     let offset = query.offset.unwrap_or(0).max(0);
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
     let order_expr = if query.sort_field.as_deref() == Some("outstanding_paise") {
-        format!("{OUTSTANDING_SQL} {sort_dir}, c.name COLLATE NOCASE ASC")
+        format!("c.outstanding_paise {sort_dir}, c.name COLLATE NOCASE ASC")
     } else {
         let field = sanitize_sort(
             query.sort_field.as_deref(),
@@ -939,8 +952,9 @@ pub(crate) fn list_customers_paged(
                 wheres.push("c.is_flagged = 1".to_string());
             }
         }
-        if query.filters.get("has_balance").and_then(|v| v.as_bool()) == Some(true) {
-            wheres.push(format!("{OUTSTANDING_SQL} > 0"));
+        let has_balance = query.filters.get("has_balance").and_then(|v| v.as_bool()) == Some(true);
+        if has_balance {
+            wheres.push("c.outstanding_paise > 0".into());
         }
 
         let where_refs: Vec<&str> = wheres.iter().map(|s| s.as_str()).collect();
@@ -951,15 +965,19 @@ pub(crate) fn list_customers_paged(
         let base_select = format!(
             "SELECT c.id, c.name, c.phone, c.customer_type_id, t.name, \
              c.is_flagged, c.opening_balance_paise, c.notes, c.is_active, \
-             c.created_at, c.updated_at, {OUTSTANDING_SQL} \
-             FROM customers c LEFT JOIN customer_types t ON t.id = c.customer_type_id"
+             c.created_at, c.updated_at, c.outstanding_paise \
+             FROM {WITH_BALANCES} c LEFT JOIN customer_types t ON t.id = c.customer_type_id"
         );
-        let count_select = "SELECT COUNT(*) FROM customers c";
+        let count_source = if has_balance {
+            WITH_BALANCES
+        } else {
+            "customers"
+        };
 
         let (rows, total) = paged_query(
             c,
             &base_select,
-            count_select,
+            &format!("SELECT COUNT(*) FROM {count_source} c"),
             &where_refs,
             &order_by,
             &params,
@@ -1016,7 +1034,7 @@ pub(crate) fn customer_metrics(db: &Db) -> AppResult<CustomerMetrics> {
             "SELECT COUNT(*), COALESCE(SUM(is_active), 0), COALESCE(SUM(is_flagged), 0), \
                     COALESCE(SUM(CASE WHEN is_active = 1 AND o > 0 THEN o END), 0), \
                     COUNT(CASE WHEN is_active = 1 AND o > 0 THEN 1 END) \
-             FROM (SELECT c.is_active, c.is_flagged, {OUTSTANDING_SQL} AS o FROM customers c)"
+             FROM (SELECT is_active, is_flagged, outstanding_paise AS o FROM {WITH_BALANCES})"
         );
         let (total, active, flagged, receivable_total, with_dues_count): (i64, i64, i64, i64, i64) =
             c.query_row(&sql, [], |r| {

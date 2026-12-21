@@ -1,6 +1,6 @@
 //! Sale returns (RET/...).
 use super::helpers::*;
-use super::pricing::{catalogue, qty_milli, quantity};
+use super::pricing::{catalogue, qty_milli, quantity_with_basis};
 use super::snapshot::{
     snapshot_row, snapshot_select, stock_line_key, LineSnapshot, SNAPSHOT_COLUMNS,
 };
@@ -10,6 +10,7 @@ use crate::commands::sequences;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::security::ipc_auth;
+use crate::units::pricing::rounded_basis_qty;
 use rusqlite::params;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -20,18 +21,19 @@ use std::sync::MutexGuard;
 // Sale returns (RET/...) — owner-PIN-gated, atomic.
 // -----------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CreateSaleReturnPayload {
     pub sale_id: i64,
     pub customer_id: Option<i64>,
     pub date: Option<String>,
     pub reason: Option<String>,
     pub payment_modes: Vec<PaymentSplit>,
+    #[serde(skip_serializing)]
     pub owner_pin: String,
     pub lines: Vec<CreateSaleReturnLine>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CreateSaleReturnLine {
     pub sale_item_id: i64,
     pub item_id: Option<i64>,
@@ -139,7 +141,7 @@ pub enum ReturnError {
     #[error("sale {0} is not a final bill (status: {1})")]
     NotAFinalSale(i64, String),
     #[error(transparent)]
-    PostingDay(AppError),
+    PostingDay(#[from] AppError),
     #[error("db error: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("{0}")]
@@ -222,6 +224,10 @@ pub fn create_sale_return(
     user_id: i64,
     payload: CreateSaleReturnPayload,
 ) -> Result<i64, ReturnError> {
+    create_sale_return_scoped(db, user_id, &payload, None, None)
+}
+
+fn validate_return(payload: &CreateSaleReturnPayload) -> Result<(), ReturnError> {
     if payload.lines.is_empty() {
         return Err(ReturnError::EmptyLines);
     }
@@ -242,81 +248,244 @@ pub fn create_sale_return(
     if let Err(i) = validate_payment_modes(&payload.payment_modes) {
         return Err(ReturnError::BadPaymentAmount(i));
     }
-    let logical_date = payload.date.unwrap_or_else(today);
-    db.with_conn_immediate(|c| {
-        crate::commands::day_close::ensure_posting_day_open(c,&logical_date).map_err(ReturnError::PostingDay)?;
+    Ok(())
+}
+
+fn create_sale_return_scoped(
+    db: &Db,
+    user_id: i64,
+    payload: &CreateSaleReturnPayload,
+    request_id: Option<&str>,
+    cashier_day: Option<&str>,
+) -> Result<i64, ReturnError> {
+    let write = |c: &rusqlite::Connection| {
+        validate_return(payload)?;
+        let logical_date = cashier_day
+            .or(payload.date.as_deref())
+            .map(str::to_owned)
+            .unwrap_or_else(today);
+        crate::commands::day_close::ensure_posting_day_open(c, &logical_date)
+            .map_err(ReturnError::PostingDay)?;
         let (status,sale_total,paid,customer): (String,i64,i64,Option<i64>)=c.query_row(
             "SELECT status,total-COALESCE((SELECT SUM(refund_total_paise) FROM sale_returns r WHERE r.sale_id=sales.id),0),paid_amount,customer_id FROM sales WHERE id=?1",
             [payload.sale_id], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
         ).optional()?.ok_or(ReturnError::SaleNotFound(payload.sale_id))?;
-        if status!="final" { return Err(ReturnError::NotAFinalSale(payload.sale_id,status)); }
-        if payload.customer_id.is_some() && payload.customer_id!=customer { return Err(ReturnError::StandaloneNotSupported); }
-        let mut original=load_refund_lines(c,payload.sale_id)?;
-        let mut refund_total=0_i64;
-        let mut validated=Vec::with_capacity(payload.lines.len());
-        for (i,l) in payload.lines.iter().enumerate() {
-            let line=original.get_mut(&l.sale_item_id).ok_or(ReturnError::SaleItemMismatch(i,l.sale_item_id,payload.sale_id))?;
-            if line.kind=="formula" { return Err(ReturnError::FormulaNotReturnable); }
-            if l.item_id.is_some() && l.item_id!=line.item_id { return Err(ReturnError::SaleItemMismatch(i,l.sale_item_id,payload.sale_id)); }
-            let s=&line.snap;
-            let unit_id=l.entered_unit_id.unwrap_or(s.entered_unit_id);
-            let unit=if unit_id==s.entered_unit_id || unit_id==s.basis_unit_id {
-                crate::commands::units::get_unit(c,unit_id).map_err(ReturnError::PostingDay)?
-            } else { super::pricing::entered_unit(c,Some(unit_id),"").map_err(|e|ReturnError::PostingDay(e.into()))? };
-            let cat=line.item_id.map(|id|catalogue(c,id)).transpose().map_err(|e|ReturnError::PostingDay(e.into()))?;
-            let shape=cat.as_ref().map(|c| &c.shape);
-            if shape.is_some_and(|shape| shape.stock.id!=s.basis_unit_id || shape.measure!=s.measure)
-                || (shape.is_none() && unit_id!=s.entered_unit_id) { return Err(ReturnError::RefundCapUnknown(i)); }
-            let qty=quantity(l.qty,&unit,shape).map_err(|_| {
-                if shape.is_some_and(|sh|sh.whole) { ReturnError::FractionalQty { line:i,qty:l.qty,unit_type:unit.code.clone() } }
-                else { ReturnError::BadQtyPrecision(i) }
-            })?;
-            let sold=qty_milli(s.basis_qty).filter(|q|*q>0).ok_or(ReturnError::RefundCapUnknown(i))?;
-            let prior=qty_milli(line.returned_qty).ok_or(ReturnError::RefundCapUnknown(i))?;
-            let through=prior + qty_milli(qty.basis).ok_or(ReturnError::BadQtyPrecision(i))?;
-            if through>sold { return Err(ReturnError::QtyExceedsSold { line:i,requested:qty.basis,already:line.returned_qty,sold:s.basis_qty }); }
-            let amount=match l.refund_line_paise {
-                Some(n)=>n,
-                None=>crate::units::pricing::price_line(crate::units::pricing::RateBasis::PerPiece,l.qty,l.qty,
-                    l.refund_paise.checked_mul(1000).ok_or(ReturnError::AmountOverflow)?).map_err(|_|ReturnError::AmountOverflow)?,
-            };
-            let net=line.refund_net_paise.ok_or(ReturnError::RefundCapUnknown(i))?;
-            let refunded=line.refunded_paise.ok_or(ReturnError::RefundCapUnknown(i))?;
-            let allowed=(prorate(net,through,sold)-refunded).max(0);
-            if amount>allowed { return Err(ReturnError::RefundExceedsPrice { line:i,refund:amount,allowed }); }
-            line.refunded_paise=Some(refunded+amount);
-            line.returned_qty=through as f64/1000.0;
-            refund_total=refund_total.checked_add(amount).ok_or(ReturnError::AmountOverflow)?;
-            let delta=|money|prorate(money,through,sold)-prorate(money,prior,sold);
-            let (code,label)=if unit_id==s.entered_unit_id {(s.entered_unit_code.clone(),s.entered_unit_label.clone())}
-                else if unit_id==s.basis_unit_id {(s.basis_unit_code.clone(),s.basis_unit_label.clone())} else {(unit.code,unit.label)};
-            let snap=LineSnapshot { entered_qty:qty.entered,entered_unit_id:unit_id,entered_unit_code:code,entered_unit_label:label,
-                basis_qty:qty.basis,piece_qty:qty.pieces,gross_paise:delta(s.gross_paise),line_discount_paise:delta(s.line_discount_paise),
-                bill_discount_paise:delta(s.bill_discount_paise),net_paise:allowed,..s.clone() };
-            validated.push((l,amount,line.item_id,snap));
+        if status != "final" {
+            return Err(ReturnError::NotAFinalSale(payload.sale_id, status));
         }
-        let sum=payload.payment_modes.iter().try_fold(0_i64,|n,m|n.checked_add(m.amount)).ok_or(ReturnError::AmountOverflow)?;
-        if sum!=refund_total { return Err(ReturnError::ModesSumMismatch { got:sum,want:refund_total }); }
-        let cash=payload.payment_modes.iter().filter(|m|m.mode!="balance").map(|m|m.amount).sum::<i64>();
-        if cash>paid { return Err(ReturnError::OverRefund { refund:cash,paid }); }
-        if refund_total>sale_total { return Err(ReturnError::OverRefund { refund:refund_total,paid:sale_total }); }
-        let now=now_epoch_ms();
-        let no=sequences::mint_next_sale_no_with_conn(c,sequences::Kind::SaleRet)?;
+        if payload.customer_id.is_some() && payload.customer_id != customer {
+            return Err(ReturnError::StandaloneNotSupported);
+        }
+        let mut original = load_refund_lines(c, payload.sale_id)?;
+        let mut refund_total = 0_i64;
+        let mut validated = Vec::with_capacity(payload.lines.len());
+        for (i, l) in payload.lines.iter().enumerate() {
+            let line = original
+                .get_mut(&l.sale_item_id)
+                .ok_or(ReturnError::SaleItemMismatch(
+                    i,
+                    l.sale_item_id,
+                    payload.sale_id,
+                ))?;
+            if line.kind == "formula" {
+                return Err(ReturnError::FormulaNotReturnable);
+            }
+            if l.item_id.is_some() && l.item_id != line.item_id {
+                return Err(ReturnError::SaleItemMismatch(
+                    i,
+                    l.sale_item_id,
+                    payload.sale_id,
+                ));
+            }
+            let s = &line.snap;
+            let unit_id = l.entered_unit_id.unwrap_or(s.entered_unit_id);
+            let unit = if unit_id == s.entered_unit_id || unit_id == s.basis_unit_id {
+                crate::commands::units::get_unit(c, unit_id).map_err(ReturnError::PostingDay)?
+            } else {
+                super::pricing::entered_unit(c, Some(unit_id), "")
+                    .map_err(|e| ReturnError::PostingDay(e.into()))?
+            };
+            let cat = line
+                .item_id
+                .map(|id| catalogue(c, id))
+                .transpose()
+                .map_err(|e| ReturnError::PostingDay(e.into()))?;
+            let shape = cat.as_ref().map(|c| &c.shape);
+            if shape.is_some_and(|shape| {
+                shape.stock.id != s.basis_unit_id || shape.measure != s.measure
+            }) || (shape.is_none() && unit_id != s.entered_unit_id)
+            {
+                return Err(ReturnError::RefundCapUnknown(i));
+            }
+            let qty = quantity_with_basis(l.qty, &unit, shape, |pieces, factor| {
+                // Undo exactly the original stock movement on a full legacy return.
+                if line.returned_qty == 0.0
+                    && unit_id == s.entered_unit_id
+                    && l.qty == s.entered_qty
+                    && pieces == s.piece_qty
+                    && s.measure == Some(factor)
+                    && (pieces * factor * 1000.0).round() / 1000.0 == s.basis_qty
+                {
+                    s.basis_qty
+                } else {
+                    rounded_basis_qty(pieces, factor)
+                }
+            })
+            .map_err(|_| {
+                if shape.is_some_and(|sh| sh.whole) {
+                    ReturnError::FractionalQty {
+                        line: i,
+                        qty: l.qty,
+                        unit_type: unit.code.clone(),
+                    }
+                } else {
+                    ReturnError::BadQtyPrecision(i)
+                }
+            })?;
+            let sold = qty_milli(s.basis_qty)
+                .filter(|q| *q > 0)
+                .ok_or(ReturnError::RefundCapUnknown(i))?;
+            let prior = qty_milli(line.returned_qty).ok_or(ReturnError::RefundCapUnknown(i))?;
+            let through = prior + qty_milli(qty.basis).ok_or(ReturnError::BadQtyPrecision(i))?;
+            if through > sold {
+                return Err(ReturnError::QtyExceedsSold {
+                    line: i,
+                    requested: qty.basis,
+                    already: line.returned_qty,
+                    sold: s.basis_qty,
+                });
+            }
+            let amount = match l.refund_line_paise {
+                Some(n) => n,
+                None => crate::units::pricing::price_line(
+                    crate::units::pricing::RateBasis::PerPiece,
+                    l.qty,
+                    l.qty,
+                    l.refund_paise
+                        .checked_mul(1000)
+                        .ok_or(ReturnError::AmountOverflow)?,
+                )
+                .map_err(|_| ReturnError::AmountOverflow)?,
+            };
+            let net = line
+                .refund_net_paise
+                .ok_or(ReturnError::RefundCapUnknown(i))?;
+            let refunded = line
+                .refunded_paise
+                .ok_or(ReturnError::RefundCapUnknown(i))?;
+            let allowed = (prorate(net, through, sold) - refunded).max(0);
+            if amount > allowed {
+                return Err(ReturnError::RefundExceedsPrice {
+                    line: i,
+                    refund: amount,
+                    allowed,
+                });
+            }
+            line.refunded_paise = Some(refunded + amount);
+            line.returned_qty = through as f64 / 1000.0;
+            refund_total = refund_total
+                .checked_add(amount)
+                .ok_or(ReturnError::AmountOverflow)?;
+            let delta = |money| prorate(money, through, sold) - prorate(money, prior, sold);
+            let (code, label) = if unit_id == s.entered_unit_id {
+                (s.entered_unit_code.clone(), s.entered_unit_label.clone())
+            } else if unit_id == s.basis_unit_id {
+                (s.basis_unit_code.clone(), s.basis_unit_label.clone())
+            } else {
+                (unit.code, unit.label)
+            };
+            let snap = LineSnapshot {
+                entered_qty: qty.entered,
+                entered_unit_id: unit_id,
+                entered_unit_code: code,
+                entered_unit_label: label,
+                basis_qty: qty.basis,
+                piece_qty: qty.pieces,
+                gross_paise: delta(s.gross_paise),
+                line_discount_paise: delta(s.line_discount_paise),
+                bill_discount_paise: delta(s.bill_discount_paise),
+                net_paise: allowed,
+                ..s.clone()
+            };
+            validated.push((l, amount, line.item_id, snap));
+        }
+        let sum = payload
+            .payment_modes
+            .iter()
+            .try_fold(0_i64, |n, m| n.checked_add(m.amount))
+            .ok_or(ReturnError::AmountOverflow)?;
+        if sum != refund_total {
+            return Err(ReturnError::ModesSumMismatch {
+                got: sum,
+                want: refund_total,
+            });
+        }
+        let cash = payload
+            .payment_modes
+            .iter()
+            .filter(|m| m.mode != "balance")
+            .map(|m| m.amount)
+            .sum::<i64>();
+        if cash > paid {
+            return Err(ReturnError::OverRefund { refund: cash, paid });
+        }
+        if refund_total > sale_total {
+            return Err(ReturnError::OverRefund {
+                refund: refund_total,
+                paid: sale_total,
+            });
+        }
+        let now = now_epoch_ms();
+        let no = sequences::mint_next_sale_no_with_conn(c, sequences::Kind::SaleRet)?;
         let id: i64=c.query_row("INSERT INTO sale_returns(no,sale_id,refund_total_paise,reason,date,created_at,created_by)
            VALUES (?1,?2,?3,?4,?5,?6,?7) RETURNING id",
            params![no,payload.sale_id,refund_total,payload.reason,logical_date,now,user_id],|r|r.get(0))?;
         let mut insert=c.prepare(&format!("INSERT INTO sale_return_lines
             (sale_return_id,sale_item_id,refund_total_paise,shade_note,created_at,created_by,{SNAPSHOT_COLUMNS})
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)"))?;
-        for (l,amount,item,s) in validated {
-            insert.execute(params![id,l.sale_item_id,amount,l.shade_note,now,user_id,s.entered_qty,s.entered_unit_id,
-               s.entered_unit_code,s.entered_unit_label,s.basis_unit_id,s.basis_unit_code,s.basis_unit_label,s.basis_qty,s.piece_qty,
-               s.measure,s.measure_unit_label,s.rate_milli_paise,s.rate_basis,s.rate_source,s.gross_paise,
-               s.line_discount_paise,s.bill_discount_paise,s.net_paise])?;
-            if let Some(item)=item {
-                let note=stock_line_key(l.sale_item_id);
-                for (location,qty) in plan_return_restocks(c,payload.sale_id,item,s.basis_qty,&note)? {
-                    insert_stock_movement(c,item,location,qty,StockMovementKind::Return,Some(id),Some(&note),now,user_id)?;
+        for (l, amount, item, s) in validated {
+            insert.execute(params![
+                id,
+                l.sale_item_id,
+                amount,
+                l.shade_note,
+                now,
+                user_id,
+                s.entered_qty,
+                s.entered_unit_id,
+                s.entered_unit_code,
+                s.entered_unit_label,
+                s.basis_unit_id,
+                s.basis_unit_code,
+                s.basis_unit_label,
+                s.basis_qty,
+                s.piece_qty,
+                s.measure,
+                s.measure_unit_label,
+                s.rate_milli_paise,
+                s.rate_basis,
+                s.rate_source,
+                s.gross_paise,
+                s.line_discount_paise,
+                s.bill_discount_paise,
+                s.net_paise
+            ])?;
+            if let Some(item) = item {
+                let note = stock_line_key(l.sale_item_id);
+                for (location, qty) in
+                    plan_return_restocks(c, payload.sale_id, item, s.basis_qty, &note)?
+                {
+                    insert_stock_movement(
+                        c,
+                        item,
+                        location,
+                        qty,
+                        StockMovementKind::Return,
+                        Some(id),
+                        Some(&note),
+                        now,
+                        user_id,
+                    )?;
                 }
             }
         }
@@ -324,8 +493,33 @@ pub fn create_sale_return(
             c.execute("INSERT INTO sale_return_payments (sale_return_id,mode,amount_paise,created_at,created_by) VALUES (?1,?2,?3,?4,?5)",params![id,m.mode,m.amount,now,user_id])?;
         }
         // The original invoice stays fixed; counter cash remaining still backs later refunds.
-        c.execute("UPDATE sales SET paid_amount=paid_amount-?1 WHERE id=?2",params![cash,payload.sale_id])?;
+        c.execute(
+            "UPDATE sales SET paid_amount=paid_amount-?1 WHERE id=?2",
+            params![cash, payload.sale_id],
+        )?;
         Ok(id)
+    };
+    db.with_conn_immediate(|c| {
+        let Some(id) = request_id else {
+            return write(c);
+        };
+        let owner = super::snapshot::actor_is_owner(c, user_id).map_err(AppError::from)?;
+        if let Some(day) = cashier_day {
+            if payload.sale_id > 0
+                && !c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sales WHERE id = ?1 AND date = ?2)",
+                    params![payload.sale_id, day],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(ReturnError::SaleNotFound(payload.sale_id));
+            }
+        } else if !owner {
+            return Err(AppError::Forbidden("Owner approval required".into()).into());
+        }
+        crate::commands::idempotency::run(c, id, user_id, "cmd_create_sale_return", payload, || {
+            write(c)
+        })
     })
 }
 
@@ -597,11 +791,13 @@ fn get_return_on_day(db: &Db, id: i64, day: Option<&str>) -> AppResult<Option<Sa
 pub fn cmd_create_sale_return(
     state: tauri::State<'_, AppState>,
     payload: CreateSaleReturnPayload,
+    request_id: String,
 ) -> AppResult<i64> {
     create_sale_return_with_pin(
         state.inner(),
         payload,
         crate::commands::auth::verify_owner_pin,
+        &request_id,
     )
 }
 
@@ -626,8 +822,9 @@ fn lock_return_context(state: &AppState, generation: u64) -> AppResult<ReturnCon
 
 fn create_sale_return_with_pin(
     state: &AppState,
-    mut payload: CreateSaleReturnPayload,
+    payload: CreateSaleReturnPayload,
     verify_owner_pin: impl FnOnce(&AppState, &str) -> AppResult<()>,
+    request_id: &str,
 ) -> AppResult<i64> {
     const COMMAND: &str = "cmd_create_sale_return";
     let generation = state.session_generation();
@@ -638,7 +835,8 @@ fn create_sale_return_with_pin(
     // Owner PIN re-verification is only required for non-owner operators; the
     // owner has already authenticated at unlock time.
     if user.role == "owner" {
-        return create_sale_return(db, user.id, payload).map_err(AppError::from);
+        return create_sale_return_scoped(db, user.id, &payload, Some(request_id), None)
+            .map_err(AppError::from);
     }
     let actor = user.clone();
     // The lockout path takes both guards to tear down the session.
@@ -662,19 +860,8 @@ fn create_sale_return_with_pin(
             "cashier returns must be dated today".into(),
         ));
     }
-    if payload.sale_id > 0
-        && !db.with_raw(|c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sales WHERE id = ?1 AND date = ?2)",
-                params![payload.sale_id, day],
-                |r| r.get::<_, bool>(0),
-            )
-        })?
-    {
-        return Err(AppError::NotFound("Sale not found".into()));
-    }
-    payload.date = Some(day);
-    create_sale_return(db, user.id, payload).map_err(AppError::from)
+    create_sale_return_scoped(db, user.id, &payload, Some(request_id), Some(&day))
+        .map_err(AppError::from)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -852,7 +1039,11 @@ mod session_tests {
             let threshold = crate::commands::settings::failed_attempts_lockout(&state);
             *state.failed_attempts.lock().unwrap() = threshold - 1;
             let generation = state.session_generation();
-            let result = cmd_create_sale_return(app.state(), return_payload(1, "654321"));
+            let result = cmd_create_sale_return(
+                app.state(),
+                return_payload(1, "654321"),
+                uuid::Uuid::new_v4().to_string(),
+            );
             let until = match result {
                 Err(AppError::LockedOut { until }) => until,
                 other => panic!("expected owner PIN lockout, got {other:?}"),
@@ -875,8 +1066,10 @@ mod session_tests {
             app.manage(state);
             let state = app.state::<AppState>();
             let generation = state.session_generation();
-            let result =
-                create_sale_return_with_pin(&state, return_payload(1, OWNER_PIN), |state, pin| {
+            let result = create_sale_return_with_pin(
+                &state,
+                return_payload(1, OWNER_PIN),
+                |state, pin| {
                     auth::verify_owner_pin(state, pin)?;
                     auth::logout_for_switch(app.state())?;
                     assert_eq!(state.session_generation(), generation + 1);
@@ -894,7 +1087,9 @@ mod session_tests {
                     );
                     assert_eq!(state.session_generation(), generation + 2);
                     Ok(())
-                });
+                },
+                &uuid::Uuid::new_v4().to_string(),
+            );
             assert!(matches!(result, Err(AppError::Unauthorized(message))
                 if message == "session changed during sale return"));
             assert_eq!(return_writes(&state), (0, 0));
@@ -907,28 +1102,31 @@ mod session_tests {
         let app = tauri::test::mock_app();
         app.manage(state);
         let state = app.state::<AppState>();
+        let request_id = || uuid::Uuid::new_v4().to_string();
         assert!(matches!(
-            cmd_create_sale_return(app.state(), return_payload(2, OWNER_PIN)),
+            cmd_create_sale_return(app.state(), return_payload(2, OWNER_PIN), request_id()),
             Err(AppError::NotFound(_))
         ));
         let mut backdated = return_payload(1, OWNER_PIN);
         backdated.date = Some(HISTORICAL_DAY.into());
         assert!(matches!(
-            cmd_create_sale_return(app.state(), backdated),
+            cmd_create_sale_return(app.state(), backdated, request_id()),
             Err(AppError::Forbidden(_))
         ));
         assert_eq!(return_writes(&state), (0, 0));
 
-        let own = cmd_create_sale_return(app.state(), return_payload(1, OWNER_PIN)).unwrap();
+        let own = cmd_create_sale_return(app.state(), return_payload(1, OWNER_PIN), request_id())
+            .unwrap();
         let detail = cmd_get_sale_return(app.state(), own).unwrap().unwrap();
         assert_eq!(detail.date, today());
         assert_eq!(detail.created_by, 1);
 
         set_operator(&state, 2, "Owner", "owner");
-        let next_day = cmd_create_sale_return(app.state(), return_payload(2, "")).unwrap();
+        let next_day =
+            cmd_create_sale_return(app.state(), return_payload(2, ""), request_id()).unwrap();
         let mut backdated = return_payload(2, "");
         backdated.date = Some(HISTORICAL_DAY.into());
-        let historical = cmd_create_sale_return(app.state(), backdated).unwrap();
+        let historical = cmd_create_sale_return(app.state(), backdated, request_id()).unwrap();
         let detail = cmd_get_sale_return(app.state(), historical)
             .unwrap()
             .unwrap();

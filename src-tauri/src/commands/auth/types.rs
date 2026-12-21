@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
 
-use parking_lot::RwLock;
 use serde::Serialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -175,8 +174,8 @@ pub struct AppState {
     pub failed_attempts: Mutex<u32>,
     /// Runtime settings (scanner params, theme, etc.).
     pub settings: BoundedSettings,
-    /// Current barcode scan routing target.
-    pub scan_target: parking_lot::RwLock<String>,
+    /// Routing and partial scans are revoked together on every session transition.
+    pub scanner: parking_lot::Mutex<crate::scan::Scanner>,
     /// Timestamp of last successful backup (unix ms).
     pub last_backup_unix_ms: Mutex<Option<i64>>,
     /// Whether the last backup taken this session was keyed with the recovery
@@ -264,6 +263,8 @@ impl AppState {
         session: &mut MutexGuard<'_, Option<User>>,
         next: Option<User>,
     ) {
+        let mut scanner = self.scanner.lock();
+        scanner.disable();
         **session = next;
         self.session_generation.fetch_add(1, Ordering::SeqCst);
     }
@@ -281,7 +282,7 @@ impl Default for AppState {
             db_path: Mutex::new(None),
             failed_attempts: Mutex::new(0),
             settings: BoundedSettings::default(),
-            scan_target: RwLock::new(String::new()),
+            scanner: Default::default(),
             last_backup_unix_ms: Mutex::new(None),
             last_backup_portable: Mutex::new(None),
             last_test_restore_unix_ms: Mutex::new(None),

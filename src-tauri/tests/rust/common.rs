@@ -64,6 +64,10 @@ pub const RED_COST: i64 = 5_000; // ₹50.00
 pub const BLUE_RETAIL: i64 = 20_000; // ₹200.00
 pub const BLUE_COST: i64 = 10_000; // ₹100.00
 
+pub fn request_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// Owned snapshot of the in-memory database plus the seed ids and session
 /// users. Dropping the fixture drops the in-memory DB.
 pub struct Fixture {

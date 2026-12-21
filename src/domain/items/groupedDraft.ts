@@ -1,4 +1,4 @@
-import type { PriceBasis } from "./groupedApi";
+export type PriceBasis = "per_unit" | "sqft" | "metre" | "kg";
 
 export type DimensionsDraft = { length: string; width: string; unit_id: string };
 

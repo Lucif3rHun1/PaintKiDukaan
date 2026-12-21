@@ -146,6 +146,8 @@ export function isAppError(e: unknown): e is AppError {
 
 // ── POS / Sales ────────────────────────────────────────────────────────────
 
+export type WriteIntent = { request_id: string; input: string };
+
 export type PaymentMode = "cash" | "upi" | "card" | "bank" | "cheque" | "balance";
 
 export interface PaymentSplit {

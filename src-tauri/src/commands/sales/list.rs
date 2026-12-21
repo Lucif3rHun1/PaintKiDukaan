@@ -486,7 +486,8 @@ mod tests {
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
         let state = app.state::<AppState>();
-        let fbill = |id| fbill::cmd_convert_to_fbill(state.clone(), id);
+        let request_id = || uuid::Uuid::new_v4().to_string();
+        let fbill = |id| fbill::cmd_convert_to_fbill(state.clone(), id, request_id());
         let quote = |id| {
             quotation::cmd_convert_quotation(
                 state.clone(),
@@ -503,6 +504,7 @@ mod tests {
                     },
                     acknowledge_flag: false,
                 },
+                request_id(),
             )
         };
         let edit = |id| {
@@ -533,6 +535,7 @@ mod tests {
                         amount: 100,
                     }],
                 },
+                request_id(),
             )
         };
         for (result, message) in [

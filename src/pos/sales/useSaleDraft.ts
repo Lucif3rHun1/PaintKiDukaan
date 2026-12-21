@@ -8,7 +8,7 @@ import { cartLineSubtotal, quantityForms, wholeQuantityError } from "./cartMath"
 import { variationQuantity, type SaleCartLine, type SnapshotSaleItem } from "./rates";
 import type { SaleItemSearchHit } from "../../components/ui/ItemSearchInput";
 import { useAutosave, useDirtyForm } from "../hooks";
-import { getHeldBill, getSale, saveDraft } from "../api";
+import { getHeldBill, getSale } from "../api";
 import { getCustomer } from "../../domain/ipc";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
@@ -17,6 +17,7 @@ import { formatHitName } from "../../domain/items/display";
 import type { CartLine, PaymentSplit } from "../types";
 import type { Customer, Formula, FormulaSearchHit } from "../../domain/types";
 import { takeUiLease } from "../../lib/security/state";
+import { useWriteIntent } from "../../lib/useWriteIntent";
 import { useCommitIdleCheckpoint, useIdleCheckpoint, useIdleWrite, useRawMoney } from "../../lib/security/useIdleCheckpoint";
 import type { SaleEditorDialog, SaleMoneyField } from "../../lib/security/idleCheckpoint";
 
@@ -130,10 +131,12 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
   const resume = useIdleCheckpoint("sale", draftKey);
   const memory = resume?.fields;
   const write = useIdleWrite(memory?.interruptedWrite);
+  const intent = useWriteIntent(memory?.intent);
   const raw = useRawMoney<SaleMoneyField>(memory?.raw);
   const { precisionOf, unitBlockReason } = usePosUnitPrecision();
   const [kind, setKind] = useState<SaleKind>(memory?.kind ?? "final");
   const [customer, setCustomer] = useState<Customer | null>(null);
+  const [rateRevision, setRateRevision] = useState(0);
   const [resumeCustomerId, setResumeCustomerId] = useState(memory?.customerId ?? null);
   const [customerError, setCustomerError] = useState<string | null>(null);
   const [lines, setLines] = useState<SaleCartLine[]>(memory?.lines ?? []);
@@ -145,6 +148,7 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
   const [lastUsedUnit, setLastUsedUnit] = useState(memory?.lastUsedUnit ?? "pc");
 
   // ---- Edit mode hydration ----
+  const originalBill = useRef<{ customer_id: number | null; items: SnapshotSaleItem[] } | null>(null);
   const [editLoad, setEditLoad] = useState({ loading: editSaleId != null || heldId != null, error: null as string | null });
   const [editAttempt, setEditAttempt] = useState(0);
   const retryEditLoad = useCallback(() => setEditAttempt((n) => n + 1), []);
@@ -154,7 +158,7 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
     let cancelled = false;
     setCustomerError(null);
     getCustomer(resumeCustomerId).then((c) => {
-      if (!c) throw new Error("Select a customer again before saving.");
+      if (c?.id !== resumeCustomerId) throw new Error("Select a customer again before saving.");
       if (!cancelled && live()) setCustomer(c);
     }).catch((e) => {
       if (!cancelled && live()) setCustomerError(extractError(e));
@@ -174,6 +178,7 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
         : await getSale(editSaleId!).then((s) => s && { customer_id: s.customer_id, items: s.items, bill_discount: s.bill_discount, payment_modes: (s.payment_modes ?? []) as PaymentSplit[], status: s.status });
       if (!source) throw new Error(`${heldId ? "Held bill" : "Bill"} #${heldId ?? editSaleId} doesn't exist.`);
       if (cancelled || !live()) return;
+      originalBill.current = source;
       if (memory) {
         if (editSaleId && source.status !== "fbill") throw new Error("This bill can no longer be edited.");
         setEditLoad({ loading: false, error: null });
@@ -183,6 +188,9 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
       // load would silently turn it into a walk-in bill.
       const c = source.customer_id ? await getCustomer(source.customer_id) : null;
       if (cancelled || !live()) return;
+      if (source.customer_id != null && c?.id !== source.customer_id) {
+        throw new Error("Couldn't verify the customer on this bill.");
+      }
       setKind(source.status as SaleKind);
       setLines(
         source.items.map((item: SnapshotSaleItem) => ({
@@ -242,7 +250,7 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
     if (!dirty && !interruptedWrite && !dialog && Object.keys(raw.current.current).length === 0) return null;
     return {
       kind, customerId, billDiscount, validityDays, walkIn, ackFlag, lastUsedUnit, interruptedWrite,
-      raw: raw.current.current, dialog,
+      raw: raw.current.current, dialog, intent: intent.pending.current,
       splits: splits.map(({ mode, amount }) => ({ mode, amount })),
       lines,
     };
@@ -255,8 +263,8 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
   // put -- persisting a Bill's cart under the quotation key.
   // An FBill edit or a resumed held bill keeps no draft (nothing restores one) and its own key, so
   // Update, Discard and Save never delete the counter's parked "sale" cart.
-  const { draft, loading: draftLoading, status: draftStatus, resetDraft } =
-    useAutosave(draftKey, editSaleId != null || heldId != null || write.blocked ? null : draftData, memory != null);
+  const { draft, loading: draftLoading, status: draftStatus, resetDraft, saveNow } =
+    useAutosave(draftKey, editSaleId != null || heldId != null || write.blocked ? null : draftData, memory != null, intent.pending);
 
   useEffect(() => {
     if (dirty) markDirty();
@@ -272,6 +280,7 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
     window.history.replaceState(null, "", window.location.pathname + inHash.split("?")[0]);
     try {
       const data = JSON.parse(draft.data_json);
+      intent.pending.current = data.intent;
       if (data.kind) setKind(data.kind);
       if (data.lines) setLines((data.lines as SaleCartLine[]).map((line) => ({
         ...line, ...(line.item_id != null && { require_resolved_rate: true }),
@@ -318,8 +327,8 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
    */
   const saveDraftNow = useCallback(async () => {
     if (!hasMeaningfulDraftContent(lines)) return;
-    await saveDraft(draftKey, JSON.stringify(draftData));
-  }, [draftData, draftKey, lines]);
+    await saveNow();
+  }, [saveNow, lines]);
 
   // ---- Computed totals ----
   const subtotal = useMemo(() => lines.reduce((sum, line) => sum + cartLineSubtotal(line), 0), [lines]);
@@ -335,6 +344,35 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
     ?? wholeQuantityError(line, line.qty, line.unit_type)).find(Boolean) ?? null;
 
   // ---- Per-line mutations ----
+  function selectCustomer(next: Customer | null) {
+    draftRestored.current = true;
+    const nextId = next?.id ?? null;
+    if (nextId !== customerId) {
+      setRateRevision((n) => n + 1);
+      raw.clear((key) => {
+        const [scope, index, field] = key.split(":");
+        return scope === "line" && lines[Number(index)]?.item_id != null && (field === "rate" || field === "amount");
+      });
+      // Reuse a provisional snapshot only when returning to its original customer.
+      const source = originalBill.current;
+      setLines((prev) => prev.map((line) => {
+        if (line.item_id == null) return line;
+        const saved = line.sale_item_id != null && source?.customer_id === nextId
+          ? source.items.find((item) => item.id === line.sale_item_id) : undefined;
+        return {
+          ...line,
+          price: saved?.price ?? (line.explicit_rate || line.sale_item_id != null ? 0 : line.price),
+          rate_milli_paise: saved?.rate_milli_paise,
+          rate_basis: saved?.rate_basis,
+          editing_rate_basis: undefined,
+          explicit_rate: false,
+        };
+      }));
+    }
+    setResumeCustomerId(null);
+    setCustomer(next);
+  }
+
   const updateLine = useCallback((index: number, patch: Partial<SaleCartLine>) => {
     setLines((prev) => prev.map((l, i) => (i === index ? { ...l, ...patch } : l)));
   }, []);
@@ -376,6 +414,7 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
       prev.map((l, i) => {
         if (i !== index) return l;
         const precision = precisionOf(l.unit_type);
+        if (rateMilli == null && l.require_resolved_rate && !l.explicit_rate) return l;
         const milli = rateMilli ?? l.rate_milli_paise;
         const rate = milli == null ? l.price : milli / 1000;
         if (precision !== 3 || rate <= 0 || l.measure != null) return l;
@@ -487,6 +526,7 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
   // ---- Bulk resets ----
   /** Esc / post-save: back to an empty walk-in cart, customer cleared. */
   const resetCart = useCallback(() => {
+    setRateRevision((n) => n + 1);
     setCustomer(null);
     setResumeCustomerId(null);
     setWalkIn(true);
@@ -498,12 +538,13 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
 
   /** Tab-switch discard: drop the cart, keep the customer. */
   const clearLines = useCallback(() => {
+    intent.pending.current = undefined;
     setLines([]);
     setSplits([]);
     // The bill discount belongs to the cart it was entered on. Leaving it set
     // carried a discount from a discarded bill onto the next customer's.
     setBillDiscount(0);
-  }, []);
+  }, [intent.pending]);
 
   /** Tab-switch save: custom (unlinked) lines can't transfer to a Bill. */
   const dropCustomLines = useCallback(() => {
@@ -513,7 +554,7 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
   return {
     // state
     kind, setKind,
-    customer, setCustomer: (c: Customer | null) => { setResumeCustomerId(null); setCustomer(c); },
+    customer, setCustomer: selectCustomer, rateRevision,
     lines,
     billDiscount, setBillDiscount,
     splits, setSplits,
@@ -528,7 +569,7 @@ export function useSaleDraft({ editSaleId, heldId, captureDialog }: UseSaleDraft
     handleQtyChange, handleAmountChange, handleItemPick, changeEnteredUnit,
     resetCart, clearLines, dropCustomLines,
     // draft / dirty
-    resetDraft, saveDraftNow,
+    resetDraft, saveDraftNow, intent,
     editLoad, retryEditLoad,
     isDirty, resetDirty, raw, write, memory, customerPending: resumeCustomerId !== null && customer === null, customerError,
   };

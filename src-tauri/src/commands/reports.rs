@@ -318,11 +318,10 @@ pub fn outstanding_report(db: &Db) -> Result<OutstandingReport, ReportsError> {
         let mut cust_total: i64 = 0;
         {
             let mut stmt = c.prepare(&format!(
-                "SELECT id, name, phone, outstanding
-                 FROM (SELECT c.id, c.name, c.phone, {} AS outstanding FROM customers c)
-                 WHERE outstanding > 0
-                 ORDER BY outstanding DESC, name",
-                crate::commands::customers::OUTSTANDING_SQL
+                "SELECT id, name, phone, outstanding_paise FROM {}
+                 WHERE outstanding_paise > 0
+                 ORDER BY outstanding_paise DESC, name",
+                crate::commands::customers::WITH_BALANCES
             ))?;
             let rows = stmt.query_map([], |r| {
                 Ok(CustomerOutstanding {
@@ -342,11 +341,10 @@ pub fn outstanding_report(db: &Db) -> Result<OutstandingReport, ReportsError> {
         let mut ven_total: i64 = 0;
         {
             let mut stmt = c.prepare(&format!(
-                "SELECT id, name, phone, outstanding
-                 FROM (SELECT v.id, v.name, v.phone, {} AS outstanding FROM vendors v)
-                 WHERE outstanding > 0
-                 ORDER BY outstanding DESC, name",
-                crate::commands::vendors::OUTSTANDING_SQL
+                "SELECT id, name, phone, outstanding_paise FROM {}
+                 WHERE outstanding_paise > 0
+                 ORDER BY outstanding_paise DESC, name",
+                crate::commands::vendors::WITH_BALANCES
             ))?;
             let rows = stmt.query_map([], |r| {
                 Ok(VendorOutstanding {
@@ -1512,12 +1510,12 @@ pub fn receivable_aging(db: &Db) -> Result<ReceivableAgingReport, ReportsError> 
     // only their opening balance has no such bill and goes in its own bucket.
     let sql = format!(
         "{cte}, customer_balances AS (
-            SELECT {outstanding} AS outstanding,
+            SELECT c.outstanding,
                    (SELECT MIN(s2.date)
                     FROM sales s2 JOIN bill_paid bp ON bp.sale_id = s2.id
                     WHERE s2.customer_id = c.id AND bp.net_total > bp.paid)
                        AS oldest_unpaid_date
-            FROM customers c
+            FROM customer_due c
         ),
         bucketed AS (
             SELECT outstanding,
@@ -1533,7 +1531,6 @@ pub fn receivable_aging(db: &Db) -> Result<ReceivableAgingReport, ReportsError> 
             COALESCE(SUM(CASE WHEN days_old IS NULL THEN outstanding ELSE 0 END), 0)
         FROM bucketed",
         cte = crate::commands::customers::bill_paid_cte(),
-        outstanding = crate::commands::customers::OUTSTANDING_SQL,
     );
     db.with_conn(|c| -> Result<ReceivableAgingReport, ReportsError> {
         let row = c.query_row(&sql, [], |r| {

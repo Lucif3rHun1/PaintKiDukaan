@@ -48,6 +48,15 @@ describe("ci release workflow structure", () => {
     );
   });
 
+  it("publishes the manifest's versioned notes alongside generated GitHub release notes", () => {
+    const steps = block("latest-json").split(/^ {6}- /m);
+    const manifest = steps.find((step) => step.includes("run: node scripts/write-updater-manifest.cjs"));
+    const release = steps.find((step) => step.includes("uses: softprops/action-gh-release@"));
+    expect(manifest).toMatch(/^\s*id: manifest$/m);
+    expect(release).toMatch(/^\s*body_path: \$\{\{ steps\.manifest\.outputs\.notes_file \}\}$/m);
+    expect(release).toMatch(/^\s*generate_release_notes: true$/m);
+  });
+
   it("auto-tag gates on version comparison inputs and bot identity", () => {
     const autoTag = block("auto-tag");
     expect(autoTag).toContain("contents: write");

@@ -12,15 +12,13 @@
 //! scan. If nothing matches, the function is a no-op — keyboard-wedge mode
 //! still works.
 
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
 use tauri::{Emitter, Manager};
 
 use crate::commands::auth::AppState;
-use crate::scan::{ScanEvent, WedgeBuffer};
+use crate::scan::ScanEvent;
 
 const INTER_SCAN_GAP_MS: u64 = 500;
 const READ_TIMEOUT_MS: i32 = 100;
@@ -103,13 +101,17 @@ fn product_hint(info: &hidapi::DeviceInfo) -> Option<()> {
 }
 
 fn read_loop(device: hidapi::HidDevice, app: tauri::AppHandle) {
-    let buffer = Arc::new(Mutex::new(WedgeBuffer::default()));
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
     let mut read_buf = [0u8; 64];
 
     loop {
+        // Never deliver a report to a target opened during the blocking read.
+        let revision = state.scanner.lock().revision();
         match device.read_timeout(&mut read_buf, READ_TIMEOUT_MS) {
             Ok(0) => continue,
-            Ok(n) => process_report(&read_buf[..n], &buffer, &app),
+            Ok(n) => process_report(&read_buf[..n], revision, &state, &app),
             Err(e) => {
                 // Only break on truly fatal errors (device disconnected, I/O).
                 // All other errors (timeout, overflow, etc.) are transient —
@@ -132,12 +134,14 @@ fn read_loop(device: hidapi::HidDevice, app: tauri::AppHandle) {
     }
 }
 
-fn process_report(data: &[u8], buffer: &Arc<Mutex<WedgeBuffer>>, app: &tauri::AppHandle) {
-    let app_state = match app.try_state::<AppState>() {
-        Some(s) => s,
-        None => return,
-    };
-    if app_state.scan_target.read().is_empty() {
+fn process_report<R: tauri::Runtime>(
+    data: &[u8],
+    revision: u64,
+    app_state: &AppState,
+    app: &tauri::AppHandle<R>,
+) {
+    let mut scanner = app_state.scanner.lock();
+    if scanner.revision() != revision {
         return;
     }
 
@@ -156,7 +160,9 @@ fn process_report(data: &[u8], buffer: &Arc<Mutex<WedgeBuffer>>, app: &tauri::Ap
         .unwrap_or(25);
     drop(settings);
 
-    let mut buf = buffer.lock();
+    let Some(buf) = scanner.buffer(app_state) else {
+        return;
+    };
     let now = Instant::now();
 
     if let Some(last) = buf.last_keypress {
@@ -211,4 +217,33 @@ fn now_unix_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::auth::User;
+    use crate::scan::set_scan_target;
+
+    #[test]
+    fn stale_hid_report_cannot_join_a_reopened_target() {
+        let app = tauri::test::mock_app();
+        app.manage(AppState::default());
+        let state = app.state::<AppState>();
+        *state.session.lock().unwrap() = Some(User {
+            id: 1,
+            name: "Test".into(),
+            role: "cashier".into(),
+            is_active: true,
+        });
+        set_scan_target("sales".into(), state.clone()).unwrap();
+        let old = state.scanner.lock().revision();
+        process_report(b"1", old, &state, app.handle());
+        set_scan_target("".into(), state.clone()).unwrap();
+        set_scan_target("sales".into(), state.clone()).unwrap();
+        let new = state.scanner.lock().revision();
+        process_report(b"2", old, &state, app.handle());
+        process_report(b"3", new, &state, app.handle());
+        assert_eq!(state.scanner.lock().buffer(&state).unwrap().chars, "3");
+    }
 }

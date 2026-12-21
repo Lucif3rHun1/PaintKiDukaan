@@ -425,6 +425,7 @@ impl UsbGate {
 
     #[cfg(any(target_os = "windows", test))]
     pub(crate) fn interrupt(&self) -> Option<u64> {
+        #[allow(deprecated, reason = "try_update requires Rust 1.95; MSRV is 1.85")]
         let before = self
             .word
             .fetch_update(SeqCst, SeqCst, |word| {
@@ -661,6 +662,7 @@ impl UsbGate {
     }
 
     fn advance_policy(&self) -> u64 {
+        #[allow(deprecated, reason = "try_update requires Rust 1.95; MSRV is 1.85")]
         match self
             .word
             .fetch_update(SeqCst, SeqCst, |word| Some(next_policy(word)))

@@ -38,7 +38,6 @@ When adding item-related features, check `src/domain/types.ts` for the canonical
 ```
 ├── types.ts            Shared types (Role, User, Item, Customer, Vendor, etc.)
 ├── ipc.ts              Typed Tauri invoke wrapper (AppError handling)
-├── index.ts            Re-exports
 ├── items/              Item CRUD
 │   ├── ItemList.tsx      Search + brand/category grouping + low-stock toggle
 │   └── api.ts            listItems, createItem, updateItem, lookupItem, etc.
@@ -47,13 +46,14 @@ When adding item-related features, check `src/domain/types.ts` for the canonical
 │   └── api.ts            listCustomers, createCustomer, etc.
 ├── vendors/            Vendor CRUD
 │   ├── VendorList.tsx    Vendor list
-│   └── api.ts            listVendors, createVendor, etc.
+│   └── api.ts            listVendorsPaged, createVendor, etc.
 ├── customerTypes/      Customer type management
-│   ├── ManageTypes.tsx   List + add + rename + deactivate
-│   └── api.ts            listCustomerTypes, addCustomerType, etc.
+│   └── api.ts            listCustomerTypes
 └── locations/          Location management
-    └── api.ts            listLocations, createLocation, etc.
+    └── api.ts            listLocations, listSubLocations, renameLocation
 ```
+
+Customer type and location management screens live in `src/shell/routes/settings/CatalogSettings.tsx`.
 
 ## Cross-Slice Impact
 

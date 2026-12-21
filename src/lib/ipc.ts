@@ -16,11 +16,7 @@
  *      - `invokeRaw<T>()` — same shape but skips AppError handling. Use for
  *        system commands (printer, backup, hardware) that don't return
  *        AppError.
- *      - `logFrontend()` — escape hatch for "fire and forget" log calls.
- *        Uses tauriInvokeRaw directly so a failure here does NOT re-enter
- *        the error-forwarding path (which would re-call log_frontend and
- *        recurse). Only this function is allowed to call log_frontend.
- *      - `mockInvoke()` — convenience for browser dev fallbacks.
+ *      - Session logging uses the raw bridge to avoid recursive error forwarding.
  *
  *   3. Per-slice typed wrappers (e.g. src/lib/printer.ts, src/lib/settings.ts,
  *      src/domain/ipc.ts, src/pos/api.ts, src/lib/security/ipc.ts,
@@ -94,34 +90,6 @@ export async function invokeRaw<T>(
   fallback?: T,
 ): Promise<T> {
   return invoke<T>(cmd, args, { fallback, expectAppError: false });
-}
-
-/**
- * Browser dev mode helper - returns a mock promise that resolves immediately.
- * For use in components that need to render in browser dev without Tauri.
- */
-export function mockInvoke<T>(value: T): Promise<T> {
-  return Promise.resolve(value);
-}
-
-/**
- * Fire-and-forget log forwarding to the backend `log_frontend` command.
- *
- * Deliberately bypasses the `invoke()` error-forwarding path: a failure here
- * would otherwise re-enter log_frontend and recurse. Every other call site in
- * the codebase routes through `invoke` / `invokeRaw`, so log_frontend only ever
- * fires from here.
- */
-export async function logFrontend(
-  level: "trace" | "debug" | "info" | "warn" | "error",
-  message: string,
-  correlationId?: string,
-): Promise<void> {
-  await tauriInvokeRaw("log_frontend", {
-    level,
-    message,
-    correlation_id: correlationId,
-  });
 }
 
 export type { AppError, UnlockResult };

@@ -1,6 +1,6 @@
 import { invoke } from "../lib/ipc";
 
-export type AlertKind =
+type AlertKind =
   | "low_stock"
   | "day_close_overdue"
   | "backup_overdue"
@@ -39,19 +39,6 @@ export async function markAlertRead(id: number): Promise<void> {
 
 export async function markAllAlertsRead(): Promise<void> {
   await invoke<void>("cmd_mark_all_alerts_read");
-}
-
-export async function refreshAlerts(): Promise<void> {
-  await invoke<void>("cmd_refresh_alerts");
-}
-
-export async function fetchAlertsWithCount(): Promise<{
-  alerts: Alert[];
-  count: number;
-}> {
-  await refreshAlerts();
-  const [alerts, count] = await Promise.all([listAlerts(), unreadAlertCount()]);
-  return { alerts, count };
 }
 
 // Shared cache key — AlertBell and Dashboard both read this. Keep in sync

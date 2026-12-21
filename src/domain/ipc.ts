@@ -1,6 +1,6 @@
 /**
- * Slice B (domain) IPC wrappers — items, customers, vendors, formulas,
- * billing sequences. Auth / PDE / recovery wrappers live in
+ * Slice B (domain) IPC wrappers — customers, returns and formulas.
+ * Auth / PDE / recovery wrappers live in
  * lib/security/ipc.ts and lib/security/pin.ts; printer / settings live
  * in lib/printer.ts and lib/settings.ts. Do NOT add auth or shell commands
  * here — keep slice ownership strict.
@@ -14,7 +14,6 @@
  */
 import { invoke } from "../lib/ipc";
 import type {
-  CreateCustomerInlinePayload,
   CreateSaleReturnPayload,
   Customer,
   SaleReturn,
@@ -24,15 +23,6 @@ import type {
   UpdateFormula,
 } from "./types";
 import type { SaleCartPreview, SaleWireLine } from "../pos/sales/rates";
-
-// Sequence / billing helpers
-export async function getNextInvoiceNumber(): Promise<string> {
-  return invoke<string>("get_next_invoice_number");
-}
-
-export async function getNextQuotationNumber(): Promise<string> {
-  return invoke<string>("get_next_quotation_number");
-}
 
 // Customer & Sales Return commands
 export async function previewCartTotal(
@@ -47,26 +37,15 @@ export async function previewCartTotal(
   });
 }
 
-export async function createCustomerInline(
-  payload: CreateCustomerInlinePayload,
-): Promise<Customer> {
-  return invoke<Customer>("create_customer_inline", {
-    payload,
-  });
-}
-
 export async function createSalesReturn(
   payload: CreateSaleReturnPayload,
+  request_id: string,
 ): Promise<number> {
-  return invoke<number>("cmd_create_sale_return", { payload });
+  return invoke<number>("cmd_create_sale_return", { payload, request_id });
 }
 
 export async function getSaleReturn(id: number): Promise<SaleReturn | null> {
   return invoke<SaleReturn | null>("cmd_get_sale_return", { id });
-}
-
-export async function getNextReturnNumber(): Promise<string> {
-  return invoke<string>("get_next_return_number");
 }
 
 export async function getCustomer(id: number): Promise<Customer | null> {
@@ -115,6 +94,6 @@ export async function editSale(payload: {
   customer_id?: number | null;
   paid_amount?: number;
   payment_modes?: Array<{ mode: string; amount: number }>;
-}): Promise<number> {
-  return invoke<number>("cmd_edit_sale", { payload });
+}, request_id: string): Promise<number> {
+  return invoke<number>("cmd_edit_sale", { payload, request_id });
 }

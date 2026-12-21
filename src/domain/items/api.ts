@@ -175,8 +175,9 @@ export async function adjustStock(payload: {
   qty: number;
   locationId: number;
   notes?: string | null;
-}): Promise<{ new_qty: number }> {
+}, request_id: string): Promise<{ new_qty: number }> {
   return invoke<{ new_qty: number }>("cmd_adjust_stock", {
+    request_id,
     req: {
       item_id: payload.itemId,
       qty: payload.qty,

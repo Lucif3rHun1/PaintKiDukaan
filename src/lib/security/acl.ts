@@ -14,7 +14,7 @@ import { ACL, type Role as AclRole } from "./acl.generated";
 export type Role = "owner" | "cashier" | "stocker";
 
 /** Role hierarchy — higher number = more privileged. */
-export const RANK: Record<AclRole, number> = {
+const RANK: Record<AclRole, number> = {
   public: 0,
   stocker: 1,
   cashier: 2,

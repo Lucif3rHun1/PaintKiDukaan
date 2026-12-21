@@ -68,23 +68,92 @@ describe("variation labels", () => {
     expect(tspl).toContain("Rs 1,600.00 /sheet");
   });
 
-  it("preserves the thermal PDF stock width and text behavior", async () => {
+  it.each([1, 2, 3, 4])("matches the TSPL roll and strip layout for %i columns in the PDF", async (cols) => {
+    const labels = Array.from({ length: cols + 1 }, (_, i) => ({ line1: `L${i}` }));
+    const [job] = buildTsplJobs(labels, cols, 100, 50, DEFAULT_TSPL_CONFIG);
+    const tspl = new TextDecoder().decode(new Uint8Array(job));
+    const size = tspl.match(/^SIZE (\d+) mm, (\d+) mm/);
+    expect(size?.slice(1)).toEqual(["100", "50"]);
+    const strips = tspl.match(/^PRINT 1,1$/gm);
+    expect(strips).toHaveLength(2);
+
+    const blob = await buildLabelPdfBlob(labels, { type: "thermal", size: "100x50", labelsPerRow: cols });
+    const pdf = new TextDecoder().decode(await blob.arrayBuffer());
+    const pages = [...pdf.matchAll(/\/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]/g)];
+    expect(pages).toHaveLength(strips!.length);
+    const mm = (points: string) => Number(points) * 25.4 / 72;
+    for (const [, width, height] of pages) {
+      expect(mm(width)).toBeCloseTo(Number(size![1]));
+      expect(mm(height)).toBeCloseTo(Number(size![2]));
+    }
+    // Each text origin must land inside its own cell, restarting at column zero on page two.
+    const positions = [...pdf.matchAll(/([\d.]+) [\d.]+ Td\s+\((L\d+)\) Tj/g)];
+    expect(positions.map(([, , text]) => text)).toEqual(labels.map(({ line1 }) => line1));
+    positions.forEach(([, x], i) => {
+      expect(Math.floor(mm(x) / (100 / cols))).toBe(i % cols);
+    });
+  });
+
+  function mockBarcodeCanvas() {
     const noop = () => {};
     const ctx = { clearRect: noop, save: noop, fillRect: noop, translate: noop, restore: noop, fillText: noop };
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
     vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
       "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
     );
+  }
+
+  it("rejects a Code 128 barcode wider than a 12.5 mm TSPL cell even at one dot per module", () => {
+    expect(() => buildTsplJobs([{ barcode: "ABC-DEFGH" }], 4, 50, 25, DEFAULT_TSPL_CONFIG))
+      .toThrow(/barcode/i);
+  });
+
+  it("rejects a barcode wider than one cell instead of clipping it in the PDF", async () => {
+    mockBarcodeCanvas();
+    await expect(buildLabelPdfBlob([{ barcode: "ABC-DEFGH" }], {
+      type: "thermal", size: "50x25", labelsPerRow: 4,
+    })).rejects.toThrow(/barcode/i);
+  });
+
+  it("fits four barcodes into 25 mm cells on the same 100 mm roll in TSPL and PDF", async () => {
+    mockBarcodeCanvas();
+    const labels = ["A", "B", "C", "D"].map((id) => ({ barcode: `ABC-DEFG${id}` }));
+    const [job] = buildTsplJobs(labels, 4, 100, 50, DEFAULT_TSPL_CONFIG);
+    const tspl = new TextDecoder().decode(new Uint8Array(job));
+    expect(tspl).toContain("SIZE 100 mm, 50 mm");
+    const bars = [...tspl.matchAll(/^BARCODE (\d+),.*,"128",\d+,0,0,1,1,"([^"]+)"/gm)];
+    expect(bars.map(([, , code]) => code)).toEqual(labels.map(({ barcode }) => barcode));
+    bars.forEach(([, x], i) => expect(Math.floor(Number(x) / (25 * 8))).toBe(i));
+
+    const blob = await buildLabelPdfBlob(labels, { type: "thermal", size: "100x50", labelsPerRow: 4 });
+    const pdf = new TextDecoder().decode(await blob.arrayBuffer());
+    expect(pdf.match(/\/MediaBox \[0 0 283\.46\d+ 141\.73\d+\]/g)).toHaveLength(1);
+    const images = [...pdf.matchAll(/([\d.]+) 0 0 [\d.]+ ([\d.]+) [\d.]+ cm\s+\/I\d+ Do/g)];
+    expect(images).toHaveLength(4);
+    images.forEach(([, width, x], i) => {
+      expect(Number(x) * 25.4 / 72).toBeGreaterThanOrEqual(i * 25 - 0.01);
+      expect((Number(x) + Number(width)) * 25.4 / 72).toBeLessThanOrEqual((i + 1) * 25 + 0.01);
+    });
+  });
+
+  it("preserves the thermal PDF stock width and text behavior", async () => {
+    mockBarcodeCanvas();
     const label = { barcode: "R-124-004", sku: "R-124-004", ...defaultLabelLines(paint, "", []) };
     const full = await buildLabelPdfBlob([label], { type: "thermal", size: "100x50", labelsPerRow: 1 });
-    const medium = await buildLabelPdfBlob([label, label], { type: "thermal", size: "50x25", labelsPerRow: 2 });
+    const medium = await buildLabelPdfBlob([label], { type: "thermal", size: "50x25", labelsPerRow: 1 });
+    const twoUp = await buildLabelPdfBlob([label, label], { type: "thermal", size: "50x25", labelsPerRow: 2 });
     const decoder = new TextDecoder("windows-1252");
     const fullText = decoder.decode(await full.arrayBuffer());
     const mediumText = decoder.decode(await medium.arrayBuffer());
     expect(fullText).toMatch(/\/MediaBox \[0 0 283\.46\d+ 141\.73\d+\]/);
     expect(fullText).toContain("(Rs 1,250.00 /can) Tj");
-    expect(mediumText).toMatch(/\/MediaBox \[0 0 283\.46\d+ 70\.86\d+\]/);
+    expect(mediumText).toMatch(/\/MediaBox \[0 0 141\.73\d+ 70\.86\d+\]/);
     expect(mediumText).toContain("Royale · 124 · 4 L");
     expect(mediumText).not.toContain("Rs 1,250.00");
+    const twoUpText = decoder.decode(await twoUp.arrayBuffer());
+    expect(twoUpText).toMatch(/\/MediaBox \[0 0 141\.73\d+ 70\.86\d+\]/);
+    expect(twoUpText).toContain("Royale · 124 · 4 L");
+    expect(twoUpText).not.toContain("Rs 1,250.00");
+    expect(twoUpText.match(/\(R-124-004\) Tj/g)).toHaveLength(2);
   });
 });

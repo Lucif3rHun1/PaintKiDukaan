@@ -258,26 +258,28 @@ fn record_vendor_payment_is_owner_only() {
     seed_paid_receipt(&fx.db, 1.0, RED_COST, TEST_DAY);
     let app = app_with_db(fx.db, STOCKER_ID, "stocker");
     let state = app.state::<AppState>();
-    let payment = || vendor_payment(VENDOR_ID, 100, "cash", TEST_DAY);
-    assert_app_error(record_vendor_payment(state.clone(), payment()), |e| {
-        matches!(e, AppError::Unauthorized(_))
-    });
+    let payment = || {
+        record_vendor_payment(
+            state.clone(),
+            vendor_payment(VENDOR_ID, 100, "cash", TEST_DAY),
+            request_id(),
+        )
+    };
+    assert_app_error(payment(), |e| matches!(e, AppError::Unauthorized(_)));
     {
         let mut session = state.session.lock().unwrap();
         let user = session.as_mut().unwrap();
         user.id = CASHIER_ID;
         user.role = "cashier".into();
     }
-    assert_app_error(record_vendor_payment(state.clone(), payment()), |e| {
-        matches!(e, AppError::Unauthorized(_))
-    });
+    assert_app_error(payment(), |e| matches!(e, AppError::Unauthorized(_)));
     {
         let mut session = state.session.lock().unwrap();
         let user = session.as_mut().unwrap();
         user.id = OWNER_ID;
         user.role = "owner".into();
     }
-    record_vendor_payment(state, payment()).expect("owner can record vendor payment");
+    payment().expect("owner can record vendor payment");
 }
 
 #[test]
@@ -422,12 +424,16 @@ fn plywood_receipt_costing_counter_rates_and_partial_return_share_canonical_quan
         )
     };
     assert_app_error(
-        purchases::cmd_complete_inward(state.clone(), cost_request()),
+        purchases::cmd_complete_inward(state.clone(), cost_request(), request_id()),
         |e| matches!(e, AppError::Unauthorized(_)),
     );
 
     as_role(OWNER_ID, "owner");
-    let completed = purchases::cmd_complete_inward(state.clone(), cost_request()).unwrap();
+    let cost_id = request_id();
+    let complete =
+        || purchases::cmd_complete_inward(state.clone(), cost_request(), cost_id.clone()).unwrap();
+    let completed = complete();
+    assert_eq!(complete().id, completed.id);
     assert_eq!(completed.economics.as_ref().unwrap().total, 6080);
     assert_eq!(completed.economics.as_ref().unwrap().balance_paise, 6080);
     assert_eq!(
@@ -439,7 +445,7 @@ fn plywood_receipt_costing_counter_rates_and_partial_return_share_canonical_quan
         Some(2880)
     );
     assert_app_error(
-        purchases::cmd_complete_inward(state.clone(), cost_request()),
+        purchases::cmd_complete_inward(state.clone(), cost_request(), request_id()),
         |e| matches!(e, AppError::Conflict(_)),
     );
     {
@@ -492,6 +498,7 @@ fn plywood_receipt_costing_counter_rates_and_partial_return_share_canonical_quan
         sales::cmd_create_sale(
             state.clone(),
             sale(vec![entered(large, 1.0, "pc", pc, 0, "per_piece")]),
+            request_id(),
         ),
         "zero rate",
     );
@@ -501,6 +508,7 @@ fn plywood_receipt_costing_counter_rates_and_partial_return_share_canonical_quan
             entered(large, 2.0, "pc", pc, 8_000_000, "per_piece"),
             entered(narrow, 24.0, "sqft", sqft, 250_000, "per_basis"),
         ]),
+        request_id(),
     )
     .unwrap();
     let invoice = sales::cmd_get_sale(state.clone(), sale_id)

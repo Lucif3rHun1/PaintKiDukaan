@@ -319,7 +319,7 @@ fn open_writer(
                 file.seek(SeekFrom::End(-1)).map_err(log_io)?;
                 let mut last = [0];
                 file.read_exact(&mut last).map_err(log_io)?;
-                if last != [b'\n'] {
+                if last != *b"\n" {
                     return Err(invalid());
                 }
             }

@@ -9,6 +9,7 @@ use tauri::State;
 use super::_stock_movements::{insert_stock_movement, StockMovementKind};
 use super::_util::nullable;
 use super::auth::AppState;
+use super::idempotency;
 use super::item_groups::{parse_basis, refresh_prices};
 use super::vendor_ledger::valid_vendor_payment_mode;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
@@ -16,8 +17,8 @@ use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::session::{require_auth, require_role, Role, User};
 use crate::units::pricing::{
-    dims_match, effective_paise, measure_milli, price_line, validate_qty, PriceBasis, RateBasis,
-    SAFE_MAX,
+    dims_match, effective_paise, measure_milli, price_line, rounded_basis_qty, validate_qty,
+    PriceBasis, RateBasis, SAFE_MAX,
 };
 
 const MAX_QTY: f64 = 1_000_000_000.0;
@@ -549,7 +550,7 @@ fn validate_physical_lines(c: &Connection, lines: &[InwardLine]) -> AppResult<Ve
             }
             let factor = measure.unwrap_or(1.0);
             let (pieces, quantity) = if line.entered_unit_id == sell_id {
-                (line.qty, round3(line.qty * factor))
+                (line.qty, rounded_basis_qty(line.qty, factor))
             } else {
                 let same_base =
                     r.get::<_, Option<String>>(21)? == r.get::<_, Option<String>>(23)?;
@@ -568,7 +569,7 @@ fn validate_physical_lines(c: &Connection, lines: &[InwardLine]) -> AppResult<Ve
                 let exact_qty = line.qty * entered_factor / stock_factor;
                 let pcs = exact_qty / factor;
                 let pieces = if whole { pcs.round() } else { round3(pcs) };
-                let canonical = round3(pieces * factor);
+                let canonical = rounded_basis_qty(pieces, factor);
                 if (canonical - exact_qty).abs() > 0.0005 {
                     return Err(validation("Vendor quantity does not match the selected variation; correct the bill before posting"));
                 }
@@ -779,7 +780,7 @@ fn create_inward_tx(
     })
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum RateInputBasis {
     PerPiece,
@@ -802,7 +803,7 @@ impl RateInputBasis {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct EnteredRate {
     rate_milli: i64,
@@ -813,7 +814,7 @@ fn explicit_cost<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Entere
     Option::deserialize(d)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LineCost {
     line_id: i64,
@@ -825,7 +826,7 @@ struct LineCost {
     mrp: Option<EnteredRate>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PaidNow {
     amount_paise: i64,
@@ -833,7 +834,7 @@ struct PaidNow {
     reference: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompleteInward {
     purchase_id: i64,
@@ -873,12 +874,12 @@ fn basis_rate(rate: i64, mode: RateBasis, measure: Option<f64>) -> AppResult<i64
 
 pub fn complete_inward(db: &Db, actor: i64, req: CompleteInward) -> AppResult<Purchase> {
     db.with_tx(|c| {
-        let id = complete_inward_tx(c, actor, req)?;
+        let id = complete_inward_tx(c, actor, &req)?;
         read_required(c, id)
     })
 }
 
-fn complete_inward_tx(c: &Connection, actor: i64, req: CompleteInward) -> AppResult<i64> {
+fn complete_inward_tx(c: &Connection, actor: i64, req: &CompleteInward) -> AppResult<i64> {
     let id = req.purchase_id;
     let discount = amount(req.discount_paise)?;
     let freight = amount(req.freight_paise)?;
@@ -888,7 +889,7 @@ fn complete_inward_tx(c: &Connection, actor: i64, req: CompleteInward) -> AppRes
     if req.lines.len() > MAX_LINES
         || req
             .lines
-            .into_iter()
+            .iter()
             .any(|line| submitted.insert(line.line_id, line).is_some())
     {
         return Err(validation("Provide each received line once"));
@@ -963,16 +964,16 @@ fn complete_inward_tx(c: &Connection, actor: i64, req: CompleteInward) -> AppRes
     let mut subtotal = 0;
     for (line_id, item_id, entered_qty, pieces, basis_qty, measure) in snapshots {
         let input = submitted.remove(&line_id);
-        if !auto_free && !input.as_ref().is_some_and(|l| l.entered_qty == entered_qty) {
+        if !auto_free && !input.is_some_and(|l| l.entered_qty == entered_qty) {
             return Err(validation(
                 "Costing line and quantity must match the physical receipt",
             ));
         }
-        let line_discount = amount(input.as_ref().map_or(0, |l| l.line_discount_paise))?;
+        let line_discount = amount(input.map_or(0, |l| l.line_discount_paise))?;
         if kind != "purchase" && line_discount != 0 {
             return Err(validation("Only purchases can carry line discounts"));
         }
-        let entered = input.as_ref().and_then(|l| l.cost).or_else(|| {
+        let entered = input.and_then(|l| l.cost).or_else(|| {
             auto_free.then_some(EnteredRate {
                 rate_milli: 0,
                 rate_basis: RateInputBasis::PerBasis,
@@ -1116,7 +1117,7 @@ pub(super) fn post_opening_stock(
     complete_inward_tx(
         conn,
         actor.id,
-        CompleteInward {
+        &CompleteInward {
             purchase_id: receipt.id,
             lines: vec![LineCost {
                 line_id,
@@ -1136,17 +1137,31 @@ pub(super) fn post_opening_stock(
     )
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InwardHeaderUpdate {
-    #[serde(default, deserialize_with = "nullable")]
+    // Keep omitted fields distinct from explicit clears in the request fingerprint.
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
     bill_number: Option<Option<String>>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
     date: Option<Option<String>>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
     notes: Option<Option<String>>,
 }
 
+#[cfg(test)]
 fn update_inward_header(
     db: &Db,
     actor: i64,
@@ -1154,49 +1169,79 @@ fn update_inward_header(
     patch: InwardHeaderUpdate,
 ) -> AppResult<Purchase> {
     db.with_tx(|c| {
-        let (status, vendor, old_bill, old_date, old_notes): (_,Option<i64>,Option<String>,Option<i64>,Option<String>) =
-            c.query_row("SELECT status,vendor_id,bill_number,bill_date,notes FROM purchases WHERE id=?1",
-                        [id], |r| Ok((r.get::<_, String>(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-        if status == "cancelled" { return Err(conflict("Cancelled inwards cannot be amended")); }
-        let bill = match &patch.bill_number {
-            Some(value) => clean_text(value.as_deref(),"bill number",250)?,
-            None => old_bill.as_deref(),
-        };
-        let notes = match &patch.notes {
-            Some(value) => clean_text(value.as_deref(),"notes",4000)?,
-            None => old_notes.as_deref(),
-        };
-        let date = match patch.date {
-            Some(Some(date)) => {
-                let ms = parse_date(&date)?;
-                if date > today() { return Err(validation("Bill date cannot be in the future")); }
-                Some(ms)
-            }
-            Some(None) => None,
-            None => old_date,
-        };
-        reject_duplicate(c,vendor,bill,Some(id),None)?;
-        let now = now_ms();
-        let old_day = old_date.map(ms_to_date);
-        let new_day = date.map(ms_to_date);
-        let mut changed = false;
-        for (field, old, new) in [
-            ("bill_number",old_bill.as_deref(),bill),
-            ("bill_date",old_day.as_deref(),new_day.as_deref()),
-            ("notes",old_notes.as_deref(),notes),
-        ] {
-            if old != new {
-                c.execute("INSERT INTO purchase_header_history(purchase_id,field,old_value,new_value,edited_by,edited_at)
-                           VALUES (?1,?2,?3,?4,?5,?6)",params![id,field,old,new,actor,now])?;
-                changed = true;
-            }
-        }
-        if changed {
-            c.execute("UPDATE purchases SET bill_number=?2,bill_date=?3,notes=?4,updated_by=?5,updated_at=?6 WHERE id=?1",
-                params![id,bill,date,notes,actor,now])?;
-        }
-        read_required(c,id)
+        let id = update_inward_header_tx(c, actor, id, &patch)?;
+        read_required(c, id)
     })
+}
+
+fn update_inward_header_tx(
+    c: &Connection,
+    actor: i64,
+    id: i64,
+    patch: &InwardHeaderUpdate,
+) -> AppResult<i64> {
+    let (status, vendor, old_bill, old_date, old_notes): (
+        _,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    ) = c.query_row(
+        "SELECT status,vendor_id,bill_number,bill_date,notes FROM purchases WHERE id=?1",
+        [id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+            ))
+        },
+    )?;
+    if status == "cancelled" {
+        return Err(conflict("Cancelled inwards cannot be amended"));
+    }
+    let bill = match &patch.bill_number {
+        Some(value) => clean_text(value.as_deref(), "bill number", 250)?,
+        None => old_bill.as_deref(),
+    };
+    let notes = match &patch.notes {
+        Some(value) => clean_text(value.as_deref(), "notes", 4000)?,
+        None => old_notes.as_deref(),
+    };
+    let date = match &patch.date {
+        Some(Some(date)) => {
+            let ms = parse_date(date)?;
+            if date > &today() {
+                return Err(validation("Bill date cannot be in the future"));
+            }
+            Some(ms)
+        }
+        Some(None) => None,
+        None => old_date,
+    };
+    reject_duplicate(c, vendor, bill, Some(id), None)?;
+    let now = now_ms();
+    let old_day = old_date.map(ms_to_date);
+    let new_day = date.map(ms_to_date);
+    let mut changed = false;
+    for (field, old, new) in [
+        ("bill_number", old_bill.as_deref(), bill),
+        ("bill_date", old_day.as_deref(), new_day.as_deref()),
+        ("notes", old_notes.as_deref(), notes),
+    ] {
+        if old != new {
+            c.execute("INSERT INTO purchase_header_history(purchase_id,field,old_value,new_value,edited_by,edited_at)
+                           VALUES (?1,?2,?3,?4,?5,?6)",params![id,field,old,new,actor,now])?;
+            changed = true;
+        }
+    }
+    if changed {
+        c.execute("UPDATE purchases SET bill_number=?2,bill_date=?3,notes=?4,updated_by=?5,updated_at=?6 WHERE id=?1",
+                params![id,bill,date,notes,actor,now])?;
+    }
+    Ok(id)
 }
 
 const LATEST_COST: &str = "SELECT p.id,pi.cost_rate_milli,pi.cost_basis,pi.measure
@@ -1223,27 +1268,44 @@ pub fn last_cost_for_item(db: &Db, item_id: i64) -> AppResult<Option<i64>> {
     })
 }
 
+#[cfg(test)]
 fn void_inward(db: &Db, actor: i64, id: i64, reason: &str) -> AppResult<()> {
+    db.with_tx(|c| void_inward_tx(c, actor, id, reason))
+}
+
+fn void_inward_tx(c: &Connection, actor: i64, id: i64, reason: &str) -> AppResult<()> {
     let reason = required_reason(reason)?;
-    db.with_tx(|c| {
-        let (status, paid, paid_rows, balance_ok, lines): (String, i64, bool, bool, i64) = c.query_row(
+    let (status, paid, paid_rows, balance_ok, lines): (String, i64, bool, bool, i64) = c.query_row(
             "SELECT status,paid_paise,EXISTS(SELECT 1 FROM vendor_payments WHERE purchase_id=p.id AND reversed_at IS NULL),
                     balance_paise=total_paise-paid_paise,(SELECT COUNT(*) FROM purchase_items WHERE purchase_id=p.id)
              FROM purchases p WHERE id=?1", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
         )?;
-        if status == "cancelled" { return Err(conflict("This inward is already cancelled")); }
-        if paid != 0 || paid_rows { return Err(conflict("Reverse all linked vendor payments before voiding")); }
-        if !balance_ok { return Err(conflict("Purchase payment totals do not reconcile")); }
-        let lines = usize::try_from(lines).map_err(|_| AppError::Internal("Invalid receipt line count".into()))?;
-        let insufficient: bool = c.query_row(
+    if status == "cancelled" {
+        return Err(conflict("This inward is already cancelled"));
+    }
+    if paid != 0 || paid_rows {
+        return Err(conflict(
+            "Reverse all linked vendor payments before voiding",
+        ));
+    }
+    if !balance_ok {
+        return Err(conflict("Purchase payment totals do not reconcile"));
+    }
+    let lines = usize::try_from(lines)
+        .map_err(|_| AppError::Internal("Invalid receipt line count".into()))?;
+    let insufficient: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM purchase_items pi JOIN purchases p ON p.id=pi.purchase_id
                 LEFT JOIN stock_balances sb ON sb.item_id=pi.item_id AND sb.location_id=p.location_id
                 WHERE p.id=?1 GROUP BY pi.item_id,sb.qty HAVING COALESCE(sb.qty,0)-SUM(pi.basis_qty)<0)",
             [id], |r| r.get(0),
         )?;
-        if insufficient { return Err(conflict("Cannot void: stock at the receipt location is insufficient")); }
-        // Revert a matching current override only if this receipt supplied the latest finalized cost.
-        let mut active_costs = c.prepare(
+    if insufficient {
+        return Err(conflict(
+            "Cannot void: stock at the receipt location is insufficient",
+        ));
+    }
+    // Revert a matching current override only if this receipt supplied the latest finalized cost.
+    let mut active_costs = c.prepare(
             "WITH known AS (
                 SELECT pi.item_id,pi.purchase_id,pi.cost_rate_milli,pi.cost_basis,pi.measure,
                        ROW_NUMBER() OVER (PARTITION BY pi.item_id ORDER BY p.finalized_at DESC,p.id DESC,pi.id DESC) AS n
@@ -1257,37 +1319,61 @@ fn void_inward(db: &Db, actor: i64, id: i64, reason: &str) -> AppResult<()> {
                LEFT JOIN known prior ON prior.item_id=k.item_id AND prior.n=2
               WHERE k.n=1 AND k.purchase_id=?1",
         )?;
-        let active_costs = active_costs.query_map([id], |r| Ok((
-            r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?,
-            r.get::<_, String>(3)?, r.get::<_, Option<f64>>(4)?,
-            r.get::<_, Option<i64>>(5)?,r.get::<_, Option<String>>(6)?,r.get::<_, Option<f64>>(7)?,
-        )))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let now = now_ms();
-        let reversed = c.execute(
+    let active_costs = active_costs
+        .query_map([id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<f64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<f64>>(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let now = now_ms();
+    let reversed = c.execute(
             "INSERT INTO stock_movements(item_id,location_id,kind_id,qty,basis_unit_id,ref_kind,ref_id,note,created_at,created_by)
              SELECT pi.item_id,p.location_id,k.id,-pi.basis_qty,pi.basis_unit_id,'purchase',p.id,?2,?3,?4
                FROM purchase_items pi JOIN purchases p ON p.id=pi.purchase_id CROSS JOIN stock_movement_kinds k
               WHERE p.id=?1 AND k.code='adjustment' ORDER BY pi.id",
             params![id,reason,now,actor],
         )?;
-        if reversed == 0 || reversed != lines {
-            return Err(AppError::Internal("Receipt stock reversal did not reconcile".into()));
+    if reversed == 0 || reversed != lines {
+        return Err(AppError::Internal(
+            "Receipt stock reversal did not reconcile".into(),
+        ));
+    }
+    c.execute(
+        "UPDATE purchases SET status='cancelled',voided_at=?2,voided_by=?3,void_reason=?4,
+                   updated_at=?2,updated_by=?3 WHERE id=?1",
+        params![id, now, actor, reason],
+    )?;
+    for (item, current, rate, mode, measure, prior_rate, prior_mode, prior_measure) in active_costs
+    {
+        if current == Some(basis_rate(rate, RateInputBasis::from_db(&mode), measure)?) {
+            let replacement = prior_rate
+                .zip(prior_mode)
+                .map(|(rate, mode)| basis_rate(rate, RateInputBasis::from_db(&mode), prior_measure))
+                .transpose()?;
+            c.execute(
+                "UPDATE items SET cost_rate_override_milli=?2 WHERE id=?1",
+                params![item, replacement],
+            )?;
         }
-        c.execute("UPDATE purchases SET status='cancelled',voided_at=?2,voided_by=?3,void_reason=?4,
-                   updated_at=?2,updated_by=?3 WHERE id=?1", params![id,now,actor,reason])?;
-        for (item,current,rate,mode,measure,prior_rate,prior_mode,prior_measure) in active_costs {
-            if current == Some(basis_rate(rate,RateInputBasis::from_db(&mode),measure)?) {
-                let replacement = prior_rate.zip(prior_mode)
-                    .map(|(rate,mode)| basis_rate(rate,RateInputBasis::from_db(&mode),prior_measure)).transpose()?;
-                c.execute("UPDATE items SET cost_rate_override_milli=?2 WHERE id=?1", params![item,replacement])?;
-            }
-        }
-        refresh_prices(c, "i.id IN (SELECT item_id FROM purchase_items WHERE purchase_id=?1 AND cost_known)", id, actor)?;
-        Ok(())
-    })
+    }
+    refresh_prices(
+        c,
+        "i.id IN (SELECT item_id FROM purchase_items WHERE purchase_id=?1 AND cost_known)",
+        id,
+        actor,
+    )?;
+    Ok(())
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdjustStockRequest {
     pub item_id: i64,
@@ -1302,25 +1388,53 @@ pub struct AdjustStockResult {
 }
 
 pub fn adjust_stock(db: &Db, actor: i64, req: AdjustStockRequest) -> AppResult<AdjustStockResult> {
+    db.with_tx(|c| adjust_stock_tx(c, actor, &req))
+}
+
+fn adjust_stock_tx(
+    c: &Connection,
+    actor: i64,
+    req: &AdjustStockRequest,
+) -> AppResult<AdjustStockResult> {
     let note = required_reason(req.notes.as_deref().unwrap_or_default())?;
     if !(0.0 < req.qty.abs() && req.qty.abs() <= MAX_QTY) {
         return Err(validation("Invalid adjustment quantity"));
     }
-    db.with_tx(|c| {
-        active_location(c,req.location_id)?;
-        let (precision, active, current): (u8,bool,f64) = c.query_row(
+    active_location(c, req.location_id)?;
+    let (precision, active, current): (u8,bool,f64) = c.query_row(
             "SELECT u.quantity_precision,(i.is_active AND g.is_active),COALESCE(sb.qty,0)
                FROM items i JOIN item_groups g ON g.id=i.group_id JOIN units u ON u.id=g.stock_unit_id
                LEFT JOIN stock_balances sb ON sb.item_id=i.id AND sb.location_id=?2 WHERE i.id=?1",
             params![req.item_id,req.location_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
         )?;
-        if !grid(req.qty,precision) { return Err(validation("Adjustment exceeds the stock unit precision")); }
-        if req.qty > 0.0 && !active { return Err(conflict("Archived stock cannot be increased")); }
-        if current + req.qty < 0.0 { return Err(validation(format!("Only {current} in stock at this location"))); }
-        insert_stock_movement(c,req.item_id,req.location_id,req.qty,StockMovementKind::Adjustment,None,Some(note),now_ms(),actor)?;
-        let new_qty = c.query_row("SELECT COALESCE(SUM(qty),0) FROM stock_balances WHERE item_id=?1", [req.item_id], |r| r.get(0))?;
-        Ok(AdjustStockResult { new_qty })
-    })
+    if !grid(req.qty, precision) {
+        return Err(validation("Adjustment exceeds the stock unit precision"));
+    }
+    if req.qty > 0.0 && !active {
+        return Err(conflict("Archived stock cannot be increased"));
+    }
+    if current + req.qty < 0.0 {
+        return Err(validation(format!(
+            "Only {current} in stock at this location"
+        )));
+    }
+    insert_stock_movement(
+        c,
+        req.item_id,
+        req.location_id,
+        req.qty,
+        StockMovementKind::Adjustment,
+        None,
+        Some(note),
+        now_ms(),
+        actor,
+    )?;
+    let new_qty = c.query_row(
+        "SELECT COALESCE(SUM(qty),0) FROM stock_balances WHERE item_id=?1",
+        [req.item_id],
+        |r| r.get(0),
+    )?;
+    Ok(AdjustStockResult { new_qty })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1345,10 +1459,22 @@ pub fn cmd_create_inward(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_complete_inward(state: State<'_, AppState>, req: CompleteInward) -> AppResult<Purchase> {
+pub fn cmd_complete_inward(
+    state: State<'_, AppState>,
+    req: CompleteInward,
+    request_id: String,
+) -> AppResult<Purchase> {
     let user = require_auth("cmd_complete_inward", state.inner())?;
     require_role(&user, &[Role::Owner])?;
-    with_db(state.inner(), |db| complete_inward(db, user.id, req))
+    with_db(state.inner(), |db| {
+        db.with_tx(|c| {
+            let id =
+                idempotency::run(c, &request_id, user.id, "cmd_complete_inward", &req, || {
+                    complete_inward_tx(c, user.id, &req)
+                })?;
+            read_required(c, id)
+        })
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1356,19 +1482,46 @@ pub fn cmd_update_inward_header(
     state: State<'_, AppState>,
     id: i64,
     patch: InwardHeaderUpdate,
+    request_id: String,
 ) -> AppResult<Purchase> {
     let user = require_auth("cmd_update_inward_header", state.inner())?;
     require_role(&user, &[Role::Owner])?;
     with_db(state.inner(), |db| {
-        update_inward_header(db, user.id, id, patch)
+        db.with_tx(|c| {
+            let id = idempotency::run(
+                c,
+                &request_id,
+                user.id,
+                "cmd_update_inward_header",
+                &(id, &patch),
+                || update_inward_header_tx(c, user.id, id, &patch),
+            )?;
+            read_required(c, id)
+        })
     })
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_void_inward(state: State<'_, AppState>, id: i64, reason: String) -> AppResult<()> {
+pub fn cmd_void_inward(
+    state: State<'_, AppState>,
+    id: i64,
+    reason: String,
+    request_id: String,
+) -> AppResult<()> {
     let user = require_auth("cmd_void_inward", state.inner())?;
     require_role(&user, &[Role::Owner])?;
-    with_db(state.inner(), |db| void_inward(db, user.id, id, &reason))
+    with_db(state.inner(), |db| {
+        db.with_tx(|c| {
+            idempotency::run(
+                c,
+                &request_id,
+                user.id,
+                "cmd_void_inward",
+                &(id, &reason),
+                || void_inward_tx(c, user.id, id, &reason),
+            )
+        })
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1527,10 +1680,23 @@ pub fn cmd_purchase_period_summary(
 pub fn cmd_adjust_stock(
     state: State<'_, AppState>,
     req: AdjustStockRequest,
+    request_id: String,
 ) -> AppResult<AdjustStockResult> {
     let user = require_auth("cmd_adjust_stock", state.inner())?;
     require_role(&user, &[Role::Owner])?;
-    with_db(state.inner(), |db| adjust_stock(db, user.id, req))
+    with_db(state.inner(), |db| {
+        db.with_tx(|c| {
+            // JSON float parsing can change a fractional stock sum by one bit on replay.
+            let bits = idempotency::run(c, &request_id, user.id, "cmd_adjust_stock", &req, || {
+                adjust_stock_tx(c, user.id, &req).map(|result| result.new_qty.to_bits())
+            })?;
+            let new_qty = f64::from_bits(bits);
+            if !new_qty.is_finite() {
+                return Err(AppError::Internal("Invalid stock balance".into()));
+            }
+            Ok(AdjustStockResult { new_qty })
+        })
+    })
 }
 
 #[cfg(test)]
@@ -2301,7 +2467,12 @@ pub(super) mod tests {
         assert_eq!(list.total, 2);
         assert!(list.rows.iter().all(|p| p.economics.is_none()));
         let p = cmd_get_purchase(state.clone(), new.id).unwrap().unwrap();
-        assert!(cmd_complete_inward(state.clone(), terms(&p, Some(555), "per_piece")).is_err());
+        assert!(cmd_complete_inward(
+            state.clone(),
+            terms(&p, Some(555), "per_piece"),
+            uuid::Uuid::new_v4().to_string(),
+        )
+        .is_err());
         assert!(cmd_last_cost(state.clone(), 1).is_err());
         assert!(cmd_purchase_period_summary(state.clone(), None, None).is_err());
         assert!(cmd_adjust_stock(
@@ -2311,7 +2482,8 @@ pub(super) mod tests {
                 qty: 1.0,
                 location_id: 1,
                 notes: Some("Reason".into())
-            }
+            },
+            uuid::Uuid::new_v4().to_string(),
         )
         .is_err());
         let vendors =

@@ -2,8 +2,9 @@ import type { QueryClient } from "@tanstack/react-query";
 import { invoke } from "../../lib/ipc";
 import { invalidateList, invalidateStockViews } from "../../lib/query";
 import type { Item } from "../types";
+import type { PriceBasis } from "./groupedDraft";
 
-export type PriceBasis = "per_unit" | "sqft" | "metre" | "kg";
+export type { PriceBasis };
 export type Dimensions = { length: number; width: number; unit_id: number };
 export type AxisPair = [axisId: number, valueId: number];
 export type AxisData = { name: string; position: number };
@@ -52,7 +53,7 @@ export type VariationData = {
   label_line2?: string | null;
   quick_create?: boolean;
 };
-export type PresetKind = "sheet_size" | "thickness" | "paint_pack" | "carton";
+type PresetKind = "sheet_size" | "thickness" | "paint_pack" | "carton";
 export type GroupTemplate = Pick<GroupData, "name" | "price_basis" | "whole_units_only"> & {
   id: number;
   code: string;

@@ -5,8 +5,8 @@
 -- schema the binary embeds.  Every table, index, and seed row that any Rust
 -- command expects lives here.
 --
--- Applied only to new databases. Existing databases must have the current
--- schema marker. Only release metadata may be added to a recognized v2 database.
+-- Applied in full only to new databases. A validated v2 database adopts
+-- just the receipt table and schema metadata, never the seed data.
 -- =====================================================================
 --
 -- Design axioms (locked in the schema redesign grilling sessions):
@@ -24,7 +24,7 @@
 
 PRAGMA foreign_keys = ON;
 PRAGMA recursive_triggers = ON;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 CREATE TABLE _schema_meta (
   schema_id                   TEXT    NOT NULL PRIMARY KEY,
@@ -33,7 +33,7 @@ CREATE TABLE _schema_meta (
   last_compatible_app_version TEXT
 );
 INSERT INTO _schema_meta (schema_id, applied_at)
-VALUES ('schema_final/v2', CAST(strftime('%s','now') AS INTEGER) * 1000);
+VALUES ('schema_final/v3', CAST(strftime('%s','now') AS INTEGER) * 1000);
 
 -- =====================================================================
 -- SECTION A — Identity & access
@@ -122,6 +122,19 @@ CREATE TABLE kv_settings (
   value       TEXT NOT NULL,
   updated_at  INTEGER NOT NULL
 );
+
+-- A6. Permanent posting receipts. Db also uses this exact DDL for v2 adoption.
+CREATE TABLE command_idempotency (
+  request_id   TEXT NOT NULL PRIMARY KEY CHECK(
+    length(request_id) = 36 AND request_id GLOB '????????-????-????-????-????????????'
+    AND length(replace(request_id, '-', '')) = 32 AND request_id NOT GLOB '*[^0-9a-f-]*'
+    AND request_id <> '00000000-0000-0000-0000-000000000000'
+  ),
+  actor_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE NO ACTION CHECK(actor_id > 0),
+  command      TEXT NOT NULL CHECK(length(command) BETWEEN 1 AND 128),
+  payload_hash BLOB NOT NULL CHECK(length(payload_hash) = 32),
+  result_json  TEXT NOT NULL CHECK(json_valid(result_json))
+) STRICT, WITHOUT ROWID;
 
 -- =====================================================================
 -- SECTION B — Locations & topology

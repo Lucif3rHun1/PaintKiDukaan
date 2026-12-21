@@ -125,6 +125,7 @@ describe("CloseDayPage money validation before confirm", () => {
     await waitFor(() =>
       expect(triggerDayClose).toHaveBeenCalledWith(
         expect.objectContaining({ counted_cash: 250000, backup_decision: "fresh" }),
+        expect.any(String),
       ),
     );
   });
@@ -149,6 +150,7 @@ describe("CloseDayPage money validation before confirm", () => {
     await waitFor(() =>
       expect(triggerDayClose).toHaveBeenCalledWith(
         expect.objectContaining({ counted_cash: 0, backup_decision: "fresh" }),
+        expect.any(String),
       ),
     );
   });
@@ -181,6 +183,7 @@ describe("CloseDayPage money validation before confirm", () => {
     await waitFor(() =>
       expect(triggerDayClose).toHaveBeenCalledWith(
         expect.objectContaining({ counted_cash: 250000, backup_decision: "fresh" }),
+        expect.any(String),
       ),
     );
   });
@@ -211,6 +214,7 @@ describe("CloseDayPage money validation before confirm", () => {
     await waitFor(() =>
       expect(triggerDayClose).toHaveBeenCalledWith(
         expect.objectContaining({ counted_cash: 10000, backup_decision: "skip" }),
+        expect.any(String),
       ),
     );
   });

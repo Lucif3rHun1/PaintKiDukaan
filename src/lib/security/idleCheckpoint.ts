@@ -1,7 +1,8 @@
 import type { InwardDimensions, InwardEntryMode, PaymentMode, PaymentSplit, ReceiptKind, ReceiveInward, VendorInwardPreference } from "../../pos/types";
-import type { SectionPrintConfig } from "../../barcodes/usePrintConfig";
+import type { SectionPrintConfig } from "../../barcodes/printConfigTypes";
 import type { GroupedInventoryDraft } from "../../domain/items/groupedDraft";
-import type { Session } from "./state";
+import type { Session } from "./session";
+import type { WriteIntent } from "../types";
 
 type SaleLine = {
   kind: "item" | "formula";
@@ -63,7 +64,7 @@ export type InwardVariationCheckpoint = {
 
 export type SaleMoneyField = "discount" | `line:${number}:${"rate" | "discount" | "amount"}` | `tender:${PaymentMode}`;
 export type ReturnMoneyField = `rate:${number}` | `tender:${PaymentMode}`;
-export type InwardMoneyField = "cost" | "retail";
+type InwardMoneyField = "cost" | "retail";
 export type CloseMoneyField = "opening" | "cashIn" | "cashOut" | "counted";
 export type ItemMoneyField = "retail" | "cost" | "promo";
 export type RawMoney<K extends string> = Partial<Record<K, string>>;
@@ -78,6 +79,7 @@ export type InwardEditorDialog = IdleEditorDialog<"item" | "vendor">;
 type CheckpointData = {
   groupedInventory: GroupedInventoryDraft;
   sale: {
+    intent?: WriteIntent;
     kind: "quotation" | "final" | "fbill";
     customerId: number | null;
     lines: SaleLine[];
@@ -107,6 +109,7 @@ type CheckpointData = {
     receiptAttempt?: { draftId: number; request: ReceiveInward; queueLabels: boolean; rejected?: true };
   };
   return: {
+    intent?: WriteIntent;
     saleId: number | null;
     lines: { sale_item_id: number; qty: number; price?: number }[];
     editedSplits: PaymentSplit[] | null;
@@ -114,6 +117,7 @@ type CheckpointData = {
     raw: RawMoney<ReturnMoneyField>;
   };
   dayClose: {
+    intent?: WriteIntent;
     date: string;
     opening: number | null;
     cashIn: number;

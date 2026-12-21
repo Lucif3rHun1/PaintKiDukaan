@@ -85,14 +85,16 @@ export function Cart({
             const precision = precisionOf(l.unit_type);
             const resolved = rates?.[i];
             const preview = previewLines?.[i];
+            const snapshot = l.sale_item_id != null && l.rate_milli_paise != null;
             const rate = l.explicit_rate ? l.rate_milli_paise : preview?.rate_milli_paise
-              ?? (l.sale_item_id != null ? l.rate_milli_paise : resolved?.rate_milli_paise)
+              ?? (snapshot ? l.rate_milli_paise : resolved?.rate_milli_paise)
               ?? (l.kind === "formula" ? l.price * 1000 : null);
-            const authoritativeMode = l.explicit_rate ? l.rate_basis : preview?.rate_basis ?? l.rate_basis;
+            const authoritativeMode = l.explicit_rate ? l.rate_basis : preview?.rate_basis
+              ?? (snapshot ? l.rate_basis : resolved?.rate_basis);
             const mode = l.editing_rate_basis ?? authoritativeMode ?? "per_basis";
             const measured = l.measure != null && l.basis_unit_code != null && l.sell_unit_code != null
               && l.sell_unit_code !== l.basis_unit_code;
-            const needsEntry = !l.explicit_rate && l.sale_item_id == null && (
+            const needsEntry = !l.explicit_rate && !snapshot && (
               l.item_id != null ? l.has_catalogue_rate === false || resolved?.rate_milli_paise === 0 : l.kind === "item"
             );
             const rateUnit = (basis: RateBasis) => basis === "per_piece" ? l.sell_unit_code ?? "piece" : l.basis_unit_code ?? l.unit_type;
@@ -203,11 +205,11 @@ export function Cart({
                       {converted.approximate ? "≈ " : ""}{rateLabel(converted.milli, rateUnit(otherMode))} (converted)
                     </span>
                   )}
-                  {!l.explicit_rate && l.sale_item_id == null && resolved?.reference_sale_item_id != null && (
+                  {!l.explicit_rate && !snapshot && resolved?.reference_sale_item_id != null && (
                     <span className="block text-xs text-muted-foreground">
                       {needsEntry && resolved.rate_milli_paise != null
-                        ? `Customer reference: ${rateLabel(resolved.rate_milli_paise, rateUnit("per_basis"))}`
-                        : "Customer reference rate"}
+                        ? `Customer reference: ${rateLabel(resolved.rate_milli_paise, rateUnit(resolved.rate_basis))}`
+                        : "Last agreed customer rate"}
                     </span>
                   )}
                   {lineIssues?.[i] && <span className="block text-xs text-destructive">{lineIssues[i]}</span>}
@@ -230,7 +232,7 @@ export function Cart({
                       : <span className="text-muted-foreground">—</span>
                   ) : precision === 3 && !measured ? (
                     // Editable for mtr/kg: typing an amount recomputes the qty.
-                    <MoneyInput ariaLabel={`Amount for line ${i + 1}`} raw={moneySlot?.(`line:${i}:amount`)} value={preview.line_value_paise} onChange={(v) => onAmountChange(i, v, preview.rate_milli_paise)} disabled={rate == null || rate <= 0} className="w-28" />
+                    <MoneyInput ariaLabel={`Amount for line ${i + 1}`} raw={moneySlot?.(`line:${i}:amount`)} value={preview.line_value_paise} onChange={(v) => onAmountChange(i, v, rate)} disabled={rate == null || rate <= 0} className="w-28" />
                   ) : (
                     <span className="inline-flex items-center gap-1">
                       <Lock className="size-3 text-muted-foreground" aria-label="Amount follows qty × rate" />

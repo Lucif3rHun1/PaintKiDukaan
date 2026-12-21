@@ -40,7 +40,7 @@ import { getCustomer } from "../ipc";
 import type { CustomerLedgerRow, CustomerUpdate } from "../types";
 import { customerOutstanding, fetchCustomerLedger, updateCustomer } from "./api";
 import { CustomerForm } from "./CustomerForm";
-import { PaymentForm, useIdlePaymentTarget } from "./PaymentForm";
+import { PartyPaymentDialog, useIdlePaymentTarget } from "./PaymentForm";
 
 interface Props {
   id: number;
@@ -306,11 +306,8 @@ export function CustomerDetailPage({ id, role }: Props) {
         onCancel={editGuard.keepEditing}
       />
 
-      <InlineDialog open={dialog === "pay"} onClose={() => setDialog(null)} title={`Record payment · ${name}`} size="md">
-        {dialog === "pay" ? (
-          <PaymentForm customer={customer} onSaved={() => setDialog(null)} onCancel={() => setDialog(null)} />
-        ) : null}
-      </InlineDialog>
+      <PartyPaymentDialog kind="customer" selection={dialog === "pay" ? customer : null}
+        host={routes.customer(id)} onClose={() => setDialog(null)} />
     </div>
   );
 }

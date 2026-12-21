@@ -6,7 +6,7 @@ import { saleNetTotal, type SaleTotals } from "./rates";
 
 export const KIND_LABEL: Record<Sale["status"], string> = { final: "Bill", fbill: "FBill", quotation: "Quotation", held: "Held" };
 
-export type SaleStatusVariant = "success" | "info" | "warning" | "danger" | "muted";
+type SaleStatusVariant = "success" | "info" | "warning" | "danger" | "muted";
 
 export interface SaleStatus {
   /** Short label for the badge, e.g. "Final", "Due", "Partial", "Quotation". */

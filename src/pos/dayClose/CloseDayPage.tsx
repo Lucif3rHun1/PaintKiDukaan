@@ -27,12 +27,13 @@ import { invalidateDashboard, invalidateList } from "../../lib/query/invalidateL
 import { routes } from "../../lib/routes";
 import { isModalOpen, useShortcut } from "../../lib/shortcuts";
 import { takeUiLease, useSecurity } from "../../lib/security/state";
+import { useWriteIntent, type WriteIntent } from "../../lib/useWriteIntent";
 import { InterruptedWriteNotice } from "../../lib/security/appLock";
 import { useCommitIdleCheckpoint, useIdleCheckpoint, useIdleWrite, useRawMoney } from "../../lib/security/useIdleCheckpoint";
 import type { CloseMoneyField } from "../../lib/security/idleCheckpoint";
 import { hasRejectedMoneyEdit } from "../../lib/moneyEdit";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
-import { backupGateCheck, cashSalesFor, lastOpeningFor, saveDraft, triggerDayClose } from "../api";
+import { backupGateCheck, cashSalesFor, lastOpeningFor, triggerDayClose } from "../api";
 import { useAutosave } from "../hooks/useAutosave";
 import { setNavGuardActions, useDirtyForm } from "../hooks/useDirtyForm";
 import type { NewDayClose } from "../types";
@@ -53,6 +54,7 @@ function sanitizeCloseError(e: unknown): string {
 
 /** What autosave keeps under 'day_close'; all money in paise. */
 interface DayCloseDraft {
+  intent?: WriteIntent;
   date: string;
   opening: number | null;
   cashIn: number;
@@ -78,6 +80,7 @@ export function CloseDayPage() {
   const resume = useIdleCheckpoint("dayClose", "close");
   const memory = resume?.fields;
   const write = useIdleWrite(memory?.interruptedWrite);
+  const intent = useWriteIntent(memory?.intent);
   const raw = useRawMoney<CloseMoneyField>(memory?.raw);
   const queryClient = useQueryClient();
   const today = todayLocalYyyymmdd();
@@ -148,17 +151,19 @@ export function CloseDayPage() {
     notes !== "" ||
     denomTotal !== 0 || useDenom;
   const dirty = hasCount || raw.pending || backupPassphrase !== "";
-  const draftData = useMemo<DayCloseDraft | null>(() => hasCount
-    ? { date, opening: openingTyped, cashIn, cashOut, counted, notes, denom, useDenom }
-    : null, [hasCount, date, openingTyped, cashIn, cashOut, counted, notes, denom, useDenom]);
+  const count = useMemo<DayCloseDraft>(() => (
+    { date, opening: openingTyped, cashIn, cashOut, counted, notes, denom, useDenom }
+  ), [date, openingTyped, cashIn, cashOut, counted, notes, denom, useDenom]);
+  const draftData = hasCount ? count : null;
   useCommitIdleCheckpoint("dayClose", "close", resume, () => {
     const interruptedWrite = write.active.current || write.blocked;
-    if (!hasCount && !interruptedWrite && Object.keys(raw.current.current).length === 0 && date === today) return null;
-    return { date, opening: openingTyped, cashIn, cashOut, counted, notes, denom, useDenom, raw: raw.current.current, interruptedWrite };
+    if (!hasCount && !interruptedWrite && !intent.pending.current && Object.keys(raw.current.current).length === 0 && date === today) return null;
+    return { ...count, raw: raw.current.current, interruptedWrite, intent: intent.pending.current };
   });
   // One draft per day, so a half-done back-fill is never overwritten by another day's count.
   const draftKey = `day_close:${date}`;
-  const { draft, resetDraft } = useAutosave(draftKey, write.blocked ? null : draftData, memory?.date === date);
+  const { draft, resetDraft, saveNow } =
+    useAutosave(draftKey, write.blocked ? null : draftData, memory?.date === date, intent.pending);
   const { markDirty, resetDirty } = useDirtyForm();
   const canSaveDraft = !write.blocked && draftData !== null && !raw.pending;
   useEffect(() => {
@@ -181,7 +186,8 @@ export function CloseDayPage() {
   useEffect(() => {
     if (!savedDraft || !draftForDate || restoredFor === date) return;
     setRestoredFor(date);
-    if (dirty) return;
+    if (dirty || write.active.current) return;
+    intent.pending.current = savedDraft.intent;
     setOpeningTyped(savedDraft.opening ?? null);
     setCashIn(savedDraft.cashIn ?? 0);
     setCashOut(savedDraft.cashOut ?? 0);
@@ -213,13 +219,15 @@ export function CloseDayPage() {
   // Save/discard cores shared by the page exit dialog and the app-wide nav guard.
   // Write now: leaving unmounts autosave and cancels its pending 2 s save.
   async function persistDayCloseDraft() {
+    if (write.active.current) throw new Error("Wait for the day close to finish.");
     if (draftData == null) return;
     const live = takeUiLease();
-    await saveDraft(draftKey, JSON.stringify(draftData));
+    await saveNow();
     if (live()) resetDirty();
   }
 
   async function discardDayCloseDraft() {
+    if (write.active.current) throw new Error("Wait for the day close to finish.");
     clearForm();
   }
 
@@ -284,7 +292,7 @@ export function CloseDayPage() {
     setSubmitError(null);
     setPhraseError(null);
     try {
-      await triggerDayClose({
+      await intent.run({
         date,
         opening_cash: opening,
         cash_in: cashIn,
@@ -292,10 +300,12 @@ export function CloseDayPage() {
         counted_cash: countedPaise,
         notes: notes.trim() || null,
         backup_decision: decision,
+      }, (req, requestId) => triggerDayClose({
+        ...req,
         // The phrase travels only with back_up; skip/fresh send nothing and
         // the backend refuses back_up without it — never a silent skip.
         ...(decision === "back_up" ? { backup_passphrase: phrase } : {}),
-      });
+      }, requestId), () => saveNow(count));
       if (!operation.live()) return;
       setBackupPassphrase("");
       setPhraseError(null);
@@ -344,7 +354,7 @@ export function CloseDayPage() {
           draftForDate ? (
             <span className="inline-flex items-center gap-2">
               <DraftBadge draft={draft} />
-              <button type="button" className="text-xs text-muted-foreground underline" onClick={clearForm}>
+              <button type="button" className="text-xs text-muted-foreground underline" disabled={submitting} onClick={clearForm}>
                 Discard
               </button>
             </span>
@@ -498,6 +508,7 @@ export function CloseDayPage() {
       <InlineDialog
         open={confirming}
         onClose={closeConfirm}
+        dismissible={!submitting}
         title="Confirm day close"
         description={`Review the reconciliation for ${formatYyyymmdd(date)} before closing.`}
         size="md"
@@ -518,6 +529,7 @@ export function CloseDayPage() {
             >
               <input
                 type="password"
+                disabled={submitting}
                 value={backupPassphrase}
                 onChange={(e) => {
                   setBackupPassphrase(e.target.value);

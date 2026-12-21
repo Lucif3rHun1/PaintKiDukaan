@@ -57,6 +57,11 @@ pub struct SaleItem {
     pub qty: f64,
     pub price: i64,
     pub unit_type: String, // sale-unit code recorded on the bill
+    /// Current catalogue rules, separate from the unit recorded on the bill.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sell_unit_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whole_units_only: Option<bool>,
     pub line_discount: i64,
     pub shade_note: Option<String>,
     pub line_order: i64,
@@ -83,7 +88,7 @@ pub struct PaymentSplit {
     pub amount: i64,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CartLine {
     pub kind: String, // "item" | "formula"
     pub item_id: Option<i64>,
@@ -103,7 +108,7 @@ pub struct CartLine {
     pub sale_item_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NewSale {
     pub customer_id: Option<i64>,
     pub kind: String,         // "quotation" | "final"
@@ -116,7 +121,7 @@ pub struct NewSale {
     pub lines: Vec<CartLine>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ConvertQuotation {
     pub quotation_id: i64,
     pub paid_amount: i64,
@@ -168,7 +173,7 @@ pub enum SaleError {
     #[error("{0}")]
     PostingDay(#[source] AppError),
     #[error(transparent)]
-    Input(AppError),
+    Input(#[from] AppError),
     #[error("insufficient stock for item '{item_name}' (id={item_id}): available {available}, need {requested}")]
     InsufficientStock {
         item_id: i64,
@@ -180,6 +185,21 @@ pub enum SaleError {
     Db(#[from] rusqlite::Error),
     #[error("{0}")]
     Other(#[from] anyhow::Error),
+}
+
+/// Only direct Rust callers omit the request ID. IPC always supplies one.
+pub(super) fn run_sale_write<P: Serialize>(
+    c: &rusqlite::Connection,
+    request_id: Option<&str>,
+    actor: i64,
+    command: &'static str,
+    payload: &P,
+    write: impl FnOnce() -> Result<i64, SaleError>,
+) -> Result<i64, SaleError> {
+    match request_id {
+        Some(id) => crate::commands::idempotency::run(c, id, actor, command, payload, write),
+        None => write(),
+    }
 }
 
 /// Map typed business-rule errors to user-facing AppError variants so the
@@ -326,17 +346,24 @@ pub fn validate_paid(
 }
 
 pub(crate) fn load_items(c: &rusqlite::Connection, sale_id: i64) -> anyhow::Result<Vec<SaleItem>> {
+    // Mirror pricing::catalogue's effective whole-unit rule without a lookup per line.
     let mut stmt = c.prepare(&format!(
         "SELECT si.id, si.kind, si.item_id, si.formula_id, COALESCE(si.display_name,''),
-                i.sku_code, si.shade_note, si.line_order, {}
+                i.sku_code, si.shade_note, si.line_order, sell.id,
+                CASE WHEN sell.id IS NOT NULL THEN
+                    g.whole_units_only OR g.price_basis = 'per_unit'
+                    OR (g.price_basis = 'sqft' AND sell.code = 'pc')
+                END, {}
          FROM sale_items si
          LEFT JOIN items i ON i.id = si.item_id
+         LEFT JOIN item_groups g ON g.id = i.group_id
+         LEFT JOIN units sell ON sell.id = g.sell_unit_id
          WHERE si.sale_id = ?1 AND si.line_order>=0
          ORDER BY si.line_order, si.id",
         snapshot_select("si"),
     ))?;
     let rows = stmt.query_map(params![sale_id], |r| {
-        let snap = snapshot_row(r, 8)?;
+        let snap = snapshot_row(r, 10)?;
         let price = snap
             .display_price()
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -353,6 +380,8 @@ pub(crate) fn load_items(c: &rusqlite::Connection, sale_id: i64) -> anyhow::Resu
             line_discount: snap.line_discount_paise,
             shade_note: r.get(6)?,
             line_order: r.get(7)?,
+            sell_unit_id: r.get(8)?,
+            whole_units_only: r.get(9)?,
             returned_qty: 0.0,
             refund_net_paise: None,
             refunded_paise: None,
@@ -617,4 +646,49 @@ pub fn deduct_stock_for_line(
         }
     }
     Ok(())
+}
+
+#[test]
+fn loaded_unit_rules_follow_catalogue_without_rewriting_snapshot() -> anyhow::Result<()> {
+    use super::{pricing::catalogue, test_fixtures};
+
+    crate::db::Db::open_in_memory()?.with_raw(|c| {
+        c.execute_batch(
+            "INSERT INTO users(name,role,pin_salt,pin_verifier,pin_length,created_at,updated_at)
+             VALUES ('Test','cashier',X'00',X'00',6,0,0);
+             INSERT INTO sales(no,status,user_id,subtotal,total,paid_amount)
+             VALUES ('H-1','held',1,500,500,0);",
+        )?;
+        test_fixtures::fixture_line(c, 1)?;
+        let custom = serde_json::to_value(&load_items(c, 1)?[0])?;
+        assert!(custom.get("sell_unit_id").is_none());
+        assert!(custom.get("whole_units_only").is_none());
+
+        test_fixtures::item(c, 1, "SKU", "Sample", 500)?;
+        c.execute("UPDATE sale_items SET item_id=1 WHERE sale_id=1", [])?;
+        for (basis, code, whole) in [
+            ("per_unit", "pc", false),
+            ("sqft", "pc", false),
+            ("sqft", "sqft", false),
+            ("metre", "m", false),
+            ("metre", "m", true),
+        ] {
+            c.execute(
+                "UPDATE item_groups SET price_basis=?1, sell_unit_id=(SELECT id FROM units WHERE code=?2),
+                 whole_units_only=?3 WHERE id=1",
+                params![basis, code, whole],
+            )?;
+            c.execute(
+                "UPDATE items SET measure=?1 WHERE id=1",
+                [(basis != "per_unit").then_some(1.0)],
+            )?;
+            let shape = catalogue(c, 1)?.shape;
+            let line = &load_items(c, 1)?[0];
+            assert_eq!(line.sell_unit_id, Some(shape.sell.id));
+            assert_eq!(line.whole_units_only, Some(shape.whole));
+            assert_eq!(line.unit_type, "pc");
+            assert_eq!(line.snapshot.measure, None);
+        }
+        Ok(())
+    })
 }

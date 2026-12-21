@@ -48,7 +48,7 @@ pub use lockout::validate_owner_pin;
 // resolves them at the same path as the command function, so we
 // re-export them here to keep `commands::auth::app_bootstrap` invokable
 // from `lib.rs`'s `invoke_handler!`.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) use commands::lock_for_usb;
 pub(crate) use commands::lock_if_idle;
 pub(crate) use commands::teardown_session;

@@ -145,7 +145,7 @@ export function InwardCosting({ receipt, busy, error, onClose, onComplete }: {
   }
 
   return (
-    <InlineDialog open onClose={() => { if (!busy) onClose(); }} size="lg" title={`Complete costing · ${receipt.purchase_number}`}
+    <InlineDialog open onClose={onClose} dismissible={!busy} size="lg" title={`Complete costing · ${receipt.purchase_number}`}
       description="Stock was already received. Completing the costing does not post stock again.">
       <form ref={form} className="space-y-4" onSubmit={(e) => {
         e.preventDefault();

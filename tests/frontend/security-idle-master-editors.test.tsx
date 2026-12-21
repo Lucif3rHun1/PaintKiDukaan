@@ -3,6 +3,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { freshWriteIntent } from "./write-intent-fixture";
 import App from "../../src/App";
 import type { Unit } from "../../src/domain/units/api";
 import { queryClient } from "../../src/lib/query/queryClient";
@@ -164,6 +165,7 @@ describe("idle checkpoint for vendors and payments", () => {
   });
 
   it.each([generation, null])("binds an edit to the vendor record and proof %s", async (proof) => {
+    await import("../../src/domain/vendors/VendorDetailPage");
     wire("owner", {}, proof);
     const user = userEvent.setup();
     open(routes.vendor(vendor.id));
@@ -178,6 +180,7 @@ describe("idle checkpoint for vendors and payments", () => {
   });
 
   it("restores a cashier's inward vendor and bill together without retaining owner fields", async () => {
+    await import("../../src/pos/purchases/InwardPage");
     wire("cashier", { list_item_groups: [], cmd_list_inward_vendors: [] });
     const user = userEvent.setup();
     open(routes.newInward);
@@ -229,10 +232,12 @@ describe("idle checkpoint for vendors and payments", () => {
   });
 
   it("leaves an interrupted bill payment blocked even when fresh data shows the bill paid", async () => {
+    await import("../../src/pos/sales/SaleDetailPage");
     const pending = deferred<{ outstanding: number }>();
     let stored = sale;
     wire("cashier", {
       cmd_get_sale: () => stored,
+      cmd_write_intent: freshWriteIntent("record_customer_payment"),
       record_customer_payment: () => pending.promise,
       customer_outstanding: () => ({ outstanding: stored.total - stored.effective_paid }),
     });
@@ -263,7 +268,7 @@ describe("idle checkpoint for vendors and payments", () => {
 
 describe("idle checkpoint for label composition and irreversible jobs", () => {
   async function queueCustom(user: ReturnType<typeof userEvent.setup>) {
-    await user.click(await screen.findByRole("tab", { name: "Custom", exact: true }, { timeout: 3500 }));
+    await user.click(await screen.findByRole("tab", { name: "Custom" }, { timeout: 3500 }));
     fireEvent.change(screen.getByLabelText(/^Text/), { target: { value: draft } });
     await user.click(screen.getByRole("button", { name: /Add 1 custom label/ }));
   }
@@ -578,7 +583,7 @@ describe("idle checkpoint composes nested editor and host form", () => {
     await user.click(await screen.findByRole("tab", { name: "FBill" }));
     await user.click(screen.getByRole("button", { name: "Custom line" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Line 1 name" }), { target: { value: "Retained bill line" } });
-    await user.click(screen.getByRole("button", { name: button, exact: true }));
+    await user.click(screen.getByRole("button", { name: button }));
     const nested = within(await screen.findByRole("dialog", { name: dialog }));
     fireEvent.change(nested.getByLabelText(field), { target: { value: draft } });
     await typeRaw(user, nested.getByLabelText(price));

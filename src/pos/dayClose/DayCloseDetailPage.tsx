@@ -1,6 +1,6 @@
 // Day close detail (template B): one closed day's reconciliation, later changes, its bills and returns.
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
@@ -27,6 +27,8 @@ import { setHash } from "../../lib/navigate";
 import { useServerListQuery } from "../../lib/query";
 import { invalidateDashboard, invalidateList } from "../../lib/query/invalidateList";
 import { routes } from "../../lib/routes";
+import { useDialogWrite } from "../../lib/useWriteIntent";
+import { useClaimedWrite } from "../../lib/useClaimedWrite";
 import { cashSalesFor, listReturnsPaged, listSalesPaged, reopenDay } from "../api";
 import { RETURN_COLUMNS } from "../sales/ReturnListPage";
 import { SALE_COLUMNS } from "../sales/SalesListPage";
@@ -109,6 +111,7 @@ function DayCloseDetail({ day, rows, back, title }: { day: string; rows: DayClos
   const closedAt = Math.max(...rows.map((r) => r.created_at));
   const notes = rows.map((r) => r.note?.trim()).filter(Boolean);
   const [reopening, setReopening] = useState(false);
+  const write = useDialogWrite();
 
   // Later bills on a closed day are allowed (Q19); say when they moved the totals. Old per-cashier rows
   // stored one user's takings, so they can't be compared with today's whole-shop figures.
@@ -291,37 +294,49 @@ function DayCloseDetail({ day, rows, back, title }: { day: string; rows: DayClos
       <InlineDialog
         open={reopening}
         onClose={() => setReopening(false)}
+        dismissible={!write.busy}
         title={`Reopen ${formatYyyymmdd(day)}?`}
         description="The counted figures stay in the audit log; the day can be closed again."
         size="md"
       >
-        {reopening ? <ReopenForm day={day} ids={rows.map((r) => r.id)} onCancel={() => setReopening(false)} /> : null}
+        {reopening ? <ReopenForm day={day} ids={rows.map((r) => r.id)} onCancel={() => setReopening(false)} write={write} /> : null}
       </InlineDialog>
     </div>
   );
 }
 
-function ReopenForm({ day, ids, onCancel }: { day: string; ids: number[]; onCancel: () => void }) {
+function ReopenForm({ day, ids, onCancel, write }: {
+  day: string; ids: number[]; onCancel: () => void; write: ReturnType<typeof useDialogWrite>;
+}) {
   const queryClient = useQueryClient();
   const [reason, setReason] = useState("");
-  const [saving, setSaving] = useState(false);
+  const saving = write.busy;
+  const intent = useClaimedWrite(() => invalidateList(queryClient, "cmd_list_day_close_paged"), day);
+  const reopened = useRef(new Set<number>());
   const [error, setError] = useState<string | null>(null);
 
-  async function reopen() {
-    setSaving(true);
+  function reopen() {
     setError(null);
-    try {
-      for (const id of ids) await reopenDay(id, reason.trim());
-    } catch (e) {
-      setError(extractError(e));
-      setSaving(false);
-      return;
-    } finally {
-      await invalidateList(queryClient, "cmd_list_day_close_paged");
-      invalidateDashboard(queryClient);
-    }
-    toast.success(`${formatYyyymmdd(day)} reopened`);
-    setHash(routes.newDayClose(day));
+    void write.submit(async (live) => {
+      try {
+        for (const id of ids) {
+          if (!live()) return;
+          if (reopened.current.has(id)) continue;
+          const result = await intent.run("cmd_admin_reopen_day", id, { id, reason: reason.trim() },
+            (req, requestId) => reopenDay(req.id, req.reason, requestId));
+          if (!result) return;
+          reopened.current.add(id);
+        }
+      } finally {
+        if (live()) {
+          invalidateDashboard(queryClient);
+          await invalidateList(queryClient, "cmd_list_day_close_paged");
+        }
+      }
+      if (!live()) return;
+      toast.success(`${formatYyyymmdd(day)} reopened`);
+      setHash(routes.newDayClose(day));
+    }, (e) => setError(extractError(e)));
   }
 
   return (
@@ -332,9 +347,11 @@ function ReopenForm({ day, ids, onCancel }: { day: string; ids: number[]; onCanc
         if (reason.trim()) void reopen();
       }}
     >
+      {intent.dialog}
       <Field label="Reason" hint="Kept in the audit log">
         <textarea
           data-autofocus
+          disabled={saving}
           value={reason}
           onChange={(e) => setReason(e.target.value)}
           placeholder="Why is this day being reopened?"
@@ -342,7 +359,7 @@ function ReopenForm({ day, ids, onCancel }: { day: string; ids: number[]; onCanc
         />
       </Field>
       {error ? (
-        <Alert variant="destructive" title="Day not reopened">
+        <Alert variant="destructive" title={reopened.current.size ? "Some rows reopened. Retry the remaining rows." : "Reopen not confirmed"}>
           {error}
         </Alert>
       ) : null}

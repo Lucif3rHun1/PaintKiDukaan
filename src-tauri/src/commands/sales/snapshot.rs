@@ -231,6 +231,8 @@ pub(super) fn prepare_lines(
         };
         let previous = prior.as_ref().map(|p| p.snap.rate()).transpose()?;
         let custom = formula.is_none() && input.item_id.is_none();
+        // A saved counter edit can be the previous customer's automatic history rate.
+        let reuse_snapshot = prior.is_some() && (saved_customer == customer || custom);
         let has_catalogue =
             custom || formula.is_some() || cat.is_some_and(|cat| cat.retail.is_some());
         let rate = if input.explicit_rate {
@@ -248,7 +250,7 @@ pub(super) fn prepare_lines(
                 .or_else(|| reference.clone().filter(|_| has_catalogue));
             if let Some(prior) = previous
                 .as_ref()
-                .filter(|p| p.milli == milli && p.mode == mode)
+                .filter(|p| reuse_snapshot && p.milli == milli && p.mode == mode)
             {
                 prior.clone()
             } else {
@@ -266,9 +268,7 @@ pub(super) fn prepare_lines(
                     },
                 )
             }
-        } else if let Some(prev) =
-            previous.filter(|p| saved_customer == customer || p.source == "counter_edit")
-        {
+        } else if let Some(prev) = previous.filter(|_| reuse_snapshot) {
             prev
         } else if custom {
             return Err(invalid("Enter an explicit rate for the custom line"));
@@ -289,7 +289,7 @@ pub(super) fn prepare_lines(
             }
             offered
         };
-        if rate.milli == 0 && (!owner || (!input.explicit_rate && prior.is_none())) {
+        if rate.milli == 0 && (!owner || (!input.explicit_rate && !reuse_snapshot)) {
             return Err(invalid("Only the owner may enter an explicit zero rate"));
         }
         let gross = rate.gross(&qty)?;
@@ -546,36 +546,30 @@ pub(super) fn insert_header(
     )?)
 }
 
-pub(super) fn create_provisional(
-    db: &crate::db::Db,
+pub(super) fn post_provisional(
+    c: &Connection,
     actor: i64,
-    sale: NewSale,
-    kind: &str,
+    sale: &NewSale,
+    owner: bool,
     sequence: crate::commands::sequences::Kind,
 ) -> Result<i64, SaleError> {
-    if sale.kind != kind {
-        return Err(SaleError::InvalidKind(sale.kind));
+    let (lines, subtotal) = prepare_lines(
+        c,
+        &sale.lines,
+        sale.customer_id,
+        owner,
+        None,
+        sale.bill_discount,
+    )?;
+    if sale.kind == "fbill" {
+        posting_payment(c, sale, subtotal - sale.bill_discount, false)?;
+    } else if sale.paid_amount != 0 || !sale.payment_modes.is_empty() {
+        return Err(invalid("Provisional carts cannot take payment"));
     }
-    db.with_conn_immediate(|c| {
-        let owner = actor_is_owner(c, actor)?;
-        let (lines, subtotal) = prepare_lines(
-            c,
-            &sale.lines,
-            sale.customer_id,
-            owner,
-            None,
-            sale.bill_discount,
-        )?;
-        if kind == "fbill" {
-            posting_payment(c, &sale, subtotal - sale.bill_discount, false)?;
-        } else if sale.paid_amount != 0 || !sale.payment_modes.is_empty() {
-            return Err(invalid("Provisional carts cannot take payment"));
-        }
-        let id = insert_header(c, actor, &sale, subtotal, None, sequence)?;
-        save_lines(c, id, actor, &lines, false)?;
-        write_payments(c, id, actor, &sale.payment_modes)?;
-        Ok(id)
-    })
+    let id = insert_header(c, actor, sale, subtotal, None, sequence)?;
+    save_lines(c, id, actor, &lines, false)?;
+    write_payments(c, id, actor, &sale.payment_modes)?;
+    Ok(id)
 }
 
 pub(super) fn move_stock_and_cost(
@@ -716,15 +710,7 @@ pub(super) fn stock_line_key(line: i64) -> String {
     format!("sale_item:{line}")
 }
 
-fn known_cost(
-    c: &Connection,
-    item: i64,
-    line: &LineSnapshot,
-    picks: &[(i64, f64)],
-) -> Result<Option<(i64, String, i64)>, SaleError> {
-    let mut stmt = c.prepare(
-        "SELECT sb.location_id,sb.qty,sb.last_movement_id,sm.id,sm.qty,sm.basis_unit_id,
-                CASE sm.ref_kind
+const SOURCE_KNOWN: &str = "CASE sm.ref_kind
                 WHEN 'purchase' THEN EXISTS(SELECT 1 FROM purchase_items pi JOIN purchases p ON p.id=pi.purchase_id
                     WHERE p.id=sm.ref_id AND p.location_id=sm.location_id AND p.status='finalized'
                       AND p.finalized_at IS NOT NULL AND pi.item_id=sm.item_id AND pi.basis_unit_id=?3
@@ -733,15 +719,46 @@ fn known_cost(
                     JOIN sale_items si ON si.id=rl.sale_item_id JOIN sales s ON s.id=si.sale_id
                     WHERE r.id=sm.ref_id AND sm.note='sale_item:' || si.id AND s.status='final' AND si.cost_known
                       AND si.item_id=sm.item_id AND rl.basis_unit_id=?3 AND rl.measure IS ?4)
-                ELSE 0 END
+                ELSE 0 END";
+
+fn verified_bins(
+    c: &Connection,
+    item: i64,
+    line: &LineSnapshot,
+    picks: &[(i64, f64)],
+) -> Result<bool, SaleError> {
+    let bins = picks.iter().map(|p| p.0).collect::<Vec<_>>();
+    let bins_json = serde_json::to_string(&bins).map_err(anyhow::Error::from)?;
+    let args = params![item, bins_json, line.basis_unit_id, line.measure];
+    // Whole quantities with absolute sum below 2^53 add exactly in any order.
+    // Check clean bins in SQLite without sorting or decoding every pick in Rust.
+    let clean: i64 = c.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM stock_balances sb
+             WHERE sb.item_id=?1 AND sb.location_id IN (SELECT value FROM json_each(?2))
+               AND (SELECT MAX(sm.id)=sb.last_movement_id AND SUM(sm.qty)=sb.qty
+                      AND SUM(ABS(sm.qty)) < 9007199254740992.0
+                      AND MIN(sm.qty=CAST(sm.qty AS INTEGER) AND sm.basis_unit_id=?3
+                          AND CASE WHEN sm.qty<0 THEN 1 ELSE {SOURCE_KNOWN} END)
+                    FROM stock_movements sm WHERE sm.item_id=?1 AND sm.location_id=sb.location_id)"
+        ),
+        args,
+        |r| r.get(0),
+    )?;
+    if clean == bins.len() as i64 {
+        return Ok(clean != 0);
+    }
+
+    // Replay in ledger order for fractional sums and taint cleared by an exact zero.
+    let mut stmt = c.prepare(&format!(
+        "SELECT sb.location_id,sb.qty,sb.last_movement_id,sm.id,sm.qty,sm.basis_unit_id,
+                {SOURCE_KNOWN}
            FROM stock_balances sb JOIN json_each(?2) bins ON sb.location_id=bins.value
            JOIN stock_movements sm ON sm.item_id=sb.item_id AND sm.location_id=sb.location_id
           WHERE sb.item_id=?1
-          ORDER BY sb.location_id,sm.id",
-    )?;
-    let bins = picks.iter().map(|p| p.0).collect::<Vec<_>>();
-    let bins_json = serde_json::to_string(&bins).map_err(anyhow::Error::from)?;
-    let mut rows = stmt.query(params![item, bins_json, line.basis_unit_id, line.measure])?;
+          ORDER BY sb.location_id,sm.id"
+    ))?;
+    let mut rows = stmt.query(args)?;
     let mut state = None::<(i64, f64, Option<i64>, f64, i64, bool)>;
     let mut seen = HashSet::new();
     let verified = |(_, balance, cached_id, running, last, tainted): (
@@ -755,7 +772,7 @@ fn known_cost(
     while let Some(r) = rows.next()? {
         let bin = r.get::<_, i64>(0)?;
         if state.is_some_and(|p| p.0 != bin) && !state.take().is_some_and(verified) {
-            return Ok(None);
+            return Ok(false);
         }
         if state.is_none() {
             seen.insert(bin);
@@ -774,7 +791,16 @@ fn known_cost(
             }
         }
     }
-    if seen.len() != bins.len() || !state.is_some_and(verified) {
+    Ok(seen.len() == bins.len() && state.is_some_and(verified))
+}
+
+fn known_cost(
+    c: &Connection,
+    item: i64,
+    line: &LineSnapshot,
+    picks: &[(i64, f64)],
+) -> Result<Option<(i64, String, i64)>, SaleError> {
+    if !verified_bins(c, item, line, picks)? {
         return Ok(None);
     }
     let latest = c.query_row(
@@ -1112,7 +1138,7 @@ mod tests {
     }
 
     #[test]
-    fn customer_reference_uses_remaining_net_and_catalogue_wins_ties() {
+    fn customer_reference_keeps_latest_piece_rate_even_on_a_catalogue_tie() {
         let db = db();
         stock(&db, 1, 1, 20.0);
         let mut first = line(1, 3.0, Some(300_000));
@@ -1142,6 +1168,7 @@ mod tests {
             .with_raw(|c| preview_cart(c, &lines, 9, Some(1), false))
             .unwrap();
         assert_eq!(preview.cart_total_paise, 291);
+        assert_eq!(preview.lines[0].snapshot.rate_basis, "per_piece");
         let id = create_final_bill(&db, 3, sale(lines.to_vec(), Some(1), 9, 291)).unwrap();
         let audit = db
             .with_raw(|c| {
@@ -1170,7 +1197,38 @@ mod tests {
         let tie = db
             .with_raw(|c| preview_cart(c, &lines, 0, Some(1), false))
             .unwrap();
-        assert_eq!(tie.lines[0].snapshot.rate_source, "group");
+        assert_eq!(tie.lines[0].snapshot.rate_source, "counter_edit");
+        assert_eq!(tie.lines[0].snapshot.rate_basis, "per_piece");
+        let catalogue = db
+            .with_raw(|c| preview_cart(c, &lines, 0, None, false))
+            .unwrap();
+        assert_eq!(catalogue.lines[0].snapshot.rate_basis, "per_basis");
+        assert_eq!(tie.cart_total_paise, catalogue.cart_total_paise);
+    }
+
+    #[test]
+    fn cost_verification_preserves_zero_resets_fractional_replay_and_cache_checks() {
+        let db = db();
+        let cost = || {
+            db.with_raw(|c| {
+                let preview = preview_cart(c, &[line(1, 1.0, None)], 0, None, false).unwrap();
+                known_cost(c, 1, &preview.lines[0].snapshot, &[(1, 1.0)]).unwrap()
+            })
+        };
+        purchases::tests::priced_paint(&db, 1, 40, Some("first"), &today());
+        let expected = Some((40_000, "per_basis".to_string(), 40));
+        assert_eq!(cost(), expected);
+        stock(&db, 1, 1, 1.0);
+        assert_eq!(cost(), None);
+        stock(&db, 1, 1, -2.0);
+        purchases::tests::priced_paint(&db, 1, 40, Some("next"), &today());
+        assert_eq!(cost(), expected);
+        stock(&db, 1, 1, -0.1);
+        stock(&db, 1, 1, -0.2);
+        assert_eq!(cost(), expected);
+        db.with_raw(|c| c.execute("UPDATE stock_balances SET last_movement_id=NULL", []))
+            .unwrap();
+        assert_eq!(cost(), None);
     }
 
     #[test]

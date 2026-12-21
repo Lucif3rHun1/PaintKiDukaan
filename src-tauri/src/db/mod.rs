@@ -10,31 +10,23 @@ pub(crate) use file_identity::FileIdentity;
 /// The only application schema applied to a fresh database.
 pub(crate) const SCHEMA_FINAL: &str = include_str!("schema_final.sql");
 
-/// Identity of the one schema this binary knows how to open.
-///
-/// This is the seed of the PKB2 `schema_id` registry (`docs/backup-recovery/PLAN.md`
-/// §2): future schema generations register here as additional known IDs.
-/// Today exactly one ID is known. A database that does not carry the current
-/// baseline marker is NOT guessed, migrated, or wiped — [`Db::open`] and
-/// [`Db::open_existing`] refuse it with a stable error, without modifying
-/// database contents.
-pub const SCHEMA_ID_CURRENT: &str = "schema_final/v2";
+/// PKB2 schema registry. Only the two validated v2 shapes can upgrade to v3.
+const SCHEMA_ID_V2: &str = "schema_final/v2";
+pub const SCHEMA_ID_CURRENT: &str = "schema_final/v3";
 
 /// On-disk compatibility number (`PRAGMA user_version`), not the app release.
-const SCHEMA_VERSION_CURRENT: i64 = 2;
+const SCHEMA_VERSION_CURRENT: i64 = 3;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 enum SchemaMetadata {
     OriginalV2,
-    Versioned(String),
+    VersionedV2,
+    Current(String),
 }
 
-/// Return `true` for a schema ID this binary knows how to open.
-///
-/// Only [`SCHEMA_ID_CURRENT`] today. A future generation adds its ID here
-/// when its migrations land — never by inferring an unknown file.
+/// A supported archive ID still requires a matching, validated database.
 pub fn is_supported_schema_id(id: &str) -> bool {
-    id == SCHEMA_ID_CURRENT
+    matches!(id, SCHEMA_ID_V2 | SCHEMA_ID_CURRENT)
 }
 
 /// Stable refusal when the file at `path` exists but carries no known schema
@@ -44,7 +36,7 @@ pub fn is_supported_schema_id(id: &str) -> bool {
 fn unknown_schema_error() -> rusqlite::Error {
     rusqlite::Error::InvalidParameterName(format!(
         "unknown or unsupported database schema; database left untouched. \
-             Expected {SCHEMA_ID_CURRENT}. Use an app release that supports this database \
+             Expected {SCHEMA_ID_CURRENT} or compatible {SCHEMA_ID_V2}. Use an app release that supports this database \
              or restore a compatible backup."
     ))
 }
@@ -187,7 +179,10 @@ impl Db {
 
     /// Apply the SQLCipher key and cipher settings. Reads nothing and writes
     /// nothing — safe to run before the schema decision.
-    fn apply_key_and_cipher(conn: &Connection, dek: &[u8; 32]) -> Result<(), rusqlite::Error> {
+    pub(crate) fn apply_key_and_cipher(
+        conn: &Connection,
+        dek: &[u8; 32],
+    ) -> Result<(), rusqlite::Error> {
         // Both the hex and the PRAGMA text hold the full DEK; `Zeroizing`
         // scrubs them on drop so no copy is left in freed heap (and from
         // there in swap or a core dump). The `x'...'` blob literal MUST be
@@ -264,33 +259,63 @@ impl Db {
         Ok(Self::read_schema_metadata(conn)?.is_some())
     }
 
+    /// Use the same single CREATE statement for fresh installs and v2 upgrades.
+    fn receipt_table_sql() -> rusqlite::Result<&'static str> {
+        let start = SCHEMA_FINAL
+            .find("CREATE TABLE command_idempotency (")
+            .ok_or_else(unknown_schema_error)?;
+        SCHEMA_FINAL[start..]
+            .split_once(';')
+            .map(|(sql, _)| sql)
+            .ok_or_else(unknown_schema_error)
+    }
+
     fn read_schema_metadata(conn: &Connection) -> rusqlite::Result<Option<SchemaMetadata>> {
-        let (table, columns, identity_columns, app_columns): (bool, i64, i64, i64) = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_schema_meta'),
-                    count(*),
-                    count(CASE WHEN name IN ('schema_id', 'applied_at') THEN 1 END),
-                    count(CASE WHEN name IN ('created_app_version', 'last_compatible_app_version') THEN 1 END)
-             FROM pragma_table_info('_schema_meta')",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !table
-            || identity_columns != 2
-            || !matches!(
-                (version, columns, app_columns),
-                (0, 2, 0) | (SCHEMA_VERSION_CURRENT, 4, 2)
-            )
-        {
+        let (schema_id, columns) = match version {
+            0 => (SCHEMA_ID_V2, 2),
+            2 => (SCHEMA_ID_V2, 4),
+            SCHEMA_VERSION_CURRENT => (SCHEMA_ID_CURRENT, 4),
+            _ => return Ok(None),
+        };
+        let valid_meta: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_schema_meta')
+                AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='_schema_meta')
+                AND count(*) = ?1 AND count(CASE WHEN hidden=0 AND dflt_value IS NULL AND (
+                    (cid=0 AND name='schema_id' AND type='TEXT' AND pk=1 AND \"notnull\"=1) OR
+                    (cid=1 AND name='applied_at' AND type='INTEGER' AND pk=0 AND \"notnull\"=1) OR
+                    (cid=2 AND name='created_app_version' AND type='TEXT' AND pk=0 AND \"notnull\"=0) OR
+                    (cid=3 AND name='last_compatible_app_version' AND type='TEXT' AND pk=0 AND \"notnull\"=0)
+                ) THEN 1 END) = ?1 FROM pragma_table_xinfo('_schema_meta')",
+            [columns],
+            |r| r.get(0),
+        )?;
+        if !valid_meta {
             return Ok(None);
         }
         let marked: bool = conn.query_row(
-            "SELECT count(*) = 1 AND count(CASE WHEN schema_id = ?1
+            "SELECT count(*) = 1 AND count(CASE WHEN schema_id COLLATE BINARY = ?1
                AND typeof(applied_at) = 'integer' AND applied_at >= 0 THEN 1 END) = 1 FROM _schema_meta",
-            [SCHEMA_ID_CURRENT],
+            [schema_id],
             |r| r.get(0),
         )?;
         if !marked || !Self::has_v2_capabilities(conn)? {
+            return Ok(None);
+        }
+        // A missing v3 receipt table must never be recreated: that loses replay
+        // protection. V2 must not have a colliding table, view, index or trigger.
+        let valid_receipts: bool = conn.query_row(
+            "SELECT count(*) = ?1 AND count(CASE WHEN type='table'
+                 AND replace(sql, char(13), '') = replace(?2, char(13), '') THEN 1 END) = ?1
+             FROM sqlite_schema WHERE name='command_idempotency' COLLATE NOCASE
+                OR tbl_name='command_idempotency' COLLATE NOCASE",
+            rusqlite::params![
+                version == SCHEMA_VERSION_CURRENT,
+                Self::receipt_table_sql()?
+            ],
+            |r| r.get(0),
+        )?;
+        if !valid_receipts {
             return Ok(None);
         }
         if version == 0 {
@@ -307,7 +332,13 @@ impl Db {
             [],
             |r| r.get(0),
         )?;
-        Ok(last.map(SchemaMetadata::Versioned))
+        Ok(last.map(|last| {
+            if version == SCHEMA_VERSION_CURRENT {
+                SchemaMetadata::Current(last)
+            } else {
+                SchemaMetadata::VersionedV2
+            }
+        }))
     }
 
     /// Reject intermediate development shapes that reused the v2 marker.
@@ -315,6 +346,11 @@ impl Db {
         conn.query_row(
             "WITH required_columns(table_name, column_name) AS (VALUES
                  ('users','pin_verifier'), ('settings','shop_name'), ('drafts','form_type'),
+                 ('customers','opening_balance_paise'), ('vendors','opening_balance_paise'),
+                 ('customer_payments','amount_paise'), ('vendor_payments','reversed_at'),
+                 ('sales','paid_amount'), ('sale_payments','amount_paise'),
+                 ('sale_returns','refund_total_paise'), ('sale_return_payments','amount_paise'),
+                 ('day_close','reopened_at'), ('stock_balances','qty'),
                  ('units','dimension_class'), ('item_groups','stock_unit_id'), ('items','combination_key'),
                  ('stock_movements','basis_unit_id'), ('purchases','source_draft_id'),
                  ('purchases','receipt_kind'), ('purchase_items','cost_known'),
@@ -352,17 +388,32 @@ impl Db {
         )
     }
 
+    /// A backup must pass the same integrity checks as a database we can open.
+    pub(crate) fn check_integrity(conn: &Connection) -> rusqlite::Result<()> {
+        let integrity: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if integrity != "ok" || conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some("database integrity check failed; database left untouched".into()),
+            ));
+        }
+        Ok(())
+    }
+
     fn prepare_existing_database(conn: &Connection) -> rusqlite::Result<()> {
         // Read and stamp on one snapshot. A concurrent writer must not let
         // a stale compatibility decision authorize the metadata write.
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
         let meta = Self::read_schema_metadata(&tx)?.ok_or_else(unknown_schema_error)?;
-        let integrity: String = tx.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-        if integrity != "ok" {
-            return Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
-                Some("database integrity check failed; database left untouched".into()),
-            ));
+        Self::check_integrity(&tx)?;
+        if let SchemaMetadata::Current(last) = meta {
+            if last != APP_VERSION {
+                tx.execute(
+                    "UPDATE _schema_meta SET last_compatible_app_version = ?1",
+                    [APP_VERSION],
+                )?;
+            }
+            return tx.commit();
         }
         if matches!(meta, SchemaMetadata::OriginalV2) {
             // The old v2 marker did not record the creating binary.
@@ -370,13 +421,16 @@ impl Db {
                 "ALTER TABLE _schema_meta ADD COLUMN created_app_version TEXT;
                  ALTER TABLE _schema_meta ADD COLUMN last_compatible_app_version TEXT;",
             )?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION_CURRENT)?;
         }
-        if !matches!(meta, SchemaMetadata::Versioned(ref last) if last == APP_VERSION) {
-            tx.execute(
-                "UPDATE _schema_meta SET last_compatible_app_version = ?1",
-                [APP_VERSION],
-            )?;
+        tx.execute(Self::receipt_table_sql()?, [])?;
+        tx.execute(
+            "UPDATE _schema_meta SET schema_id = ?1, last_compatible_app_version = ?2",
+            [SCHEMA_ID_CURRENT, APP_VERSION],
+        )?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION_CURRENT)?;
+        if !matches!(Self::read_schema_metadata(&tx)?, Some(SchemaMetadata::Current(last)) if last == APP_VERSION)
+        {
+            return Err(unknown_schema_error());
         }
         tx.commit()
     }
@@ -744,7 +798,11 @@ mod tests {
         assert!(!wal_before.is_empty());
         for open in [Db::open, Db::open_existing] {
             let err = open(&path, &dek).unwrap_err().to_string();
-            assert!(err.contains("Expected schema_final/v2"), "{err}");
+            assert!(
+                err.contains(&format!("Expected {SCHEMA_ID_CURRENT}")),
+                "{err}"
+            );
+            assert!(err.contains(SCHEMA_ID_V2), "{err}");
             assert!(err.contains("restore a compatible backup"), "{err}");
             assert_eq!(std::fs::read(&path).unwrap(), before);
             assert_eq!(std::fs::read(&wal).unwrap(), wal_before);

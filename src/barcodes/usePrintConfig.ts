@@ -14,8 +14,9 @@ import { THERMAL_SIZES, type PrintConfig, type ThermalSize } from "../pos/print"
 import { calcLabelCapacity, calcOptimalFont, calcOptimalFontFill } from "../pos/tspl";
 import { DEFAULT_TSPL_CONFIG, normalizeTsplConfig, type TsplConfig } from "../pos/tsplConfig";
 import { fitArea } from "./labelJobs";
+import type { PrinterType, SectionPrintConfig } from "./printConfigTypes";
 
-export type PrinterType = "thermal" | "laser-a4";
+export type { PrinterType };
 type LaserPerSheet = 21 | 65;
 
 export type ComposeTab = "items" | "custom";
@@ -42,14 +43,7 @@ export function formatFromSelect(printer: PrinterType, choice: string): string {
   return `${printer}-${choice}`;
 }
 
-export interface SectionPrintConfig {
-  printer: PrinterType;
-  sizeChoice: string;
-  labelsPerRow: number;
-  tsplConfig: TsplConfig;
-}
-
-export const DEFAULT_SECTION_CONFIG: SectionPrintConfig = {
+const DEFAULT_SECTION_CONFIG: SectionPrintConfig = {
   printer: "thermal",
   sizeChoice: "50x25",
   labelsPerRow: 1,

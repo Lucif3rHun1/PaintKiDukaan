@@ -8,7 +8,7 @@ const scope = z.enum(["device", "port"]);
 const opaqueId = z.string().min(1).max(128);
 const label = z.string().min(1).max(160);
 /** Device classes the backend reports for one attached device. */
-export const usbDeviceClasses = [
+const usbDeviceClasses = [
   "keyboard",
   "mouse",
   "keyboard_and_mouse",

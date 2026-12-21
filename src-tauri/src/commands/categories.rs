@@ -91,16 +91,10 @@ pub fn deactivate_category(state: State<'_, AppState>, id: i64) -> AppResult<()>
     let user = current_user(state.inner())?;
     require_role(&user, &[Role::Owner])?;
     db.with_tx(|tx| {
-        let cat_name: String = tx
-            .query_row(
-                "SELECT name FROM categories WHERE id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .map_err(|_| AppError::NotFound(format!("category {id} not found")))?;
         let in_use: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM items WHERE category = ?1 COLLATE NOCASE",
-            params![cat_name],
+            "SELECT COUNT(*) FROM items i JOIN item_groups g ON g.id = i.group_id \
+             WHERE g.category_id = ?1",
+            params![id],
             |r| r.get(0),
         )?;
         if in_use > 0 {
@@ -108,10 +102,13 @@ pub fn deactivate_category(state: State<'_, AppState>, id: i64) -> AppResult<()>
                 "category is referenced by {in_use} item(s); reassign the items first"
             )));
         }
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE categories SET is_active = 0, updated_at = (unixepoch('now') * 1000) WHERE id = ?1",
             params![id],
         )?;
+        if changed == 0 {
+            return Err(AppError::NotFound(format!("category {id} not found")));
+        }
         Ok(())
     })
 }

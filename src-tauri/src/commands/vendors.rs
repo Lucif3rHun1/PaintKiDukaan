@@ -1,6 +1,6 @@
 //! Vendors CRUD + payments + outstanding balance.
 
-use crate::commands::_util::{case_fold_lower, nullable};
+use crate::commands::_util::{case_fold_lower, nullable, validate_phone};
 use crate::commands::auth::AppState;
 use crate::commands::purchases::db_error;
 use crate::db::list::{paged_query, sanitize_dir, sanitize_sort, ListPage, ListQuery};
@@ -10,23 +10,6 @@ use crate::session::{require_auth, require_role, Role};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use tauri::State;
-
-/// Validate Indian mobile number: 10 digits starting with 6-9.
-/// Mirrors `customers::validate_phone`.
-fn validate_phone(phone: &str) -> AppResult<()> {
-    if phone.len() != 10 {
-        return Err(AppError::Validation("phone must be 10 digits".into()));
-    }
-    let bytes = phone.as_bytes();
-    let first = bytes[0] as char;
-    if !('6'..='9').contains(&first) {
-        return Err(AppError::Validation("phone must start with 6-9".into()));
-    }
-    if !bytes.iter().all(|b| b.is_ascii_digit()) {
-        return Err(AppError::Validation("phone must be digits only".into()));
-    }
-    Ok(())
-}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Vendor {
@@ -62,7 +45,21 @@ pub(crate) const OUTSTANDING_SQL: &str = "(v.opening_balance_paise \
     + COALESCE((SELECT SUM(p.total_paise) FROM purchases p WHERE p.vendor_id=v.id AND p.status='finalized' AND p.receipt_kind='purchase'), 0) \
     - COALESCE((SELECT SUM(vp.amount_paise) FROM vendor_payments vp WHERE vp.vendor_id=v.id AND vp.reversed_at IS NULL), 0))";
 
-#[derive(Debug, Serialize, Clone)]
+// Bulk equivalent of the single-vendor ledger lookup above.
+pub(crate) const WITH_BALANCES: &str = "(
+    SELECT v.*, v.opening_balance_paise + COALESCE(b.total, 0) - COALESCE(p.paid, 0) AS outstanding_paise
+    FROM vendors v
+    LEFT JOIN (
+        SELECT vendor_id, SUM(total_paise) AS total FROM purchases
+        WHERE status='finalized' AND receipt_kind='purchase' GROUP BY vendor_id
+    ) b ON b.vendor_id=v.id
+    LEFT JOIN (
+        SELECT vendor_id, SUM(amount_paise) AS paid FROM vendor_payments
+        WHERE reversed_at IS NULL GROUP BY vendor_id
+    ) p ON p.vendor_id=v.id
+)";
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct VendorOutstanding {
     pub vendor_id: i64,
     pub opening_balance: i64,
@@ -91,7 +88,7 @@ pub struct VendorUpdate {
     pub is_active: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct VendorPayment {
     pub vendor_id: i64,
     pub amount: i64,
@@ -341,6 +338,40 @@ mod tests {
     use crate::commands::purchases::tests::{priced_paint, seeded_db};
 
     #[test]
+    fn grouped_vendor_balances_match_ledger_with_voids_and_reversals() {
+        let db = seeded_db();
+        let today = crate::commands::sales::today();
+        priced_paint(&db, 1, 5000, None, &today);
+        priced_paint(&db, 1, 2000, None, &today);
+        let cancelled = priced_paint(&db, 1, 9000, None, &today);
+        db.with_raw(|c| {
+            c.execute(
+                "UPDATE purchases SET status='cancelled',voided_at=1,voided_by=1,void_reason='void' WHERE id=?1",
+                [cancelled],
+            )
+            .unwrap();
+            c.execute_batch(
+                "INSERT INTO vendors(name,created_at,updated_at) VALUES ('Clear',0,0),('Advance',0,0);
+                 INSERT INTO vendor_payments(vendor_id,mode,amount_paise,created_at)
+                 VALUES (1,'upi',2000,0),(1,'cash',500,0),(3,'cash',100,0);
+                 INSERT INTO vendor_payments(vendor_id,mode,amount_paise,created_at,reversed_at,reversed_by,reversal_reason)
+                 VALUES (1,'cash',700,0,1,1,'reversed');",
+            )
+            .unwrap();
+            let balances = c
+                .prepare(&format!(
+                    "SELECT v.outstanding_paise, {OUTSTANDING_SQL} FROM {WITH_BALANCES} v ORDER BY v.id"
+                ))
+                .unwrap()
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(balances, [(4500, 4500), (0, 0), (-100, -100)]);
+        });
+    }
+
+    #[test]
     fn create_and_outstanding() {
         let db = seeded_db();
         priced_paint(&db, 1, 5000, None, &crate::commands::sales::today());
@@ -444,7 +475,7 @@ fn list_vendors_scoped(
     let offset = query.offset.unwrap_or(0).max(0);
     let sort_dir = sanitize_dir(query.sort_dir.as_deref());
     let order_expr = if financial && query.sort_field.as_deref() == Some("outstanding_paise") {
-        format!("{OUTSTANDING_SQL} {sort_dir}, v.name COLLATE NOCASE ASC")
+        format!("v.outstanding_paise {sort_dir}, v.name COLLATE NOCASE ASC")
     } else {
         let field = sanitize_sort(
             query
@@ -475,8 +506,10 @@ fn list_vendors_scoped(
             params.push(Box::new(like.clone()));
             params.push(Box::new(like));
         }
-        if financial && query.filters.get("has_balance").and_then(|v| v.as_bool()) == Some(true) {
-            wheres.push(format!("{OUTSTANDING_SQL} > 0"));
+        let has_balance =
+            financial && query.filters.get("has_balance").and_then(|v| v.as_bool()) == Some(true);
+        if has_balance {
+            wheres.push("v.outstanding_paise > 0".into());
         }
 
         let where_refs: Vec<&str> = wheres.iter().map(|s| s.as_str()).collect();
@@ -484,21 +517,29 @@ fn list_vendors_scoped(
         params.push(Box::new(limit));
         params.push(Box::new(offset));
 
-        let (opening, outstanding) = if financial {
-            ("v.opening_balance_paise", OUTSTANDING_SQL)
+        let (opening, outstanding, source) = if financial {
+            (
+                "v.opening_balance_paise",
+                "v.outstanding_paise",
+                WITH_BALANCES,
+            )
         } else {
-            ("0", "0")
+            ("0", "0", "vendors")
         };
         let base_select = format!(
             "SELECT v.id,v.name,v.phone,{opening},v.notes,v.is_active,
-                                   v.created_at,v.updated_at,{outstanding} FROM vendors v"
+                                   v.created_at,v.updated_at,{outstanding} FROM {source} v"
         );
-        let count_select = "SELECT COUNT(*) FROM vendors v";
+        let count_source = if has_balance {
+            WITH_BALANCES
+        } else {
+            "vendors"
+        };
 
         let (rows, total) = paged_query(
             c,
             &base_select,
-            count_select,
+            &format!("SELECT COUNT(*) FROM {count_source} v"),
             &where_refs,
             &order_by,
             &params,
@@ -551,7 +592,7 @@ pub(crate) fn vendor_metrics(db: &Db) -> AppResult<VendorMetrics> {
                 "SELECT COUNT(*), COALESCE(SUM(is_active), 0),
                         COALESCE(SUM(CASE WHEN is_active = 1 AND o > 0 THEN o END), 0),
                         COUNT(CASE WHEN is_active = 1 AND o > 0 THEN 1 END)
-                 FROM (SELECT v.is_active, {OUTSTANDING_SQL} AS o FROM vendors v)"
+                 FROM (SELECT is_active, outstanding_paise AS o FROM {WITH_BALANCES})"
             ),
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),

@@ -29,16 +29,6 @@ export async function createVendor(payload: NewVendor): Promise<Vendor> {
   return invoke<Vendor>("create_vendor", { payload });
 }
 
-export async function listVendors(
-  query?: string,
-  includeInactive = false,
-): Promise<Vendor[]> {
-  return invoke<Vendor[]>("list_vendors", {
-    query: query ?? null,
-    include_inactive: includeInactive,
-  });
-}
-
 export async function listVendorsPaged(query: ListQuery): Promise<ListPage<VendorListRow>> {
   return invoke<ListPage<VendorListRow>>("cmd_list_vendors_paged", { query });
 }
@@ -66,8 +56,9 @@ export async function updateVendor(
 
 export async function recordVendorPayment(
   payload: VendorPayment,
+  request_id: string,
 ): Promise<VendorOutstanding> {
-  return invoke<VendorOutstanding>("record_vendor_payment", { payload });
+  return invoke<VendorOutstanding>("record_vendor_payment", { payload, request_id });
 }
 
 export async function vendorOutstanding(

@@ -2,7 +2,7 @@
 // counter (#/sales/held/:id); Delete removes it after confirmation.
 
 import { useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pause, Play, Trash2 } from "lucide-react";
 
 import { Badge, Button, DataList, EmptyState, Money, PageHeader } from "../../components/ui";
@@ -13,6 +13,8 @@ import { extractError } from "../../lib/extractError";
 import { setHash } from "../../lib/navigate";
 import { HELD_BILLS_QUERY_KEY, invalidateHeldBills } from "../../lib/query/invalidateList";
 import { routes } from "../../lib/routes";
+import { useDialogWrite } from "../../lib/useWriteIntent";
+import { useClaimedWrite } from "../../lib/useClaimedWrite";
 import { deleteHeldBill, listHeldBills } from "../api";
 import type { HeldBill } from "../types";
 
@@ -20,16 +22,19 @@ export function HeldBillsPage() {
   const queryClient = useQueryClient();
   const list = useQuery({ queryKey: HELD_BILLS_QUERY_KEY, queryFn: listHeldBills });
   const [pending, setPending] = useState<HeldBill | null>(null);
+  const write = useDialogWrite();
+  const intent = useClaimedWrite(() => invalidateHeldBills(queryClient), pending?.id);
 
-  const remove = useMutation({
-    mutationFn: (id: number) => deleteHeldBill(id),
-    onSuccess: () => {
+  function remove() {
+    if (!pending) return;
+    void write.submit(async (live) => {
+      const result = await intent.run("cmd_delete_held_bill", pending.id, pending.id, deleteHeldBill);
+      if (!result || !live()) return;
+      setPending(null);
       toast.success("Held bill deleted");
       void invalidateHeldBills(queryClient);
-    },
-    onError: (e: unknown) => toast.error(extractError(e)),
-    onSettled: () => setPending(null),
-  });
+    }, (error) => toast.error(extractError(error)));
+  }
 
   const columns = useMemo<ColumnDef<HeldBill>[]>(
     () => [
@@ -112,9 +117,11 @@ export function HeldBillsPage() {
         body="The held bill is removed for good. Its items are not added to the counter."
         confirmLabel="Delete"
         destructive
-        onConfirm={() => pending && remove.mutate(pending.id)}
+        busy={write.busy}
+        onConfirm={remove}
         onCancel={() => setPending(null)}
       />
+      {intent.dialog}
     </div>
   );
 }

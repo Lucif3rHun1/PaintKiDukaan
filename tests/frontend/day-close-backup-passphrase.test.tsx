@@ -127,6 +127,7 @@ describe("CloseDayPage backup passphrase", () => {
           backup_decision: "back_up",
           backup_passphrase: "correct horse battery staple",
         }),
+        expect.any(String),
       ),
     );
   });
@@ -157,6 +158,7 @@ describe("CloseDayPage backup passphrase", () => {
     await waitFor(() =>
       expect(triggerDayClose).toHaveBeenCalledWith(
         expect.objectContaining({ backup_decision: "skip" }),
+        expect.any(String),
       ),
     );
     const sent = vi.mocked(triggerDayClose).mock.calls[0][0] as unknown as Record<string, unknown>;

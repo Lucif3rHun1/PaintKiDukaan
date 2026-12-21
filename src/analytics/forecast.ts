@@ -3,10 +3,10 @@ export interface DataPoint {
   readonly value: number;
 }
 
-export type ForecastMethod = "movingAverage" | "linear" | "croston";
-export type Confidence = "high" | "medium" | "low";
+type ForecastMethod = "movingAverage" | "linear" | "croston";
+type Confidence = "high" | "medium" | "low";
 
-export interface ForecastPoint extends DataPoint {
+interface ForecastPoint extends DataPoint {
   readonly lower: number;
   readonly upper: number;
   readonly isForecast: boolean;
@@ -36,8 +36,8 @@ export type ForecastResult =
     };
 
 export const MIN_LINE_POINTS = 5;
-export const MIN_FORECAST_POINTS = 14;
-export const PREFERRED_FORECAST_POINTS = 30;
+const MIN_FORECAST_POINTS = 14;
+const PREFERRED_FORECAST_POINTS = 30;
 
 const ZERO_FRACTION_INTERMITTENT = 0.5;
 const MAX_ZERO_RUN_INTERMITTENT = 7;

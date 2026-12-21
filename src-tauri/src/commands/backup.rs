@@ -28,7 +28,7 @@ use crate::commands::auth::{real_owner_id, verify_owner_keywrap, AppState, Conti
 use crate::crypto::kdf::{self, KdfParams};
 use crate::crypto::wrap::wrap_dek;
 use crate::db::keywrap::{self, KeywrapRow, PinRole};
-use crate::db::{FileIdentity, SCHEMA_ID_CURRENT};
+use crate::db::{is_supported_schema_id, FileIdentity, SCHEMA_ID_CURRENT};
 use crate::security::ipc_auth;
 
 const PKB1_MAGIC: &[u8; 4] = b"PKB1";
@@ -316,6 +316,7 @@ fn collect_meta(
         })
         .map_err(|_| "backup failed: database unreadable")?;
     let domain_hash_b64 = b64.encode(domain_hash(
+        SCHEMA_ID_CURRENT,
         &owner_label,
         &shop_name,
         &counts,
@@ -347,6 +348,7 @@ fn collect_meta(
 // from (shop + owner + counts + wrapped source key). Splice check only.
 
 fn domain_hash(
+    schema_id: &str,
     owner_label: &str,
     shop_name: &str,
     counts: &Counts,
@@ -357,7 +359,7 @@ fn domain_hash(
     h.update(b"pkb2-domain-v1|");
     h.update(APP_ID.as_bytes());
     h.update(b"|");
-    h.update(SCHEMA_ID_CURRENT.as_bytes());
+    h.update(schema_id.as_bytes());
     h.update(b"|");
     h.update(shop_name.as_bytes());
     h.update(b"|");
@@ -508,60 +510,9 @@ fn run_backup_blocking(
         if staged_len == 0 || staged_len > MAX_DB_LEN {
             return Err("backup failed: snapshot failed".into());
         }
-        // Staged verify BEFORE seal: keyed open (baseline schema enforced by
-        // `open_existing`), counts match META, quick_check ok, domain splice
-        // check recomputed from the staged rows equals the sealed META.
-        {
-            use base64::Engine as _;
-            let b64 = base64::engine::general_purpose::STANDARD;
-            let staged_db = crate::db::Db::open_existing(&staged, dek)
-                .map_err(|_| "backup failed: staged database unreadable")?;
-            let ok = staged_db
-                .with_raw(|c| -> Result<bool, rusqlite::Error> {
-                    let n = |t: &str| -> Result<u64, rusqlite::Error> {
-                        Ok(c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| {
-                            r.get::<_, i64>(0)
-                        })? as u64)
-                    };
-                    let counts = Counts {
-                        items: n("items")?,
-                        sales: n("sales")?,
-                        customers: n("customers")?,
-                        vendors: n("vendors")?,
-                        users: n("users")?,
-                    };
-                    if counts != plan.meta.counts {
-                        return Ok(false);
-                    }
-                    let shop: String =
-                        c.query_row("SELECT shop_name FROM settings WHERE id = 1", [], |r| {
-                            r.get(0)
-                        })?;
-                    let owner: String = c.query_row(
-                        "SELECT name FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id LIMIT 1",
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    if shop != plan.meta.shop_name || owner != plan.meta.owner_label {
-                        return Ok(false);
-                    }
-                    let wrapped: Vec<u8> = b64
-                        .decode(&plan.meta.recovery.wrapped_dek_b64)
-                        .map_err(|_| rusqlite::Error::InvalidParameterName("wrap".into()))?;
-                    if b64.encode(domain_hash(&owner, &shop, &counts, &wrapped))
-                        != plan.meta.domain_hash_b64
-                    {
-                        return Ok(false);
-                    }
-                    let qc: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-                    Ok(qc.eq_ignore_ascii_case("ok"))
-                })
-                .unwrap_or(false);
-            drop(staged_db);
-            if !ok {
-                return Err("backup failed: staged database inconsistent".into());
-            }
-        }
+        // Check the exact snapshot we will seal. Never upgrade it after measuring its length.
+        verify_db_against_meta_ro(&staged, dek, &plan.meta, "backup")
+            .map_err(|_| "backup failed: staged database inconsistent")?;
         // Seal the staged bytes straight into a temp file beside the target,
         // then `create_new`-publish under the canonical UUID name: never
         // overwrite, fresh salt/prefix per archive inside the codec.
@@ -833,60 +784,17 @@ fn table_counts(c: &rusqlite::Connection) -> Result<Counts, rusqlite::Error> {
     })
 }
 
-/// Verify a staged (or freshly installed) database against the sealed META:
-/// supported schema, strict open, counts, LOCAL vs ARCHIVE shop/owner cross
-/// check, domain splice check recomputed from staged rows, quick_check ok.
-/// One stable message for every mismatch — no oracle.
+/// First verification of the quarantined archive. Check the original schema
+/// and domain binding before allowing the strict opener to upgrade this copy.
 fn verify_db_against_meta(
     path: &std::path::Path,
     dek: &[u8; 32],
     meta: &Pkb2Meta,
     what: &str,
 ) -> Result<(), String> {
-    use base64::Engine as _;
-    if meta.schema_id != SCHEMA_ID_CURRENT {
-        return Err(format!("{what} failed: unsupported archive schema"));
-    }
-    let db = crate::db::Db::open_existing(path, dek)
+    verify_schema_against_meta_ro(path, dek, meta, &meta.schema_id, what)?;
+    crate::db::Db::open_existing(path, dek)
         .map_err(|_| format!("{what} failed: database unreadable"))?;
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let ok = db.with_raw(|c| -> bool {
-        let counts = table_counts(c).ok();
-        let shop: Option<String> = c
-            .query_row("SELECT shop_name FROM settings WHERE id = 1", [], |r| {
-                r.get(0)
-            })
-            .ok();
-        let owner: Option<String> = c
-            .query_row(
-                "SELECT name FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .ok();
-        let (counts, shop, owner) = match (counts, shop, owner) {
-            (Some(n), Some(s), Some(o)) => (n, s, o),
-            _ => return false,
-        };
-        if counts != meta.counts || shop != meta.shop_name || owner != meta.owner_label {
-            return false;
-        }
-        let wrapped: Vec<u8> = match b64.decode(&meta.recovery.wrapped_dek_b64) {
-            Ok(w) => w,
-            Err(_) => return false,
-        };
-        if b64.encode(domain_hash(&owner, &shop, &counts, &wrapped)) != meta.domain_hash_b64 {
-            return false;
-        }
-        matches!(
-            c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)),
-            Ok(s) if s.eq_ignore_ascii_case("ok")
-        )
-    });
-    drop(db);
-    if !ok {
-        return Err(format!("{what} failed: archive inconsistent"));
-    }
     Ok(())
 }
 
@@ -900,23 +808,38 @@ fn verify_db_against_meta_ro(
     meta: &Pkb2Meta,
     what: &str,
 ) -> Result<(), String> {
+    verify_schema_against_meta_ro(path, dek, meta, SCHEMA_ID_CURRENT, what)
+}
+
+/// After staging the database must be current, but the sealed META and
+/// its domain hash always describe the original archive generation.
+fn verify_schema_against_meta_ro(
+    path: &std::path::Path,
+    dek: &[u8; 32],
+    meta: &Pkb2Meta,
+    expected_schema_id: &str,
+    what: &str,
+) -> Result<(), String> {
     use base64::Engine as _;
-    use zeroize::Zeroizing;
-    if meta.schema_id != SCHEMA_ID_CURRENT {
+    if !is_supported_schema_id(&meta.schema_id) {
         return Err(format!("{what} failed: unsupported archive schema"));
     }
     let conn =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|_| format!("{what} failed: database unreadable"))?;
-    let key_hex = Zeroizing::new(hex::encode(dek));
-    conn.execute_batch(&format!(
-        "PRAGMA key = \"x'{}'\"; PRAGMA cipher_compatibility = 4; PRAGMA cipher_page_size = 4096;",
-        key_hex.as_str()
-    ))
-    .map_err(|_| format!("{what} failed: database unreadable"))?;
+    crate::db::Db::apply_key_and_cipher(&conn, dek)
+        .map_err(|_| format!("{what} failed: database unreadable"))?;
+    let conn = conn
+        .unchecked_transaction()
+        .map_err(|_| format!("{what} failed: database unreadable"))?;
     let b64 = base64::engine::general_purpose::STANDARD;
     let ok = (|| -> bool {
-        if !matches!(crate::db::Db::has_final_schema(&conn), Ok(true)) {
+        if !matches!(crate::db::Db::has_final_schema(&conn), Ok(true))
+            || !matches!(
+                conn.query_row("SELECT schema_id FROM _schema_meta", [], |r| r.get::<_, String>(0)),
+                Ok(id) if id == expected_schema_id
+            )
+        {
             return false;
         }
         let counts = match table_counts(&conn) {
@@ -945,13 +868,17 @@ fn verify_db_against_meta_ro(
             Ok(w) => w,
             Err(_) => return false,
         };
-        if b64.encode(domain_hash(&owner, &shop, &counts, &wrapped)) != meta.domain_hash_b64 {
+        if b64.encode(domain_hash(
+            &meta.schema_id,
+            &owner,
+            &shop,
+            &counts,
+            &wrapped,
+        )) != meta.domain_hash_b64
+        {
             return false;
         }
-        matches!(
-            conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)),
-            Ok(s) if s.eq_ignore_ascii_case("ok")
-        )
+        crate::db::Db::check_integrity(&conn).is_ok()
     })();
     if !ok {
         return Err(format!("{what} failed: archive inconsistent"));
@@ -1512,7 +1439,7 @@ fn run_existing_restore_blocking(
         cleanup_scratch();
         fail(e)
     })?;
-    verify_db_against_meta(&staged_src, &local_dek, &opened.meta, WHAT).map_err(|e| {
+    verify_db_against_meta_ro(&staged_src, &local_dek, &opened.meta, WHAT).map_err(|e| {
         cleanup_scratch();
         fail(e)
     })?;
@@ -1852,7 +1779,7 @@ fn run_fresh_restore_blocking(
         cleanup_scratch();
         fail(e)
     })?;
-    verify_db_against_meta(&staged_src, &opened.dek.0, &opened.meta, WHAT).map_err(|e| {
+    verify_db_against_meta_ro(&staged_src, &opened.dek.0, &opened.meta, WHAT).map_err(|e| {
         cleanup_scratch();
         fail(e)
     })?;
@@ -2237,6 +2164,78 @@ pub fn backup_status(state: State<'_, AppState>) -> Result<BackupStatus, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_archive_verification_uses_original_schema_binding_after_stage_upgrade() {
+        use crate::db::{migrations::legacy_v2_fixture, Db};
+
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let meta = Pkb2Meta {
+            shop_name: "Shop".into(),
+            owner_label: "Owner".into(),
+            schema_id: "schema_final/v2".into(),
+            counts: Counts {
+                items: 0,
+                sales: 0,
+                customers: 1,
+                vendors: 0,
+                users: 1,
+            },
+            recovery: RecoveryWrap {
+                salt_b64: b64.encode([1u8; 32]),
+                backup_salt_b64: b64.encode([2u8; 32]),
+                m_kib: KDF_M_KIB,
+                t: KDF_T,
+                p: KDF_P,
+                wrapped_dek_b64: b64.encode([3u8; 48]),
+                wrap_version: "1".into(),
+                created_ms: 1,
+            },
+            // Fixed v2 archive binding for these rows, independent of the running binary.
+            domain_hash_b64: "+CsMpHS+8lMsfq1rHX9H+uEQspL4TUXOOVxfUxydL4s=".into(),
+        };
+        meta.validate().unwrap();
+        let key = [0x38; 32];
+        for version in [0, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source.db");
+            let staged = dir.path().join("staged.db");
+            let db = Db::create_new(&source, &key).unwrap();
+            db.with_raw(|c| {
+                legacy_v2_fixture(c, version);
+                c.execute_batch(
+                    "INSERT INTO settings (id,shop_name,created_at,updated_at) VALUES (1,'Shop',0,0);
+                     INSERT INTO users (id,name,role,pin_salt,pin_verifier,created_at,updated_at)
+                       VALUES (1,'Owner','owner',X'00',X'00',0,0);
+                     INSERT INTO customers (name) VALUES ('Existing customer');",
+                ).unwrap();
+            });
+            drop(db);
+            let original = std::fs::read(&source).unwrap();
+            crate::backup::snapshot::snapshot_via_backup_api(&source, Some(&key), &staged).unwrap();
+            let before = std::fs::read(&staged).unwrap();
+            let mut wrong_generation = meta.clone();
+            wrong_generation.schema_id = "schema_final/v3".into();
+            wrong_generation.domain_hash_b64 =
+                "kkIwE6/kB2Cd2ayDFtP6PA+8QCqyLl/JmJRO21Esyzk=".into();
+            assert!(verify_db_against_meta(&staged, &key, &wrong_generation, "test").is_err());
+            let mut mismatched = meta.clone();
+            mismatched.domain_hash_b64 = b64.encode([9u8; 32]);
+            assert!(verify_db_against_meta(&staged, &key, &mismatched, "test").is_err());
+            assert_eq!(std::fs::read(&staged).unwrap(), before);
+
+            verify_db_against_meta(&staged, &key, &meta, "test").unwrap();
+            let installed = std::fs::read(&staged).unwrap();
+            verify_db_against_meta_ro(&staged, &key, &meta, "test").unwrap();
+            verify_db_against_meta_ro(&staged, &key, &wrong_generation, "test").unwrap();
+            assert!(verify_db_against_meta_ro(&staged, &key, &mismatched, "test").is_err());
+            let mut future = meta.clone();
+            future.schema_id = "schema_final/v4".into();
+            assert!(verify_db_against_meta(&staged, &key, &future, "test").is_err());
+            assert_eq!(std::fs::read(&staged).unwrap(), installed);
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+        }
+    }
 
     #[test]
     fn backup_error_to_string_contains_kind() {

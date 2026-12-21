@@ -7,9 +7,9 @@ import { invoke } from "../ipc";
 
 const DEFAULT_DEBOUNCE_MS = 100;
 
-export type ListQueryFn<T> = (args: ListQuery) => Promise<T[] | ListPage<T>>;
+type ListQueryFn<T> = (args: ListQuery) => Promise<T[] | ListPage<T>>;
 
-export interface UseServerListQueryOptions<T> {
+interface UseServerListQueryOptions<T> {
   endpoint: string;
   pageSize?: number;
   initialSort?: { field: string; dir: SortDirection } | null;

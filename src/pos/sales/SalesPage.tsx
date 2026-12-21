@@ -45,7 +45,7 @@ import { hasGroupedProjection } from "../../domain/items/groupedApi";
 import { convertHeldToFinal, createSale, getSale, parkSale } from "../api";
 import { formatRupeesFromPaise } from "../../lib/money";
 import { commitPendingMoneyEdit, hasRejectedMoneyEdit } from "../../lib/moneyEdit";
-import { todayLocalYyyymmdd } from "../../lib/date";
+import { useClaimedWrite } from "../../lib/useClaimedWrite";
 import { printSale } from "./printOrDownload";
 import { KIND_LABEL } from "./saleStatus";
 import type { NewSale, Sale } from "../types";
@@ -54,7 +54,7 @@ import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
 import { withLastQuery } from "../../lib/hooks/useHashQuery";
 import { resolveSaleLineRate, saleWireLine, variationQuantity, type SaleCartLine } from "./rates";
-import { wholeQuantityError } from "./cartMath";
+import { quantityForms, wholeQuantityError } from "./cartMath";
 
 interface SalesPageProps {
   user: { id: number; name: string; role: "owner" | "cashier" | "stocker" };
@@ -92,6 +92,10 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
   const canOwner = useSecurity((s) => s.session.user?.role === "owner");
   const captureDialog = useRef<(() => SaleEditorDialog | null) | null>(null);
   const draft = useSaleDraft({ editSaleId, heldId, captureDialog: () => captureDialog.current?.() ?? null });
+  const claimed = useClaimedWrite(async () => {
+    draft.retryEditLoad();
+    await Promise.all([invalidateHeldBills(queryClient), invalidateCustomerViews(queryClient), invalidateStockViews(queryClient)]);
+  });
   const retainedDialog = draft.memory?.dialog;
   const dialogs = useSaleDialogs(
     retainedDialog && (canOwner || retainedDialog.kind === "customer" && user.role === "cashier") ? retainedDialog : null,
@@ -149,20 +153,26 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
   const restoredFormulas = useQueries({
     queries: resumedFormulaIds.map((id) => ({ queryKey: ["idle-resumed-formula", id], queryFn: () => getFormula(id) })),
   });
-  const rateItemIds = [...new Set(lines.flatMap((line) => line.item_id == null ? [] : [line.item_id]))];
+  const rateItemIds = [...new Set(lines.flatMap((line) =>
+    line.item_id == null || (line.sale_item_id != null && line.rate_milli_paise != null) ? [] : [line.item_id]))];
   const rates = useQueries({
     queries: rateItemIds.map((id) => ({
-      queryKey: ["sale-line-rate", id, customer?.id ?? null],
+      queryKey: ["sale-line-rate", id, customer?.id ?? null, draft.rateRevision],
       queryFn: () => resolveSaleLineRate(id, customer?.id ?? null),
       enabled: !draft.customerPending,
       retry: false,
       staleTime: 0,
+      gcTime: 0,
       refetchOnMount: "always",
     })),
   });
-  const cartLines = lines.map((line): SaleCartLine => {
+  const lineRates = lines.map((line) => {
+    const query = line.item_id == null ? undefined : rates[rateItemIds.indexOf(line.item_id)];
+    return !draft.customerPending && query?.isSuccess && !query.isFetching ? query.data : undefined;
+  });
+  const cartLines = lines.map((line, index): SaleCartLine => {
     const item = line.item_id == null ? null : restoredItems[resumedItemIds.indexOf(line.item_id)]?.data;
-    const rate = line.item_id == null ? null : rates[rateItemIds.indexOf(line.item_id)]?.data;
+    const rate = lineRates[index];
     return {
       ...(item && hasGroupedProjection(item) ? variationQuantity(item) : {}),
       ...line,
@@ -189,24 +199,25 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
     const qtyError = wholeQuantityError(line, line.qty, line.unit_type);
     if (qtyError) return qtyError;
     if (kind === "final" && line.measure != null && line.sale_item_id == null && line.current_qty_at_add != null) {
-      const basis = line.unit_type === line.basis_unit_code ? line.qty : line.qty * line.measure;
+      const { basis } = quantityForms(line, line.qty, line.unit_type);
       if (basis > line.current_qty_at_add + 1e-9) return "Insufficient stock for this quantity.";
     }
-    if (line.explicit_rate) {
-      return line.rate_milli_paise === 0 && !canOwner ? "Enter a rate above ₹0." : null;
+    const rate = lineRates[index];
+    const fixedRate = line.explicit_rate || (line.sale_item_id != null && line.rate_milli_paise != null);
+    if (line.editing_rate_basis && line.editing_rate_basis !== (fixedRate ? line.rate_basis : rate?.rate_basis)) {
+      return `Enter price for line ${index + 1}.`;
     }
-    if (line.sale_item_id != null && line.rate_milli_paise != null) {
+    if (fixedRate) {
       return line.rate_milli_paise === 0 && !canOwner ? "Enter a rate above ₹0." : null;
     }
     if (line.kind === "item" && line.item_id == null) return `Enter price for line ${index + 1}.`;
-    const rate = line.item_id == null ? undefined : rates[rateItemIds.indexOf(line.item_id)]?.data;
-    if (rate && (!rate.has_catalogue_rate || rate.rate_milli_paise === 0)) return `Enter price for line ${index + 1}.`;
+    if (rate && (!rate.has_catalogue_rate || !rate.rate_milli_paise)) return `Enter price for line ${index + 1}.`;
     return null;
   });
   const rateError = rates.some((rate) => rate.isError);
   const rateLoading = rates.some((rate) => rate.isPending || rate.isFetching);
   const wireLines = lines.map(saleWireLine);
-  const previewKey = ["sale-cart-preview", customer?.id ?? null, billDiscount, wireLines] as const;
+  const previewKey = ["sale-cart-preview", customer?.id ?? null, draft.rateRevision, billDiscount, wireLines] as const;
   const requestIdentity = JSON.stringify(previewKey);
   const latestRequest = useRef(requestIdentity);
   latestRequest.current = requestIdentity;
@@ -216,11 +227,13 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
     queryKey: previewKey,
     queryFn: () => previewCartTotal(wireLines, billDiscount, customer?.id ?? null),
     enabled: previewEnabled,
-    placeholderData: (previous) => previous,
+    placeholderData: (previous, query) => query?.queryKey[1] === previewKey[1] && query.queryKey[2] === draft.rateRevision
+      ? previous : undefined,
+    staleTime: 0,
     retry: false,
     gcTime: 0,
   });
-  const preview = previewEnabled && !previewQuery.isPlaceholderData && !previewQuery.isFetching ? previewQuery.data : undefined;
+  const preview = previewEnabled && previewQuery.isSuccess && !previewQuery.isPlaceholderData && !previewQuery.isFetching ? previewQuery.data : undefined;
   const previewPending = previewEnabled && !preview && !previewQuery.isError;
   const total = preview?.cart_total_paise ?? 0;
   const tenderTotal = lines.length > 0 ? previewQuery.data?.cart_total_paise ?? total : 0;
@@ -233,7 +246,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
     ?? (previewQuery.isError ? extractError(previewQuery.error) : previewPending ? "Checking totals…" : null)
     ?? saleBlockReason({
     kind,
-    lines,
+    lines: lines.map((line, index) => ({ ...line, rate_milli_paise: preview?.lines[index]?.rate_milli_paise ?? line.rate_milli_paise })),
     total,
     balance,
     hasCustomer: customer !== null,
@@ -245,11 +258,13 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
 
   const leave = () => setHash(exitHref);
   function requestExit() {
+    if (draft.write.active.current) return;
     if (isDirty) setShowExitModal(true);
     else leave();
   }
 
   function changeCustomer() {
+    if (editLoad.loading) return;
     setCustomer(null);
     setWalkIn(false);
     setAckFlag(false);
@@ -269,15 +284,15 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
     const finalPaid = finalSplits.reduce((sum, s) => sum + s.amount, 0);
     try {
       if (editMode) {
-        await editSale({
+        const result = await claimed.run("cmd_edit_sale", editSaleId, {
           sale_id: editSaleId,
           lines: wireLines,
           bill_discount: billDiscount,
           customer_id: customer?.id ?? null,
           paid_amount: finalPaid,
           payment_modes: finalSplits,
-        });
-        if (!write.live()) return;
+        }, editSale);
+        if (!result || !write.live()) return;
         toast.success("FBill updated");
         void invalidateList(queryClient, "cmd_list_sales_paged");
         void invalidateListMetrics(queryClient, "cmd_sales_period_summary");
@@ -287,10 +302,10 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
         leave();
         return;
       }
+      // Rust supplies the posting date. Midnight must not change an unchanged retry.
       const payload: NewSale = {
         customer_id: customer?.id ?? null,
         kind,
-        date: todayLocalYyyymmdd(),
         bill_discount: billDiscount,
         paid_amount: finalPaid,
         payment_modes: finalSplits,
@@ -299,9 +314,9 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
         lines: wireLines,
       };
       const id = resumeMode
-        ? await convertHeldToFinal({ held_id: heldId, sale: { ...payload, kind: "final" } })
-        : await createSale(payload);
-      if (!write.live()) return;
+        ? (await claimed.run("cmd_convert_held_to_final", heldId, { held_id: heldId, sale: { ...payload, kind: "final" } }, convertHeldToFinal))?.value
+        : await draft.intent.run(payload, createSale, draft.saveDraftNow);
+      if (id == null || !write.live()) return;
       if (resumeMode) void invalidateHeldBills(queryClient);
       // Saved: clear for the next customer and go back to the scanner.
       draft.resetCart();
@@ -342,17 +357,16 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
     setBusy(true);
     setSaveError(null);
     try {
-      await parkSale({
+      await draft.intent.run({
         customer_id: customer?.id ?? null,
         kind: "held",
-        date: todayLocalYyyymmdd(),
         bill_discount: billDiscount,
         paid_amount: 0,
         payment_modes: [],
         validity_days: null,
         acknowledge_flag: ackFlag,
         lines: wireLines,
-      });
+      }, parkSale, draft.saveDraftNow);
       if (!write.live()) return;
       void invalidateHeldBills(queryClient);
       draft.resetCart();
@@ -418,7 +432,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
 
   function handleKindChange(next: string) {
     const k = next as SaleKind;
-    if (resumeMode || k === kind) return;
+    if (draft.write.active.current || resumeMode || k === kind) return;
     // FBill custom lines have no catalogue item, so they can't move to a bill or quotation.
     if (kind === "fbill" && customLines.length > 0) {
       setPendingTabSwitch(k);
@@ -464,12 +478,14 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
   // No save action in edit mode: an FBill being edited is already saved, and
   // the test suite locks that (no Save as Draft, Discard keeps the counter's draft).
   async function persistSaleDraft() {
+    if (draft.write.active.current) throw new Error("Wait for the bill to finish saving.");
     const live = takeUiLease();
     await draft.saveDraftNow();
     if (live()) resetDirty();
   }
 
   async function discardSaleDraft() {
+    if (draft.write.active.current) throw new Error("Wait for the bill to finish saving.");
     resetDirty();
     if (!draft.write.blocked) await draft.resetDraft();
   }
@@ -483,6 +499,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
   });
 
   function handleClearAll() {
+    if (draft.write.active.current) return;
     setConfirmClear(false);
     draft.resetCart();
     draft.raw.clear();
@@ -546,7 +563,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
                   </Button>
                 ) : null}
                 {lines.length > 0 ? (
-                  <Button type="button" variant="ghost" size="sm" onClick={() => setConfirmClear(true)}>
+                  <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => setConfirmClear(true)}>
                     Clear all…
                   </Button>
                 ) : null}
@@ -557,7 +574,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
               groupedSale
               onCreateItem={canOwner ? () => dialogs.setOpen("item") : undefined}
               display={{ showBrand: true }}
-              scanEnabled={!dialogs.anyOpen}
+              scanEnabled={!dialogs.anyOpen && !confirmClear && !showExitModal && !busy && !draft.write.blocked && !editLoad.loading}
             />
             {saleUnits.isError && kind === "fbill" ? (
               <Alert variant="warning">
@@ -587,6 +604,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
               </Alert>
             ) : (
               <Cart
+                key={draft.rateRevision}
                 lines={cartLines}
                 kind={kind}
                 canOwner={canOwner}
@@ -607,7 +625,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
                 moneySlot={draft.raw.slot}
                 previewLines={preview?.lines}
                 checkingTotals={previewPending || rateLoading && !rateError || checkingRecords}
-                rates={cartLines.map((line) => line.item_id == null ? undefined : rates[rateItemIds.indexOf(line.item_id)]?.data)}
+                rates={lineRates}
                 lineIssues={lineIssues}
                 onChangeEnteredUnit={(index, unit, id) => draft.changeEnteredUnit(index, unit, id, cartLines[index])}
               />
@@ -621,7 +639,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
               <h2 className="text-sm font-semibold text-foreground">Customer</h2>
               <KbdHint keys="F3" />
               {customer || walkIn || draft.customerPending ? (
-                <Button id="customer-change" type="button" variant="ghost" size="sm" className="ml-auto" onClick={changeCustomer}>
+                <Button id="customer-change" type="button" variant="ghost" size="sm" className="ml-auto" disabled={editLoad.loading} onClick={changeCustomer}>
                   Change
                 </Button>
               ) : null}
@@ -781,6 +799,7 @@ function SaleForm({ user, editSaleId, heldId }: SalesPageProps) {
         </div>
       </div>
 
+      {claimed.dialog}
       <SaleDialogs
         open={dialogs.open}
         restored={dialogs.restored}

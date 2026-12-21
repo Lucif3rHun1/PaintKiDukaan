@@ -3,6 +3,7 @@
 // a shortcut that submitted without blurring saved the previous amount: the
 // payment recorded ₹500 instead of the ₹200 on screen, the item saved ₹0.
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { freshWriteIntent } from "./write-intent-fixture";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -102,6 +103,7 @@ describe("payment amount on the save shortcut", () => {
       pinRole: "real",
     });
     ipc = installIpc({
+      cmd_write_intent: freshWriteIntent("record_customer_payment"),
       customer_outstanding: { outstanding: 50000 },
       record_customer_payment: { outstanding: 30000 },
     });
@@ -177,6 +179,7 @@ describe("item price on the save shortcut", () => {
       list_units: units,
       list_items: [],
       preview_next_barcode: "AP-2",
+      cmd_write_intent: freshWriteIntent("cmd_adjust_stock"),
       cmd_adjust_stock: null,
     });
   });

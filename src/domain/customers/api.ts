@@ -78,6 +78,7 @@ export async function fetchCustomerLedger(
 
 export async function recordCustomerPayment(
   args: RecordCustomerPaymentArgs,
+  request_id: string,
 ): Promise<CustomerOutstanding> {
-  return invoke<CustomerOutstanding>("record_customer_payment", { args });
+  return invoke<CustomerOutstanding>("record_customer_payment", { args, request_id });
 }

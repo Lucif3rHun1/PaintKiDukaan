@@ -10,6 +10,7 @@ use serde_json::Value;
 use tauri::State;
 
 use crate::commands::auth::AppState;
+use crate::commands::idempotency::INTENT_PREFIX;
 use crate::db::Db;
 use crate::error::AppError;
 use crate::security::ipc_auth;
@@ -74,8 +75,9 @@ fn write_kv_setting(db: &Db, key: &str, value: &Value) -> rusqlite::Result<()> {
 /// Read every persisted key/value setting. Corrupt rows are skipped: one bad
 /// row must not cost the owner the rest of their settings.
 fn read_kv_settings(conn: &Connection, out: &mut Vec<(String, Value)>) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare("SELECT setting_key, value FROM kv_settings")?;
-    let mut rows = stmt.query([])?;
+    let mut stmt =
+        conn.prepare("SELECT setting_key, value FROM kv_settings WHERE setting_key NOT GLOB ?1")?;
+    let mut rows = stmt.query([format!("{INTENT_PREFIX}*")])?;
     while let Some(row) = rows.next()? {
         let Ok(key) = row.get::<_, String>(0) else {
             continue;
@@ -217,7 +219,8 @@ pub struct Device {
 
 /// The stocker prints labels, so it may read the shop name and the saved label layouts; every other key needs cashier.
 fn setting_readable(role: Role, key: &str) -> bool {
-    role >= Role::Cashier || key == "shop_name" || key.starts_with("label.")
+    !key.starts_with(INTENT_PREFIX)
+        && (role >= Role::Cashier || key == "shop_name" || key.starts_with("label."))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -263,6 +266,9 @@ pub fn set_setting_impl(
     key: &str,
     value: Value,
 ) -> Result<(), String> {
+    if key.starts_with(INTENT_PREFIX) {
+        return Err("Reserved setting".into());
+    }
     // Strip one legacy quote layer (plus surrounding whitespace) before
     // validation + persistence, so a double-encoded write lands clean in
     // both the SQL row and the in-memory HashMap.

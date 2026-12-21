@@ -39,7 +39,7 @@ async function loadSettings(live: () => boolean): Promise<ReceiptPrintSettings> 
   };
 }
 
-export async function printSaleById(saleId: number, live = takeUiLease()): Promise<void> {
+async function printSaleById(saleId: number, live = takeUiLease()): Promise<void> {
   if (!live()) return;
   const sale = await getSale(saleId);
   if (!live()) return;
@@ -66,7 +66,7 @@ export async function printSale(sale: Sale, live = takeUiLease()): Promise<void>
   }
 }
 
-export async function downloadSalePdfById(saleId: number, live = takeUiLease()): Promise<void> {
+async function downloadSalePdfById(saleId: number, live = takeUiLease()): Promise<void> {
   const result = await buildPdfForSale(saleId, live);
   if (!live() || !result) return;
   downloadReceiptPdf(result.blob, `sale-${result.sale.no}.pdf`, live);
@@ -118,7 +118,7 @@ async function buildPdfForSale(saleId: number, live: () => boolean): Promise<{ b
   return live() ? { blob, sale } : null;
 }
 
-export async function shareSalePdfById(saleId: number): Promise<void> {
+async function shareSalePdfById(saleId: number): Promise<void> {
   const live = takeUiLease();
   try {
     const result = await buildPdfForSale(saleId, live);

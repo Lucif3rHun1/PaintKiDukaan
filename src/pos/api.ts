@@ -7,12 +7,9 @@ import type { Draft, ListQuery, ListPage, SaleReturn, VendorOutstanding } from "
 import type {
   BackupGate,
   CashSalesSummary,
-  CategoryMixRow,
   ComparisonMetricsReport,
   ConvertHeldBill,
   ConvertQuotation,
-  CustomerHistoryLine,
-  CustomerSpendRow,
   HeldBill,
   HeldBillDetail,
   InventoryTurnoverReport,
@@ -48,23 +45,23 @@ const isTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 // ----- Sales -----
-export const createSale = (req: NewSale): Promise<number> =>
-  isTauri() ? tauriInvoke<number>("cmd_create_sale", { sale: req }) : Promise.resolve(0);
-export const convertQuotation = (req: ConvertQuotation): Promise<number> =>
-  isTauri() ? tauriInvoke<number>("cmd_convert_quotation", { req }) : Promise.resolve(0);
+export const createSale = (req: NewSale, request_id: string): Promise<number> =>
+  isTauri() ? tauriInvoke<number>("cmd_create_sale", { sale: req, request_id }) : Promise.resolve(0);
+export const convertQuotation = (req: ConvertQuotation, request_id: string): Promise<number> =>
+  isTauri() ? tauriInvoke<number>("cmd_convert_quotation", { req, request_id }) : Promise.resolve(0);
 // ----- Held (parked) bills -----
-export const parkSale = (req: NewSale): Promise<number> =>
-  isTauri() ? tauriInvoke<number>("cmd_park_sale", { sale: req }) : Promise.resolve(0);
+export const parkSale = (req: NewSale, request_id: string): Promise<number> =>
+  isTauri() ? tauriInvoke<number>("cmd_park_sale", { sale: req, request_id }) : Promise.resolve(0);
 export const listHeldBills = (): Promise<HeldBill[]> =>
   isTauri() ? tauriInvoke<HeldBill[]>("cmd_list_held_bills", {}) : Promise.resolve([]);
 export const getHeldBill = (id: number): Promise<HeldBillDetail | null> =>
   isTauri() ? tauriInvoke<HeldBillDetail | null>("cmd_get_held_bill", { id }) : Promise.resolve(null);
-export const convertHeldToFinal = (req: ConvertHeldBill): Promise<number> =>
-  isTauri() ? tauriInvoke<number>("cmd_convert_held_to_final", { req }) : Promise.resolve(0);
-export const deleteHeldBill = (id: number): Promise<void> =>
-  isTauri() ? tauriInvoke<void>("cmd_delete_held_bill", { id }) : Promise.resolve();
-export const convertToFbill = (sourceId: number): Promise<number> =>
-  isTauri() ? tauriInvoke<number>("cmd_convert_to_fbill", { source_id: sourceId }) : Promise.resolve(0);
+export const convertHeldToFinal = (req: ConvertHeldBill, request_id: string): Promise<number> =>
+  isTauri() ? tauriInvoke<number>("cmd_convert_held_to_final", { req, request_id }) : Promise.resolve(0);
+export const deleteHeldBill = (id: number, request_id: string): Promise<void> =>
+  isTauri() ? tauriInvoke<void>("cmd_delete_held_bill", { id, request_id }) : Promise.resolve();
+export const convertToFbill = (sourceId: number, request_id: string): Promise<number> =>
+  isTauri() ? tauriInvoke<number>("cmd_convert_to_fbill", { source_id: sourceId, request_id }) : Promise.resolve(0);
 export const getSale = (id: number): Promise<Sale | null> =>
   isTauri() ? tauriInvoke<Sale | null>("cmd_get_sale", { id }) : Promise.resolve(null);
 export const listSalePayments = (saleId: number): Promise<SalePayment[]> =>
@@ -72,20 +69,18 @@ export const listSalePayments = (saleId: number): Promise<SalePayment[]> =>
 // ----- Inward / purchases -----
 export const createInward = (req: ReceiveInward, draft_id: number) =>
   tauriInvoke<PurchaseCreated>("cmd_create_inward", { req, draft_id });
-export const completeInward = (req: CompleteInward) =>
-  tauriInvoke<InwardReceipt>("cmd_complete_inward", { req });
-export const voidInward = (id: number, reason: string) =>
-  tauriInvoke<void>("cmd_void_inward", { id, reason });
-export const updateInwardHeader = (id: number, patch: InwardHeaderPatch) =>
-  tauriInvoke<InwardReceipt>("cmd_update_inward_header", { id, patch });
-export const reverseInwardPayment = (payment_id: number, reason: string) =>
-  tauriInvoke<VendorOutstanding>("cmd_reverse_vendor_payment", { payment_id, reason });
+export const completeInward = (req: CompleteInward, request_id: string) =>
+  tauriInvoke<InwardReceipt>("cmd_complete_inward", { req, request_id });
+export const voidInward = (id: number, reason: string, request_id: string) =>
+  tauriInvoke<void>("cmd_void_inward", { id, reason, request_id });
+export const updateInwardHeader = (id: number, patch: InwardHeaderPatch, request_id: string) =>
+  tauriInvoke<InwardReceipt>("cmd_update_inward_header", { id, patch, request_id });
+export const reverseInwardPayment = (payment_id: number, reason: string, request_id: string) =>
+  tauriInvoke<VendorOutstanding>("cmd_reverse_vendor_payment", { payment_id, reason, request_id });
 export const vendorInwardPreference = (vendor_id: number) =>
   tauriInvoke<VendorInwardPreference>("cmd_get_vendor_inward_pref", { vendor_id });
 export const listInwardVendors = (query?: string) =>
   tauriInvoke<InwardVendor[]>("cmd_list_inward_vendors", { query: query?.trim() || null });
-export const lastCost = (itemId: number): Promise<number | null> =>
-  isTauri() ? tauriInvoke<number | null>("cmd_last_cost", { item_id: itemId }) : Promise.resolve(null);
 export const getPurchase = (id: number): Promise<InwardReceipt | null> =>
   isTauri() ? tauriInvoke<InwardReceipt | null>("cmd_get_purchase", { id }) : Promise.resolve(null);
 export const saveDraft = (formType: string, dataJson: string): Promise<Draft> =>
@@ -107,10 +102,10 @@ export const lastOpeningFor = (date: string): Promise<number> =>
 export const backupGateCheck = (): Promise<BackupGate> =>
   isTauri() ? tauriInvoke<BackupGate>("cmd_backup_gate_check", {}) : Promise.resolve({ needs_prompt: false, age_hours: null, reason: "browser", last_backup_unix_ms: null });
 /** Resolves to the new close's id. */
-export const triggerDayClose = (req: NewDayClose): Promise<number> =>
-  isTauri() ? tauriInvoke<number>("cmd_trigger_day_close", { req }) : Promise.resolve(0);
-export const reopenDay = (id: number, reason: string): Promise<boolean> =>
-  isTauri() ? tauriInvoke<boolean>("cmd_admin_reopen_day", { id, reason }) : Promise.resolve(true);
+export const triggerDayClose = (req: NewDayClose, request_id: string): Promise<number> =>
+  isTauri() ? tauriInvoke<number>("cmd_trigger_day_close", { req, request_id }) : Promise.resolve(0);
+export const reopenDay = (id: number, reason: string, request_id: string): Promise<boolean> =>
+  isTauri() ? tauriInvoke<boolean>("cmd_admin_reopen_day", { id, reason, request_id }) : Promise.resolve(true);
 export const listDayClose = (limit = 60): Promise<DayClose[]> =>
   isTauri() ? tauriInvoke<DayClose[]>("cmd_list_day_close", { limit }) : Promise.resolve([]);
 
@@ -150,19 +145,6 @@ export const topItemsSold = (fromDate?: string, toDate?: string, limit = 5): Pro
 export const topCustomers = (fromDate: string, toDate: string, limit = 5): Promise<TopCustomerRow[]> =>
   isTauri()
     ? tauriInvoke<TopCustomerRow[]>("cmd_top_customers", { from_date: fromDate, to_date: toDate, limit })
-    : Promise.resolve([]);
-// ----- Customer + category analytics (R31–R36, see analytics.rs) -----
-export const customerSpendRanking = (fromDate: string, toDate: string, limit = 25): Promise<CustomerSpendRow[]> =>
-  isTauri()
-    ? tauriInvoke<CustomerSpendRow[]>("cmd_customer_spend_ranking", { from_date: fromDate, to_date: toDate, limit })
-    : Promise.resolve([]);
-export const categoryMix = (fromDate: string, toDate: string): Promise<CategoryMixRow[]> =>
-  isTauri()
-    ? tauriInvoke<CategoryMixRow[]>("cmd_category_mix", { from_date: fromDate, to_date: toDate })
-    : Promise.resolve([]);
-export const customerHistory = (customerId: number, fromDate?: string, toDate?: string, limit = 100): Promise<CustomerHistoryLine[]> =>
-  isTauri()
-    ? tauriInvoke<CustomerHistoryLine[]>("cmd_customer_history", { customer_id: customerId, from_date: fromDate ?? null, to_date: toDate ?? null, limit })
     : Promise.resolve([]);
 export const topItemsPurchased = (fromDate?: string, toDate?: string, limit = 5): Promise<TopItemRow[]> =>
   isTauri()

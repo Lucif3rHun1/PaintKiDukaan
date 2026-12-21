@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mockWriteIntents } from "../../../tests/frontend/write-intent-fixture";
 
 import type { InwardReceipt } from "../types";
 import { useSecurity } from "../../lib/security/state";
@@ -63,6 +64,7 @@ function renderPage(role: "owner" | "cashier" | "stocker") {
 describe("InwardDetailPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockWriteIntents("cmd_complete_inward", "cmd_update_inward_header", "cmd_reverse_vendor_payment", "cmd_void_inward");
     window.location.hash = "#/inward/9";
     vendors.vendorOutstanding.mockResolvedValue({ outstanding: 120000 });
     seed.seedLabels.mockResolvedValue(undefined);
@@ -205,7 +207,7 @@ describe("InwardDetailPage", () => {
     await waitFor(() => expect(api.completeInward).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       purchase_id: 9, lines: [{ line_id: 6, entered_qty: 3, cost: { rate_milli: 6_001_235, rate_basis: "per_piece" }, line_discount_paise: 0 }],
       paid_now: { amount_paise: 5000, mode: "upi" },
-    })));
+    }), expect.any(String)));
     expect(await screen.findByText("Finalized")).toBeInTheDocument();
   });
 
@@ -216,7 +218,7 @@ describe("InwardDetailPage", () => {
     renderPage("owner");
     fireEvent.click(await screen.findByRole("button", { name: "Complete costing" }));
     fireEvent.click(screen.getByRole("button", { name: "Finalize costing" }));
-    await waitFor(() => expect(api.completeInward).toHaveBeenCalledExactlyOnceWith({ purchase_id: 9, lines: [] }));
+    await waitFor(() => expect(api.completeInward).toHaveBeenCalledExactlyOnceWith({ purchase_id: 9, lines: [] }, expect.any(String)));
   });
 
   it("keeps reasons and shows paid void, insufficient stock and reversal errors", async () => {
@@ -235,14 +237,14 @@ describe("InwardDetailPage", () => {
     expect(await within(dialog).findByText("Reverse the payment first")).toBeInTheDocument();
     fireEvent.click(confirm);
     expect(await within(dialog).findByText("Insufficient available stock")).toBeInTheDocument();
-    expect(api.voidInward).toHaveBeenLastCalledWith(9, "Wrong inward");
+    expect(api.voidInward).toHaveBeenLastCalledWith(9, "Wrong inward", expect.any(String));
     fireEvent.click(within(dialog).getByRole("button", { name: /close/i }));
     fireEvent.click(screen.getByRole("button", { name: "Reverse payment" }));
     const reversal = screen.getByRole("dialog");
     fireEvent.change(within(reversal).getByRole("textbox", { name: "Reason" }), { target: { value: "Wrong payment" } });
     fireEvent.click(within(reversal).getByRole("button", { name: "Reverse vendor payment" }));
     expect(await within(reversal).findByText("Payment period closed")).toBeInTheDocument();
-    expect(api.reverseInwardPayment).toHaveBeenCalledWith(21, "Wrong payment");
+    expect(api.reverseInwardPayment).toHaveBeenCalledWith(21, "Wrong payment", expect.any(String));
   });
 
   it("edits only changed header fields without a mandatory reason", async () => {
@@ -252,6 +254,6 @@ describe("InwardDetailPage", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Edit header" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Vendor bill no" }), { target: { value: "NEW" } });
     fireEvent.click(screen.getByRole("button", { name: "Save header" }));
-    await waitFor(() => expect(api.updateInwardHeader).toHaveBeenCalledExactlyOnceWith(9, { bill_number: "NEW" }));
+    await waitFor(() => expect(api.updateInwardHeader).toHaveBeenCalledExactlyOnceWith(9, { bill_number: "NEW" }, expect.any(String)));
   });
 });

@@ -168,7 +168,8 @@ pub fn deactivate_brand(state: State<'_, AppState>, id: i64) -> AppResult<()> {
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     db.with_tx(|tx| {
         let in_use: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM items WHERE brand_id = ?1",
+            "SELECT COUNT(*) FROM items i JOIN item_groups g ON g.id = i.group_id \
+             WHERE g.brand_id = ?1",
             params![id],
             |r| r.get(0),
         )?;

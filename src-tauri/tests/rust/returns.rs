@@ -217,6 +217,33 @@ fn residue_sale(db: &Db) -> (i64, i64) {
 }
 
 #[test]
+fn refund_retry_does_not_repeat_tender_restock_or_return_number() {
+    use paintkiduakan_lib::commands::auth::AppState;
+    use paintkiduakan_lib::error::AppError;
+    use tauri::Manager;
+
+    let fx = setup();
+    let (id, item) = residue_sale(&fx.db);
+    let app = app_with_db(fx.db, OWNER_ID, "owner");
+    let state = app.state::<AppState>();
+    let refund = |key: &str, amount| {
+        let payload = exact_ret(id, &[(item, 1.0, amount)]);
+        sales::cmd_create_sale_return(state.clone(), payload, key.into())
+    };
+    let key = request_id();
+    let first = refund(&key, 999).unwrap();
+    assert_eq!(refund(&key, 999).unwrap(), first);
+    assert_app_error(refund(&key, 1000), |e| matches!(e, AppError::Conflict(_)));
+    assert_ne!(refund(&request_id(), 999).unwrap(), first);
+    let db = state.db.lock().unwrap().take().unwrap();
+    assert_eq!(refund_state(&db, id), (2999, 1001, 2, 2, 2));
+    assert_eq!(
+        stock_qty(&db, ITEM_RED_ID, LOCATION_ID),
+        PRELOADED_STOCK - 1.0
+    );
+}
+
+#[test]
 fn whole_and_split_returns_pay_the_same_exact_2999_paise() {
     for parts in [&[(3.0, 2999)][..], &[(1.0, 999), (1.0, 1000), (1.0, 1000)]] {
         let fx = setup();

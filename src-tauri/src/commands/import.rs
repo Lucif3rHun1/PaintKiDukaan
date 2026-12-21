@@ -45,7 +45,7 @@ use crate::commands::_stock_movements::{insert_stock_movement, StockMovementKind
 use crate::commands::auth::AppState;
 use crate::error::{AppError, AppResult};
 use crate::session::{require_auth, require_role, Role, User};
-use crate::units::pricing::{measure_milli, validate_qty, PriceBasis};
+use crate::units::pricing::{measure_milli, rounded_basis_qty, validate_qty, PriceBasis};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportResult {
@@ -779,7 +779,7 @@ fn stock_quantity(
     }
     let round3 = |n: f64| (n * 1000.0).round() / 1000.0;
     let (pieces, canonical) = if entered.id == sell.id {
-        (qty, round3(qty * scale))
+        (qty, rounded_basis_qty(qty, scale))
     } else {
         let pieces = qty / scale;
         let pieces = if whole {
@@ -787,7 +787,7 @@ fn stock_quantity(
         } else {
             round3(pieces)
         };
-        let canonical = round3(pieces * scale);
+        let canonical = rounded_basis_qty(pieces, scale);
         if (canonical - qty).abs() > 0.0005 {
             return Err(validation(
                 "Stock quantity does not match the variation's conversion",

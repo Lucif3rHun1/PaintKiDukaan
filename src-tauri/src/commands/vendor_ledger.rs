@@ -3,12 +3,13 @@
 //! Outstanding is `vendors::OUTSTANDING_SQL`:
 //! `opening_balance + Σ(purchases) - Σ(payments)`.
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use tauri::State;
 
 use crate::commands::auth::AppState;
 use crate::commands::customer_ledger::{fold_period, particulars, LedgerRow};
+use crate::commands::idempotency;
 use crate::commands::purchases::{
     clean_text, db_error, ms_to_date, parse_date, required_reason, MAX_PAISE,
 };
@@ -189,6 +190,14 @@ pub fn record_vendor_payment_impl(
     user: &User,
     payload: vendors::VendorPayment,
 ) -> AppResult<vendors::VendorOutstanding> {
+    db.with_tx(|tx| record_vendor_payment_tx(tx, user.id, &payload))
+}
+
+fn record_vendor_payment_tx(
+    tx: &Connection,
+    actor: i64,
+    payload: &vendors::VendorPayment,
+) -> AppResult<vendors::VendorOutstanding> {
     if !(1..=MAX_PAISE).contains(&payload.amount) {
         return Err(AppError::Validation(
             "Payment amount is out of range".into(),
@@ -215,35 +224,34 @@ pub fn record_vendor_payment_impl(
     };
     let reference = clean_text(payload.reference.as_deref(), "payment reference", 250)?;
     let notes = clean_text(payload.notes.as_deref(), "payment notes", 4000)?;
-    db.with_tx(|tx| {
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM vendors WHERE id = ?1)",
-            params![payload.vendor_id],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            return Err(AppError::NotFound(format!("vendor {}", payload.vendor_id)));
-        }
-        tx.execute(
-            "INSERT INTO vendor_payments (vendor_id, purchase_id, mode, amount_paise, reference, note, created_at, created_by) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                payload.vendor_id,
-                payload.mode,
-                payload.amount,
-                reference,
-                notes,
-                created_at,
-                user.id,
-            ],
-        )?;
-        compute_outstanding_tx(tx, payload.vendor_id)
-    })
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM vendors WHERE id = ?1)",
+        params![payload.vendor_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(AppError::NotFound(format!("vendor {}", payload.vendor_id)));
+    }
+    tx.execute(
+        "INSERT INTO vendor_payments (vendor_id, purchase_id, mode, amount_paise, reference, note, created_at, created_by) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            payload.vendor_id,
+            payload.mode,
+            payload.amount,
+            reference,
+            notes,
+            created_at,
+            actor,
+        ],
+    )?;
+    compute_outstanding_tx(tx, payload.vendor_id)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn record_vendor_payment(
     state: State<'_, AppState>,
     payload: vendors::VendorPayment,
+    request_id: String,
 ) -> AppResult<vendors::VendorOutstanding> {
     let guard = state
         .db
@@ -252,46 +260,72 @@ pub fn record_vendor_payment(
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
     let user = require_auth("record_vendor_payment", state.inner())?;
     require_role(&user, &[Role::Owner])?;
-    record_vendor_payment_impl(db, &user, payload).map_err(db_error)
+    db.with_tx(|tx| {
+        idempotency::run(
+            tx,
+            &request_id,
+            user.id,
+            "record_vendor_payment",
+            &payload,
+            || record_vendor_payment_tx(tx, user.id, &payload),
+        )
+    })
+    .map_err(db_error)
 }
 
+#[cfg(test)]
 pub(super) fn reverse_vendor_payment(
     db: &Db,
     actor: i64,
     payment_id: i64,
     reason: &str,
 ) -> AppResult<vendors::VendorOutstanding> {
+    db.with_tx(|c| reverse_vendor_payment_tx(c, actor, payment_id, reason))
+}
+
+fn reverse_vendor_payment_tx(
+    c: &Connection,
+    actor: i64,
+    payment_id: i64,
+    reason: &str,
+) -> AppResult<vendors::VendorOutstanding> {
     let reason = required_reason(reason)?;
-    db.with_tx(|c| {
-        let (vendor,purchase,amount,reversed): (i64,Option<i64>,i64,Option<i64>) = c.query_row(
+    let (vendor, purchase, amount, reversed): (i64, Option<i64>, i64, Option<i64>) = c
+        .query_row(
             "SELECT vendor_id,purchase_id,amount_paise,reversed_at FROM vendor_payments WHERE id=?1",
-            [payment_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
-        ).optional()?.ok_or_else(|| AppError::NotFound("Vendor payment not found".into()))?;
-        if reversed.is_some() {
-            return Err(AppError::Conflict("Vendor payment is already reversed".into()));
-        }
-        let now = now_epoch_ms();
-        if let Some(purchase) = purchase {
-            let changed = c.execute(
-                "UPDATE purchases SET paid_paise=paid_paise-?3,balance_paise=balance_paise+?3,
-                     updated_at=?4,updated_by=?5
-                 WHERE id=?1 AND vendor_id=?2 AND status='finalized' AND receipt_kind='purchase'
-                   AND paid_paise>=?3 AND balance_paise=total_paise-paid_paise
-                   AND paid_paise=(SELECT COALESCE(SUM(amount_paise),0) FROM vendor_payments
-                                    WHERE purchase_id=?1 AND reversed_at IS NULL)",
-                params![purchase,vendor,amount,now,actor],
-            )?;
-            if changed != 1 {
-                return Err(AppError::Conflict("Linked purchase payment totals do not reconcile".into()));
-            }
-        }
-        c.execute(
-            "UPDATE vendor_payments SET reversed_at=?2,reversed_by=?3,reversal_reason=?4
-             WHERE id=?1 AND reversed_at IS NULL",
-            params![payment_id,now,actor,reason],
+            [payment_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Vendor payment not found".into()))?;
+    if reversed.is_some() {
+        return Err(AppError::Conflict(
+            "Vendor payment is already reversed".into(),
+        ));
+    }
+    let now = now_epoch_ms();
+    if let Some(purchase) = purchase {
+        let changed = c.execute(
+            "UPDATE purchases SET paid_paise=paid_paise-?3,balance_paise=balance_paise+?3,
+                 updated_at=?4,updated_by=?5
+             WHERE id=?1 AND vendor_id=?2 AND status='finalized' AND receipt_kind='purchase'
+               AND paid_paise>=?3 AND balance_paise=total_paise-paid_paise
+               AND paid_paise=(SELECT COALESCE(SUM(amount_paise),0) FROM vendor_payments
+                                WHERE purchase_id=?1 AND reversed_at IS NULL)",
+            params![purchase, vendor, amount, now, actor],
         )?;
-        compute_outstanding_tx(c,vendor)
-    })
+        if changed != 1 {
+            return Err(AppError::Conflict(
+                "Linked purchase payment totals do not reconcile".into(),
+            ));
+        }
+    }
+    c.execute(
+        "UPDATE vendor_payments SET reversed_at=?2,reversed_by=?3,reversal_reason=?4
+         WHERE id=?1 AND reversed_at IS NULL",
+        params![payment_id, now, actor, reason],
+    )?;
+    compute_outstanding_tx(c, vendor)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -299,6 +333,7 @@ pub fn cmd_reverse_vendor_payment(
     state: State<'_, AppState>,
     payment_id: i64,
     reason: String,
+    request_id: String,
 ) -> AppResult<vendors::VendorOutstanding> {
     let user = require_auth("cmd_reverse_vendor_payment", state.inner())?;
     require_role(&user, &[Role::Owner])?;
@@ -307,7 +342,17 @@ pub fn cmd_reverse_vendor_payment(
         .lock()
         .map_err(|_| AppError::Internal("Database lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    reverse_vendor_payment(db, user.id, payment_id, &reason).map_err(db_error)
+    db.with_tx(|c| {
+        idempotency::run(
+            c,
+            &request_id,
+            user.id,
+            "cmd_reverse_vendor_payment",
+            &(payment_id, &reason),
+            || reverse_vendor_payment_tx(c, user.id, payment_id, &reason),
+        )
+    })
+    .map_err(db_error)
 }
 
 // -----------------------------------------------------------------------------
@@ -345,14 +390,32 @@ mod tests {
             })
         };
         assert!(vendor_outstanding(state.clone(), 1).is_err());
-        assert!(record_vendor_payment(state.clone(), pay(1, 100, &today())).is_err());
+        let date = today();
+        let submit = |amount, request_id: &str| {
+            record_vendor_payment(state.clone(), pay(1, amount, &date), request_id.into())
+        };
+        let request_id = uuid::Uuid::new_v4().to_string();
+        assert!(submit(100, &request_id).is_err());
         state.session.lock().unwrap().as_mut().unwrap().role = "owner".into();
         assert_eq!(read(), expected(7000, 1000, 8000, 2000));
-        let payment = record_vendor_payment(state.clone(), pay(1, 100, &today())).unwrap();
+        let payment = submit(100, &request_id).unwrap();
         assert_eq!(
             serde_json::to_value(payment).unwrap(),
             expected(6900, 1000, 8000, 2100)
         );
+        assert!(matches!(
+            submit(101, &request_id),
+            Err(AppError::Conflict(_))
+        ));
+        let second = uuid::Uuid::new_v4().to_string();
+        assert_eq!(submit(100, &second).unwrap().outstanding, 6800);
+        assert_eq!(submit(100, &request_id).unwrap().outstanding, 6900);
+        assert_eq!(read(), expected(6800, 1000, 8000, 2200));
+        state.session.lock().unwrap().as_mut().unwrap().role = "cashier".into();
+        assert!(matches!(
+            submit(100, &request_id),
+            Err(AppError::Unauthorized(_))
+        ));
     }
 
     #[test]

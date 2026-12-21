@@ -1,12 +1,34 @@
+/// Undo the entire v3 delta, not just the marker. The original v2 release
+/// had two metadata columns; later v2 releases recorded app versions too.
+#[cfg(test)]
+pub(crate) fn legacy_v2_fixture(c: &rusqlite::Connection, version: i64) {
+    c.execute_batch(
+        "DROP TABLE IF EXISTS command_idempotency;
+         UPDATE _schema_meta SET schema_id = 'schema_final/v2', applied_at = 1234,
+            created_app_version = '0.0.1', last_compatible_app_version = '0.0.2';
+         PRAGMA user_version = 2;",
+    )
+    .unwrap();
+    match version {
+        0 => c
+            .execute_batch(
+                "ALTER TABLE _schema_meta DROP COLUMN created_app_version;
+                 ALTER TABLE _schema_meta DROP COLUMN last_compatible_app_version;
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap(),
+        2 => (),
+        _ => panic!("unsupported v2 fixture version {version}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::legacy_v2_fixture;
     use crate::db::{Db, APP_VERSION, SCHEMA_ID_CURRENT, SCHEMA_VERSION_CURRENT};
     use rusqlite::Connection;
 
     const TEST_DEK: [u8; 32] = [0x38; 32];
-    const ORIGINAL_MARKER: &str = "ALTER TABLE _schema_meta DROP COLUMN created_app_version;
-         ALTER TABLE _schema_meta DROP COLUMN last_compatible_app_version;
-         PRAGMA user_version = 0;";
 
     fn version_metadata(c: &Connection) -> (i64, Option<String>, String) {
         let version = c
@@ -68,48 +90,103 @@ mod tests {
         );
     }
 
-    #[test]
-    fn current_v2_adopts_only_release_metadata_and_preserves_original_timestamp() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("unversioned-v2.db");
-        let db = Db::create_new(&path, &TEST_DEK).unwrap();
-        db.with_raw(|c| {
-            c.execute_batch(ORIGINAL_MARKER).unwrap();
-            c.execute_batch(
-                "UPDATE _schema_meta SET applied_at = 1234;
-                 INSERT INTO customers (name) VALUES ('Existing customer');",
-            )
-            .unwrap();
-            assert!(Db::has_final_schema(c).unwrap());
-            assert_eq!(
-                c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                    .unwrap(),
-                0
-            );
-        });
-        drop(db);
+    fn schema_columns(c: &Connection) -> Vec<(String, String, String, bool, i64)> {
+        c.prepare(
+            "SELECT s.name, c.name, c.type, c.\"notnull\", c.pk
+             FROM sqlite_schema s JOIN pragma_table_info(s.name) c
+             WHERE s.type = 'table' AND s.name NOT GLOB 'sqlite_*' ORDER BY s.name, c.cid",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
 
-        let db = Db::open_existing(&path, &TEST_DEK).unwrap();
-        db.with_raw(|c| {
-            assert_eq!(
-                version_metadata(c),
-                (SCHEMA_VERSION_CURRENT, None, APP_VERSION.into())
-            );
-            let previous: (i64, String) = c
-                .query_row(
-                    "SELECT applied_at, (SELECT name FROM customers) FROM _schema_meta",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap();
-            assert_eq!(previous, (1234, "Existing customer".into()));
-        });
+    #[test]
+    fn both_v2_markers_upgrade_to_fresh_v3_and_preserve_existing_data() {
+        let fresh = Db::open_in_memory().unwrap().with_raw(schema_columns);
+        for version in [0, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("shop.db");
+            let db = Db::create_new(&path, &TEST_DEK).unwrap();
+            db.with_raw(|c| {
+                legacy_v2_fixture(c, version);
+                seed_catalogue(c);
+                c.execute_batch(
+                    "INSERT INTO customers (id, name) VALUES (42, 'Existing customer');
+                     INSERT INTO stock_movements (item_id,location_id,kind_id,qty,basis_unit_id,created_at)
+                       SELECT 1,1,k.id,7,u.id,0 FROM stock_movement_kinds k JOIN units u ON u.code='pc'
+                       WHERE k.code='adjustment';",
+                ).unwrap();
+                let legacy: (String, i64, i64, bool) = c.query_row(
+                    "SELECT schema_id, (SELECT user_version FROM pragma_user_version),
+                            (SELECT count(*) FROM pragma_table_info('_schema_meta')),
+                            EXISTS(SELECT 1 FROM sqlite_schema WHERE name='command_idempotency')
+                     FROM _schema_meta",
+                    [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                ).unwrap();
+                assert_eq!(legacy, ("schema_final/v2".into(), version, if version == 0 { 2 } else { 4 }, false));
+                assert!(Db::has_final_schema(c).unwrap());
+            });
+            drop(db);
+
+            for _ in 0..2 {
+                let db = Db::open_existing(&path, &TEST_DEK).unwrap();
+                db.with_raw(|c| {
+                    let created = (version == 2).then(|| "0.0.1".into());
+                    assert_eq!(version_metadata(c), (3, created, APP_VERSION.into()));
+                    assert!(Db::has_final_schema(c).unwrap());
+                    assert_eq!(schema_columns(c), fresh);
+                    let previous: (String, i64, String, f64, i64) = c.query_row(
+                        "SELECT schema_id, applied_at, (SELECT name FROM customers WHERE id=42),
+                                (SELECT qty FROM stock_balances WHERE item_id=1 AND location_id=1),
+                                (SELECT count(*) FROM command_idempotency)
+                         FROM _schema_meta",
+                        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    ).unwrap();
+                    assert_eq!(
+                        previous,
+                        (
+                            "schema_final/v3".into(),
+                            1234,
+                            "Existing customer".into(),
+                            7.0,
+                            0
+                        )
+                    );
+                    assert!(!c
+                        .prepare("PRAGMA foreign_key_check")
+                        .unwrap()
+                        .exists([])
+                        .unwrap());
+                });
+            }
+        }
     }
 
     #[test]
     fn rejected_schema_versions_and_bad_metadata_preserve_encrypted_db_and_wal() {
         for (label, sql, key, reason) in [
-            ("future", "PRAGMA user_version = 3;", TEST_DEK, Some("unsupported database schema")),
+            ("future", "PRAGMA user_version = 4;", TEST_DEK, Some("unsupported database schema")),
+            ("future-id", "UPDATE _schema_meta SET schema_id='schema_final/v4'; PRAGMA user_version=4;",
+                TEST_DEK, Some("unsupported database schema")),
+            ("v3-wrong-version", "PRAGMA user_version=2;",
+                TEST_DEK, Some("unsupported database schema")),
+            ("v2-wrong-version", "PRAGMA user_version=3;",
+                TEST_DEK, Some("unsupported database schema")),
+            ("v2-malformed", "UPDATE _schema_meta SET last_compatible_app_version=NULL;",
+                TEST_DEK, Some("unsupported database schema")),
+            ("v2-extra-marker", "INSERT INTO _schema_meta SELECT 'schema_final/v1', applied_at, created_app_version, last_compatible_app_version FROM _schema_meta;",
+                TEST_DEK, Some("unsupported database schema")),
+            ("v2-collision", "CREATE TABLE command_idempotency(request_id TEXT PRIMARY KEY);",
+                TEST_DEK, Some("unsupported database schema")),
+            ("missing-receipts", "DROP TABLE command_idempotency;",
+                TEST_DEK, Some("unsupported database schema")),
+            ("malformed-receipts", "ALTER TABLE command_idempotency RENAME COLUMN payload_hash TO old_hash;",
+                TEST_DEK, Some("unsupported database schema")),
             ("legacy-id", "UPDATE _schema_meta SET schema_id = 'schema_final/v1';",
                 TEST_DEK, Some("unsupported database schema")),
             ("partial", "ALTER TABLE _schema_meta DROP COLUMN created_app_version; PRAGMA user_version = 0;",
@@ -133,7 +210,9 @@ mod tests {
             Db::apply_key_and_cipher(&raw, &TEST_DEK).unwrap();
             raw.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).unwrap();
             if label == "missing-guard" || label == "missing-source" {
-                raw.execute_batch(ORIGINAL_MARKER).unwrap();
+                legacy_v2_fixture(&raw, 0);
+            } else if label.starts_with("v2-") {
+                legacy_v2_fixture(&raw, 2);
             }
             raw.execute_batch(sql).unwrap();
             raw.execute("INSERT INTO customers (name) VALUES ('Uncheckpointed customer')", []).unwrap();
@@ -189,7 +268,8 @@ mod tests {
     fn schema_loads_all_expected_tables() {
         Db::open_in_memory().unwrap().with_raw(|c| {
             assert!(Db::has_final_schema(c).unwrap());
-            assert_eq!(SCHEMA_ID_CURRENT, "schema_final/v2");
+            assert_eq!(SCHEMA_ID_CURRENT, "schema_final/v3");
+            assert_eq!(SCHEMA_VERSION_CURRENT, 3);
             let actual = c
                 .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")
                 .unwrap()
@@ -199,7 +279,7 @@ mod tests {
                 .unwrap();
             let expected = [
                 "_schema_meta", "alert_reads", "alert_roles", "alerts", "brand_sequences", "brands",
-                "categories", "customer_payments", "customer_types", "customers", "daily_counters",
+                "categories", "command_idempotency", "customer_payments", "customer_types", "customers", "daily_counters",
                 "day_close", "devices", "drafts", "formulas", "item_group_axes",
                 "item_group_axis_values", "item_group_template_axes", "item_group_templates",
                 "item_groups", "item_purchase_packaging", "item_variation_values", "items",
@@ -241,6 +321,183 @@ mod tests {
                                 is_unpriced, retail_price_paise, cost_paise, created_at, updated_at)
                VALUES (1, 1, 'P1', '', '[]', 1, 1, 0, 0, 0, 0);",
         ).unwrap();
+    }
+
+    mod command_receipts {
+        use super::{Connection, Db, TEST_DEK};
+        use crate::commands::idempotency::{lookup, run};
+        use crate::error::{AppError, AppResult};
+        use serde_json::json;
+
+        const FIRST: &str = "acdc1234-1234-4abc-8def-000000000001";
+        const SECOND: &str = "acdc1234-1234-4abc-8def-000000000002";
+        const COMMAND: &str = "create_customer";
+        type Receipt = (i64, String);
+
+        fn seed_actors(c: &Connection) {
+            c.execute_batch(
+                "INSERT INTO users (id, name, role, pin_salt, pin_verifier, created_at, updated_at)
+                   VALUES (1, 'Owner', 'owner', X'00', X'00', 0, 0),
+                          (2, 'Cashier', 'cashier', X'00', X'00', 0, 0);",
+            )
+            .unwrap();
+        }
+
+        fn insert_customer(tx: &Connection) -> AppResult<Receipt> {
+            tx.execute("INSERT INTO customers (name) VALUES ('Buyer')", [])?;
+            Ok((tx.last_insert_rowid(), "Buyer".into()))
+        }
+
+        fn counts(db: &Db) -> (i64, i64) {
+            db.with_raw(|c| {
+                c.query_row(
+                    "SELECT (SELECT count(*) FROM customers), (SELECT count(*) FROM command_idempotency)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+            })
+        }
+
+        #[test]
+        fn replay_survives_reopen_and_snapshot_but_a_new_key_writes_again() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("shop.db");
+            let snapshot = dir.path().join("backup.db");
+            let db = Db::create_new(&path, &TEST_DEK).unwrap();
+            db.with_raw(|c| {
+                super::legacy_v2_fixture(c, 2);
+                seed_actors(c);
+            });
+            drop(db);
+            let db = Db::open_existing(&path, &TEST_DEK).unwrap();
+            let payload = json!({"name": "Buyer", "details": [{"city": "Pune", "rank": 1}]});
+            let reordered = json!({"details": [{"rank": 1, "city": "Pune"}], "name": "Buyer"});
+            let first = db
+                .with_tx(|tx| {
+                    run(tx, &FIRST.to_uppercase(), 1, COMMAND, &payload, || {
+                        insert_customer(tx)
+                    })
+                })
+                .unwrap();
+            assert_eq!(first, (1, "Buyer".into()));
+            db.with_raw(|c| {
+                let stored: (String, String, i64) = c.query_row(
+                    "SELECT request_id, typeof(payload_hash), length(payload_hash) FROM command_idempotency",
+                    [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ).unwrap();
+                assert_eq!(stored, (FIRST.into(), "blob".into(), 32));
+            });
+            crate::backup::snapshot::snapshot_via_backup_api(&path, Some(&TEST_DEK), &snapshot)
+                .unwrap();
+            drop(db);
+
+            for file in [&path, &snapshot] {
+                let db = Db::open_existing(file, &TEST_DEK).unwrap();
+                let replay = db
+                    .with_tx(|tx| {
+                        run::<Receipt, AppError>(tx, FIRST, 1, COMMAND, &reordered, || {
+                            panic!("replayed write")
+                        })
+                    })
+                    .unwrap();
+                assert_eq!(replay, first);
+                assert_eq!(counts(&db), (1, 1));
+                let next = db
+                    .with_tx(|tx| run(tx, SECOND, 1, COMMAND, &payload, || insert_customer(tx)))
+                    .unwrap();
+                assert_eq!(next, (2, "Buyer".into()));
+                assert_eq!(counts(&db), (2, 2));
+            }
+        }
+
+        #[test]
+        fn reused_key_rejects_changed_payload_actor_or_command_without_replacing_receipt() {
+            let db = Db::open_in_memory().unwrap();
+            db.with_raw(seed_actors);
+            let payload = json!({"name": "Buyer", "tags": [1, 2]});
+            let changed = json!({"name": "Buyer", "tags": [2, 1]});
+            let first = db
+                .with_tx(|tx| run(tx, FIRST, 1, COMMAND, &payload, || insert_customer(tx)))
+                .unwrap();
+            for (actor, command, input) in [
+                (1, COMMAND, &changed),
+                (2, COMMAND, &payload),
+                (1, "update_customer", &payload),
+            ] {
+                let result = db.with_tx(|tx| {
+                    run::<Receipt, AppError>(tx, FIRST, actor, command, input, || {
+                        panic!("conflicting write")
+                    })
+                });
+                assert!(matches!(result, Err(AppError::Conflict(_))), "{result:?}");
+            }
+            let saved = db
+                .with_raw(|c| lookup::<Receipt>(c, FIRST, 1, COMMAND, &payload))
+                .unwrap();
+            assert_eq!(saved, Some(first));
+            assert_eq!(counts(&db), (1, 1));
+        }
+
+        #[test]
+        fn invalid_uuid_and_non_write_transactions_never_invoke_the_write() {
+            let db = Db::open_in_memory().unwrap();
+            db.with_raw(seed_actors);
+            let attempt = |tx: &Connection, key: &str| {
+                run::<Receipt, AppError>(tx, key, 1, COMMAND, &"Buyer", || panic!("invalid write"))
+            };
+            for key in [
+                "",
+                "not-a-uuid",
+                "00000000-0000-0000-0000-000000000000",
+                "acdc123412344abc8def000000000001",
+            ] {
+                let result = db.with_tx(|tx| attempt(tx, key));
+                assert!(
+                    matches!(result, Err(AppError::Validation(_))),
+                    "{key}: {result:?}"
+                );
+            }
+            assert!(matches!(
+                db.with_raw(|c| attempt(c, FIRST)),
+                Err(AppError::Internal(_))
+            ));
+            let read_only = db.with_conn(|c| {
+                assert!(lookup::<Receipt>(c, FIRST, 1, COMMAND, &"Buyer")?.is_none());
+                attempt(c, FIRST)
+            });
+            assert!(matches!(read_only, Err(AppError::Internal(_))));
+            assert_eq!(counts(&db), (0, 0));
+        }
+
+        #[test]
+        fn rollback_discards_both_business_write_and_receipt_and_allows_retry() {
+            let db = Db::open_in_memory().unwrap();
+            db.with_raw(seed_actors);
+            let save =
+                |tx: &Connection| run(tx, FIRST, 1, COMMAND, &"Buyer", || insert_customer(tx));
+            let aborted = db.with_tx(|tx| -> AppResult<()> {
+                save(tx)?;
+                assert!(lookup::<Receipt>(tx, FIRST, 1, COMMAND, &"Buyer")?.is_some());
+                Err(AppError::Validation("abort transaction".into()))
+            });
+            assert!(matches!(aborted, Err(AppError::Validation(_))));
+            assert_eq!(counts(&db), (0, 0));
+
+            db.with_raw(|c| {
+                c.execute_batch(
+                    "CREATE TEMP TRIGGER refuse_receipt BEFORE INSERT ON command_idempotency
+                     BEGIN SELECT RAISE(IGNORE); END;",
+                )
+            })
+            .unwrap();
+            assert!(matches!(db.with_tx(save), Err(AppError::Internal(_))));
+            assert_eq!(counts(&db), (0, 0));
+            db.with_raw(|c| c.execute_batch("DROP TRIGGER refuse_receipt"))
+                .unwrap();
+            assert_eq!(db.with_tx(save).unwrap(), (1, "Buyer".into()));
+            assert_eq!(counts(&db), (1, 1));
+        }
     }
 
     #[test]

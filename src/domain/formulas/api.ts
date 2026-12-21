@@ -2,7 +2,6 @@ import { invoke } from "../../lib/ipc";
 import type { Formula, FormulaSaleRow, ListPage, ListQuery } from "../types";
 
 export {
-  listFormulas,
   getFormula,
   createFormula,
   updateFormula,
@@ -10,7 +9,6 @@ export {
 } from "../ipc";
 export type {
   Formula,
-  FormulaFilter,
   NewFormula,
   UpdateFormula,
   FormulaSaleRow,

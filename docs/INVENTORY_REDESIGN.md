@@ -254,8 +254,8 @@ given. "Code today" is the verified current behaviour, so a reader can see the d
 |---|---|---|---|
 | D54 | Is there production data? | **No — greenfield.** | — |
 | D55 | How is the schema changed? | **Rewrite `schema_final.sql` in place**; delete the entire M-INLINE chain, `migrate_text_timestamps_to_ms` and `run_inline_migrations`; delete the N-section rebuild blocks. | M-INLINE chain: `src-tauri/src/db/mod.rs:272-1789`; `migrate_text_timestamps_to_ms` at `:1855`; N-section at `schema_final.sql:1065-1299`. |
-| D56 | How is the schema marked? | Compatibility uses **`_schema_meta.schema_id = 'schema_final/v2'`** and **`PRAGMA user_version = 2`**. App release versions are diagnostic only. Unsupported databases are refused and preserved (§11.4). | `src-tauri/src/db/mod.rs`, `src-tauri/src/db/schema_final.sql` |
-| D57 | What happens to old databases and backups? | **Refused.** | Backups already carry and check `schema_id` (`src-tauri/src/backup_v2/format.rs:75`, `src-tauri/src/commands/backup.rs:334`, `:774`, `:836`), so bumping the constant refuses them automatically. |
+| D56 | How is the schema marked? | Compatibility uses **`_schema_meta.schema_id = 'schema_final/v3'`** and **`PRAGMA user_version = 3`**. App release versions are diagnostic only. Unsupported databases are refused and preserved (§11.4). | `src-tauri/src/db/mod.rs`, `src-tauri/src/db/schema_final.sql` |
+| D57 | What happens to old databases and backups? | **Upgrade only validated v2 databases and verified v2 PKB2 staging copies.** Refuse other generations (§11.4). | `src-tauri/src/db/mod.rs`, `src-tauri/src/commands/backup.rs` |
 | D58 | Receipt and costing order | **RECEIVE FIRST, OWNER COSTS LATER.** A stocker physically receives goods and posts stock; the owner completes the financial cost and payment afterwards, as a separate operation. There is **no silent zeroing of paid goods** — a bill for paid goods cannot be financially finalized until its costs and payable are real (free goods and opening stock are separate classifications — U9, decided). | Today one transaction does both (`purchases.rs:467` inserts the header, `:477` the lines, `:487`/`:548` the stock movements, and `total` is computed from the lines at `:454`). |
 | D59 | How may the cashier edit a price for a measured item? | **Either a per-sheet price or a per-square-foot rate**, each **clearly labelled**. The other form converts, and the **exact total previews** before the edit is saved. | Today one rate field (`Cart.tsx:128`). |
 | D60 | What does a finished document keep? | An **immutable snapshot**: entered quantity and unit, basis quantity, the conversion measure and unit labels in force, the rate in milli-paise, and the gross/net/refund totals and discounts. History, receipts and reports read the **stored** totals. | Lines store qty, price and unit only (`schema_final.sql:612`); totals are recomputed on read (`reports.rs:894`). |
@@ -894,7 +894,7 @@ adapt its fields without banning that operation.
 | `entered_qty`, `entered_unit_id` (+ entered unit code/label) | exactly what the operator typed, in the unit they typed it in |
 | `basis_unit_id` (+ basis unit code/label), `basis_qty`, `piece_qty` | the basis unit FK and the quantity in basis units and the piece count at commit time |
 | `measure`, measure unit label | the conversion measure and unit labels in force on that day |
-| `rate_milli_paise`, `rate_basis` (`per_piece` / `per_basis`), `rate_source` | the authoritative rate, mode and source. Applying a higher customer reference uses `counter_edit` with separate history provenance (§9.6), not a catalogue source. |
+| `rate_milli_paise`, `rate_basis` (`per_piece` / `per_basis`), `rate_source` | the authoritative rate, mode and source. Applying a customer reference uses `counter_edit` with separate history provenance (§9.6), not a catalogue source. |
 | `cost_rate_milli` (nullable), `cost_basis` | the **cost known at commit time**, in the same milli-paise unit and the same one-rounding rule as every other rate (§5.2). **`NULL` means the cost is unknown** — never zero (U1, decided): goods sold before the owner costed them carry an unknown cost, and **later costing never rewrites this snapshot** (§8.5). A cost of **zero** is a real cost (`0` with `cost_basis` set) — the shape free goods carry (U9, decided) — and is not the same thing as `NULL` |
 | `gross_paise`, `line_discount_paise`, `net_paise` | the computed totals as committed. A **refund is not on this line** — it lives on `sale_return_lines` with its own quantity, unit, measure, original rate/mode/source and actual refund total. |
 | bill discount and allocated line share | Store the committed bill discount and preserve each line’s allocated share for its original refundable net (§9.4). |
@@ -1559,29 +1559,31 @@ The PDF receipt line arithmetic changes with section 5.4 — `src/pos/print.ts:2
 
 ### 9.6 Customer price remembrance (U10)
 
-For the selected customer and exact variation, suggest the **higher of the current catalogue
-rate and the customer’s highest-ever eligible actual price**. Compare both on the variation’s
-basis (`sqft` for plywood); do not compare per-sheet cache amounts with per-square-foot rates.
-Use the catalogue alone if there is no eligible history, including for a walk-in. If the
-catalogue has no price, any historical suggestion is advisory; §9.1 still requires explicit
-entry. Refresh the suggestion when customer or variation changes; do not overwrite a manual edit.
+For the selected customer and exact variation, default to the **latest eligible finalized
+sale’s agreed rate**. If the catalogue lists 100 paise and this customer last agreed to
+98 paise, use 98 paise, even if an older sale was higher. Walk-ins, new customers and
+variations with no matching history use the catalogue alone. If the catalogue has no price,
+history is advisory only: §9.1 still requires explicit entry. Only the owner may enter zero.
 
-An eligible candidate comes from a **finalized sale** for that customer and variation. Exclude
-quotations, held or provisional bills, fully returned lines and lines whose actual net amount
-cannot be verified. Use the stored line net **after discounts**. On partial returns, subtract
-the stored refunds and divide by the **remaining** quantity in the same basis. Do not use gross
-rate, payment tender, vendor cost, the latest sale alone or a current-catalogue reprice of
-history. The new bill may have its own discounts. A manual price edit is allowed, logged on
-save, and does not trigger a floor warning or approval.
+Use the stored `rate_milli_paise` and `rate_basis` together. A per-piece rate stays per piece;
+a per-basis rate stays per basis unit. Do not derive a new rate from discounts, tax, payment,
+refunds or rounded totals. A partial return leaves the agreed rate unchanged. Exclude fully
+returned, removed, unverifiable or zero-rate lines, incompatible stock units or measures,
+quotations, held bills and FBills. Use the newest sale by creation time, then sale ID, then
+the last matching line by line order and ID.
+
+Refresh defaults when the customer or variation changes, including on provisional edits.
+Do not carry a previous customer's negotiated price to a new customer. Keep custom lines
+and saved prices for an unchanged customer. The cashier or owner may renegotiate the rate
+without a floor warning or approval. Preserve that edit for the selected customer and log it
+on save. Only finalization establishes a new rate for future sales. Discounts stay bill-specific.
 
 **Read and storage contract.** Derive the suggestion server-side from committed sale and return
 snapshots keyed by customer and variation (§11.3). The cashier/owner POS read returns the
 current suggestion with its basis and source, not the customer’s full history or cost data.
 Do not add a writable customer price catalogue or broaden the owner-only `cmd_customer_history`
-ACL. Keep the suggestion separate from the committed rate. Applying a higher historical
-reference commits as `counter_edit` with an audit entry. The POS lane must retain history
-provenance (for example, `reference_customer_history`); it does not need a new `rate_source`
-enum value. This is an integration requirement, not a claim that a provenance column exists.
+ACL. Applying a historical rate commits as `counter_edit` with the source line in
+`sale_price_edits.reference_sale_item_id`. Never rewrite finalized snapshots or catalogue prices.
 
 ---
 
@@ -2030,18 +2032,37 @@ CREATE TABLE vendor_inward_prefs (
 ### 11.4 Schema marker and open path
 
 Schema compatibility is independent of app releases. The current pair is the
-`_schema_meta` ID `schema_final/v2` and SQLite `PRAGMA user_version = 2`. A patch
+`_schema_meta` ID `schema_final/v3` and SQLite `PRAGMA user_version = 3`. A patch
 release does not bump either value unless the supported schema actually changes.
 On creation, `created_app_version` and `last_compatible_app_version` both record
 Cargo's package version. Later compatible opens update only the latter, and an
 open on the same app version does not rewrite it.
 
-A pre-metadata v2 database (`user_version = 0`) can gain these fields atomically
-only when its current schema capabilities and integrity checks pass. Its
-creator version remains `NULL` because it was never recorded. This is metadata
-adoption, not a migration for older inventory shapes. PKB2 keeps the same schema
-ID; restore can stamp the verified staging copy before installation. The final
-hash-bound check is read-only.
+The only upgrade sources are `schema_final/v2` with `user_version = 2` (four
+metadata columns) or `0` (original two-column marker). The opener validates
+the marker, inventory capabilities, integrity and foreign keys before writing.
+One transaction adds the missing metadata columns if necessary, creates
+`command_idempotency` using the fresh schema's DDL, and advances both markers.
+It preserves business rows, `applied_at` and the recorded creator version
+(`NULL` when unknown). It never reseeds. A v2 name collision or a missing or
+malformed v3 receipt table is a refusal, not permission to start an empty ledger.
+
+Each successful protected command inserts a permanent receipt in the same
+immediate transaction as its business writes. The non-nil request UUID is
+globally unique within the database. Replay requires the same actor, command
+and SHA-256 digest of the typed business inputs (sorted JSON object keys,
+ordered arrays). Credentials, PINs and passphrases are not business inputs.
+Store only the minimal typed result, not the request or a customer record.
+Use integer units or the bit pattern for floating-point results. A mismatch
+is a conflict; a failed write or unreadable result is never a new posting.
+
+PKB2 remains the archive format. Verify the original database marker against
+the sealed schema ID **before** upgrading the staging copy. Recompute domain
+hashes with the original ID even after upgrade. Check the current schema
+read-only before installation and again on the hash-bound installed copy.
+The archive stays unchanged. Older binaries cannot open v3. Keep a verified
+pre-upgrade backup for rollback; restoring it loses subsequent writes and
+receipts. Never downgrade by changing the markers.
 
 Unsupported, malformed or unreadable databases are refused, not reset. Use a
 compatible app release or backup. There is no automatic production wipe. Any
@@ -2240,7 +2261,7 @@ PDE seed fixes; neither those fixes nor B4 integration are accepted by this docu
 
 | | |
 |---|---|
-| **Files** | `src/barcodes/BulkLabelsPage.tsx`, `labelJobs.ts`, `usePrintBatch.ts`, `src/barcodes/seed.ts`, `src-tauri/src/commands/label_log.rs`, `src-tauri/src/commands/import.rs` (spreadsheet import with group, axis and dimension columns), `src/components/SpreadsheetImportDialog.tsx`, `src/domain/items/CsvImportDialog.tsx`, `src-tauri/src/commands/backup.rs` and `src-tauri/src/backup_v2/format.rs` (the v2 schema id), `src-tauri/src/security/pde.rs` and `pde_seed.rs` (integrated-hardening check only; schema INSERT adaptations already Phase 1, T10) |
+| **Files** | `src/barcodes/BulkLabelsPage.tsx`, `labelJobs.ts`, `usePrintBatch.ts`, `src/barcodes/seed.ts`, `src-tauri/src/commands/label_log.rs`, `src-tauri/src/commands/import.rs` (spreadsheet import with group, axis and dimension columns), `src/components/SpreadsheetImportDialog.tsx`, `src/domain/items/CsvImportDialog.tsx`, `src-tauri/src/commands/backup.rs` and `src-tauri/src/backup_v2/format.rs` (PKB2 schema binding, §11.4), `src-tauri/src/security/pde.rs` and `pde_seed.rs` (integrated-hardening check only; schema INSERT adaptations already Phase 1, T10) |
 | **Tests** | Vitest for the label batch over variations and the spreadsheet import mapping (group, axis values, dimensions, measure); Rust tests for the import's dimension-to-measure derivation and the decoy seed's schema compatibility |
 | **Verification** | `pnpm exec tsc -b`; `pnpm test`; `( cd src-tauri && cargo check && cargo test )`; **`pnpm pre-push`** |
 | **Exit condition** | Labels print per variation, a spreadsheet with group/axis/dimension columns imports into the new model, the decoy database seeds cleanly against the new schema, and the full gate manifest is green. |
@@ -2291,7 +2312,7 @@ Roles are `owner > cashier > stocker` (`src/lib/security/roleGuard.tsx`,
 | View stock quantities (incl. stock-health quantity projection) | ✅ | ✅ | ✅ | stocker | unchanged — minimum stocker; stock-health **quantity** projection is all-role, valuation stays owner-only (§14.3) |
 | Print labels | ✅ | ✅ | ✅ | `record_label_print` stocker (`commands.toml:89`) | unchanged, now per variation |
 | Import a spreadsheet | ✅ | ❌ | ❌ | owner-only (`src/lib/security/acl.ts:32`) | unchanged |
-| Back up / restore | ✅ | ❌ | ❌ | owner-only (`commands.toml`) | unchanged; the v2 schema id rides along |
+| Back up / restore | ✅ | ❌ | ❌ | owner-only (`commands.toml`) | PKB2 carries the original database schema ID (§11.4) |
 
 ### 14.2 Where this bites
 
@@ -2408,7 +2429,7 @@ exclusion.
 | # | Risk | Why it matters | Mitigation |
 |---|---|---|---|
 | R1 | **Unsupported dev databases stop opening.** | A previous inventory shape cannot be opened safely. | Refuse and preserve files; use a compatible app release or backup. Never reset production data (§11.4). |
-| R2 | **The migration safety net is gone.** | After the M-INLINE chain is deleted (D55), the next schema change has no catch-up path and must break existing databases. | Accept it knowingly for this greenfield generation. The *next* change re-introduces a versioned migration mechanism from the start, with `SCHEMA_ID_CURRENT` as the anchor. |
+| R2 | **A schema change can strand existing databases.** | Removing M-INLINE (D55) removed catch-up for arbitrary old schemas. | Register explicit, tested upgrade sources. Only the two recognized v2 shapes can upgrade to v3 (§11.4). |
 | R3 | **The milli-paise 1000× bug.** | One misplaced `/1000` produces a price that is wrong by a factor of a thousand, and it looks plausible on screen. | `src-tauri/src/pricing.rs` is **the only conversion site** in the codebase. No other module divides or multiplies by 1000 against a rate. The resolver's own tests pin every row of the binding table in §5.2. A lint-style review rule should forbid a literal `/ 1000` outside that file. |
 | R4 | **The line-total rule touches thirteen expression sites, not four.** | The frozen list names four sites, holding five expressions of the formula. Reading the code finds **eight** more (§5.4): the frontend mirror, the thermal receipt (twice), the return cap helper, and four detail pages. Missing one produces a bill that does not match its receipt or its refund. | All of §5.4 is in the Phase 4 file list, and the phase exit condition includes the receipt agreeing with the bill. |
 | R5 | **Unit factor correctness.** | A wrong `factor_to_base` silently mis-sizes every sheet of a product. The `sqm` factor is truncated (§4.2). | One seeded table, one place to change it, and a test that converts a known sheet (8 ft = 2 438.4 mm, 32.000 sqft) and a known area. |
@@ -2503,7 +2524,7 @@ so a reviewer can see them, but they need no owner answer.
 | U7 | Correct quantity or vendor bill before posting a mismatch. Keep the draft; do not round. | §8.2 |
 | U8 | Audit committed saved price changes, not keystrokes. | §5.7 |
 | U9 | Receipt kinds are `purchase`, `free`, `opening`: complete owner cost, true zero, and owner value or explicit unknown, respectively. | §8.5a, §11.3 |
-| U10 | Suggest the higher of current catalogue or highest-ever eligible actual price for that customer and variation, on one basis. Use finalized net after discounts and refunds; partial returns use remaining net and quantity. Exclude fully returned, provisional and unverifiable candidates. Separate bill discounts and logged overrides remain allowed. | §9.6 |
+| U10 | Default to the latest eligible finalized rate and its original basis for this customer and variation, even below catalogue. Never fold discounts or refunds into the rate. Fall back to catalogue without matching history. Allow logged renegotiation. | §9.6 |
 | U11 | Missing price is distinct from zero. Show “Enter price” and require explicit counter entry before saving. Cashiers supply a positive rate; only owners may sell at explicit zero. Only owners price the catalogue. | §8.3, §9.1, §14 |
 
 ### 16.4 Non-goals

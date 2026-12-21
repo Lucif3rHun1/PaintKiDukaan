@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mockWriteIntents } from "../../../tests/frontend/write-intent-fixture";
 
 const api = vi.hoisted(() => ({
   listHeldBills: vi.fn(),
@@ -45,12 +46,13 @@ describe("HeldBillsPage", () => {
   });
 
   it("Delete asks first, then removes the held bill", async () => {
+    mockWriteIntents("cmd_delete_held_bill");
     api.deleteHeldBill.mockImplementation(async () => { api.listHeldBills.mockResolvedValue([]); });
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Delete HB-5" }));
     expect(api.deleteHeldBill).not.toHaveBeenCalled();
     fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(api.deleteHeldBill).toHaveBeenCalledWith(5));
+    await waitFor(() => expect(api.deleteHeldBill).toHaveBeenCalledWith(5, expect.any(String)));
     expect(await screen.findByText("No held bills")).toBeInTheDocument();
   });
 

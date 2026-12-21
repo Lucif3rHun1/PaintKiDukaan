@@ -20,6 +20,7 @@ import { formatQty } from "../../lib/format/qty";
 import { useShortcut } from "../../lib/shortcuts";
 import { useSecurity } from "../../lib/security/state";
 import { useIdleWrite } from "../../lib/security/useIdleCheckpoint";
+import { useClaimedWrite } from "../../lib/useClaimedWrite";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
 import { withLastQuery } from "../../lib/hooks/useHashQuery";
@@ -87,6 +88,7 @@ function InwardDetail({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [action, setAction] = useState<"cost" | "header" | "void" | InwardReceiptPayment | null>(null);
+  const intent = useClaimedWrite(reload, action);
   const labelLines = p.status === "cancelled" ? [] : p.items.filter((line) => line.piece_qty > 0)
     .map((line) => ({ item_id: line.item_id, qty: line.piece_qty }));
   const showCost = isOwner && p.status !== "received";
@@ -101,8 +103,8 @@ function InwardDetail({
     setBusy(true);
     setError("");
     try {
-      await run();
-      if (!operation.live()) return;
+      const result = await run();
+      if (!result || !operation.live()) return;
       void invalidateList(qc, "cmd_list_purchases_paged");
       void invalidateListMetrics(qc, "cmd_purchase_period_summary");
       if (stock) void invalidateGroupedInventory(qc);
@@ -272,15 +274,19 @@ function InwardDetail({
         </div>
       </div>
       {isOwner && action === "cost" && <InwardCosting receipt={p} busy={busy} error={error} onClose={close}
-        onComplete={(req) => void mutate(() => completeInward(req), true, true)} />}
+        onComplete={(req) => void mutate(() => intent.run("cmd_complete_inward", p.id, req, completeInward), true, true)} />}
       {isOwner && action === "header" && <EditInwardHeader receipt={p} error={error} busy={busy} onClose={close}
-        onSave={(patch) => void mutate(() => updateInwardHeader(p.id, patch))} />}
+        onSave={(patch) => void mutate(() => intent.run("cmd_update_inward_header", p.id, { id: p.id, patch }, (req, requestId) =>
+          updateInwardHeader(req.id, req.patch, requestId)))} />}
       {isOwner && action === "void" && <InwardReasonDialog title="Void inward" error={error} busy={busy} onClose={close}
         description={pendingPayment ? "Reverse the active payment first. Void never reverses a payment automatically." : "Reverses the stock posted by this receipt."}
-        onConfirm={(reason) => void mutate(() => voidInward(p.id, reason), true, true)} />}
+        onConfirm={(reason) => void mutate(() => intent.run("cmd_void_inward", p.id, { id: p.id, reason }, (req, requestId) =>
+          voidInward(req.id, req.reason, requestId)), true, true)} />}
       {isOwner && action && typeof action === "object" && <InwardReasonDialog title="Reverse vendor payment" error={error} busy={busy} onClose={close}
         description="Records a payment reversal without voiding the receipt."
-        onConfirm={(reason) => void mutate(() => reverseInwardPayment(action.id, reason), false, true)} />}
+        onConfirm={(reason) => void mutate(() => intent.run("cmd_reverse_vendor_payment", action.id, { payment_id: action.id, reason }, (req, requestId) =>
+          reverseInwardPayment(req.payment_id, req.reason, requestId)), false, true)} />}
+      {intent.dialog}
     </div>
   );
 }
@@ -294,13 +300,13 @@ function InwardReasonDialog({ title, description, error, busy, onClose, onConfir
   onConfirm: (reason: string) => void;
 }) {
   const [reason, setReason] = useState("");
-  return <InlineDialog open title={title} description={description} onClose={onClose}>
+  return <InlineDialog open title={title} description={description} onClose={onClose} dismissible={!busy}>
     <form className="space-y-3" onSubmit={(e) => {
       e.preventDefault();
       if (reason.trim() && !busy) onConfirm(reason.trim());
     }}>
       <Field label="Reason" htmlFor="inward-action-reason">
-        <textarea id="inward-action-reason" required maxLength={2000} className="input min-h-20 w-full p-2"
+        <textarea id="inward-action-reason" disabled={busy} required maxLength={2000} className="input min-h-20 w-full p-2"
           value={reason} onChange={(e) => setReason(e.target.value)} />
       </Field>
       {error && <Alert variant="destructive">{error}</Alert>}
@@ -325,19 +331,19 @@ function EditInwardHeader({ receipt, busy, error, onClose, onSave }: {
     ...(notes.trim() !== (receipt.notes ?? "") && { notes: notes.trim() || null }),
   };
   const changed = Object.keys(patch).length > 0;
-  return <InlineDialog open title="Edit inward header" description="Changes record the old and new values. Quantities and stock do not change." onClose={onClose}>
+  return <InlineDialog open title="Edit inward header" description="Changes record the old and new values. Quantities and stock do not change." onClose={onClose} dismissible={!busy}>
     <form className="space-y-3" onSubmit={(e) => {
       e.preventDefault();
       if (changed && !busy) onSave(patch);
     }}>
       <Field label="Vendor bill no" htmlFor="edit-inward-number" hint={`Current: ${receipt.bill_number ?? "None"}`}>
-        <input id="edit-inward-number" maxLength={250} className="input h-10 w-full px-3" value={number} onChange={(e) => setNumber(e.target.value)} />
+        <input id="edit-inward-number" disabled={busy} maxLength={250} className="input h-10 w-full px-3" value={number} onChange={(e) => setNumber(e.target.value)} />
       </Field>
       <Field label="Bill date" hint={`Current: ${formatYyyymmdd(receipt.date)}`}>
-        <DatePicker value={date} onChange={setDate} maxDate={todayLocalYyyymmdd()} />
+        <fieldset disabled={busy}><DatePicker value={date} onChange={setDate} maxDate={todayLocalYyyymmdd()} /></fieldset>
       </Field>
       <Field label="Notes" htmlFor="edit-inward-notes" hint={`Current: ${receipt.notes ?? "None"}`}>
-        <textarea id="edit-inward-notes" maxLength={4000} className="input min-h-20 w-full p-2" value={notes} onChange={(e) => setNotes(e.target.value)} />
+        <textarea id="edit-inward-notes" disabled={busy} maxLength={4000} className="input min-h-20 w-full p-2" value={notes} onChange={(e) => setNotes(e.target.value)} />
       </Field>
       {error && <Alert variant="destructive">{error}</Alert>}
       <Button type="submit" disabled={!changed} loading={busy}>Save header</Button>

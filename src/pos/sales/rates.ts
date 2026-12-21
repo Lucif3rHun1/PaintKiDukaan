@@ -4,14 +4,14 @@ import { formatQtyNumber } from "../../lib/format/qty";
 import type { CartLine, Sale, SaleItem } from "../types";
 
 export type RateBasis = "per_piece" | "per_basis";
-export type RateSource = "variation" | "axis" | "group" | "counter_edit" | "formula" | "custom";
+type RateSource = "variation" | "axis" | "group" | "counter_edit" | "formula" | "custom";
 export type SaleVariation = Variation & { whole_units_only?: boolean; stock_unit_id?: number };
 
 export type SaleLineRate = {
   has_catalogue_rate: boolean;
   catalogue_rate_milli: number | null;
   rate_milli_paise: number | null;
-  rate_basis: "per_basis";
+  rate_basis: RateBasis;
   rate_source: RateSource | null;
   reference_sale_item_id: number | null;
   basis_unit_id: number;

@@ -7,12 +7,12 @@ import { jsPDF } from "jspdf";
 import JsBarcode from "jsbarcode";
 import type { Sale } from "./types";
 import type { SaleReturn } from "../domain/types";
-import { formatRupeesFromPaise } from "../lib/money";
 import { amountInWords } from "../lib/amountInWords";
 import { toTitleCase } from "../lib/format/titleCase";
 import { savedRefundAmount } from "./sales/refundable";
 import { storedLineSubtotal } from "./sales/cartMath";
 import { saleNetTotal, snapshotQuantity, snapshotRate, type SaleTotals, type SnapshotSaleItem } from "./sales/rates";
+import { DOTS_PER_MM, QUIET_MODULES } from "./tspl";
 
 export const LOCKED_FORMAT = "CODE128" as const;
 const BARCODE_OPTIONS = {
@@ -26,39 +26,6 @@ const BARCODE_OPTIONS = {
   background: "transparent",
   scale: 4,
 } as const;
-
-export interface LabelSpec {
-  barcode: string;
-  line1: string;
-  line2: string;
-}
-
-export async function printLabel(spec: LabelSpec, size: ThermalSize = "50x25"): Promise<void> {
-  try {
-    const { w, h } = THERMAL_SIZES[size];
-    const doc = new jsPDF({ unit: "mm", format: [w, h], orientation: w >= h ? "landscape" : "portrait" });
-    const dataUrl = await makeBarcodePng(spec.barcode);
-    const isLarge = w >= 100;
-    const padding = isLarge ? 5 : 3;
-
-    if (isLarge) {
-      doc.setFontSize(10);
-      doc.text(spec.line1.slice(0, 48), w / 2, 8, { align: "center" });
-      doc.setFontSize(8);
-      doc.text(spec.line2.slice(0, 48), w / 2, 16, { align: "center" });
-      doc.addImage(dataUrl, "PNG", padding, 20, w - padding * 2, h - 32);
-    } else {
-      doc.setFontSize(8);
-      doc.text(spec.line1.slice(0, 32), w / 2, 5, { align: "center" });
-      doc.text(spec.line2.slice(0, 32), w / 2, 9, { align: "center" });
-      doc.addImage(dataUrl, "PNG", 5, 11, w - 10, h - 13);
-    }
-    doc.save(`label-${spec.barcode}.pdf`);
-  } catch (err) {
-    console.warn("printLabel failed", err);
-    throw err;
-  }
-}
 
 export interface ReceiptSpec {
   shop_name: string;
@@ -74,7 +41,7 @@ export interface ReceiptSpec {
   terms?: string | null;
 }
 
-export function buildReceiptPdf(spec: ReceiptSpec): jsPDF {
+function buildReceiptPdf(spec: ReceiptSpec): jsPDF {
   const format = paperSizeToJsPdfFormat(spec.paper_size);
   const isA5 = spec.paper_size === "a5";
   const doc = new jsPDF({ unit: "mm", format, orientation: "portrait" });
@@ -401,7 +368,7 @@ export interface ReturnReceiptSpec {
   terms?: string | null;
 }
 
-export function buildReturnReceiptPdf(spec: ReturnReceiptSpec): jsPDF {
+function buildReturnReceiptPdf(spec: ReturnReceiptSpec): jsPDF {
   const format = paperSizeToJsPdfFormat(spec.paper_size);
   const doc = new jsPDF({ unit: "mm", format, orientation: "portrait" });
   const pageW = doc.internal.pageSize.getWidth();
@@ -595,7 +562,7 @@ export const THERMAL_SIZES: Record<ThermalSize, { w: number; h: number; label: s
  * All jsPDF/JsBarcode calls are wrapped in try/catch with console.warn fallback
  * so a runtime hiccup never silently drops the user's batch.
  */
-export async function makeBarcodePng(value: string): Promise<string> {
+async function makeBarcodePng(value: string, thermalWidthMm?: number): Promise<string> {
   const canvas = document.createElement("canvas");
   canvas.width = 900;
   canvas.height = 300;
@@ -603,12 +570,16 @@ export async function makeBarcodePng(value: string): Promise<string> {
   if (!ctx) throw new Error("Failed to get canvas 2D context");
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
+  // Include the CODE128 quiet zones in the measured width (10 modules per side).
+  const side = thermalWidthMm === undefined ? BARCODE_OPTIONS.margin : QUIET_MODULES * BARCODE_OPTIONS.width;
   JsBarcode(canvas, value, {
     ...BARCODE_OPTIONS,
-    format: LOCKED_FORMAT,
-    width: 2,
-    background: "transparent",
+    marginLeft: side,
+    marginRight: side,
   });
+  if (thermalWidthMm !== undefined && canvas.width / BARCODE_OPTIONS.width > thermalWidthMm * DOTS_PER_MM) {
+    throw new Error("Barcode does not fit the label at one dot per module. Use fewer columns or a wider roll.");
+  }
   return canvas.toDataURL("image/png");
 }
 
@@ -642,19 +613,23 @@ async function buildLabelPdfBlobInner(
   let doc: jsPDF;
 
   if (config.type === "thermal") {
-    const { w, h } = THERMAL_SIZES[config.size];
-    const labelsPerRow = Math.min(4, Math.max(1, Math.floor(config.labelsPerRow ?? 1)));
-    const pageW = w * labelsPerRow;
+    const { w: pageW, h } = THERMAL_SIZES[config.size];
+    const labelsPerRow = config.labelsPerRow ?? 1;
+    if (!Number.isInteger(labelsPerRow) || labelsPerRow < 1 || labelsPerRow > 4) {
+      throw new Error("Choose 1 to 4 labels per row.");
+    }
+    const w = pageW / labelsPerRow;
     const orientation = pageW >= h ? "landscape" : "portrait";
     doc = new jsPDF({ orientation, unit: "mm", format: [pageW, h] });
 
-    const isLarge = w >= 100;
-    const isMedium = w >= 40 && w < 100;
-    const isSmall = w < 40;
+    // The preset selects the fields; the column width limits their size.
+    const isLarge = pageW >= 100;
+    const isMedium = pageW >= 40 && pageW < 100;
 
     const nameFontSize = isLarge ? 10 : isMedium ? 7 : 5;
     const skuFontSize = isLarge ? 7 : isMedium ? 5 : 4;
-    const padding = isLarge ? 5 : isMedium ? 3 : 2;
+    const padding = w >= 100 ? 5 : w >= 40 ? 3 : 2;
+    const textWidth = w - 2 * padding;
 
     for (let i = 0; i < batch.length; i++) {
       const col = i % labelsPerRow;
@@ -662,84 +637,42 @@ async function buildLabelPdfBlobInner(
       const label = batch[i];
       const x = col * w;
 
-      const renderCenteredTextLines = (lines: Array<string | undefined>, textWidth: number) => {
-        const presentLines = lines.filter(Boolean) as string[];
-        if (!presentLines.length) return;
+      const drawText = (line: string | undefined, y: number, size: number) => {
+        if (!line) return;
+        const text = line.replace(/[\r\n\t]+/g, " ");
+        const units = doc.getStringUnitWidth(text, { doKerning: false });
+        const fontSize = Math.min(size, textWidth * doc.internal.scaleFactor / units);
+        if (fontSize < 4) {
+          throw new Error(`Text on label ${i + 1} does not fit. Shorten it, use fewer columns or choose a wider roll.`);
+        }
+        doc.setFontSize(fontSize);
+        doc.text(text, x + w / 2, y, { align: "center" });
+      };
+
+      if (!label.barcode) {
+        const presentLines = [label.line1, label.line2, label.line3].filter(Boolean);
         const lineH = nameFontSize * 0.35;
         const totalTextH = presentLines.length * lineH;
         const startY = (h - totalTextH) / 2;
-        doc.setFontSize(nameFontSize);
-        presentLines.forEach((line, idx) => {
-          doc.text(line.slice(0, textWidth), x + w / 2, startY + idx * lineH, { align: "center" });
-        });
-      };
+        presentLines.forEach((line, idx) => drawText(line, startY + idx * lineH, nameFontSize));
+        continue;
+      }
 
       if (isLarge) {
         // 100x50 / 100x70: 4-row stacked layout with generous spacing
-        const line1Y = 8;
-        const line2Y = 16;
-        const barcodeY = 20;
-        const barcodeH = h - 32;
-        const skuY = h - 6;
-
-        if (!label.barcode) {
-          renderCenteredTextLines([label.line1, label.line2, label.line3], 48);
-        } else {
-          doc.setFontSize(nameFontSize);
-          if (label.line1) doc.text(label.line1.slice(0, 48), x + w / 2, line1Y, { align: "center" });
-          doc.setFontSize(nameFontSize - 2);
-          if (label.line2) doc.text(label.line2.slice(0, 48), x + w / 2, line2Y, { align: "center" });
-
-          const bcW = w - padding * 2;
-          const png = await makeBarcodePng(label.barcode);
-          doc.addImage(png, "PNG", x + padding, barcodeY, bcW, barcodeH);
-
-          if (label.sku) {
-            doc.setFontSize(skuFontSize);
-            doc.text(label.sku, x + w / 2, skuY, { align: "center" });
-          }
-        }
+        drawText(label.line1, 8, nameFontSize);
+        drawText(label.line2, 16, nameFontSize - 2);
       } else if (isMedium) {
         // 40x30 / 50x50: 3-row layout
-        const line1Y = 5;
-        const barcodeY = 9;
-        const barcodeH = h - 16;
-        const skuY = h - 3;
-
-        if (!label.barcode) {
-          renderCenteredTextLines([label.line1, label.line2, label.line3], 36);
-        } else {
-          doc.setFontSize(nameFontSize);
-          if (label.line1) doc.text(label.line1.slice(0, 36), x + w / 2, line1Y, { align: "center" });
-
-          const bcW = w - padding * 2;
-          const png = await makeBarcodePng(label.barcode);
-          doc.addImage(png, "PNG", x + padding, barcodeY, bcW, barcodeH);
-
-          if (label.sku) {
-            doc.setFontSize(skuFontSize);
-            doc.text(label.sku, x + w / 2, skuY, { align: "center" });
-          }
-        }
-      } else {
-        // 25x25 / 38x25 / 50x25: compact 2-row layout (barcode + SKU only)
-        const barcodeY = 2;
-        const barcodeH = h - 8;
-        const skuY = h - 2;
-
-        if (!label.barcode) {
-          renderCenteredTextLines([label.line1, label.line2, label.line3], 48);
-        } else {
-          const bcW = w - padding * 2;
-          const png = await makeBarcodePng(label.barcode);
-          doc.addImage(png, "PNG", x + padding, barcodeY, bcW, barcodeH);
-
-          if (label.sku) {
-            doc.setFontSize(skuFontSize);
-            doc.text(label.sku, x + w / 2, skuY, { align: "center" });
-          }
-        }
+        drawText(label.line1, 5, nameFontSize);
       }
+      // 25x25 / 38x25: compact 2-row layout (barcode + SKU only)
+      const barcodeY = isLarge ? 20 : isMedium ? 9 : 2;
+      const barcodeH = h - (isLarge ? 32 : isMedium ? 16 : 8);
+      const skuY = h - (isLarge ? 6 : isMedium ? 3 : 2);
+      const png = await makeBarcodePng(label.barcode, w);
+      doc.addImage(png, "PNG", x, barcodeY, w, barcodeH);
+      drawText(label.sku, skuY, skuFontSize);
     }
   } else {
     doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
@@ -785,7 +718,7 @@ async function buildLabelPdfBlobInner(
 
 /**
  * Print multiple labels on a single thermal roll or A4 sheet.
- * Thermal: each label is its own page in the PDF.
+ * Thermal: each row occupies one full-width page in the PDF.
  * Laser: grid layout per A4 sheet, configurable density.
  * Wrapped in try/catch — if jsPDF crashes, the user keeps the batch state.
  */
@@ -820,8 +753,4 @@ export async function printLabelBatch(
     console.warn("printLabelBatch failed", err);
     throw err;
   }
-}
-
-export function paiseToRupees(paise: number): string {
-  return formatRupeesFromPaise(paise);
 }

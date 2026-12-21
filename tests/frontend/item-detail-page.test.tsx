@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { mockWriteIntents } from "./write-intent-fixture";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -87,6 +88,7 @@ describe("ItemDetailPage", () => {
   });
 
   it("posts the difference when setting a counted qty", async () => {
+    mockWriteIntents("cmd_adjust_stock");
     const { container } = renderPage("owner");
     await screen.findByRole("link", { name: "INV-0011" });
 
@@ -101,7 +103,7 @@ describe("ItemDetailPage", () => {
     fireEvent.submit(form);
 
     await waitFor(() =>
-      expect(adjustStock).toHaveBeenCalledWith({ itemId: 7, qty: -2, locationId: 1, notes: "Physical count" }),
+      expect(adjustStock).toHaveBeenCalledWith({ itemId: 7, qty: -2, locationId: 1, notes: "Physical count" }, expect.any(String)),
     );
   });
 });

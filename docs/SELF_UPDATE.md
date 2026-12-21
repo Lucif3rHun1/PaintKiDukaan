@@ -165,7 +165,8 @@ install commit. Nothing is staged across restarts.
   generation where applicable. Cancel cannot interrupt an installer after
   commit.
 - Checks use HTTPS and a 15-second timeout. Package transfer uses HTTPS,
-  a 120-second timeout, and a 256 MiB cap on compressed package bytes. The cap
+  a 60-second stall timeout for the initial request and each chunk read,
+  and a 256 MiB cap on compressed package bytes. The cap
   is not a heap or expanded archive limit. The pinned Tauri plugin verifies
   and installs the bytes; an unverified package does not reach install.
 - On Windows the app clears the Job Object's kill-on-close flag for installer

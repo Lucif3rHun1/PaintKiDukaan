@@ -5,6 +5,7 @@ pub mod recovery;
 // Internal helpers shared across command modules
 pub mod _stock_movements;
 pub mod _util;
+pub mod idempotency;
 
 // Slice B — domain commands
 pub mod brands;
@@ -25,6 +26,7 @@ pub mod vendor_ledger;
 pub mod vendors;
 
 // Slice C — POS commands
+pub mod accounting;
 pub mod day_close;
 pub mod drafts;
 pub mod purchases;

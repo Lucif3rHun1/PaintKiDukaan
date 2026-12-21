@@ -1,7 +1,5 @@
 //! Final bill create + sale reads + create dispatcher.
-use super::fbill::create_fbill;
 use super::helpers::*;
-use super::quotation::create_quotation;
 use super::snapshot::*;
 use crate::commands::auth::AppState;
 use crate::commands::day_close::ensure_posting_day_open;
@@ -15,20 +13,50 @@ use rusqlite::OptionalExtension;
 /// Create a final bill: validates credit rules, writes sale+items+stock_movements
 /// atomically. If anything fails the whole transaction rolls back.
 pub fn create_final_bill(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, SaleError> {
-    db.with_conn_immediate(|c| post_final_bill(c, user_id, sale, None))
+    create_bill(db, user_id, &sale, "final", None)
+}
+
+pub(super) fn create_bill(
+    db: &Db,
+    user_id: i64,
+    sale: &NewSale,
+    kind: &str,
+    request_id: Option<&str>,
+) -> Result<i64, SaleError> {
+    let command = if kind == "held" {
+        "cmd_park_sale"
+    } else {
+        "cmd_create_sale"
+    };
+    db.with_conn_immediate(|c| {
+        let owner = actor_is_owner(c, user_id)?;
+        run_sale_write(c, request_id, user_id, command, sale, || {
+            if sale.kind != kind {
+                return Err(SaleError::InvalidKind(sale.kind.clone()));
+            }
+            let sequence = match kind {
+                "final" => return post_final_bill(c, user_id, sale, None, owner),
+                "quotation" => sequences::Kind::SaleQtn,
+                "fbill" => sequences::Kind::SaleFbk,
+                "held" => sequences::Kind::SaleHld,
+                _ => return Err(SaleError::InvalidKind(sale.kind.clone())),
+            };
+            post_provisional(c, user_id, sale, owner, sequence)
+        })
+    })
 }
 
 /// Post on the caller's write transaction. Converted bills copy their saved prices.
 pub(super) fn post_final_bill(
     c: &rusqlite::Connection,
     user_id: i64,
-    sale: NewSale,
+    sale: &NewSale,
     source: Option<i64>,
+    owner: bool,
 ) -> Result<i64, SaleError> {
     if sale.kind != "final" {
-        return Err(SaleError::InvalidKind(sale.kind));
+        return Err(SaleError::InvalidKind(sale.kind.clone()));
     }
-    let owner = actor_is_owner(c, user_id)?;
     let date = sale.date.clone().unwrap_or_else(today);
     ensure_posting_day_open(c, &date).map_err(SaleError::PostingDay)?;
     let (lines, subtotal) = match source {
@@ -45,12 +73,12 @@ pub(super) fn post_final_bill(
             sale.bill_discount,
         )?,
     };
-    posting_payment(c, &sale, subtotal - sale.bill_discount, true)?;
+    posting_payment(c, sale, subtotal - sale.bill_discount, true)?;
     let link = source.map(|id| c.query_row(
         "SELECT status='quotation' OR EXISTS(SELECT 1 FROM sale_price_edits WHERE sale_id=?1) FROM sales WHERE id=?1",
         [id], |r| r.get::<_,bool>(0),
     ).map(|keep| keep.then_some(id))).transpose()?.flatten();
-    let id = insert_header(c, user_id, &sale, subtotal, link, sequences::Kind::SaleInv)?;
+    let id = insert_header(c, user_id, sale, subtotal, link, sequences::Kind::SaleInv)?;
     if let Some(source) = source {
         copy_lines(c, source, id, user_id)?;
     } else {
@@ -161,23 +189,21 @@ fn get_by_no_scoped(db: &Db, no: &str, allowed_day: Option<&str>) -> anyhow::Res
 // -----------------------------------------------------------------------------
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_create_sale(state: tauri::State<'_, AppState>, sale: NewSale) -> AppResult<i64> {
+pub fn cmd_create_sale(
+    state: tauri::State<'_, AppState>,
+    sale: NewSale,
+    request_id: String,
+) -> AppResult<i64> {
     let user = require_auth("cmd_create_sale", state.inner())?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    let user_id = user.id;
-    match sale.kind.as_str() {
-        "quotation" => create_quotation(db, user_id, sale).map_err(AppError::from),
-        "final" => create_final_bill(db, user_id, sale).map_err(AppError::from),
-        "fbill" => create_fbill(db, user_id, sale).map_err(AppError::from),
-        k => Err(AppError::Validation(format!(
-            "invalid kind: {} (expected 'quotation', 'final', 'fbill', or 'held')",
-            k
-        ))),
+    if sale.kind == "held" {
+        return Err(SaleError::InvalidKind(sale.kind).into());
     }
+    create_bill(db, user.id, &sale, &sale.kind, Some(&request_id)).map_err(AppError::from)
 }
 
 #[tauri::command(rename_all = "snake_case")]

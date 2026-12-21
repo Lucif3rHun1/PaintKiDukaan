@@ -17,12 +17,12 @@ export interface NewAction {
 const RANK: Readonly<Record<Role, number>> = { stocker: 0, cashier: 1, owner: 2 };
 
 /** Registry key for a route; detail views share their tab's key. */
-export function routeKey(route: Route): string {
+function routeKey(route: Route): string {
   if (route.tab === "sales") return route.view.startsWith("return") ? "sales-return" : "sales";
   return route.tab;
 }
 
-export const NEW_ACTIONS: Readonly<Record<string, NewAction>> = {
+const NEW_ACTIONS: Readonly<Record<string, NewAction>> = {
   dashboard: { label: "New sale", href: routes.newSale, minRole: "cashier" },
   sales: { label: "New sale", href: routes.newSale, minRole: "cashier", ownsButton: true },
   "sales-return": { label: "New return", href: routes.newReturn, minRole: "cashier" },

@@ -1,6 +1,7 @@
 import { create, type StoreApi, type UseBoundStore } from "zustand";
 import { toast } from "../feedback/toast";
-import type { AuthSessionResponse, PinRole } from "../types";
+import type { AuthSessionResponse } from "../types";
+import type { Session, User } from "./session";
 import { captureIdleCheckpoint, clearIdleCheckpoint, releaseIdleCheckpoint } from "./idleCheckpoint";
 
 const SESSION_GENERATION = /^[1-9][0-9]*$/;
@@ -15,20 +16,7 @@ export function isSessionGeneration(generation: unknown): generation is string {
     && SESSION_GENERATION.test(generation);
 }
 
-export type Role = "owner" | "cashier" | "stocker";
-
-export interface User {
-  id: number;
-  name: string;
-  role: Role;
-}
-
-export interface Session {
-  user: User | null;
-  locked: boolean;
-  pinRole: PinRole | null;
-  generation?: string;
-}
+export type { Session, User };
 
 export function sessionFromAuth({ user, locked, pin_role, generation }: AuthSessionResponse): Session {
   const pinRole = pin_role === "real" || pin_role === "decoy" || pin_role === "duress" ? pin_role : null;
@@ -43,7 +31,7 @@ export function isLockedIdentityResponse(response: AuthSessionResponse): boolean
     && (response.generation === "0" || isSessionGeneration(response.generation));
 }
 
-export type { Bootstrap } from "../types";
+export type { Bootstrap, Role } from "../types";
 
 export type AppPhase =
   | "loading"

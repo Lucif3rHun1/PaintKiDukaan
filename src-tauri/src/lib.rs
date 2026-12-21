@@ -611,6 +611,7 @@ pub fn run() {
             commands::vendor_ledger::cmd_reverse_vendor_payment,
             commands::vendor_ledger::vendor_outstanding,
             commands::vendor_ledger::cmd_vendor_ledger,
+            commands::idempotency::cmd_write_intent,
             // Sales (Slice C)
             commands::sales::cmd_create_sale,
             commands::sales::cmd_preview_cart_total,
@@ -658,6 +659,7 @@ pub fn run() {
             commands::day_close::cmd_get_day_close,
             commands::day_close::cmd_admin_reopen_day,
             // Reports (Slice C)
+            commands::accounting::cmd_accounting_reconciliation,
             commands::reports::cmd_daily_sales,
             commands::reports::cmd_stock_report,
             commands::reports::cmd_stock_group_summary,

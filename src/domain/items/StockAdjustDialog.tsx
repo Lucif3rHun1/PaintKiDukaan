@@ -11,6 +11,8 @@ import { extractError } from "../../lib/extractError";
 import { formatQty } from "../../lib/format/qty";
 import { useShortcut } from "../../lib/shortcuts";
 import { useGlobalShortcuts } from "../../lib/shortcuts/useGlobalShortcuts";
+import { useDialogWrite } from "../../lib/useWriteIntent";
+import { useClaimedWrite } from "../../lib/useClaimedWrite";
 import { seedLabels } from "../../barcodes/seed";
 import { listLocations } from "../locations/api";
 import { adjustStock, itemLedgerQuery } from "./api";
@@ -36,14 +38,15 @@ export function adjustDelta(mode: AdjustMode, qty: number, here: number): number
 }
 
 export function StockAdjustDialog({ item, onClose }: { item: Item | null; onClose: () => void }) {
+  const write = useDialogWrite();
   return (
-    <InlineDialog open={item !== null} onClose={onClose} title="Adjust stock" description={item?.name} size="sm">
-      {item ? <AdjustForm item={item} onDone={onClose} /> : null}
+    <InlineDialog open={item !== null} onClose={onClose} dismissible={!write.busy} title="Adjust stock" description={item?.name} size="sm">
+      {item ? <AdjustForm key={item.id} item={item} onDone={onClose} write={write} /> : null}
     </InlineDialog>
   );
 }
 
-function AdjustForm({ item, onDone }: { item: Item; onDone: () => void }) {
+function AdjustForm({ item, onDone, write }: { item: Item; onDone: () => void; write: ReturnType<typeof useDialogWrite> }) {
   const qc = useQueryClient();
   const formRef = useRef<HTMLFormElement>(null);
   const reasonRef = useRef<HTMLSelectElement>(null);
@@ -61,7 +64,8 @@ function AdjustForm({ item, onDone }: { item: Item; onDone: () => void }) {
   const [note, setNote] = useState("");
   const [qtyError, setQtyError] = useState<string | null>(null);
   const [reasonError, setReasonError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const intent = useClaimedWrite(() => invalidateGroupedInventory(qc));
+  const { busy } = write;
 
   const balances = ledgerQ.data?.balances;
   const here = balances?.find((b) => b.location_id === locId)?.qty ?? 0;
@@ -82,27 +86,24 @@ function AdjustForm({ item, onDone }: { item: Item; onDone: () => void }) {
     return q === null && reason !== "";
   }
 
-  async function save(printLabels: boolean) {
-    if (busy || !balances || !check() || delta === null) return;
-    setBusy(true);
-    try {
-      const { new_qty } = await adjustStock({
+  function save(printLabels: boolean) {
+    if (busy || !balances || !locId || !check() || delta === null) return;
+    void write.submit(async (live) => {
+      const result = await intent.run("cmd_adjust_stock", item.id, {
         itemId: item.id,
         qty: delta,
         locationId: locId,
         notes: note.trim() ? `${reason}: ${note.trim()}` : reason,
-      });
+      }, adjustStock);
+      if (!result || !live()) return;
+      const { new_qty } = result.value;
       toast.success(`${item.name} ${formatQty(total, unit)} → ${formatQty(new_qty, unit)} (${reason})`);
       void invalidateGroupedInventory(qc);
       onDone();
       if (printLabels) {
-        await seedLabels([{ item_id: item.id, qty: printCount }], `Item ${item.sku_code ?? item.name}`);
+        await seedLabels([{ item_id: item.id, qty: printCount }], `Item ${item.sku_code ?? item.name}`, live);
       }
-    } catch (err) {
-      setQtyError(extractError(err));
-    } finally {
-      setBusy(false);
-    }
+    }, (err) => setQtyError(extractError(err)));
   }
 
   const submit = () => formRef.current?.requestSubmit();
@@ -122,6 +123,7 @@ function AdjustForm({ item, onDone }: { item: Item; onDone: () => void }) {
         void save(false);
       }}
     >
+      {intent.dialog}
       <fieldset disabled={busy} className="min-w-0 space-y-3">
         <Field
           label="Location"

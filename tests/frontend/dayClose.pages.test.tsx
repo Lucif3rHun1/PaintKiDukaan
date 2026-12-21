@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { mockWriteIntents } from "./write-intent-fixture";
 import type { ReactNode } from "react";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -83,6 +84,7 @@ describe("Day close pages", () => {
   });
 
   it("reopening a day needs a reason, reopens its rows, then goes to Close Day for that date", async () => {
+    mockWriteIntents("cmd_admin_reopen_day");
     window.location.hash = "#/day-close/2020-01-15";
     renderPage(<DayCloseDetailPage day="2020-01-15" />);
     fireEvent.click(await screen.findByRole("button", { name: "Reopen day" }));
@@ -94,6 +96,6 @@ describe("Day close pages", () => {
     fireEvent.click(submit());
 
     await waitFor(() => expect(window.location.hash).toBe("#/day-close/new?date=2020-01-15"));
-    expect(reopenDay).toHaveBeenCalledWith(7, "Miscounted");
+    expect(reopenDay).toHaveBeenCalledWith(7, "Miscounted", expect.any(String));
   });
 });

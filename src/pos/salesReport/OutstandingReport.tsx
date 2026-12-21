@@ -17,7 +17,9 @@ import { todayLocalYyyymmdd } from "../../lib/date";
 import { useHashQuery } from "../../lib/hooks/useHashQuery";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
+import { useSecurity } from "../../lib/security/state";
 import { useFocusShortcut } from "../../lib/shortcuts/useFocusShortcut";
+import { AccountingReconciliation } from "./AccountingReconciliation";
 
 interface Party {
   id: number;
@@ -37,6 +39,7 @@ const CUSTOMER_COLUMNS = partyColumns("receivable");
 const VENDOR_COLUMNS = partyColumns("payable");
 
 export function OutstandingReport() {
+  const session = useSecurity((s) => s.phase === "unlocked" ? s.session : null);
   const [query, setQuery] = useHashQuery({ q: "" });
   const out = useQuery({ queryKey: ["report", "outstanding"], queryFn: outstandingReport, refetchOnMount: "always" });
   useFocusShortcut({ key: "F2", selector: '[data-shortcut="search"]', description: "Focus search" });
@@ -106,9 +109,12 @@ export function OutstandingReport() {
       )}
       {(out.data || out.isLoading) && (
         <div className="grid gap-4 lg:grid-cols-2">
-          {side("Customers owe you", out.data?.customer_total ?? 0, "receivable", customers, routes.customer, "All clear — nobody owes you")}
+          {side("Customers owe you", out.data?.customer_total ?? 0, "receivable", customers, routes.customer, "No customer dues")}
           {side("You owe suppliers", out.data?.vendor_total ?? 0, "payable", vendors, routes.vendor, "No supplier dues")}
         </div>
+      )}
+      {session && !session.locked && session.user?.role === "owner" && (
+        <AccountingReconciliation session={session} />
       )}
     </div>
   );

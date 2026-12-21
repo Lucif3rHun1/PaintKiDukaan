@@ -11,6 +11,7 @@
  *   PRINT m,n                                                        — 2 params
  */
 
+import JsBarcode from "jsbarcode";
 export type { TsplConfig } from "./tsplConfig";
 export { DEFAULT_TSPL_CONFIG } from "./tsplConfig";
 import { DEFAULT_TSPL_CONFIG, type TsplConfig } from "./tsplConfig";
@@ -24,6 +25,7 @@ export interface TsplLabel {
 }
 
 export const DOTS_PER_MM = 8;
+export const QUIET_MODULES = 10;
 
 // TSC built-in bitmap font dimensions in dots (203 DPI, xmul=ymul=1).
 // Only fonts "2"–"5" are real bitmap fonts on TSC printers.
@@ -149,7 +151,10 @@ export function calcOptimalFontFill(
 }
 
 export function estimateCode128Dots(barcode: string, narrow: number = NARROW): number {
-  return (barcode.length + 3) * 11 * narrow + 20;
+  // Measure encoded modules, not characters: Code Set C packs digit pairs.
+  const symbol = { encodings: [] as { data: string }[] };
+  JsBarcode(symbol, barcode, { format: "CODE128" });
+  return (symbol.encodings[0].data.length + 2 * QUIET_MODULES) * narrow;
 }
 
 /**
@@ -161,7 +166,10 @@ export function estimateCode128Dots(barcode: string, narrow: number = NARROW): n
  * Halving the module keeps the whole symbol on the label.
  */
 export function fitNarrowModule(barcode: string, usableWidth: number): number {
-  return estimateCode128Dots(barcode, NARROW) <= usableWidth ? NARROW : 1;
+  const modules = estimateCode128Dots(barcode, 1);
+  if (modules * NARROW <= usableWidth) return NARROW;
+  if (modules <= usableWidth) return 1;
+  throw new Error("Barcode does not fit the label. Use fewer columns, smaller margins or a wider roll.");
 }
 
 function fit(text: string, maxDots: number, charW: number): string {
@@ -288,7 +296,11 @@ export function buildTsplBytes(
 
       if (label.barcode) {
         const narrow = fitNarrowModule(label.barcode, usableW);
-        const barcodeW = estimateCode128Dots(label.barcode, narrow);
+        if (contentH > totalH) {
+          throw new Error("Barcode and text do not fit the label height. Reduce text or spacing, or choose a taller label.");
+        }
+        // TSPL positions the first bar, not the leading quiet zone.
+        const barcodeW = estimateCode128Dots(label.barcode, narrow) - 2 * QUIET_MODULES * narrow;
         const barcodeX = centerX(barcodeW, xOrig, cellW, SIDE);
         out.push(`BARCODE ${barcodeX},${y},"128",${BAR_HEIGHT},0,0,${narrow},${narrow},"${esc(label.barcode)}"`);
 

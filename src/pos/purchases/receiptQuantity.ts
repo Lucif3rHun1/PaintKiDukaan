@@ -2,6 +2,7 @@ import type { GroupDetail } from "../../domain/items/groupedApi";
 import type { Unit } from "../../domain/units/api";
 import type { InwardPhysicalLine } from "../../lib/security/idleCheckpoint";
 import type { ReceiveInwardLine } from "../types";
+import { quantityForms } from "../sales/cartMath";
 import { quantityPrecisionError } from "../sales/useSaleDraft";
 
 export const dimensionsUnits = (units: Unit[]) => units.filter((unit) =>
@@ -38,7 +39,11 @@ export function receiptQuantity(line: InwardPhysicalLine, group: GroupDetail | u
   if ((sheet || group.price_basis === "per_unit" || group.whole_units_only) && !Number.isInteger(pieces)) {
     return { error: "Quantity must match whole pieces. Correct the quantity or vendor bill." };
   }
-  const basisQty = Math.round(pieces * (measure ?? 1) * 1000) / 1000;
+  const factor = measure ?? 1;
+  const basisQty = factor > 0 && Number.isFinite(factor) && Math.round(factor * 1000) / 1000 === factor
+    && Math.round(pieces * 1000) / 1000 === pieces
+    ? quantityForms({ measure: factor, sell_unit_code: sell.code }, pieces, sell.code).basis
+    : Math.round(pieces * factor * 1000) / 1000;
   if (!(basisQty > 0 && basisQty <= 1_000_000_000) || quantityPrecisionError(basisQty, stock.quantity_precision)) {
     return { error: "Quantity cannot be stored at the variation’s stock precision." };
   }

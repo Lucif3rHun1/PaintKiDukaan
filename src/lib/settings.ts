@@ -9,11 +9,6 @@ export async function getSetting(key: string): Promise<string | null> {
   return invokeRaw<string | null>("get_setting", { key });
 }
 
-/** Set a setting value in the database. */
-export async function setSetting(key: string, value: unknown): Promise<void> {
-  return invokeRaw<void>("set_setting", { key, value });
-}
-
 export async function loadString(
   getSetting: (key: string) => Promise<string | null>,
   key: string,

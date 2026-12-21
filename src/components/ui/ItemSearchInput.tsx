@@ -10,7 +10,7 @@ import {
 import { invalidateList } from "@/lib/query/invalidateList";
 import { createItem, getItem, listItems, lookupItem } from "../../domain/items/api";
 import { getGroup, groupDetailKey, hasGroupedProjection } from "../../domain/items/groupedApi";
-import { rateLabel, wholePiecesAvailable, type SaleVariation } from "../../pos/sales/rates";
+import { rateLabel, variationQuantity, wholePiecesAvailable, type SaleVariation } from "../../pos/sales/rates";
 import { listSaleUnits } from "../../domain/units/api";
 import { formatHitName } from "../../domain/items/display";
 import { listFormulas } from "../../domain/ipc";
@@ -86,7 +86,7 @@ function isItem(hit: SearchHit): hit is SaleItemSearchHit {
 }
 
 function hasStock(variation: SaleVariation) {
-  return variation.current_qty > 0 && (variation.measure == null
+  return variation.current_qty > 0 && (variation.measure == null || !variationQuantity(variation).whole_units_only
     || wholePiecesAvailable(variation.current_qty, variation.measure) > 0);
 }
 
@@ -187,6 +187,11 @@ export function ItemSearchInput({
   const [quickSuggestions, setQuickSuggestions] = useState<ItemSearchHit[]>([]);
   const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
+  const canScan = scanEnabled && groupId == null && !quickBusy;
+  const lastScan = useRef<{ code: string; source: "enter" | "native"; ts: number } | null>(null);
+  useLayoutEffect(() => {
+    lastScan.current = null;
+  }, [canScan]);
   useLayoutEffect(() => {
     if (groupId !== null || !restoreSearchFocus.current) return;
     restoreSearchFocus.current = false;
@@ -383,8 +388,7 @@ export function ItemSearchInput({
       || !allowRow(hit.id));
 
   /** Exact barcode/SKU match for scan-and-Enter; prefers the listed row, which carries the full fields. */
-  async function findExact(code: string): Promise<SearchHit | null> {
-    const live = takeUiLease();
+  async function findExact(code: string, live: () => boolean): Promise<SearchHit | null> {
     const found = await lookupItem(code);
     if (!live() || !inputRef.current) return null;
     if (found && groupedSale) {
@@ -405,30 +409,43 @@ export function ItemSearchInput({
     return results.find((r) => isItem(r) && r.id === hit.id) ?? hit;
   }
 
+  // A keyboard wedge can deliver both Enter and a native event in either order.
+  // Consume only the matching opposite half, never two successive scans.
+  function pairedScan(code: string, source: "enter" | "native", ts: number) {
+    const previous = lastScan.current;
+    const paired = previous && previous.source !== source && previous.code === code.toLowerCase()
+      && Math.abs(previous.ts - ts) <= 250;
+    lastScan.current = paired ? null : { code: code.toLowerCase(), source, ts };
+    return paired;
+  }
+
+  const live = takeUiLease();
+  const keyboardActive = () => live() && inputRef.current?.dataset.scanEnabled === "true"
+    && (document.activeElement === inputRef.current || document.activeElement === document.body);
   const options = searching ? [] : results;
   const nav = useListboxNav<SearchHit>({
     id: listId,
     query,
     options,
     hasContent: query.trim().length > 0,
-    onPick: handlePick,
+    onPick: (hit) => { if (keyboardActive()) handlePick(hit); },
     isDisabled: rowDisabled,
-    resolveExact: findExact,
+    resolveExact: (code) => findExact(code, keyboardActive),
   });
   const { open, setOpen, activeIndex } = nav;
 
   useBarcodeScan({
-    enabled: scanEnabled && groupId == null,
-    onScan: (barcode) => {
-      const live = takeUiLease();
+    inputRef,
+    enabled: canScan,
+    onScan: (barcode, ts, current) => {
       const trimmed = barcode.trim();
-      if (trimmed.length === 0) return;
+      if (!trimmed || pairedScan(trimmed, "native", ts)) return;
       setScanHint(`Scanned: ${trimmed}`);
       setOpen(true);
-      void findExact(trimmed)
+      void findExact(trimmed, current)
         .catch(() => null)
         .then((hit) => {
-          if (!live() || !inputRef.current) return;
+          if (!current() || !inputRef.current) return;
           if (hit && !rowDisabled(hit)) {
             handlePick(hit);
             return;
@@ -536,6 +553,7 @@ export function ItemSearchInput({
           <input
             ref={inputRef}
             data-shortcut="scan"
+            data-scan-enabled={canScan}
             type="text"
             role="combobox"
             aria-label={groupedSale ? "Scan or search products" : undefined}
@@ -557,7 +575,13 @@ export function ItemSearchInput({
             autoCorrect="off"
             autoCapitalize="none"
             spellCheck={false}
-            onKeyDown={nav.onKeyDown}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && (!keyboardActive() || (query.trim() && pairedScan(query.trim(), "enter", Date.now())))) {
+                event.preventDefault();
+                return;
+              }
+              nav.onKeyDown(event);
+            }}
             className="input h-10 w-full pl-9 pr-20"
           />
           <Button
@@ -843,7 +867,7 @@ export function ItemSearchInput({
             label: v.variation_label || v.name,
             unitLabel: v.unit_label || v.sell_unit,
             stockQty: v.current_qty,
-            stockDisplay: v.measure == null ? `${v.current_qty} ${v.stock_unit_code}`
+            stockDisplay: v.measure == null || !variationQuantity(v).whole_units_only ? `${v.current_qty} ${v.stock_unit_code}`
               : `${wholePiecesAvailable(v.current_qty, v.measure)} ${v.sell_unit} (${v.current_qty} ${v.stock_unit_code})`,
             priceLabel: v.rate_source !== "variation" || v.catalogue_rate_milli == null
               ? undefined : rateLabel(v.catalogue_rate_milli, v.stock_unit_code),

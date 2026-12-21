@@ -182,6 +182,7 @@ export function FormulaForm({ initial, onSaved, onCancel, onDirty, idle }: Props
               </div>
             ) : (
               <ItemSearchInput
+                scanEnabled={!busy && !write.blocked}
                 onPick={(hit) => {
                   if ("sku_code" in hit) {
                     editor.markDirty();

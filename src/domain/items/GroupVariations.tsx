@@ -14,7 +14,7 @@ import {
 } from "./GroupFields";
 import type { GroupedForm, VariationFields } from "./groupedDraft";
 
-export const BULK_MAX = 200;
+const BULK_MAX = 200;
 
 function combinationKey(pairs: AxisPair[]) {
   return [...pairs].sort(([a], [b]) => a - b).map(([axis, value]) => `${axis}:${value}`).join("/");

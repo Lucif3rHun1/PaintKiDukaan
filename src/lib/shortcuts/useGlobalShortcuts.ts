@@ -43,5 +43,3 @@ export function useGlobalShortcuts(opts: GlobalShortcutsOptions): void {
     onMatch: () => onHelp?.(),
   });
 }
-
-export { isShortcutOverlayOpen };

@@ -35,6 +35,8 @@ import { InterruptedWriteNotice } from "../../lib/security/appLock";
 import { useIdleEditor, type IdleEditorSlot } from "../../lib/security/idleEditor";
 import type { ItemMoneyField } from "../../lib/security/idleCheckpoint";
 import { useRawMoney } from "../../lib/security/useIdleCheckpoint";
+import { definitiveRejection } from "../../lib/useWriteIntent";
+import { useClaimedWrite } from "../../lib/useClaimedWrite";
 import { BarcodeThumb } from "../../components/ui/BarcodeThumb";
 import { setHash } from "../../lib/navigate";
 import { routes } from "../../lib/routes";
@@ -77,6 +79,7 @@ export function ItemForm({ initial, onSaved, onCancel, onDirty, idle }: Props) {
   const [sellUnitId, setSellUnitId] = useState<number | null>(memory ? memory.sellUnitId : initial?.sell_unit_id ?? null);
   const [sellUnitCode, setSellUnitCode] = useState(() => memory?.sellUnitCode ?? initial?.sell_unit ?? getPref("itemForm:lastSaleUnit", "pcs"));
   const queryClient = useQueryClient();
+  const opening = useClaimedWrite(() => invalidateGroupedInventory(queryClient));
   const saleUnitsQ = useQuery({ queryKey: ["sale-units"], queryFn: () => listSaleUnits() });
   const saleUnits: SaleUnit[] = saleUnitsQ.data ?? [];
   const [unitsPerPack, setUnitsPerPack] = useState(memory?.unitsPerPack ?? initial?.units_per_pack?.toString() ?? "");
@@ -266,21 +269,24 @@ export function ItemForm({ initial, onSaved, onCancel, onDirty, idle }: Props) {
         const openingQty = Number(openingStock) || 0;
         if (openingQty > 0 && item.primary_location_id) {
           try {
-            await adjustStock({
+            const result = await opening.run("cmd_adjust_stock", item.id, {
               itemId: item.id,
               qty: openingQty,
               locationId: item.primary_location_id,
               notes: "Opening stock",
-            });
+            }, adjustStock);
+            if (!result) openingError = "not confirmed. Check stock before retrying.";
           } catch (err) {
-            openingError = extractError(err);
+            openingError = definitiveRejection(err)
+              ? `not recorded: ${extractError(err)}`
+              : "not confirmed. Check stock before retrying.";
           }
         }
       } else {
         item = await updateItem(initial.id, base);
       }
       if (!live()) return;
-      if (openingError) toast.warning(`Item saved, opening stock not recorded: ${openingError}`);
+      if (openingError) toast.warning(`Item saved, opening stock ${openingError}`);
       else toast.success(`${initial ? "Updated" : "Added"} ${item.name}`);
       editor.dirty.current = false;
       onSaved(item, openingError);
@@ -303,12 +309,13 @@ export function ItemForm({ initial, onSaved, onCancel, onDirty, idle }: Props) {
   // The native <form onSubmit> handles Enter; F9 / Ctrl+S / Esc come from here.
   // The price fields write through on blur only: commit the pending one first.
   const requestSave = () => {
+    if (write.active.current || write.blocked) return;
     commitPendingMoneyEdit(formRef.current);
     formRef.current?.requestSubmit();
   };
   useFormShortcuts({
     onSubmit: requestSave,
-    onCancel,
+    onCancel: () => { if (!write.active.current) onCancel(); },
     submitOnEnter: false,
   });
   useGlobalShortcuts({ onSave: requestSave });
@@ -579,6 +586,7 @@ export function ItemForm({ initial, onSaved, onCancel, onDirty, idle }: Props) {
       </fieldset>
 
       {error && <Alert variant="destructive">{error}</Alert>}
+      {opening.dialog}
       {write.blocked && <InterruptedWriteNotice />}
 
       <div className="flex justify-end gap-2 border-t border-border pt-6">

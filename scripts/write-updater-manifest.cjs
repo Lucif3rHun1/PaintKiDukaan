@@ -79,7 +79,16 @@ async function main() {
     platforms[platform] = { signature, sha256: hash.digest("hex"), url, size };
   }
 
-  const manifest = { version, notes: `Release ${version}`, pub_date: new Date().toISOString(), platforms };
+  const notesFile = `docs/RELEASE_${version}.md`;
+  let notes = `Release ${version}`;
+  if (fs.existsSync(notesFile)) {
+    notes = fs.readFileSync(notesFile, "utf8").trim();
+    if (!notes) throw new Error(`Empty release notes: ${notesFile}`);
+    if (process.env.GITHUB_OUTPUT) {
+      fs.appendFileSync(process.env.GITHUB_OUTPUT, `notes_file=${notesFile}\n`);
+    }
+  }
+  const manifest = { version, notes, pub_date: new Date().toISOString(), platforms };
   fs.writeFileSync("latest.json", `${JSON.stringify(manifest, null, 2)}\n`);
 }
 

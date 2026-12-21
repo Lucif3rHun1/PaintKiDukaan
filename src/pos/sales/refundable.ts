@@ -1,6 +1,7 @@
 import { computeLineValue } from "../../lib/cartMath";
 import { formatRupeesFromPaise } from "../../lib/money";
-import type { PaymentMode, PaymentSplit, Sale, SaleItem, SaleReturnLine } from "../types";
+import type { PaymentMode, PaymentSplit, Sale, SaleReturnLine } from "../types";
+import { quantityForms } from "./cartMath";
 import type { SnapshotSaleItem } from "./rates";
 
 const SCALE = 1000n;
@@ -16,11 +17,26 @@ function toMilli(qty: number) {
   return paise(milli) && Math.abs(qty - milli / Number(SCALE)) <= RETURN_QTY_EPSILON ? BigInt(milli) : null;
 }
 
+function untouchedOriginal(item: SnapshotSaleItem, unit: string) {
+  return item.measure != null && item.basis_qty != null && item.returned_basis_qty === 0
+    && unit === item.unit_type && item.qty === item.piece_qty;
+}
+
+export function returnQuantityForms(item: SnapshotSaleItem, qty: number, unit: string) {
+  const forms = quantityForms(item, qty, unit);
+  // Match the backend's full reversal of a legacy floating-point stock movement.
+  if (untouchedOriginal(item, unit) && qty === item.qty && forms.pieces === item.piece_qty
+      && item.measure != null && Math.round(forms.pieces * item.measure * 1000) / 1000 === item.basis_qty) {
+    return { ...forms, basis: item.basis_qty };
+  }
+  return forms;
+}
+
 /** What is left to return on a bill line. Formula lines take no returns (ADR-013). */
 export function returnableQty(item: SnapshotSaleItem, precision: number, unit = item.unit_type): number {
   if (item.kind === "formula") return 0;
   const factor = 10 ** precision;
-  const remaining = item.basis_qty != null && item.returned_basis_qty != null
+  const remaining = item.basis_qty != null && item.returned_basis_qty != null && !untouchedOriginal(item, unit)
     ? (item.basis_qty - item.returned_basis_qty) / (unit === item.basis_unit_code ? 1 : item.measure ?? 1)
     : item.qty - item.returned_qty;
   return Math.max(0, Math.floor((remaining + RETURN_QTY_EPSILON) * factor) / factor);

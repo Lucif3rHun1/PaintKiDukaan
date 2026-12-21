@@ -93,26 +93,28 @@ fn archived_variation_sells_through_but_cannot_receive_or_adjust_up() {
     );
     let app = app_with_db(fx.db, STOCKER_ID, "stocker");
     let state = app.state::<AppState>();
-    let adjustment = |qty, notes: Option<&str>| purchases::AdjustStockRequest {
-        item_id: ITEM_RED_ID,
-        location_id: LOCATION_ID,
-        qty,
-        notes: notes.map(str::to_owned),
+    let adjust = |qty, notes: Option<&str>| {
+        purchases::cmd_adjust_stock(
+            state.clone(),
+            purchases::AdjustStockRequest {
+                item_id: ITEM_RED_ID,
+                location_id: LOCATION_ID,
+                qty,
+                notes: notes.map(str::to_owned),
+            },
+            request_id(),
+        )
     };
-    assert_app_error(
-        purchases::cmd_adjust_stock(state.clone(), adjustment(-1.0, Some("count"))),
-        |e| matches!(e, AppError::Unauthorized(_)),
-    );
+    assert_app_error(adjust(-1.0, Some("count")), |e| {
+        matches!(e, AppError::Unauthorized(_))
+    });
     {
         let mut session = state.session.lock().unwrap();
         let user = session.as_mut().unwrap();
         user.id = OWNER_ID;
         user.role = "owner".into();
     }
-    assert_app_error(
-        purchases::cmd_adjust_stock(state.clone(), adjustment(-1.0, None)),
-        |e| matches!(e, AppError::Validation(_)),
-    );
+    assert_app_error(adjust(-1.0, None), |e| matches!(e, AppError::Validation(_)));
     item_groups::archive_variation(state.clone(), ITEM_RED_ID).unwrap();
     let draft_id = save_purchase_draft(
         state.clone(),
@@ -132,16 +134,10 @@ fn archived_variation_sells_through_but_cannot_receive_or_adjust_up() {
             .id,
         draft_id
     );
-    assert_app_error(
-        purchases::cmd_adjust_stock(state.clone(), adjustment(1.0, Some("count"))),
-        |e| matches!(e, AppError::Conflict(_)),
-    );
-    assert_eq!(
-        purchases::cmd_adjust_stock(state.clone(), adjustment(-1.0, Some("count")))
-            .unwrap()
-            .new_qty,
-        99.0
-    );
+    assert_app_error(adjust(1.0, Some("count")), |e| {
+        matches!(e, AppError::Conflict(_))
+    });
+    assert_eq!(adjust(-1.0, Some("count")).unwrap().new_qty, 99.0);
     let sale_id = sales::cmd_create_sale(
         state.clone(),
         final_sale(
@@ -151,6 +147,7 @@ fn archived_variation_sells_through_but_cannot_receive_or_adjust_up() {
             vec![],
             vec![item_line(ITEM_RED_ID, 1.0, 0)],
         ),
+        request_id(),
     )
     .expect("owner may sell archived stock through at an explicit zero rate");
     let db = state.db.lock().unwrap().take().unwrap();
@@ -161,6 +158,79 @@ fn archived_variation_sells_through_but_cannot_receive_or_adjust_up() {
         ),
         (0, 98.0)
     );
+}
+
+#[test]
+fn stock_adjustment_retry_returns_original_quantity_without_another_movement() {
+    use paintkiduakan_lib::commands::purchases::{cmd_adjust_stock, AdjustStockRequest};
+    use paintkiduakan_lib::error::AppError;
+
+    let app = app_with_db(setup().db, OWNER_ID, "owner");
+    let state = app.state::<AppState>();
+    let adjust = |key: &str, qty| {
+        cmd_adjust_stock(
+            state.clone(),
+            AdjustStockRequest {
+                item_id: ITEM_RED_ID,
+                location_id: LOCATION_ID,
+                qty,
+                notes: Some("count".into()),
+            },
+            key.into(),
+        )
+    };
+    let key = request_id();
+    assert_app_error(adjust("", -1.0), |e| matches!(e, AppError::Validation(_)));
+    assert_eq!(adjust(&key, -1.0).unwrap().new_qty, 99.0);
+    assert_app_error(adjust(&key, -2.0), |e| matches!(e, AppError::Conflict(_)));
+    assert_eq!(adjust(&request_id(), -1.0).unwrap().new_qty, 98.0);
+    assert_eq!(adjust(&key, -1.0).unwrap().new_qty, 99.0);
+    let db = state.db.lock().unwrap().take().unwrap();
+    assert_eq!(stock_qty(&db, ITEM_RED_ID, LOCATION_ID), 98.0);
+}
+
+#[test]
+fn fractional_stock_adjustment_retry_preserves_exact_quantity_bits() {
+    use paintkiduakan_lib::commands::purchases::{cmd_adjust_stock, AdjustStockRequest};
+
+    let fx = setup();
+    let item_id = seed_stock_item(&fx.db, "FRACTIONAL-RETRY", "kg", "kg");
+    stock_in(&fx.db, item_id, LOCATION_ID, 0.001);
+    let app = app_with_db(fx.db, OWNER_ID, "owner");
+    let key = request_id();
+    let adjust = || {
+        cmd_adjust_stock(
+            app.state(),
+            AdjustStockRequest {
+                item_id,
+                location_id: LOCATION_ID,
+                qty: 0.012,
+                notes: Some("count".into()),
+            },
+            key.clone(),
+        )
+        .unwrap()
+        .new_qty
+    };
+    // This sum can lose one bit when a receipt round-trips through JSON.
+    let first = adjust();
+    assert_eq!(first.to_bits(), (0.001_f64 + 0.012).to_bits());
+    assert_eq!(adjust().to_bits(), first.to_bits());
+    let db = app.state::<AppState>().db.lock().unwrap().take().unwrap();
+    assert_eq!(
+        stock_qty(&db, item_id, LOCATION_ID).to_bits(),
+        first.to_bits()
+    );
+    let adjustments = db.with_raw(|c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM stock_movements m JOIN stock_movement_kinds k ON k.id=m.kind_id
+             WHERE m.item_id=?1 AND k.code='adjustment'",
+            [item_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(adjustments, 1);
 }
 
 // ============================================================================

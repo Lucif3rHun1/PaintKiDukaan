@@ -270,7 +270,7 @@ export function ItemDetailPage({ id, role }: Props) {
 
       {query.opening ? (
         <Alert variant="warning" onDismiss={() => setQuery({ opening: "" })}>
-          Item saved, opening stock not recorded: {query.opening}
+          Item saved, opening stock {query.opening}
           {isOwner ? (
             <Button type="button" size="xs" variant="outline" className="ml-2" onClick={() => setAdjusting(true)}>
               Adjust stock

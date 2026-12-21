@@ -5,14 +5,15 @@
 //! `total - paid_amount`, so the closing balance equals
 //! `customer_outstanding_impl`. FBills never appear (they carry no dues).
 
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::commands::auth::AppState;
 use crate::commands::customers;
 use crate::commands::day_close::ensure_posting_day_open;
-use crate::commands::purchases::ms_to_date;
+use crate::commands::idempotency;
+use crate::commands::purchases::{db_error, ms_to_date};
 use crate::commands::sales::date_to_ms;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -51,7 +52,7 @@ pub struct CustomerLedger {
     pub rows: Vec<LedgerRow>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RecordCustomerPayment {
     pub customer_id: i64,
     pub amount: i64,
@@ -243,28 +244,36 @@ pub fn customer_ledger_impl(
 /// refunds from original billed totals; counter receipts are already net of
 /// cash handed back.
 pub fn customer_outstanding_impl(db: &Db, id: i64) -> AppResult<customers::CustomerOutstanding> {
-    db.with_raw(|c| {
-        let sql = format!(
-            "SELECT c.opening_balance_paise, COALESCE(SUM({}), 0), COALESCE(SUM(s.paid_amount), 0)
-             FROM customers c LEFT JOIN sales s ON s.customer_id = c.id AND s.status = 'final'
-             WHERE c.id = ?1 GROUP BY c.id",
-            customers::FINAL_NET_SQL,
-        );
-        let (opening, billed_total, received_counter): (i64, i64, i64) =
-            c.query_row(&sql, params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        let received_khata: i64 = c.query_row(
-            "SELECT COALESCE(SUM(amount_paise), 0) FROM customer_payments WHERE customer_id = ?1",
-            params![id],
-            |r| r.get(0),
-        )?;
-        Ok(customers::CustomerOutstanding {
-            customer_id: id,
-            opening_balance_paise: opening,
-            billed_total,
-            received_counter,
-            received_khata,
-            outstanding: opening + billed_total - received_counter - received_khata,
-        })
+    db.with_raw(|c| compute_outstanding_tx(c, id))
+}
+
+fn compute_outstanding_tx(c: &Connection, id: i64) -> AppResult<customers::CustomerOutstanding> {
+    let sql = format!(
+        "SELECT c.opening_balance_paise, COALESCE(SUM({}), 0), COALESCE(SUM(s.paid_amount), 0)
+         FROM customers c LEFT JOIN sales s ON s.customer_id = c.id AND s.status = 'final'
+         WHERE c.id = ?1 GROUP BY c.id",
+        customers::FINAL_NET_SQL,
+    );
+    let (opening, billed_total, received_counter): (i64, i64, i64) =
+        c.query_row(&sql, params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let received_khata: i64 = c.query_row(
+        "SELECT COALESCE(SUM(amount_paise), 0) FROM customer_payments WHERE customer_id = ?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    let outstanding = i64::try_from(
+        i128::from(opening) + i128::from(billed_total)
+            - i128::from(received_counter)
+            - i128::from(received_khata),
+    )
+    .map_err(|_| AppError::Validation("Customer balance is out of range".into()))?;
+    Ok(customers::CustomerOutstanding {
+        customer_id: id,
+        opening_balance_paise: opening,
+        billed_total,
+        received_counter,
+        received_khata,
+        outstanding,
     })
 }
 
@@ -276,7 +285,14 @@ pub fn record_customer_payment_impl(
     req: RecordCustomerPayment,
 ) -> AppResult<customers::CustomerOutstanding> {
     require_role(user, &[Role::Owner, Role::Cashier])?;
+    db.with_conn_immediate(|c| record_customer_payment_tx(c, user.id, &req))
+}
 
+fn record_customer_payment_tx(
+    c: &Connection,
+    actor: i64,
+    req: &RecordCustomerPayment,
+) -> AppResult<customers::CustomerOutstanding> {
     if req.amount <= 0 {
         return Err(AppError::Validation("payment amount must be > 0".into()));
     }
@@ -290,64 +306,60 @@ pub fn record_customer_payment_impl(
         .filter(|s| !s.is_empty());
     let customer_id = req.customer_id;
 
-    db.with_conn_immediate(|c| -> AppResult<()> {
-        ensure_posting_day_open(c, &req.date)?;
-        // Use the same local clock sample for the day and its real-time stamp.
-        let now = chrono::Local::now();
-        let today = now.format("%Y-%m-%d").to_string();
-        if req.date > today {
-            return Err(AppError::Validation(
-                "payment date cannot be in the future".into(),
-            ));
-        }
-        let created_at = if req.date == today {
-            now.timestamp_millis()
-        } else {
-            date_to_ms(&req.date)
-        };
-        if ms_to_date(created_at) != req.date {
-            return Err(AppError::Validation(
-                "payment date could not be resolved in the local time zone".into(),
-            ));
-        }
-        let exists: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM customers WHERE id = ?1)",
-            params![customer_id],
+    ensure_posting_day_open(c, &req.date)?;
+    // Use the same local clock sample for the day and its real-time stamp.
+    let now = chrono::Local::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    if req.date > today {
+        return Err(AppError::Validation(
+            "payment date cannot be in the future".into(),
+        ));
+    }
+    let created_at = if req.date == today {
+        now.timestamp_millis()
+    } else {
+        date_to_ms(&req.date)
+    };
+    if ms_to_date(created_at) != req.date {
+        return Err(AppError::Validation(
+            "payment date could not be resolved in the local time zone".into(),
+        ));
+    }
+    let exists: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM customers WHERE id = ?1)",
+        params![customer_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(AppError::NotFound(format!("customer {}", customer_id)));
+    }
+    if let Some(sale_id) = req.sale_id {
+        let ok: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sales WHERE id = ?1 AND customer_id = ?2 AND status = 'final')",
+            params![sale_id, customer_id],
             |r| r.get(0),
         )?;
-        if !exists {
-            return Err(AppError::NotFound(format!("customer {}", customer_id)));
+        if !ok {
+            return Err(AppError::Validation(
+                "a payment can only be against a final bill of this customer".into(),
+            ));
         }
-        if let Some(sale_id) = req.sale_id {
-            let ok: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sales WHERE id = ?1 AND customer_id = ?2 AND status = 'final')",
-                params![sale_id, customer_id],
-                |r| r.get(0),
-            )?;
-            if !ok {
-                return Err(AppError::Validation(
-                    "a payment can only be against a final bill of this customer".into(),
-                ));
-            }
-        }
-        c.execute(
-            "INSERT INTO customer_payments (customer_id, sale_id, mode, amount_paise, reference, note, created_at, created_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                customer_id,
-                req.sale_id,
-                req.mode,
-                req.amount,
-                reference,
-                req.note,
-                created_at,
-                user.id,
-            ],
-        )?;
-        Ok(())
-    })?;
-
-    customer_outstanding_impl(db, customer_id)
+    }
+    c.execute(
+        "INSERT INTO customer_payments (customer_id, sale_id, mode, amount_paise, reference, note, created_at, created_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            customer_id,
+            req.sale_id,
+            req.mode,
+            req.amount,
+            reference,
+            req.note,
+            created_at,
+            actor,
+        ],
+    )?;
+    compute_outstanding_tx(c, customer_id)
 }
 
 // ---- Tauri command wrappers ------------------------------------------------
@@ -386,17 +398,28 @@ pub fn customer_ledger(
 pub fn record_customer_payment(
     state: State<'_, AppState>,
     args: RecordCustomerPayment,
+    request_id: String,
 ) -> AppResult<customers::CustomerOutstanding> {
     let user = require_auth("record_customer_payment", state.inner())?;
+    require_role(&user, &[Role::Owner, Role::Cashier])?;
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Internal("lock poisoned".into()))?;
     let db = guard.as_ref().ok_or(AppError::NotUnlocked)?;
-    Ok(visible_outstanding(
-        record_customer_payment_impl(db, &user, args)?,
-        user.role,
-    ))
+    let balance = db
+        .with_conn_immediate(|c| {
+            idempotency::run(
+                c,
+                &request_id,
+                user.id,
+                "record_customer_payment",
+                &args,
+                || record_customer_payment_tx(c, user.id, &args),
+            )
+        })
+        .map_err(db_error)?;
+    Ok(visible_outstanding(balance, user.role))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -443,23 +466,22 @@ mod tests {
         let state = app.state::<AppState>();
         let read =
             || serde_json::to_value(customer_outstanding(state.clone(), 1).unwrap()).unwrap();
-        let pay = || {
-            serde_json::to_value(
-                record_customer_payment(
-                    state.clone(),
-                    RecordCustomerPayment {
-                        customer_id: 1,
-                        amount: 100,
-                        mode: "cash".into(),
-                        date: today(),
-                        note: None,
-                        reference: None,
-                        sale_id: None,
-                    },
-                )
-                .unwrap(),
+        let date = today();
+        let pay = |amount, request_id: &str| {
+            record_customer_payment(
+                state.clone(),
+                RecordCustomerPayment {
+                    customer_id: 1,
+                    amount,
+                    mode: "cash".into(),
+                    date: date.clone(),
+                    note: None,
+                    reference: None,
+                    sale_id: None,
+                },
+                request_id.into(),
             )
-            .unwrap()
+            .map(|balance| serde_json::to_value(balance).unwrap())
         };
         let expected = |outstanding,
                         opening_balance_paise,
@@ -472,10 +494,20 @@ mod tests {
             })
         };
         assert_eq!(read(), expected(550, 0, 0, 0, 0));
-        assert_eq!(pay(), expected(450, 0, 0, 0, 0));
+        let first = uuid::Uuid::new_v4().to_string();
+        assert_eq!(pay(100, &first).unwrap(), expected(450, 0, 0, 0, 0));
+        assert_eq!(pay(100, &first).unwrap(), expected(450, 0, 0, 0, 0));
+        assert!(matches!(pay(101, &first), Err(AppError::Conflict(_))));
         state.session.lock().unwrap().as_mut().unwrap().role = "owner".into();
         assert_eq!(read(), expected(450, 100, 1130, 380, 400));
-        assert_eq!(pay(), expected(350, 100, 1130, 380, 500));
+        let second = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            pay(100, &second).unwrap(),
+            expected(350, 100, 1130, 380, 500)
+        );
+        state.session.lock().unwrap().as_mut().unwrap().role = "cashier".into();
+        assert_eq!(pay(100, &second).unwrap(), expected(350, 0, 0, 0, 0));
+        assert_eq!(read(), expected(350, 0, 0, 0, 0));
     }
 
     fn owner() -> User {

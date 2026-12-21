@@ -1,4 +1,5 @@
 import { beforeEach, describe, it, expect, vi } from "vitest";
+import { mockWriteIntents } from "./write-intent-fixture";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -68,6 +69,7 @@ const initialOutstanding = state.outstanding;
 describe("VendorDetailPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockWriteIntents("record_vendor_payment");
     state.outstanding = initialOutstanding;
   });
 
@@ -90,6 +92,7 @@ describe("VendorDetailPage", () => {
     await waitFor(() =>
       expect(recordVendorPayment).toHaveBeenCalledWith(
         expect.objectContaining({ vendor_id: 1, amount: 200000, mode: "upi", date: todayLocalYyyymmdd() }),
+        expect.any(String),
       ),
     );
     await waitFor(() => expect(fetchVendorLedger).toHaveBeenCalledTimes(2));

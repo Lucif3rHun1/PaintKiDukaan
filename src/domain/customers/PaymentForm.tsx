@@ -15,6 +15,7 @@ import { routes } from "../../lib/routes";
 import { paymentCheckpointKey, readIdlePaymentTarget } from "../../lib/security/idleCheckpoint";
 import { useIdleEditor } from "../../lib/security/idleEditor";
 import { useRawMoney } from "../../lib/security/useIdleCheckpoint";
+import { useClaimedWrite } from "../../lib/useClaimedWrite";
 import { PAYMENT_MODE_LABELS } from "../../pos/sales/SplitPayment";
 import { toTitleCase } from "../../lib/format/titleCase";
 import { getVendor, recordVendorPayment, vendorOutstanding } from "../vendors/api";
@@ -47,7 +48,7 @@ interface Party {
   name: string;
 }
 
-type Props = { onSaved: () => void; onCancel: () => void; host?: string; unavailable?: boolean } & (
+type Props = { onSaved: () => void; onCancel: () => void; onBusyChange?: (busy: boolean) => void; host?: string; unavailable?: boolean } & (
   | {
       customer: Party;
       /** Settle against this final bill of the customer. */
@@ -72,6 +73,7 @@ export function PartyPaymentDialog({
   sale?: { id: number; due: number; title: string; description: string };
 }) {
   const id = selection?.id;
+  const [busy, setBusy] = useState(false);
   const partyQ = useQuery<Party | null>({
     queryKey: [kind, id],
     queryFn: () => kind === "customer" ? getCustomer(id!) : getVendor(id!),
@@ -82,7 +84,7 @@ export function PartyPaymentDialog({
   const title = sale?.title ?? `${kind === "vendor" ? "Pay vendor" : "Record payment"}${party ? ` · ${toTitleCase(party.name)}` : ""}`;
 
   return (
-    <InlineDialog open={selection !== null} onClose={onClose} title={title} description={sale?.description} size="md">
+    <InlineDialog open={selection !== null} onClose={onClose} dismissible={!busy} title={title} description={sale?.description} size="md">
       {selection && (party ? (
         <PaymentForm
           key={party.id}
@@ -91,6 +93,7 @@ export function PartyPaymentDialog({
             : { vendor: party })}
           host={host}
           unavailable={sale !== undefined && sale.due <= 0}
+          onBusyChange={setBusy}
           onSaved={onClose}
           onCancel={onClose}
         />
@@ -115,6 +118,8 @@ export function PaymentForm(props: Props) {
   const raw = useRawMoney<"amount">(memory?.raw);
   const copy = PARTY[isVendor ? "vendor" : "customer"];
   const queryClient = useQueryClient();
+  const refresh = () => isVendor ? invalidateVendorViews(queryClient) : invalidateCustomerViews(queryClient);
+  const intent = useClaimedWrite(refresh, paymentCheckpointKey(host, target));
   const formRef = useRef<HTMLFormElement>(null);
   const [amount, setAmount] = useState(memory?.amount ?? (isVendor ? undefined : props.defaultAmount) ?? 0);
   const [mode, setMode] = useState<typeof MODES[number]>(() => {
@@ -157,7 +162,7 @@ export function PaymentForm(props: Props) {
   });
   // The amount is still being typed: commit it before the submit reads it.
   const save = () => {
-    if (blocked) return;
+    if (blocked || busy || write.active.current) return;
     commitPendingMoneyEdit(formRef.current);
     formRef.current?.requestSubmit();
   };
@@ -180,15 +185,17 @@ export function PaymentForm(props: Props) {
     if (!attempt) return;
     const live = () => attempt.live() && formRef.current !== null;
     setBusy(true);
+    props.onBusyChange?.(true);
     try {
       const note = notes.trim() || null;
       const ref = mode === "cash" ? null : reference.trim() || null;
-      const out = isVendor
-        ? await recordVendorPayment({ vendor_id: party.id, amount, mode, date, notes: note, reference: ref })
-        : await recordCustomerPayment({ customer_id: party.id, amount, mode, date, note, reference: ref, sale_id: saleId ?? null });
-      if (!live()) return;
+      const result = isVendor
+        ? await intent.run("record_vendor_payment", party.id, { vendor_id: party.id, amount, mode, date, notes: note, reference: ref }, recordVendorPayment)
+        : await intent.run("record_customer_payment", party.id, { customer_id: party.id, amount, mode, date, note, reference: ref, sale_id: saleId ?? null }, recordCustomerPayment);
+      if (!result || !live()) return;
+      const out = result.value;
       queryClient.setQueryData([copy.key, party.id], out);
-      void (isVendor ? invalidateVendorViews : invalidateCustomerViews)(queryClient);
+      void refresh();
       setPref(copy.lastModeKey, mode);
       const paid = formatRupeesFromPaise(amount);
       const now = formatRupeesFromPaise(out.outstanding);
@@ -203,7 +210,10 @@ export function PaymentForm(props: Props) {
       if (live()) setError(extractError(err));
     } finally {
       attempt.finish();
-      if (live()) setBusy(false);
+      if (live()) {
+        setBusy(false);
+        props.onBusyChange?.(false);
+      }
     }
   }
 
@@ -224,14 +234,14 @@ export function PaymentForm(props: Props) {
 
       <Field label="Amount" required>
         <div className="flex items-center gap-2">
-          <MoneyInput value={amount} onChange={setAmount} raw={raw.slot("amount")} min={0} required autoFocus className="flex-1 [&_input]:text-lg [&_input]:font-semibold" />
-          <Button type="button" variant="outline" size="sm" shortcut="Alt+F" disabled={blocked || !(due > 0)} onClick={fillDue}>
+          <MoneyInput value={amount} onChange={setAmount} raw={raw.slot("amount")} min={0} required autoFocus disabled={busy} className="flex-1 [&_input]:text-lg [&_input]:font-semibold" />
+          <Button type="button" variant="outline" size="sm" shortcut="Alt+F" disabled={busy || blocked || !(due > 0)} onClick={fillDue}>
             {copy.full}
           </Button>
         </div>
       </Field>
 
-      <fieldset>
+      <fieldset disabled={busy}>
         <legend className="mb-1 text-sm font-medium text-foreground">Mode</legend>
         <div className="flex flex-wrap gap-x-4">
           {MODES.map((m) => (
@@ -240,7 +250,7 @@ export function PaymentForm(props: Props) {
         </div>
       </fieldset>
 
-      <div className="grid gap-4 sm:grid-cols-2">
+      <fieldset disabled={busy} className="grid min-w-0 gap-4 sm:grid-cols-2">
         {mode !== "cash" ? (
           <Field label="Reference">
             <input
@@ -256,10 +266,11 @@ export function PaymentForm(props: Props) {
         <Field label="Date" required>
           <DatePicker value={date} onChange={(value) => { editor.markDirty(); setDate(value); }} maxDate={todayLocalYyyymmdd()} />
         </Field>
-      </div>
+      </fieldset>
 
       <Field label="Notes">
         <input
+          disabled={busy}
           value={notes}
           onChange={(e) => setNotes(e.target.value)}
           autoComplete="off"
@@ -269,6 +280,7 @@ export function PaymentForm(props: Props) {
 
       {balance.data && amount > due ? <Alert variant="warning">{copy.over}</Alert> : null}
       {error ? <Alert variant="destructive">{error}</Alert> : null}
+      {intent.dialog}
       {write.blocked ? (
         <Alert variant="warning" title="Check whether this payment was recorded">
           The app locked during submission. This form won’t submit again. Check the fresh payment history before starting a new payment.

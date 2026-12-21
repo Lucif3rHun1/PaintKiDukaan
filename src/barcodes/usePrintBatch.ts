@@ -114,31 +114,23 @@ export function usePrintBatch(settings: BatchPrintSettings) {
 
     // TSPL raw path — send TSPL bytes via Win32 WritePrinter. Dimensions come
     // from this page's size dropdown, not from the printer record.
-    if (isTauriApp && defaultPrinterName) {
-      let jobs: number[][] | null = null;
+    if (isTauriApp && defaultPrinterName && settings.printer === "thermal") {
+      const size = THERMAL_SIZES[sizeChoice as ThermalSize];
+      if (!size) throw new Error(`Unknown label size: ${sizeChoice}`);
+      const jobs = buildTsplJobs(labels, cols, size.w, size.h, tsplConfig);
       try {
-        const size = THERMAL_SIZES[sizeChoice as ThermalSize];
-        if (!size) throw new Error(`Unknown label size: ${sizeChoice}`);
-        jobs = buildTsplJobs(labels, cols, size.w, size.h, tsplConfig);
-      } catch (buildErr) {
-        // Nothing reached the printer yet, so the PDF below is still safe.
-        console.warn("TSPL build failed, falling back to PDF:", buildErr);
-      }
-      if (jobs) {
-        try {
-          for (const bytes of jobs) {
-            if (!live()) return;
-            await ipc.printRaw(defaultPrinterName, bytes);
-          }
-        } catch (rawErr) {
-          // Name the real cause and stop: labels may already be on the roll, so
-          // quietly reprinting the batch as a PDF would double-label items.
-          if (live()) setPrintError(`Print failed on ${defaultPrinterName}: ${extractError(rawErr)}`);
-          return;
+        for (const bytes of jobs) {
+          if (!live()) return;
+          await ipc.printRaw(defaultPrinterName, bytes);
         }
-        await accepted(live, `Sent ${labels.length} label${plural(labels.length)} to ${defaultPrinterName}.`);
+      } catch (rawErr) {
+        // Name the real cause and stop: labels may already be on the roll, so
+        // quietly reprinting the batch as a PDF would double-label items.
+        if (live()) setPrintError(`Print failed on ${defaultPrinterName}: ${extractError(rawErr)}`);
         return;
       }
+      await accepted(live, `Sent ${labels.length} label${plural(labels.length)} to ${defaultPrinterName}.`);
+      return;
     }
 
     // PDF — no default label printer, or not running in the desktop app.

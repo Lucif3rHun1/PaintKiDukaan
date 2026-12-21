@@ -164,6 +164,75 @@ it("shows the measured stock basis and available pieces in the selected cart lin
   expect(stock).toHaveTextContent(/64 sqft.*2 pc/);
 });
 
+it.each([
+  { source: "picker", measure: 1.49, stock: 0.013, basis: 0.013, allowed: true },
+  { source: "draft", measure: 1.49, stock: 0.013, basis: 0.013, allowed: true },
+  { source: "draft", measure: 1.49, stock: 0.012, basis: 0.013, allowed: false },
+  { source: "draft", measure: 1.5, stock: 0.014, basis: 0.014, allowed: true },
+])("$source checks rounded stock for 0.009 of a $measure m cut with $stock m available", async ({ source, measure, stock, basis, allowed }) => {
+  if (source === "draft") window.location.hash = "#/sales/new?restore=1";
+  const metre = { ...sqft, code: "m", label: "Metre", base_code: "m", dimension: "length", dimension_class: "length" };
+  const cut = { ...metre, id: 1, code: "cut", label: "Cut", factor_to_base: measure, is_preset: false };
+  const line = { kind: "item", item_id: item.id, item_name: "Trim", qty: 0.008, price: 0,
+    unit_type: cut.code, entered_unit_id: cut.id, line_discount: 0 };
+  const trim = {
+    ...item, name: "Trim", variation_label: "Narrow", unit_code: cut.code, unit_label: cut.label,
+    sell_unit: cut.code, stock_unit_code: metre.code, current_qty: stock, measure, whole_units_only: false,
+    catalogue_rate_milli: 1_000_000,
+  };
+  const fallback = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "list_units") return [cut, metre];
+    if (command === "cmd_get_draft" && source === "draft") return { data_json: JSON.stringify({ kind: "final", lines: [line] }) };
+    if (command === "get_item") return trim;
+    if (command === "list_items") return [{ ...trim, name: "Trim · Narrow" }];
+    if (command === "get_item_group") return { id: item.group_id, name: "Trim", variations: [trim] };
+    if (command === "cmd_resolve_sale_line_rate") return {
+      has_catalogue_rate: true, catalogue_rate_milli: 1_000_000, rate_milli_paise: 1_000_000,
+      rate_basis: "per_basis", rate_source: "group", basis_unit_id: metre.id, basis_unit_code: metre.code,
+      basis_unit_label: metre.label, measure,
+    };
+    if (command === "cmd_preview_cart_total") {
+      const [{ qty }] = args!.lines as SaleWireLine[];
+      const basisQty = qty === 0.008 ? 0.012 : basis;
+      const total = basisQty * 1000;
+      return {
+        lines: [{ piece_qty: qty, basis_qty: basisQty, rate_milli_paise: 1_000_000, rate_basis: "per_basis",
+          line_value_paise: total, line_subtotal_paise: total, gross_paise: total, net_paise: total, unknown_cost: true }],
+        cart_subtotal_paise: total, cart_total_paise: total, bill_discount_paise: 0,
+      };
+    }
+    return fallback(command, args);
+  });
+  counter();
+  if (source === "picker") {
+    const search = screen.getByRole("combobox", { name: "Scan or search products" });
+    fireEvent.change(search, { target: { value: "trim" } });
+    fireEvent.click(await screen.findByRole("option", { name: /choose variation/i }));
+    const picker = await screen.findByRole("dialog", { name: "Trim" });
+    const choice = within(picker).getByRole("button", { name: "Narrow" });
+    expect(choice).toBeEnabled();
+    expect(choice).toHaveAccessibleDescription(/0\.013 m/);
+    fireEvent.click(choice);
+  }
+  const qty = await screen.findByRole("spinbutton", { name: /Qty of .*Trim/i });
+  if (source === "picker") fireEvent.change(qty, { target: { value: "0.008" } });
+  await waitFor(() => expect(previewRequests().at(-1)?.[1]?.lines).toMatchObject([{ qty: 0.008 }]));
+  fireEvent.change(qty, { target: { value: "0.009" } });
+  expect(qty).toHaveValue(0.009);
+  const shortage = "Insufficient stock for this quantity.";
+  if (allowed) {
+    await waitFor(() => expect(previewRequests().at(-1)?.[1]?.lines).toMatchObject([
+      { item_id: item.id, qty: 0.009, unit_type: cut.code, entered_unit_id: cut.id },
+    ]));
+    expect(screen.queryAllByText(shortage)).toHaveLength(0);
+  } else {
+    expect((await screen.findAllByText(shortage)).length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: /^Save bill$/i })).toBeDisabled();
+    expect(previewRequests().map(([, args]) => (args!.lines as SaleWireLine[])[0].qty)).not.toContain(0.009);
+  }
+});
+
 it("returns focus to the product search on Escape without adding a variation", async () => {
   counter();
   const dialog = await pickGroup();
@@ -195,7 +264,7 @@ it("scan-and-Enter reads the exact full variation and the next scan adds one she
   expect(screen.getByRole("button", { name: /^Save bill$/i })).toBeDisabled();
 });
 
-it("shows authoritative preview and refreshes the customer reference without changing the cashier's manual piece rate", async () => {
+it("shows authoritative preview and clears the customer's manual piece rate when switching to walk-in", async () => {
   counter();
   fireEvent.click(within(await pickGroup()).getByRole("button", { name: "18 mm" }));
   await waitFor(() => expect(screen.getByRole("textbox", { name: /rate per sqft/i })).toHaveValue("3.21317"));
@@ -210,10 +279,24 @@ it("shows authoritative preview and refreshes the customer reference without cha
   await waitFor(() => expect(screen.getAllByText(/₹4\.01/)).not.toHaveLength(0));
   expect(screen.getByText(/≈ ₹0\.03213 \/ sqft/i)).toBeInTheDocument();
   expect(previewRequests().at(-1)?.[1]?.lines).toMatchObject([{ explicit_rate: true, rate_basis: "per_piece", rate_milli_paise: 100001 }]);
+  expect(rate).toHaveValue("1.00001");
+  editRate("1.000012", /rate per pc/i);
+  expect(rate).toHaveValue("1.000012");
+  expect(rate).toBeInvalid();
+  serverTotal = undefined;
+  const beforeChange = previewRequests().length;
   fireEvent.click(screen.getByRole("button", { name: "Change" }));
   await waitFor(() => expect(previewRequests().at(-1)?.[1]).toMatchObject({ customer_id: null }));
-  expect(rate).toHaveValue("1.00001");
-  expect(previewRequests().at(-1)?.[1]?.lines).toMatchObject([{ explicit_rate: true, rate_milli_paise: 100001 }]);
+  await waitFor(() => expect(screen.getByRole("textbox", { name: /rate per sqft/i })).toHaveValue("3.21317"));
+  expect(screen.getByLabelText("Rate basis for line 1")).toHaveValue("per_basis");
+  expect(screen.queryByDisplayValue("1.000012")).not.toBeInTheDocument();
+  for (const [, args] of previewRequests().slice(beforeChange)) {
+    expect(args).toMatchObject({ customer_id: null, lines: [{ item_id: 8 }] });
+    const [line] = args!.lines as SaleWireLine[];
+    expect(line.explicit_rate).not.toBe(true);
+    expect(line.rate_milli_paise).toBeUndefined();
+    expect(line.rate_basis).toBeUndefined();
+  }
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 

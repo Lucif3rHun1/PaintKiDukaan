@@ -2,7 +2,6 @@ import { ipc } from "../../shell/lib/ipc";
 import type { Sale } from "../types";
 import type { SaleReturn } from "../../domain/types";
 import { buildReceiptPdfBlob, downloadReceiptPdf, printReceipt as printReceiptPdf } from "../print";
-import type { DiscoveredPrinter } from "../../shell/routes/settings/printing-types";
 import { toast } from "../../lib/feedback/toast";
 import { extractError } from "../../lib/extractError";
 import { storedLineSubtotal } from "./cartMath";
@@ -195,25 +194,6 @@ async function blobToBase64(blob: Blob): Promise<string> {
   return btoa(binary);
 }
 
-export function printerMatchesUseCase(
-  printer: DiscoveredPrinter,
-  use: "receipt" | "label",
-): boolean {
-  const driver = (printer.driver_name ?? "").toLowerCase();
-  const name = printer.name.toLowerCase();
-  if (use === "receipt") {
-    if (driver.includes("label") || driver.includes("zebra") || driver.includes("datamax")) return false;
-    if (name.includes("label") || name.includes("zebra") || name.includes("datamax")) return false;
-    return true;
-  }
-  return driver.includes("label") ||
-    driver.includes("zebra") ||
-    driver.includes("datamax") ||
-    name.includes("label") ||
-    name.includes("zebra") ||
-    name.includes("datamax");
-}
-
 export function buildReturnReceiptData(ret: SaleReturn, settings: ReceiptPrintSettings) {
   const refundTotal = ret.refund_total ?? 0;
   const paidAmount = refundTotal;
@@ -255,7 +235,7 @@ export function buildReturnReceiptData(ret: SaleReturn, settings: ReceiptPrintSe
   };
 }
 
-export async function printReturnReceipt(
+async function printReturnReceipt(
   ret: SaleReturn,
   settings: ReceiptPrintSettings,
   live = takeUiLease(),

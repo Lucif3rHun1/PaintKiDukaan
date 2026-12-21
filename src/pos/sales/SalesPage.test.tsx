@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { freshWriteIntent } from "../../../tests/frontend/write-intent-fixture";
 
 import type { Unit } from "../../domain/units/api";
 import { HELD_BILLS_QUERY_KEY } from "../../lib/query/invalidateList";
@@ -95,7 +96,9 @@ describe("SalesPage", () => {
     window.location.hash = "#/sales/new";
     localStorage.clear();
     vi.clearAllMocks();
-    globalThis.__tauriInvokeMock.mockImplementation(async (cmd: string) => {
+    const intent = freshWriteIntent("cmd_edit_sale");
+    globalThis.__tauriInvokeMock.mockImplementation(async (cmd: string, args) => {
+      if (cmd === "cmd_write_intent") return intent(args);
       if (cmd === "list_units") return units;
       if (cmd === "cmd_resolve_sale_line_rate") return {
         has_catalogue_rate: true, rate_milli_paise: 50_000_000, rate_basis: "per_basis",

@@ -7,7 +7,7 @@
 //!   queries below use it, so they agree with `daily_sales` per period.
 //! - R32: payments received stay separate from outstanding — the ranking
 //!   carries `khata_received_paise` (all-time khata) next to the all-time
-//!   `outstanding_paise` (`customers::OUTSTANDING_SQL`), never blended.
+//!   `outstanding_paise` (`customers::WITH_BALANCES`), never blended.
 //! - R33: the two shop-wide queries are OWNER-gated (see COMMAND_ACL).
 //! - R34/R35: `customer_history` is per-line (date, bill, item, shade, qty,
 //!   rate) for ONE customer — any customer for a cashier, no shop-wide money.
@@ -95,7 +95,7 @@ pub struct CustomerSpendRow {
     pub bill_count: i64,
     /// Latest final-bill date in the range, if any.
     pub last_purchase_date: Option<String>,
-    /// All-time balance via `customers::OUTSTANDING_SQL` (0 for walk-in).
+    /// All-time balance via `customers::WITH_BALANCES` (0 for walk-in).
     pub outstanding_paise: i64,
     /// All-time khata received (0 for walk-in). Separate from outstanding.
     pub khata_received_paise: i64,
@@ -115,9 +115,8 @@ pub fn customer_spend_ranking(
                     CAST(COALESCE(SUM(x.value), 0) AS INTEGER) AS net_spend,
                     COALESCE(SUM(x.bills), 0) AS bills,
                     MAX(x.day) AS last_day,
-                    COALESCE((SELECT SUM(p.amount_paise) FROM customer_payments p
-                               WHERE p.customer_id = x.customer_id), 0) AS khata,
-                     CASE WHEN c.id IS NOT NULL THEN {outstanding} ELSE 0 END
+                    COALESCE(c.khata_received_paise, 0) AS khata,
+                    COALESCE(c.outstanding_paise, 0)
              FROM (
                  SELECT s.customer_id AS customer_id, 1 AS bills,
                          s.total AS value,
@@ -130,11 +129,11 @@ pub fn customer_spend_ranking(
                  JOIN sales s ON s.id = sr.sale_id
                  WHERE s.status = 'final' AND sr.date BETWEEN ?1 AND ?2
              ) x
-             LEFT JOIN customers c ON c.id = x.customer_id
+             LEFT JOIN {customers} c ON c.id = x.customer_id
              GROUP BY x.customer_id
              ORDER BY net_spend DESC, name
              LIMIT ?3",
-            outstanding = crate::commands::customers::OUTSTANDING_SQL,
+            customers = crate::commands::customers::WITH_BALANCES,
         ))?;
         let rows = stmt.query_map(params![from_date, to_date, limit], |r| {
             Ok((

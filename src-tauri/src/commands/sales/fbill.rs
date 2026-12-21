@@ -12,7 +12,7 @@ use rusqlite::OptionalExtension;
 /// Supports payments, customer, all fields. Not returnable. Re-open editable
 /// via `edit_fbill`. Status = "fbill".
 pub fn create_fbill(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, SaleError> {
-    super::snapshot::create_provisional(db, user_id, sale, "fbill", sequences::Kind::SaleFbk)
+    super::final_sale::create_bill(db, user_id, &sale, "fbill", None)
 }
 
 // ----- Convert to FBill -----
@@ -21,7 +21,7 @@ pub fn create_fbill(db: &Db, user_id: i64, sale: NewSale) -> Result<i64, SaleErr
 /// new sale with `kind = 'fbill'`, copying customer, lines, totals, and
 /// payments. The source sale is left untouched — no stock reversal.
 pub fn convert_to_fbill(db: &Db, user_id: i64, source_id: i64) -> Result<i64, SaleError> {
-    convert_to_fbill_scoped(db, user_id, source_id, false)
+    convert_to_fbill_scoped(db, user_id, source_id, false, None)
 }
 
 fn convert_to_fbill_scoped(
@@ -29,8 +29,9 @@ fn convert_to_fbill_scoped(
     user_id: i64,
     source_id: i64,
     today_only: bool,
+    request_id: Option<&str>,
 ) -> Result<i64, SaleError> {
-    let id = db.with_conn_immediate(|c| -> Result<i64, SaleError> {
+    db.with_conn_immediate(|c| {
         let date = today();
         let allowed_day = today_only.then_some(date.as_str());
         // Load source sale
@@ -75,51 +76,56 @@ fn convert_to_fbill_scoped(
         )? {
             return Err(super::pricing::invalid("Only the owner may post a zero rate"));
         }
-        let no = sequences::mint_next_sale_no_with_conn(c, sequences::Kind::SaleFbk)
-            .map_err(SaleError::Other)?;
-        // Create new fbill — copy all financials, no stock effect, no expiry.
-        // converted_from_id links the copy back to its source (the only other
-        // reader, quotation.rs, looks up quotation ids, never final/fbill ones).
-        let new_id: i64 = c.query_row(
-            "INSERT INTO sales
-                (no, customer_id, date, status, subtotal, bill_discount, total,
-                 paid_amount, payment_modes_json, user_id, created_by, converted_from_id)
-             VALUES (?1,?2,?3,'fbill',?4,?5,?6,?7,?8,?9,?10,?11)
-             RETURNING id",
-            params![
-                no,
-                customer_id,
-                date,
-                subtotal,
-                bill_discount,
-                total,
-                paid_amount,
-                payment_json,
-                user_id,
-                user_id,
-                source_id
-            ],
-            |r| r.get(0),
-        )?;
+        run_sale_write(c, request_id, user_id, "cmd_convert_to_fbill", &source_id, || {
+            let no = sequences::mint_next_sale_no_with_conn(c, sequences::Kind::SaleFbk)
+                .map_err(SaleError::Other)?;
+            // Create new fbill — copy all financials, no stock effect, no expiry.
+            // converted_from_id links the copy back to its source (the only other
+            // reader, quotation.rs, looks up quotation ids, never final/fbill ones).
+            let new_id: i64 = c.query_row(
+                "INSERT INTO sales
+                    (no, customer_id, date, status, subtotal, bill_discount, total,
+                     paid_amount, payment_modes_json, user_id, created_by, converted_from_id)
+                 VALUES (?1,?2,?3,'fbill',?4,?5,?6,?7,?8,?9,?10,?11)
+                 RETURNING id",
+                params![
+                    no,
+                    customer_id,
+                    date,
+                    subtotal,
+                    bill_discount,
+                    total,
+                    paid_amount,
+                    payment_json,
+                    user_id,
+                    user_id,
+                    source_id
+                ],
+                |r| r.get(0),
+            )?;
 
-        // Copy recorded unit codes unchanged; an FBill never moves stock.
-        super::snapshot::copy_lines(c,source_id,new_id,user_id)?;
+            // Copy recorded unit codes unchanged; an FBill never moves stock.
+            super::snapshot::copy_lines(c, source_id, new_id, user_id)?;
 
-        // Copy payment splits from source
-        c.execute(
-            "INSERT INTO sale_payments (sale_id, mode, amount_paise, created_at)
-             SELECT ?1, sp.mode, sp.amount_paise, sp.created_at
-             FROM sale_payments sp WHERE sp.sale_id = ?2",
-            params![new_id, source_id],
-        )?;
+            // Copy payment splits from source
+            c.execute(
+                "INSERT INTO sale_payments (sale_id, mode, amount_paise, created_at)
+                 SELECT ?1, sp.mode, sp.amount_paise, sp.created_at
+                 FROM sale_payments sp WHERE sp.sale_id = ?2",
+                params![new_id, source_id],
+            )?;
 
-        Ok(new_id)
-    })?;
-    Ok(id)
+            Ok(new_id)
+        })
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn cmd_convert_to_fbill(state: tauri::State<'_, AppState>, source_id: i64) -> AppResult<i64> {
+pub fn cmd_convert_to_fbill(
+    state: tauri::State<'_, AppState>,
+    source_id: i64,
+    request_id: String,
+) -> AppResult<i64> {
     ipc_auth::authorize_err("cmd_convert_to_fbill", state.inner())?;
     let guard = state
         .db
@@ -131,5 +137,12 @@ pub fn cmd_convert_to_fbill(state: tauri::State<'_, AppState>, source_id: i64) -
         .lock()
         .map_err(|_| AppError::Internal("session lock poisoned".into()))?;
     let user = session.as_ref().ok_or(AppError::NotUnlocked)?;
-    convert_to_fbill_scoped(db, user.id, source_id, user.role != "owner").map_err(AppError::from)
+    convert_to_fbill_scoped(
+        db,
+        user.id,
+        source_id,
+        user.role != "owner",
+        Some(&request_id),
+    )
+    .map_err(AppError::from)
 }

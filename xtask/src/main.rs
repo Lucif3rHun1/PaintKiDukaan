@@ -26,6 +26,9 @@ use std::process::ExitCode;
 
 use walkdir::WalkDir;
 
+#[cfg(test)]
+mod scanner_tests;
+
 const RUST_SRC: &str = "src-tauri/src/commands";
 const FRONTEND_SRC: &str = "src";
 const SCHEMA_PATH: &str = "src-tauri/src/db/schema_final.sql";
@@ -152,7 +155,7 @@ fn extract_param_name(param: &str) -> Option<String> {
         || !name
             .chars()
             .next()
-            .map_or(false, |c| c.is_alphabetic() || c == '_')
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
     {
         return None;
     }
@@ -249,18 +252,13 @@ fn parse_frontend_invokes(dir: &Path) -> Result<Vec<FrontendInvoke>, String> {
                 }
             }
             // Skip whitespace
-            while content[after_generic..].starts_with(|c: char| c.is_whitespace()) {
-                after_generic += 1;
-            }
+            after_generic = content.len() - content[after_generic..].trim_start().len();
             // Must be `(` next
             if !content[after_generic..].starts_with('(') {
                 search_from = abs_idx + "invoke".len();
                 continue;
             }
-            let mut after_paren = after_generic + 1;
-            while content[after_paren..].starts_with(|c: char| c.is_whitespace()) {
-                after_paren += 1;
-            }
+            let after_paren = content.len() - content[after_generic + 1..].trim_start().len();
             // Expect quoted string for command name
             let cmd_char = content[after_paren..].chars().next();
             if cmd_char != Some('"') && cmd_char != Some('\'') {
@@ -270,18 +268,17 @@ fn parse_frontend_invokes(dir: &Path) -> Result<Vec<FrontendInvoke>, String> {
             // Extract quoted cmd name
             let quote = cmd_char.unwrap();
             let after_quote = after_paren + 1;
-            let cmd_end = content[after_quote..].find(quote).unwrap_or(content.len());
+            let Some(cmd_end) = find_string_end(&content[after_quote..], quote) else {
+                search_from = after_quote;
+                continue;
+            };
             let cmd_name = content[after_quote..after_quote + cmd_end].to_string();
             // Find object literal `{` after the comma
             let after_cmd = after_quote + cmd_end + 1;
-            let mut search_obj = after_cmd;
-            while search_obj < content.len() && !content[search_obj..].starts_with('{') {
-                search_obj += 1;
-            }
-            if search_obj >= content.len() {
-                search_from = after_cmd;
-                continue;
-            }
+            let Some(obj_offset) = content[after_cmd..].find('{') else {
+                break;
+            };
+            let search_obj = after_cmd + obj_offset;
             // Extract balanced braces
             let (obj, _end) = match extract_balanced(&content, search_obj, '{', '}') {
                 Some(v) => v,
@@ -521,7 +518,7 @@ fn parse_schema_columns(path: &Path) -> Result<BTreeMap<String, BTreeSet<String>
 
 fn extract_sql_columns(sql: &str, tables: &[String]) -> BTreeSet<String> {
     let mut cols = BTreeSet::new();
-    let sql_upper = sql.to_uppercase();
+    let sql_upper = sql.to_ascii_uppercase();
 
     // SELECT clause: between SELECT and FROM (skipping subqueries)
     if let Some(sel_start) = sql_upper.find("SELECT ") {
@@ -534,7 +531,7 @@ fn extract_sql_columns(sql: &str, tables: &[String]) -> BTreeSet<String> {
                     .next()
                     .unwrap_or("")
                     .trim_start_matches(|x: char| x == '(' || x.is_alphanumeric() || x == '.')
-                    .trim_end_matches(|x: char| x == ')' || x == '.');
+                    .trim_end_matches([')', '.']);
                 // Strip aliases (col AS name) — handled by split_whitespace taking first word
                 let c = c.rsplit_once(" AS ").map(|(before, _)| before).unwrap_or(c);
                 // Strip COALESCE wrappers
@@ -563,7 +560,7 @@ fn extract_sql_columns(sql: &str, tables: &[String]) -> BTreeSet<String> {
                         && !c.starts_with('?')
                         && c.chars()
                             .next()
-                            .map_or(false, |c| c.is_alphabetic() || c == '_')
+                            .is_some_and(|c| c.is_alphabetic() || c == '_')
                     {
                         cols.insert(c.to_string());
                     }
@@ -600,7 +597,7 @@ fn extract_sql_columns(sql: &str, tables: &[String]) -> BTreeSet<String> {
         // Find end of WHERE clause (next ORDER/GROUP/LIMIT or end)
         let end = ["ORDER ", "GROUP ", "LIMIT ", "RETURNING "]
             .iter()
-            .filter_map(|kw| after.to_uppercase().find(kw))
+            .filter_map(|kw| sql_upper[where_idx + 7..].find(kw))
             .min()
             .unwrap_or(after.len());
         let where_clause = &after[..end];
@@ -608,24 +605,15 @@ fn extract_sql_columns(sql: &str, tables: &[String]) -> BTreeSet<String> {
         for piece in split_on_and_or(where_clause) {
             let piece = piece.trim();
             // Match `col OP` or `col.col OP`
-            if let Some(op_idx) =
-                piece.find(|c: char| c == '=' || c == '<' || c == '>' || c == 'I' || c == 'L')
-            {
-                let name_part = if piece[op_idx..].starts_with("IS")
-                    || piece[op_idx..].starts_with("IN")
-                    || piece[op_idx..].starts_with("LIKE")
-                {
-                    piece[..op_idx].trim()
-                } else {
-                    piece[..op_idx].trim()
-                };
+            if let Some(op_idx) = piece.find(['=', '<', '>', 'I', 'L']) {
+                let name_part = piece[..op_idx].trim();
                 let col = name_part.split('.').next_back().unwrap_or(name_part).trim();
                 if !col.is_empty()
                     && !col.starts_with('?')
                     && col
                         .chars()
                         .next()
-                        .map_or(false, |c| c.is_alphabetic() || c == '_')
+                        .is_some_and(|c| c.is_alphabetic() || c == '_')
                 {
                     cols.insert(col.to_string());
                 }
@@ -644,7 +632,7 @@ fn split_on_and_or(s: &str) -> Vec<String> {
     let bytes = s.as_bytes();
     while i < bytes.len() {
         let slice = &s[i..];
-        let upper_slice = slice.to_uppercase();
+        let upper_slice = slice.to_ascii_uppercase();
         if upper_slice.starts_with(" AND ") || upper_slice.starts_with(" OR ") {
             parts.push(current.clone());
             current.clear();
@@ -667,7 +655,10 @@ fn split_on_and_or(s: &str) -> Vec<String> {
 }
 
 fn check_sql_drift() -> u32 {
-    let project_root = project_root();
+    check_sql_drift_at(&project_root())
+}
+
+fn check_sql_drift_at(project_root: &Path) -> u32 {
     let schema_path = project_root.join(SCHEMA_PATH);
     let tables = match parse_schema_columns(&schema_path) {
         Ok(t) => t,
@@ -701,13 +692,11 @@ fn check_sql_drift() -> u32 {
         while let Some(idx) = content[search_from..].find('"') {
             let abs_idx = search_from + idx + 1;
             // Find closing quote (ignore escaped)
-            let close = find_string_end(&content[abs_idx..]);
-            if close == 0 {
-                search_from = abs_idx;
-                continue;
-            }
+            let Some(close) = find_string_end(&content[abs_idx..], '"') else {
+                break;
+            };
             let sql = &content[abs_idx..abs_idx + close];
-            let sql_upper = sql.to_uppercase();
+            let sql_upper = sql.to_ascii_uppercase();
             if !sql_upper.starts_with("SELECT")
                 && !sql_upper.starts_with("INSERT INTO")
                 && !sql_upper.starts_with("UPDATE")
@@ -753,7 +742,7 @@ fn check_sql_drift() -> u32 {
                     || col
                         .chars()
                         .next()
-                        .map_or(true, |c| !c.is_alphabetic() && c != '_')
+                        .is_none_or(|c| !c.is_alphabetic() && c != '_')
                     || col.to_uppercase() == "DISTINCT"
                     || col.contains('?')
                 {
@@ -761,12 +750,12 @@ fn check_sql_drift() -> u32 {
                 }
                 let found = referenced_tables
                     .iter()
-                    .any(|t| tables.get(t).map_or(false, |c| c.contains(col)));
+                    .any(|t| tables.get(t).is_some_and(|c| c.contains(col)));
                 if !found {
                     let key = (path.to_path_buf(), col.clone());
                     if seen.insert(key) {
                         let rel_path = path
-                            .strip_prefix(&project_root)
+                            .strip_prefix(project_root)
                             .unwrap_or(path)
                             .display()
                             .to_string();
@@ -790,15 +779,14 @@ fn check_sql_drift() -> u32 {
     }
 }
 
-fn find_string_end(s: &str) -> usize {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
-            return i;
+fn find_string_end(s: &str, quote: char) -> Option<usize> {
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == quote {
+            return Some(i);
         }
-        i += 1;
     }
-    bytes.len()
+    None
 }

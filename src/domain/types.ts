@@ -1,8 +1,6 @@
 export type { Brand, Customer, DayClose, Item, ItemLookup, NewItem, PaymentSplit, Sale, SaleItem, Vendor } from "./types.generated";
 
 export { formatRupeesFromPaise } from "../lib/money";
-import type { PaymentMode } from "../pos/types";
-import type { Sale } from "../pos/types";
 
 /**
  * Shared types for the Tauri command surface.

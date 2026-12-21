@@ -40,10 +40,10 @@ function writePair(target: string, filename: string) {
   writeFileSync(artifact(target, `${filename}.sig`), ` \r\n${tauriSignature(filename)}\r\n\t`);
 }
 
-function generate(ref = tag) {
+function generate(ref = tag, githubOutput?: string) {
   return spawnSync(process.execPath, [script], {
     cwd: workdir,
-    env: { GITHUB_REF_NAME: ref, GITHUB_REPOSITORY: repository },
+    env: { GITHUB_REF_NAME: ref, GITHUB_REPOSITORY: repository, GITHUB_OUTPUT: githubOutput },
     encoding: "utf8",
   });
 }
@@ -78,6 +78,26 @@ it("publishes all four platforms with the exact once-encoded signatures and tag 
       size: 7,
     },
   ])));
+});
+
+it.each(["matching", "stale only", "missing"])("selects release notes by exact version (%s)", (fixture) => {
+  const notesFile = `docs/RELEASE_${version}.md`;
+  const notes = `## Upgrade to ${version}\n\n- Verify your backup before upgrading.\n- Print labels in ₹.`;
+  if (fixture !== "missing") {
+    mkdirSync(join(workdir, "docs"));
+    writeFileSync(join(workdir, "docs/RELEASE_0.0.1.md"), "Old instructions");
+  }
+  if (fixture === "matching") writeFileSync(join(workdir, notesFile), `${notes}\n`);
+
+  const output = join(workdir, "github-output");
+  writeFileSync(output, "previous=value\n");
+  const result = generate(tag, output);
+  expect(result.status, result.stderr).toBe(0);
+  const manifest = JSON.parse(readFileSync(join(workdir, "latest.json"), "utf8"));
+  expect(manifest.notes).toBe(fixture === "matching" ? notes : `Release ${version}`);
+  expect(readFileSync(output, "utf8").trim().split(/\r?\n/)).toEqual(
+    fixture === "matching" ? ["previous=value", `notes_file=${notesFile}`] : ["previous=value"],
+  );
 });
 
 const [target, , filename] = targets[0];

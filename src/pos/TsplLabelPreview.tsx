@@ -11,7 +11,7 @@ import {
   centerX,
   DEFAULT_TSPL_CONFIG,
   DOTS_PER_MM,
-  estimateCode128Dots,
+  fitNarrowModule,
   FONT,
   type TsplConfig,
   type TsplLabel,
@@ -100,26 +100,22 @@ export function TsplLabelPreview({
 
     if (label.barcode) {
       // Render Code128 via JsBarcode offscreen, draw scaled to dot resolution.
-      const barcodeW = estimateCode128Dots(label.barcode);
-      const barcodeX = centerX(barcodeW, 0, cellW, SIDE);
-
       const offscreen = document.createElement("canvas");
-      offscreen.width = barcodeW;
-      offscreen.height = BAR_HEIGHT;
       try {
         JsBarcode(offscreen, label.barcode, {
           format: "CODE128",
-          width: 1.5,
+          width: fitNarrowModule(label.barcode, usableW),
           height: BAR_HEIGHT,
           displayValue: false,
           margin: 0,
           background: "#ffffff",
           lineColor: "#000000",
         });
-        ctx.drawImage(offscreen, barcodeX, y, barcodeW, BAR_HEIGHT);
+        const barcodeX = centerX(offscreen.width, 0, cellW, SIDE);
+        ctx.drawImage(offscreen, barcodeX, y);
       } catch {
         // Fallback: draw a thin placeholder if encoding fails
-        ctx.fillRect(barcodeX, y, barcodeW, 2);
+        ctx.fillRect(SIDE, y, Math.max(0, usableW), 2);
       }
 
       // SKU text below barcode — must match builder: label.sku || label.barcode.

@@ -13,12 +13,16 @@
 import { Channel } from "@tauri-apps/api/core";
 import { invoke } from "../../lib/ipc";
 import { tauriInvoke } from "../../lib/security/tauri";
-import type { Bootstrap } from "../../lib/types";
+import type {
+  BackupMetadata, BackupStatus as BaseBackupStatus, BackupTarget, Bootstrap,
+  Device, LogEntry, MasterHealth, Role, ScanTarget, TestRestoreResult,
+} from "../../lib/types";
 import type { SecurityPolicy, UpdateAttempt, UpdateProgress, UpdatePromptKind } from "../../domain/types";
 import type { NewPrinterInput, PrinterRecord, DiscoveredPrinter } from "../routes/settings/printing-types";
-export type { DiscoveredPrinter };
-
-export type Role = "owner" | "cashier" | "stocker";
+export type {
+  BackupMetadata, BackupTarget, Bootstrap, Device, DiscoveredPrinter, LogEntry,
+  MasterHealth, Role, ScanTarget, TestRestoreResult,
+};
 
 export interface User {
   id: number;
@@ -32,89 +36,7 @@ export interface Session {
   locked: boolean;
 }
 
-export type { Bootstrap };
-
-export type ScanTarget = "sales" | "inward" | "stocktake" | "locked" | null;
-
-export interface BackupTarget {
-  id: string;
-  label: string;
-  kind: string;
-  path: string;
-  available: boolean;
-}
-
-export interface BackupMetadata {
-  envelope_path: string;
-  size_bytes: number;
-  created_at_unix_ms: number;
-  argon2_m_cost_kib: number;
-  argon2_t_cost: number;
-  argon2_p_cost: number;
-  plaintext_db_len: number;
-  ciphertext_sha256_hex: string;
-}
-
-export interface TestRestoreResult {
-  ok: boolean;
-  db_quick_check: string;
-  checked_at_unix_ms: number;
-  message: string;
-}
-
-export interface MasterHealth {
-  checked_at: string;
-  overall: "ok" | "warn" | "fail" | "error" | string;
-  app: {
-    version: string;
-    webview2: string;
-    sqlcipher: string;
-    last_backup: string;
-    last_test_restore: string;
-    tray_status: string;
-  };
-  system: {
-    bitlocker_c_drive: string;
-    disk_free_gb: number;
-    sleep_prevented: boolean;
-    auto_lock_policy: string;
-  };
-  data: {
-    db_integrity: string;
-    rows_count: { sales: number; items: number; customers: number };
-    backup_age_hours: number;
-  };
-  network: {
-    mdns_active: boolean;
-    lan_ip: string;
-    connected_devices: number;
-  };
-  ops: {
-    day_close_age_hours: number | null;
-    low_stock_count: number | null;
-    pending_sales: number | null;
-  };
-}
-
-export interface Device {
-  id: string;
-  name: string;
-  role: string;
-  enrolled_at_unix_ms: number;
-  is_active: boolean;
-}
-
-export interface LogEntry {
-  timestamp: string;
-  level: string;
-  message: string;
-}
-
-export interface BackupStatus {
-  last_backup_unix_ms: number | null;
-  last_test_restore_unix_ms: number | null;
-  backup_age_hours: number;
-  targets: BackupTarget[];
+export interface BackupStatus extends BaseBackupStatus {
   interval_hours: number;
   retention_count: number;
   is_due: boolean;

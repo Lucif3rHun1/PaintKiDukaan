@@ -95,7 +95,7 @@ async function expectSavedAmount(amount: number, qty: number) {
   await waitFor(() => expect(ipc.createSalesReturn).toHaveBeenCalledWith(expect.objectContaining({
     lines: [expect.objectContaining({ qty, refund_line_paise: amount })],
     payment_modes: amount > 0 ? [{ mode: "cash", amount }] : [],
-  })));
+  }), expect.any(String)));
 }
 
 function renderPage(hash: string) {
@@ -147,7 +147,7 @@ describe("ReturnPage", () => {
       ],
       reason: undefined,
       owner_pin: "",
-    });
+    }, expect.any(String));
     await waitFor(() => expect(window.location.hash).toBe("#/sales/return/42"));
   });
 
@@ -184,7 +184,7 @@ describe("ReturnPage", () => {
     await waitFor(() => expect(ipc.createSalesReturn).toHaveBeenCalledWith(expect.objectContaining({
       lines: [{ sale_item_id: 11, qty: 3, refund_paise: 400, refund_line_paise: 1200 }],
       payment_modes: [{ mode: "cash", amount: 1200 }],
-    })));
+    }), expect.any(String)));
   });
 
   it("keeps exact quantity and amount available for retry after rejection", async () => {
@@ -196,6 +196,7 @@ describe("ReturnPage", () => {
     expect(qty).toHaveValue(3);
     await expectSavedAmount(2999, 3);
     expect(ipc.createSalesReturn).toHaveBeenCalledTimes(2);
+    expect(ipc.createSalesReturn.mock.calls[1][1]).toBe(ipc.createSalesReturn.mock.calls[0][1]);
   });
 
   it("uses thousandths for a partial quantity without losing a paise in the product", async () => {
@@ -243,7 +244,7 @@ describe("ReturnPage", () => {
     await waitFor(() => expect(ipc.createSalesReturn).toHaveBeenCalledWith(expect.objectContaining({
       lines: [{ sale_item_id: 11, qty: 3, refund_paise: 999 }],
       payment_modes: [{ mode: "cash", amount: 2997 }],
-    })));
+    }), expect.any(String)));
   });
 
   it("caps a scan at what is left to return", async () => {

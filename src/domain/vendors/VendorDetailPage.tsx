@@ -36,7 +36,7 @@ import { paymentModeLabel } from "../../pos/sales/SplitPayment";
 import type { VendorLedger } from "../types";
 import { fetchVendorLedger, getVendor, updateVendor, vendorOutstanding } from "./api";
 import { VendorForm } from "./VendorForm";
-import { PaymentForm, useIdlePaymentTarget } from "../customers/PaymentForm";
+import { PartyPaymentDialog, useIdlePaymentTarget } from "../customers/PaymentForm";
 import { useIdleCheckpoint } from "../../lib/security/useIdleCheckpoint";
 
 interface Props {
@@ -265,11 +265,8 @@ export function VendorDetailPage({ id, role }: Props) {
         ) : null}
       </InlineDialog>
 
-      <InlineDialog open={dialog === "pay"} onClose={() => setDialog(null)} title={`Pay vendor · ${name}`} size="md">
-        {dialog === "pay" ? (
-          <PaymentForm vendor={vendor} onSaved={() => setDialog(null)} onCancel={() => setDialog(null)} />
-        ) : null}
-      </InlineDialog>
+      <PartyPaymentDialog kind="vendor" selection={dialog === "pay" ? vendor : null}
+        host={routes.vendor(id)} onClose={() => setDialog(null)} />
     </div>
   );
 }
